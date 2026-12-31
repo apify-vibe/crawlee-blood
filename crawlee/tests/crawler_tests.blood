@@ -1,0 +1,121 @@
+/// The crawler loop, without network. Handlers record what they did in the dataset.
+namespace crawlee.tests
+
+priv fn record(mut context: crawlee.Context, what: str) {
+    context.push_data(std.json.Value.Str(what.clone()))
+}
+
+/// Everything the handlers recorded, in order.
+priv fn recorded(context: crawlee.Context) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in context.dataset.get_data() { out.push(item.as_str() ?? "") }
+    out
+}
+
+priv fn keyed(key: str) -> crawlee.Request {
+    crawlee.Request.with_key("https://example.org/", key)
+}
+
+priv fn crawler_with(handler: fn(crawlee.Request, mut crawlee.Context) -> Result<(), crawlee.RouteError>, max_request_retries: u64 = 3) -> crawlee.BasicCrawler {
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(handler)
+    crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries })
+}
+
+priv fn visit(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    .Ok(())
+}
+
+priv fn always_fails(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, "try ${request.retry_count}")
+    .Err(.HandlerFailed { message: "broken" })
+}
+
+priv fn works_the_third_time(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.retry_count < 2 { return .Err(.HandlerFailed { message: "not yet" }) }
+    visit(request, mut context)
+}
+
+priv fn follows_links(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    if request.unique_key == "home" { let _ = context.add_requests([keyed("a"), keyed("b"), keyed("a")]) }
+    if request.unique_key == "b" { let _ = context.add_requests([keyed("home"), keyed("c")]) }
+    .Ok(())
+}
+
+priv fn note_failure(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    let reason = match error {
+        .HandlerFailed(message) => message.clone()
+        .NoHandler(_) => "no handler"
+    }
+    record(mut context, "${request.unique_key} failed: $reason")
+}
+
+test "every request is handled once, in order" {
+    let crawler = crawler_with(visit)
+    let context = crawlee.Context.new()
+    assert context.add_requests([keyed("a"), keyed("b"), keyed("a"), keyed("c")]) == 3
+    let stats = crawler.run(mut context)
+    assert recorded(context) == ["a", "b", "c"]
+    assert stats == crawlee.CrawlStats { requests_finished: 3 }
+}
+
+test "a failing handler is retried, then the failed handler runs once" {
+    let crawler = crawler_with(always_fails)
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("a")])
+    let stats = crawler.run(mut context)
+    assert recorded(context) == ["try 0", "try 1", "try 2", "try 3", "a failed: broken"]
+    assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 3 }
+}
+
+test "a request that works on a retry counts as finished" {
+    let crawler = crawler_with(works_the_third_time)
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("a")])
+    let stats = crawler.run(mut context)
+    assert recorded(context) == ["a"]
+    assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 2 }
+}
+
+test "without retries a request fails the first time" {
+    let crawler = crawler_with(always_fails, 0)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("a"), keyed("b")])
+    let stats = crawler.run(mut context)
+    assert recorded(context) == ["try 0", "try 0"]
+    assert stats == crawlee.CrawlStats { requests_failed: 2 }
+}
+
+test "links added during handling are crawled, each once" {
+    let crawler = crawler_with(follows_links)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("home")])
+    let stats = crawler.run(mut context)
+    assert recorded(context) == ["home", "a", "b", "c"]
+    assert stats == crawlee.CrawlStats { requests_finished: 4 }
+}
+
+test "a request that no handler matches fails without retries" {
+    let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("a")])
+    let stats = crawler.run(mut context)
+    assert recorded(context) == ["a failed: no handler"]
+    assert stats == crawlee.CrawlStats { requests_failed: 1 }
+}
+
+test "a second run handles only what is new" {
+    let crawler = crawler_with(visit)
+    let context = crawlee.Context.new()
+    assert crawler.run(mut context) == crawlee.CrawlStats {}
+    let _ = context.add_requests([keyed("a")])
+    let _ = crawler.run(mut context)
+    assert context.add_requests([keyed("a"), keyed("b")]) == 1
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1 }
+    assert recorded(context) == ["a", "b"]
+}

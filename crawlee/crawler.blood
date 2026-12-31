@@ -1,0 +1,114 @@
+namespace crawlee
+
+/// What a crawl reads and writes. Handlers get it with every request.
+pub struct Context {
+    priv requests: RequestQueue
+    pub dataset: Dataset
+    pub store: KeyValueStore
+}
+
+pub struct CrawlerOptions {
+    /// How often a request is tried again after its first failure.
+    pub max_request_retries: u64 = 3
+}
+
+/// The result of one `run`.
+@derive(Copy, Eq, Show)
+pub struct CrawlStats {
+    pub requests_finished: u64 = 0
+    pub requests_failed: u64 = 0
+    pub retries: u64 = 0
+}
+
+@derive(Copy)
+priv struct FailedHandler {
+    run: fn(Request, RouteError, mut Context) -> ()
+}
+
+/// Takes requests from the queue one at a time and gives each to the router's handler.
+pub struct BasicCrawler {
+    priv router: Router<Context>
+    priv options: CrawlerOptions
+    priv failed_handler: Option<FailedHandler> = .None
+}
+
+pub fn Context.new() -> Context {
+    Context { requests: RequestQueue.new(), dataset: Dataset.new(), store: KeyValueStore.new() }
+}
+
+/// Queues requests and returns how many were new. Known keys are skipped, handled ones too.
+pub fn Context.add_requests(mut context: Context, move requests: Vec<Request>) -> u64 {
+    let added: u64 = 0
+    for request in move requests {
+        if context.requests.add(move request) { added += 1 }
+    }
+    added
+}
+
+pub fn Context.push_data(mut context: Context, move item: std.json.Value) {
+    context.dataset.push_data(move item)
+}
+
+pub fn BasicCrawler.new(move router: Router<Context>, move options: CrawlerOptions = CrawlerOptions {}) -> BasicCrawler {
+    BasicCrawler { router, options }
+}
+
+/// Sets what runs once for a request that is given up on, with its last error.
+pub fn BasicCrawler.on_failed(mut crawler: BasicCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
+    crawler.failed_handler = .Some(FailedHandler { run: handler })
+}
+
+/// Crawls until the queue in `context` is finished, including the requests that handlers add.
+pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
+    crawl(mut context, crawler.options, crawler.failed_handler) { request, inner =>
+        try crawler.router.dispatch(request, mut inner)
+    }
+}
+
+/// The loop that every crawler shares. `handle` is one attempt at one request.
+priv fn crawl(
+    mut context: Context,
+    options: CrawlerOptions,
+    failed_handler: Option<FailedHandler>,
+    handle: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats {
+    let stats = CrawlStats {}
+    while context.requests.fetch_next() is .Some(request) {
+        match handle(request, mut context) {
+            .Ok(_) => {
+                finish(mut context, request)
+                stats.requests_finished += 1
+            }
+            .Err(error) => {
+                if can_retry(error) && request.retry_count < options.max_request_retries {
+                    let retry_count = request.retry_count + 1
+                    let reclaimed = try context.requests.reclaim(Request { retry_count, ..request })
+                    assert reclaimed is .Ok(_)
+                    stats.retries += 1
+                } else {
+                    if failed_handler is .Some(handler) {
+                        let run = handler.run
+                        run(request, error, mut context)
+                    }
+                    finish(mut context, request)
+                    stats.requests_failed += 1
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Handlers can't reach the queue, so a fetched request is always still in progress here.
+priv fn finish(mut context: Context, request: Request) {
+    let handled = try context.requests.mark_handled(request)
+    assert handled is .Ok(_)
+}
+
+/// A request that no handler matches would fail the same way every time.
+priv fn can_retry(error: RouteError) -> bool {
+    match error {
+        .HandlerFailed(_) => true
+        .NoHandler(_) => false
+    }
+}
