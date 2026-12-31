@@ -7,6 +7,7 @@ pub struct Context {
     pub store: KeyValueStore
 }
 
+@derive(Copy)
 pub struct CrawlerOptions {
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
@@ -49,7 +50,7 @@ pub fn Context.push_data(mut context: Context, move item: std.json.Value) {
     context.dataset.push_data(move item)
 }
 
-pub fn BasicCrawler.new(move router: Router<Context>, move options: CrawlerOptions = CrawlerOptions {}) -> BasicCrawler {
+pub fn BasicCrawler.new(move router: Router<Context>, options: CrawlerOptions = CrawlerOptions {}) -> BasicCrawler {
     BasicCrawler { router, options }
 }
 
