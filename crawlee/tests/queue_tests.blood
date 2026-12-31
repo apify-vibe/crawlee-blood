@@ -1,0 +1,95 @@
+namespace crawlee.tests
+
+priv fn request(key: str) -> crawlee.Request {
+    crawlee.Request.with_key("https://example.org/", key)
+}
+
+priv fn queue_of(keys: [str]) -> crawlee.RequestQueue {
+    let queue = crawlee.RequestQueue.new()
+    for key in keys { let _ = queue.add(request(key)) }
+    queue
+}
+
+/// The key of the next request, or `""` if nothing waits.
+priv fn next_key(mut queue: crawlee.RequestQueue) -> str {
+    match queue.fetch_next() {
+        .Some(next) => next.unique_key.clone()
+        .None => ""
+    }
+}
+
+test "requests come out in the order they were added" {
+    let queue = queue_of(["a", "b", "c"])
+    assert next_key(mut queue) == "a"
+    assert next_key(mut queue) == "b"
+    assert next_key(mut queue) == "c"
+    assert queue.fetch_next() is .None
+}
+
+test "a duplicate key isn't queued twice, whatever state the first one is in" {
+    let queue = crawlee.RequestQueue.new()
+    assert queue.add(request("a"))
+    assert !queue.add(request("a"))
+    assert next_key(mut queue) == "a"
+    assert !queue.add(request("a"))
+    queue.mark_handled(request("a"))?
+    assert !queue.add(request("a"))
+    assert queue.total_count() == 1
+    assert queue.fetch_next() is .None
+}
+
+test "two requests to one URL with different keys are both queued" {
+    let queue = queue_of(["first", "second"])
+    assert queue.total_count() == 2
+}
+
+test "a reclaimed request comes back after the others, with its changes" {
+    let queue = queue_of(["a", "b"])
+    let assert .Some(first) = queue.fetch_next()
+    first.retry_count = 1
+    queue.reclaim(move first)?
+    assert next_key(mut queue) == "b"
+    let assert .Some(again) = queue.fetch_next()
+    assert again.unique_key == "a"
+    assert again.retry_count == 1
+}
+
+test "the queue is finished only when nothing waits or is in progress" {
+    let queue = queue_of(["a", "b"])
+    assert !queue.is_finished()
+    assert next_key(mut queue) == "a"
+    assert next_key(mut queue) == "b"
+    assert !queue.is_finished()
+    queue.mark_handled(request("a"))?
+    assert !queue.is_finished()
+    queue.mark_handled(request("b"))?
+    assert queue.is_finished()
+    assert queue.add(request("c"))
+    assert !queue.is_finished()
+}
+
+test "an empty queue is finished" {
+    assert crawlee.RequestQueue.new().is_finished()
+}
+
+test "counts" {
+    let queue = queue_of(["a", "b", "c"])
+    assert next_key(mut queue) == "a"
+    assert next_key(mut queue) == "b"
+    queue.mark_handled(request("a"))?
+    assert queue.total_count() == 3
+    assert queue.handled_count() == 1
+    assert queue.pending_count() == 2
+}
+
+test "only a request in progress can be handled or reclaimed" {
+    let queue = queue_of(["a"])
+    assert (try queue.mark_handled(request("unknown"))) is .Err(_)
+    assert (try queue.mark_handled(request("a"))) is .Err(_)
+    assert (try queue.reclaim(request("a"))) is .Err(_)
+    assert next_key(mut queue) == "a"
+    queue.mark_handled(request("a"))?
+    assert (try queue.mark_handled(request("a"))) is .Err(_)
+    assert (try queue.reclaim(request("a"))) is .Err(_)
+    assert queue.handled_count() == 1
+}

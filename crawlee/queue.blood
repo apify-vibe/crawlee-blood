@@ -1,0 +1,90 @@
+namespace crawlee
+
+/// The request with this key isn't in progress: it was never fetched, or was already handled or reclaimed.
+@derive(Eq, Show)
+pub struct NotInProgress {
+    pub unique_key: str
+}
+
+@derive(Copy, Eq)
+priv enum RequestState {
+    Pending
+    InProgress
+    Handled
+}
+
+priv struct QueuedRequest {
+    request: Request
+    state: RequestState
+}
+
+/// Requests in first-in, first-out order, each `unique_key` once. Handled requests stay known, so
+/// adding one again does nothing.
+pub struct RequestQueue {
+    priv entries: Vec<QueuedRequest>
+    priv entry_by_key: Map<str, u64>
+    /// Positions in `entries` that wait to be fetched.
+    priv pending: std.VecDeque<u64>
+    priv handled: u64
+}
+
+pub fn RequestQueue.new() -> RequestQueue {
+    RequestQueue { entries: [], entry_by_key: Map.new(), pending: std.VecDeque.new(), handled: 0 }
+}
+
+/// Adds a request to the end. Returns `false` if its `unique_key` is already known.
+pub fn RequestQueue.add(mut queue: RequestQueue, move request: Request) -> bool {
+    if queue.entry_by_key.contains_str(request.unique_key) { return false }
+    let entry = queue.entries.len()
+    queue.entry_by_key.insert(request.unique_key.clone(), entry)
+    queue.entries.push(QueuedRequest { request, state: .Pending })
+    queue.pending.push_back(entry)
+    true
+}
+
+/// Takes the next request. Finish it with `mark_handled` or `reclaim`. `.None` means that nothing
+/// waits right now, but requests in progress can still add more: see `is_finished`.
+pub fn RequestQueue.fetch_next(mut queue: RequestQueue) -> Option<Request> {
+    let .Some(entry) = queue.pending.pop_front() else { return .None }
+    queue.entries[entry].state = .InProgress
+    .Some(queue.entries[entry].request.clone())
+}
+
+pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fails { NotInProgress } {
+    let entry = entry_in_progress(queue, request.unique_key)?
+    queue.entries[entry].state = .Handled
+    queue.handled += 1
+}
+
+/// Puts a fetched request back at the end, with its changes, such as a higher `retry_count`.
+pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fails { NotInProgress } {
+    let entry = entry_in_progress(queue, request.unique_key)?
+    queue.entries[entry] = QueuedRequest { request, state: .Pending }
+    queue.pending.push_back(entry)
+}
+
+/// Whether every request was handled: nothing waits and nothing is in progress.
+pub fn RequestQueue.is_finished(queue: RequestQueue) -> bool {
+    queue.handled == queue.entries.len()
+}
+
+pub fn RequestQueue.total_count(queue: RequestQueue) -> u64 {
+    queue.entries.len()
+}
+
+pub fn RequestQueue.handled_count(queue: RequestQueue) -> u64 {
+    queue.handled
+}
+
+/// Requests that aren't handled yet. As in Crawlee, that includes the ones in progress.
+pub fn RequestQueue.pending_count(queue: RequestQueue) -> u64 {
+    queue.entries.len() - queue.handled
+}
+
+priv fn entry_in_progress(queue: RequestQueue, unique_key: str) -> u64 fails { NotInProgress } {
+    let .Some(entry) = queue.entry_by_key.get_cloned_str(unique_key) else {
+        fail NotInProgress { unique_key: unique_key.clone() }
+    }
+    if queue.entries[entry].state != .InProgress { fail NotInProgress { unique_key: unique_key.clone() } }
+    entry
+}
