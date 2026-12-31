@@ -1,0 +1,61 @@
+namespace crawlee.tests
+
+priv fn detail(request: crawlee.Request, mut calls: Vec<str>) -> Result<(), crawlee.RouteError> {
+    calls.push(request.url.clone())
+    .Ok(())
+}
+
+priv fn fallback(request: crawlee.Request, mut calls: Vec<str>) -> Result<(), crawlee.RouteError> {
+    calls.push(request.unique_key.clone())
+    .Ok(())
+}
+
+priv fn reject(request: crawlee.Request, mut calls: Vec<str>) -> Result<(), crawlee.RouteError> {
+    calls.push("rejected")
+    .Err(.HandlerFailed { message: request.url.clone() })
+}
+
+test "router dispatches only the matching handler" {
+    let router = crawlee.Router.new<Vec<str>>()
+    router.add_default_handler(fallback)
+    router.add_handler("LIST", fallback)
+    router.add_handler("DETAIL", detail)
+    let request = crawlee.Request.with_key("https://example.org/", "item")
+    request.label = .Some("DETAIL")
+    let calls: Vec<str> = []
+    router.dispatch(request, mut calls)?
+    assert calls == ["https://example.org/"]
+}
+
+test "router uses the default for absent and unknown labels" {
+    let router = crawlee.Router.new<Vec<str>>()
+    router.add_default_handler(fallback)
+    let request = crawlee.Request.with_key("https://example.org/", "item")
+    let calls: Vec<str> = []
+    router.dispatch(request, mut calls)?
+    request.label = .Some("OTHER")
+    router.dispatch(request, mut calls)?
+    assert calls == ["item", "item"]
+}
+
+test "router reports the unmatched label when there is no default" {
+    let router = crawlee.Router.new<Vec<str>>()
+    let request = crawlee.Request.new("https://example.org/")
+    let calls: Vec<str> = []
+    assert (try router.dispatch(request, mut calls)) == .Err(.NoHandler { label: .None })
+    request.label = .Some("OTHER")
+    assert (try router.dispatch(request, mut calls)) == .Err(.NoHandler { label: .Some("OTHER") })
+    assert calls.is_empty()
+}
+
+test "router propagates a handler failure without calling the default" {
+    let router = crawlee.Router.new<Vec<str>>()
+    router.add_default_handler(fallback)
+    router.add_handler("DETAIL", detail)
+    router.add_handler("DETAIL", reject)
+    let request = crawlee.Request.new("https://example.org/")
+    request.label = .Some("DETAIL")
+    let calls: Vec<str> = []
+    assert (try router.dispatch(request, mut calls)) == .Err(.HandlerFailed { message: "https://example.org/" })
+    assert calls == ["rejected"]
+}

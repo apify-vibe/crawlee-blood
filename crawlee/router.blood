@@ -1,0 +1,48 @@
+namespace crawlee
+
+/// Preserve the label for diagnostics and keep handler failures distinct from routing errors.
+@derive(Eq, Show)
+pub enum RouteError {
+    NoHandler { label: Option<str> }
+    HandlerFailed { message: str }
+}
+
+@derive(Copy)
+priv struct Handler<C> {
+    run: fn(Request, mut C) -> Result<(), RouteError>
+}
+
+/// Handlers can update the caller's context. Registering a label again replaces its handler.
+pub struct Router<C> {
+    priv handlers: Map<str, Handler<C>>
+    priv fallback: Option<Handler<C>> = .None
+}
+
+pub fn Router.new<C>() -> Router<C> {
+    Router<C> { handlers: Map.new() }
+}
+
+pub fn Router.add_handler<C>(mut router: Router<C>, label: str, handler: fn(Request, mut C) -> Result<(), RouteError>) {
+    router.handlers.insert(label.clone(), Handler<C> { run: handler })
+}
+
+pub fn Router.add_default_handler<C>(mut router: Router<C>, handler: fn(Request, mut C) -> Result<(), RouteError>) {
+    router.fallback = .Some(Handler<C> { run: handler })
+}
+
+/// Only an absent or unknown label goes to the default handler.
+pub fn Router.dispatch<C: std.Storable>(router: Router<C>, request: Request, mut context: C) fails { RouteError } {
+    let selected = router.fallback
+    if request.label is .Some(label) {
+        if router.handlers.get_cloned_str(label) is .Some(handler) {
+            selected = .Some(handler)
+        }
+    }
+    let .Some(handler) = selected else {
+        fail RouteError.NoHandler { label: request.label.clone() }
+    }
+    let run = handler.run
+    if run(request, mut context) is .Err(err) {
+        fail err.clone()
+    }
+}
