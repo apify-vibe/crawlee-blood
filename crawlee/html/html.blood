@@ -136,14 +136,14 @@ priv fn read_end_tag(mut tree: Tree, source: str, at: u64) -> u64 {
     let bytes: [u8] = source
     let name_at = at + 2
     let stop = tag_name_end(bytes, name_at)
-    close_element(mut tree, std.text.ascii_lower_str(source[name_at..stop]))
+    close_element(mut tree, std.text.ascii_lower_str(source[name_at..stop].clone()))
     skip_past(bytes, stop, ">")
 }
 
 priv fn read_start_tag(mut tree: Tree, source: str, at: u64) -> u64 {
     let bytes: [u8] = source
     let next = tag_name_end(bytes, at + 1)
-    let tag = std.text.ascii_lower_str(source[at + 1..next])
+    let tag = std.text.ascii_lower_str(source[at + 1..next].clone())
     let attributes: Vec<Attribute> = []
     let self_closing = false
     while next < bytes.len() && bytes[next] != '>' {
@@ -178,7 +178,7 @@ priv fn read_attribute(mut attributes: Vec<Attribute>, source: str, at: u64) -> 
     // A leading `=` belongs to the name, so this always moves forward.
     let stop = at + 1
     while stop < bytes.len() && bytes[stop] != '=' && !ends_tag_name(bytes[stop]) { stop += 1 }
-    let name = std.text.ascii_lower_str(source[at..stop])
+    let name = std.text.ascii_lower_str(source[at..stop].clone())
     let (value_at, value_end, next) = attribute_value_span(bytes, stop)
     if attribute_value(attributes, name) is .None {
         attributes.push(Attribute { name, value: decode(source[value_at..value_end]) })

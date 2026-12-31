@@ -114,7 +114,7 @@ priv fn parse_selector(selector: str) -> Vec<Step> fails { BadSelector } {
 priv fn read_step(selector: str, at: u64, combinator: Combinator) -> (Step, u64) fails { BadSelector } {
     let bytes: [u8] = selector
     let next = identifier_end(bytes, at)
-    let tag = std.text.ascii_lower_str(selector[at..next])
+    let tag = std.text.ascii_lower_str(selector[at..next].clone())
     if next == at && bytes[at] == '*' { next += 1 }
     let conditions: Vec<Condition> = []
     while next < bytes.len() {
@@ -142,7 +142,7 @@ priv fn read_attribute_condition(mut conditions: Vec<Condition>, selector: str, 
     let name_end = identifier_end(bytes, name_at)
     let equals = skip_spaces(bytes, name_end)
     if name_end == name_at || equals == bytes.len() { fail BadSelector { at: equals } }
-    let name = std.text.ascii_lower_str(selector[name_at..name_end])
+    let name = std.text.ascii_lower_str(selector[name_at..name_end].clone())
     if bytes[equals] == ']' {
         conditions.push(Condition.Has(name))
         return equals + 1
