@@ -318,7 +318,7 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
         }
     }
     let order = load_order(storage_dir)?
-    waiting.sort_by_key { request => order.get_cloned_str(request.unique_key) ?? u64.MAX }
+    waiting.sort_by_key { request => order.get_cloned_str(request.unique_key) ?? (2, 0) }
     for request in move waiting { let _ = queue.add(move request) }
     queue
 }
@@ -352,13 +352,19 @@ priv fn add_to_order(mut state: QueueState, unique_key: str) {
     state.sequence_counter += 1
 }
 
-priv fn load_order(storage_dir: str) -> Map<str, u64> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+/// Sort keys in the order Crawlee fetches: requests added to the front, newest first, then the
+/// regular ones, oldest first. A queue saved from here has only regular ones.
+priv fn load_order(storage_dir: str) -> Map<str, (u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     let metadata = std.path.join(queue_folder(storage_dir), METADATA)
     if !std.sys.Fs.exists(metadata)? { return Map.new() }
     let id = read_json<StorageMetadata>(metadata)?.id
     let path = std.path.join(store_folder(storage_dir), "$QUEUE_STATE_PREFIX$id")
     if !std.sys.Fs.exists(path)? { return Map.new() }
-    read_json<QueueState>(path)?.regular_requests
+    let state = read_json<QueueState>(path)?
+    let order: Map<str, (u64, u64)> = Map.new()
+    state.regular_requests.for_each { key, number => order.insert(key.clone(), (1, number)) }
+    state.forefront_requests.for_each { key, number => order.insert(key.clone(), (0, u64.MAX - number)) }
+    order
 }
 
 /// Saving again must not move the time when a request was handled.

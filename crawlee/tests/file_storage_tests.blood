@@ -335,3 +335,175 @@ test "a damaged file is an error that names the file" {
         assert queue.starts_with("$QUEUE/$FILE_OF_A: field `url`")
     }
 }
+
+/// A queue as crawlee-python 1.11.9 leaves it when it stops in the middle of a crawl: `list` is
+/// handled, `1` was reclaimed after an error, `2` is in progress, and `first` and then `newest` were
+/// added to the front. Written by hand after its source, `storage_clients/_file_system` and
+/// `_request.py`, not by running it.
+priv fn write_crawlee_queue() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = [
+        ("f5438066a5ae2d7.json", r#"{
+  "unique_key": "https://example.org/list",
+  "url": "https://example.org/list",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {
+    "__crawlee": {
+      "state": 4
+    },
+    "label": "LIST"
+  },
+  "retry_count": 0,
+  "no_retry": false,
+  "loaded_url": "https://example.org/list",
+  "handled_at": "2026-12-31 21:00:02.345678+00:00"
+}"#),
+        ("18c17418f5ad82f.json", r#"{
+  "unique_key": "https://example.org/1",
+  "url": "https://example.org/1",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {
+    "__crawlee": {
+      "state": 6
+    },
+    "label": "DETAIL",
+    "page": 1
+  },
+  "retry_count": 1,
+  "no_retry": false,
+  "loaded_url": null,
+  "handled_at": null
+}"#),
+        ("5691104f7e942e7.json", r#"{
+  "unique_key": "https://example.org/2",
+  "url": "https://example.org/2",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {},
+  "retry_count": 0,
+  "no_retry": false,
+  "loaded_url": null,
+  "handled_at": null
+}"#),
+        ("a559a03bf5b8b2f.json", r#"{
+  "unique_key": "https://example.org/3",
+  "url": "https://example.org/3",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {},
+  "retry_count": 0,
+  "no_retry": false,
+  "loaded_url": null,
+  "handled_at": null
+}"#),
+        ("dc1dbe2f8e3166e.json", r#"{
+  "unique_key": "https://example.org/first",
+  "url": "https://example.org/first",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {},
+  "retry_count": 0,
+  "no_retry": false,
+  "loaded_url": null,
+  "handled_at": null
+}"#),
+        ("563c5106e122eb2.json", r#"{
+  "unique_key": "https://example.org/newest",
+  "url": "https://example.org/newest",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {},
+  "retry_count": 0,
+  "no_retry": false,
+  "loaded_url": null,
+  "handled_at": null
+}"#),
+        ("__metadata__.json", r#"{
+  "id": "Zk3xR8bQ1mNc7TfWa",
+  "name": null,
+  "accessed_at": "2026-12-31 21:00:03.000001+00:00",
+  "created_at": "2026-12-31 21:00:00.000001+00:00",
+  "modified_at": "2026-12-31 21:00:03.000001+00:00",
+  "had_multiple_clients": false,
+  "handled_request_count": 1,
+  "pending_request_count": 5,
+  "total_request_count": 6
+}"#),
+    ]
+    std.sys.Fs.make_dir_all(QUEUE)?
+    for (name, content) in files { std.sys.write_text("$QUEUE/$name", content)? }
+    std.sys.Fs.make_dir_all(STORE)?
+    std.sys.write_text("$STORE/__RQ_STATE_Zk3xR8bQ1mNc7TfWa", r#"{
+  "sequence_counter": 5,
+  "forefront_sequence_counter": 2,
+  "forefront_requests": {
+    "https://example.org/first": 0,
+    "https://example.org/newest": 1
+  },
+  "regular_requests": {
+    "https://example.org/2": 2,
+    "https://example.org/3": 3,
+    "https://example.org/1": 4
+  },
+  "in_progress_requests": [
+    "https://example.org/2"
+  ],
+  "handled_requests": [
+    "https://example.org/list"
+  ]
+}"#)?
+    std.sys.write_text("$STORE/__RQ_STATE_Zk3xR8bQ1mNc7TfWa.__metadata__.json", r#"{
+  "key": "__RQ_STATE_Zk3xR8bQ1mNc7TfWa",
+  "content_type": "application/json",
+  "size": 410
+}"#)?
+}
+
+/// Fetches all requests that wait and returns the last part of their URLs.
+priv fn waiting_pages(mut queue: crawlee.RequestQueue) -> Vec<str> {
+    let pages: Vec<str> = []
+    while queue.fetch_next() is .Some(next) { pages.push(next.url.replace("https://example.org/", "")) }
+    pages
+}
+
+test "a queue in crawlee-python's own layout continues in Crawlee's order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        write_crawlee_queue()?
+        let queue = crawlee.RequestQueue.load("storage")?
+        assert queue.total_count() == 6
+        assert queue.handled_count() == 1
+        assert !queue.add(crawlee.Request.new("https://example.org/list"))
+        assert waiting_pages(mut queue) == ["newest", "first", "2", "3", "1"]
+        assert crawlee.KeyValueStore.load("storage")?.get("__RQ_STATE_Zk3xR8bQ1mNc7TfWa") is .None
+    }
+}
+
+test "saving over a queue from crawlee-python keeps its ID, order and request details" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        write_crawlee_queue()?
+        crawlee.RequestQueue.load("storage")?.save("storage")?
+        let metadata = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        assert metadata.get("id")?.as_str() == .Some("Zk3xR8bQ1mNc7TfWa")
+        assert metadata.get("created_at")?.as_str() == .Some("2026-12-31 21:00:00.000001+00:00")
+        let handled = json(std.sys.Fs.read_text("$QUEUE/f5438066a5ae2d7.json")?)?
+        assert handled.get("handled_at")?.as_str() == .Some("2026-12-31 21:00:02.345678+00:00")
+
+        let queue = crawlee.RequestQueue.load("storage")?
+        let last: Option<crawlee.Request> = .None
+        for _ in 0..5 { last = queue.fetch_next() }
+        let assert .Some(retried) = last
+        assert retried.url == "https://example.org/1"
+        assert retried.label == .Some("DETAIL")
+        assert retried.retry_count == 1
+        assert retried.user_data == json(r#"{"__crawlee":{"state":6},"page":1}"#)?
+        let again = crawlee.RequestQueue.load("storage")?
+        assert waiting_pages(mut again) ==["newest", "first", "2", "3", "1"]
+    }
+}
