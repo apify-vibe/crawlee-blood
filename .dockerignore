@@ -2,4 +2,5 @@
 *
 !workspace.blood
 !crawlee/package.blood
+!examples/package.blood
 !package.lock

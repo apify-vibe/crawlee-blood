@@ -1,9 +1,10 @@
 # Local crawl benchmark
 
-From the repository root, run `bench/run.sh --smoke` to test the validator
-and check that all three crawlers finish a 31-page crawl.
-Run `bench/run.sh` from a clean checkout for all 30 measurements. Podman
-fetches the images and pinned dependencies at build time. The measurement
+From the repository root, run `bench/run.sh --smoke` to test the validator,
+run the five-product HTTP example, and check all three crawlers on 31 pages.
+Run `bench/run.sh` from a clean checkout for all 30 measurements. The runner
+uses Podman by default. Set `CONTAINER_ENGINE=docker` to use Docker.
+The build downloads the images and dependencies. The measurement
 container has no external network. It writes results to stdout and the
 launcher saves the JSON and Markdown under `bench/results/<UTC timestamp>-<commit>`.
 
@@ -20,7 +21,7 @@ requesting the next page. BLOOD ranged from 4,816.74 to 13,749.49 pages
 per second at 10,000 pages. Use the ranges when comparing wall times.
 
 These results cover small, static pages on loopback with one request in
-flight. BLOOD uses a limited HTML parser and selector subset. A site with
+flight. BLOOD's handwritten HTML parser and selectors support a limited subset. A site with
 complex markup, network latency, or concurrent requests can give different results.
 
 ## Workload
@@ -42,10 +43,9 @@ plain HTTP on loopback, collects rows in memory and prints them after the
 crawl. The other clients print each row from their handlers. All three pay
 for producing output within the timed process.
 
-The pinned toolchain builds the release executable offline in temporary
-storage. Only the temporary package copy gets the benchmark entry point
-and permission to read arguments and write output. The runner receives
-the executable, compiler version and a small C program that measures all three clients.
+The pinned toolchain builds the [HTTP example](../examples/shop.blood)
+offline in release mode. The runner receives the executable, compiler
+version, and a small C program that measures all three clients.
 
 ## Measurement
 

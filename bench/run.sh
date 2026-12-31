@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Usage: bench/run.sh [--smoke]
+# Usage: bench/run.sh [--smoke|--example]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --smoke ) ]]; then
-    echo "Usage: bench/run.sh [--smoke]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --smoke && $1 != --example ) ]]; then
+    echo "Usage: bench/run.sh [--smoke|--example]" >&2
     exit 2
 fi
 revision=$(git rev-parse HEAD)
@@ -12,9 +12,10 @@ if [[ $# -eq 0 ]] && [[ -n $(git status --porcelain -- . ':!bench/results') ]]; 
     exit 1
 fi
 
-toolchain=$(podman build -q -f Containerfile -t localhost/crawlee-blood-toolchain .)
-image=$(podman build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
-run=(podman run --rm --init --network none --read-only --cap-drop ALL
+engine="${CONTAINER_ENGINE:-podman}"
+toolchain=$("$engine" build -q -f Containerfile -t localhost/crawlee-blood-toolchain .)
+image=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
+run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
 
@@ -25,6 +26,7 @@ measure() {
         -v "$PWD/workspace.blood:/work/workspace.blood:ro" \
         -v "$PWD/package.lock:/work/package.lock:ro" \
         -v "$PWD/crawlee:/work/crawlee:ro" \
+        -v "$PWD/examples:/work/examples:ro" \
         -v "$PWD/bench/blood:/work/bench/blood:ro" \
         "$toolchain" bash /work/bench/blood/build.sh |
     "${run[@]}" -i --entrypoint sh "$image" -ec '
@@ -34,7 +36,10 @@ measure() {
     ' benchmark "$revision" "$@"
 }
 
-if [[ $# -gt 0 ]]; then
+if [[ ${1:-} == --example ]]; then
+    measure --example
+    exit 0
+elif [[ ${1:-} == --smoke ]]; then
     "${run[@]}" --entrypoint python "$image" /bench/test_fixture.py
     measure --smoke
     exit 0

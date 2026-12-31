@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Builds the pinned BLOOD image and runs the suite in it, without network.
 #
-#   scripts/test.sh                  blood check, blood lint and every test
+#   scripts/test.sh                  check, lint, test, both examples and benchmark smoke
+#   scripts/test.sh example http     crawl the loopback shop
+#   scripts/test.sh example browser  render a local JavaScript page
 #   scripts/test.sh test -k NAME     any single blood command instead
 #
 # CONTAINER_ENGINE=docker|podman picks the engine. Default: the first one that answers.
@@ -22,12 +24,28 @@ if [ -z "$engine" ]; then
     exit 69
 fi
 
+export CONTAINER_ENGINE="$engine"
+if [[ ${1:-} == example ]]; then
+    if [[ $# != 2 || ( ${2:-} != http && ${2:-} != browser ) ]]; then
+        echo "Usage: scripts/test.sh example http|browser" >&2
+        exit 2
+    fi
+    if [[ $2 == http ]]; then exec bench/run.sh --example; fi
+    set -- run --offline examples.browser.main
+fi
+
 image=localhost/crawlee-blood-toolchain
 "$engine" build -t "$image" -f Containerfile . >&2
 
-exec "$engine" run --rm --init \
+"$engine" run --rm --init \
     --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
     --memory 4g --memory-swap 4g --cpus 4 --pids-limit 512 \
     --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
     -e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" \
     "$image" bash scripts/in-container.sh "$@"
+
+if [[ $# == 0 ]]; then
+    echo "== HTTP example and three-client smoke test"
+    bench/run.sh --smoke
+    echo "OK: full suite"
+fi

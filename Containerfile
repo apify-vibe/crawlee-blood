@@ -35,6 +35,7 @@ USER blood
 WORKDIR /opt/blood/deps
 COPY --chown=blood:blood workspace.blood package.lock ./
 COPY --chown=blood:blood crawlee/package.blood ./crawlee/
+COPY --chown=blood:blood examples/package.blood ./examples/
 RUN blood pkg fetch
 
 FROM toolchain

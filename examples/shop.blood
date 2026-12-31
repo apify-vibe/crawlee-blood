@@ -1,10 +1,10 @@
-namespace crawlee
+namespace examples.shop
 
-priv fn extract_product(request: Request, mut context: HttpContext) -> Result<(), RouteError> {
+priv fn extract_product(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
     let names = context.page.document.select("h1") ?? []
     let prices = context.page.document.select("span.price") ?? []
     if context.page.status != 200 || names.is_empty() || prices.is_empty() {
-        return .Err(RouteError.HandlerFailed { message: "Invalid product at ${request.url}" })
+        return .Err(crawlee.RouteError.HandlerFailed { message: "Invalid product at ${request.url}" })
     }
     let name = context.page.document.text(names[0])
     let price = context.page.document.text(prices[0])
@@ -13,24 +13,24 @@ priv fn extract_product(request: Request, mut context: HttpContext) -> Result<()
     .Ok(())
 }
 
-/// Only the benchmark's isolated loopback fixture may use the HTTP opt-ins.
+/// Only the isolated loopback fixture may use the HTTP opt-ins.
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, http.LiteralLookup } {
         let args = std.os.args()
         if args.len() != 2 || args[1] != "1" {
-            std.sys.Stdio.eprintln("Usage: client http://127.0.0.1:PORT/p/0 1")
+            std.sys.Stdio.eprintln("Usage: shop http://127.0.0.1:PORT/p/0 1")
             return 2
         }
         let .Ok(url) = try std.url.parse(args[0]) else { return 2 }
         if url.scheme != "http" || url.host != "127.0.0.1" { return 2 }
-        let router = Router.new<HttpContext>()
+        let router = crawlee.Router.new<crawlee.HttpContext>()
         router.add_default_handler(extract_product)
-        let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
             max_request_retries: 0
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         })
-        let context = Context.new()
-        let _ = context.add_requests([Request.new(args[0])])
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new(args[0])])
         let stats = crawler.run(mut context)
         if stats.requests_failed != 0 {
             std.sys.Stdio.eprintln("${stats.requests_failed} failed requests")

@@ -86,6 +86,19 @@ def run_client(command, origin, site, install):
     return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=install, **sample)
 
 
+def http_example():
+    """Show a small crawl and verify that the example followed the links."""
+    site = Site(5)
+    with serve(site) as origin:
+        output = subprocess.check_output(
+            [*CLIENTS["BLOOD HttpCrawler"], origin + "/p/0", str(CONCURRENCY)],
+            text=True, timeout=60,
+        )
+        site.validate(origin, output.splitlines())
+    print(output, end="")
+    print("HTTP example passed (5 products, one GET per page)", flush=True)
+
+
 def summarize(runs):
     summary = {}
     for key in METRICS:
@@ -142,7 +155,11 @@ def markdown(report):
 if __name__ == "__main__":
     if sys.argv[1] == "--markdown":
         markdown(json.load(sys.stdin))
+    elif "--example" in sys.argv:
+        http_example()
     else:
+        if "--smoke" in sys.argv:
+            http_example()
         results = benchmark(sys.argv[1], "--smoke" in sys.argv)
         if "--smoke" in sys.argv:
             markdown(results)

@@ -29,3 +29,6 @@ if [ ${#failed[@]} -gt 0 ]; then
     exit 1
 fi
 printf '\nOK: check, lint, test\n'
+
+printf '\n== Browser example\n'
+exec blood run --offline examples.browser.main
