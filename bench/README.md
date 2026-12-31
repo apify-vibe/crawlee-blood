@@ -8,7 +8,19 @@ The build downloads the images and dependencies. The measurement
 container has no external network. It writes results to stdout and the
 launcher saves the JSON and Markdown under `bench/results/<UTC timestamp>-<commit>`.
 
-## Results on a shared VM
+## Results at 3334414
+
+On 10,000 local pages, median client CPU time was 0.22 seconds for BLOOD,
+5.37 seconds for Python, and 10.24 seconds for JavaScript. All 30 runs passed
+the extraction and GET checks. See the [table](results/2026-12-31T232906Z-3334414a811f.md),
+[raw samples](results/2026-12-31T232906Z-3334414a811f.json), and
+[load readings](results/2026-12-31T232906Z-3334414a811f.load.md).
+
+No other containers appeared in the Podman samples. Host process data
+was unavailable. These measurements cover a single request at a time
+on small, static pages with a handwritten HTML parser in BLOOD.
+
+## Earlier results on a shared VM
 
 At [`e67db5e`](results/2026-12-31T222517Z-e67db5e803ca.md), the median
 client CPU time for 10,000 pages was 0.37 seconds for BLOOD, 12.27 seconds
