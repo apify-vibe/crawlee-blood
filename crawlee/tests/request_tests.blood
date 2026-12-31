@@ -1,0 +1,43 @@
+namespace crawlee.tests
+
+test "a new request uses the complete URL as its key" {
+    let url = "https://example.org/items?q=red#top"
+    let request = crawlee.Request.new(url)
+    assert request.url == url
+    assert request.unique_key == url
+    assert request.retry_count == 0
+    assert request.label is .None
+    assert request.user_data.encode() == "{}"
+    assert crawlee.Request.decode(request.encode())? == request
+}
+
+test "a custom key distinguishes requests to the same URL" {
+    let url = "https://example.org/"
+    let request = crawlee.Request.with_key(url, "second")
+    assert request.url == url
+    assert request.unique_key == "second"
+}
+
+test "request JSON uses Crawlee field names and preserves nested user data" {
+    let request = crawlee.Request.with_key("https://example.org/1", "item:1")
+    request.label = .Some("DETAIL")
+    request.user_data = std.json.Value.parse(r#"{"meta":{"tags":["a",null,true]}}"#)?
+    request.retry_count = 2
+    let text = request.encode()
+    let json = std.json.Value.parse(text)?
+    assert json.get("uniqueKey")?.as_str() == .Some("item:1")
+    assert json.get("userData")? == request.user_data
+    assert json.get("retryCount")?.as_u64() == .Some(2)
+    assert crawlee.Request.decode(text)? == request
+}
+
+test "request JSON round trips generated keys, labels and retry counts" (seed: u64, mut t: std.Tape) {
+    let request = crawlee.Request.new("https://example.org/$seed?q=${t.pick(1000)}")
+    if t.pick(2) == 1 { request.unique_key = "key:\"$seed\"\n" }
+    if t.pick(2) == 1 { request.label = .Some("žluťoučký-$seed") }
+    let data = std.json.object()
+    data.push("id", std.json.Value.from_u64(t.pick_any()))
+    request.user_data = data.finish()
+    request.retry_count = t.pick_any()
+    assert crawlee.Request.decode(request.encode())? == request
+}
