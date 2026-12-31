@@ -7,18 +7,24 @@ pub struct Request {
     pub url: str,
     pub unique_key: str,
     pub label: Option<str> = .None,
-    pub user_data: std.json.Value,
+    pub user_data: std.json.Value = empty_user_data(),
     pub retry_count: u64 = 0,
 }
 
-/// Use the URL verbatim, including the query and fragment.
+priv fn empty_user_data() -> std.json.Value {
+    let data = std.json.object()
+    data.finish()
+}
+
+/// Keep the URL intact, but deduplicate links to different fragments of one page.
 pub fn Request.new(url: str) -> Request {
-    Request.with_key(url, url)
+    let bytes: [u8] = url
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
+    Request { url: url.clone(), unique_key: url[0..end].clone() }
 }
 
 pub fn Request.with_key(url: str, unique_key: str) -> Request {
-    let data = std.json.object()
-    Request { url: url.clone(), unique_key: unique_key.clone(), user_data: data.finish() }
+    Request { url: url.clone(), unique_key: unique_key.clone() }
 }
 
 pub fn Request.encode(request: Request) -> str {

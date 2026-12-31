@@ -1,10 +1,12 @@
 namespace crawlee.tests
 
-test "a new request uses the complete URL as its key" {
+test "a new request keeps the query but ignores fragments for deduplication" {
     let url = "https://example.org/items?q=red#top"
     let request = crawlee.Request.new(url)
     assert request.url == url
-    assert request.unique_key == url
+    assert request.unique_key == "https://example.org/items?q=red"
+    assert request.unique_key == crawlee.Request.new("https://example.org/items?q=red#other").unique_key
+    assert crawlee.Request.new("https://example.org/%23").unique_key == "https://example.org/%23"
     assert request.retry_count == 0
     assert request.label is .None
     assert request.user_data.encode() == "{}"
@@ -13,9 +15,14 @@ test "a new request uses the complete URL as its key" {
 
 test "a custom key distinguishes requests to the same URL" {
     let url = "https://example.org/"
-    let request = crawlee.Request.with_key(url, "second")
+    let request = crawlee.Request.with_key(url, "second#custom")
     assert request.url == url
-    assert request.unique_key == "second"
+    assert request.unique_key == "second#custom"
+}
+
+test "missing userData decodes to an empty object" {
+    let text = r#"{"url":"https://example.org/","uniqueKey":"item"}"#
+    assert crawlee.Request.decode(text)? == crawlee.Request.with_key("https://example.org/", "item")
 }
 
 test "request JSON uses Crawlee field names and preserves nested user data" {
