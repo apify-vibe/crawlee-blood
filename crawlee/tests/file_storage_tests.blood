@@ -91,9 +91,10 @@ test "a dataset reloads in number order and saves without leftovers" {
         std.sys.write_text("$DATASET/1000000000.json", "5")?
         std.sys.write_text("$DATASET/999999999.json", "4")?
         std.sys.write_text("$DATASET/notes.json", "ignored")?
+        std.sys.write_text("$DATASET/2024.json", "not an item")?
         assert crawlee.Dataset.load("storage")?.get_data() == numbers(5).get_data()
         numbers(2).save("storage")?
-        assert names_in(DATASET)? == ["000000001.json", "000000002.json", "__metadata__.json", "notes.json"]
+        assert names_in(DATASET)? == ["000000001.json", "000000002.json", "2024.json", "__metadata__.json", "notes.json"]
     }
 }
 
@@ -147,7 +148,7 @@ test "a hand-written INPUT.json is the input, before and after a save" {
     }
 }
 
-test "binary records stay on disk but aren't loaded, and metadata names can't be keys" {
+test "binary records stay on disk but aren't loaded" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all(STORE)?
         std.sys.write_text("$STORE/shot", "PNG")?
@@ -156,9 +157,19 @@ test "binary records stay on disk but aren't loaded, and metadata names can't be
         assert store.get("shot") is .None
         store.save("storage")?
         assert std.sys.Fs.read_text("$STORE/shot")? == "PNG"
-        store.set("__metadata__.json", json("1")?)
-        let saved: Option<()> = try store.save("storage")
-        assert saved is .None
+    }
+}
+
+test "keys that Crawlee uses for its own files are refused before anything is written" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for key in ["__metadata__.json", "page.__metadata__.json", "__RQ_STATE_abc"] {
+            let store = crawlee.KeyValueStore.new()
+            store.set("INPUT", json("1")?)
+            store.set(key, json("2")?)
+            let saved: Option<()> = try store.save("storage")
+            assert saved is .None
+            assert !std.sys.Fs.exists("storage")?
+        }
     }
 }
 
@@ -184,12 +195,49 @@ test "a request file has Crawlee's fields, with the label in user_data" {
     }
 }
 
-test "user_data that isn't an object can't be saved" {
+/// Whether a queue with a good request and then this one can be saved. A refusal leaves no files.
+priv fn can_save(label: Option<str>, user_data: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.json.Bad, std.sys.IoError }
+{
+    let queue = queue_of(["good"])
+    let url = "https://example.org/"
+    assert queue.add(crawlee.Request { url, unique_key: "a", label: label.clone(), user_data: json(user_data)? })
+    let saved: Option<()> = try queue.save("storage")
+    if saved is .None { assert !std.sys.Fs.exists("storage")? }
+    saved is .Some(_)
+}
+
+test "requests that would come back changed are refused before anything is written" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let queue = crawlee.RequestQueue.new()
-        assert queue.add(crawlee.Request { url: "https://example.org/", unique_key: "a", user_data: json("[1]")? })
-        let saved: Option<()> = try queue.save("storage")
-        assert saved is .None
+        assert !can_save(.None, "[1]")?
+        // The file has one place for the label: this would come back as the request's label.
+        assert !can_save(.None, r#"{"label":"mine"}"#)?
+        // And here one of the two would be lost.
+        assert !can_save(.Some("detail"), r#"{"label":"mine"}"#)?
+        assert !can_save(.Some("detail"), r#"{"label":7}"#)?
+    }
+}
+
+test "a label in user_data that isn't text is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert can_save(.None, r#"{"label":7}"#)?
+        let queue = crawlee.RequestQueue.load("storage")?
+        assert next_key(mut queue) == "good"
+        let assert .Some(loaded) = queue.fetch_next()
+        assert loaded.label is .None
+        assert loaded.user_data == json(r#"{"label":7}"#)?
+    }
+}
+
+test "other files in the queue's folder survive a save and don't break a load" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        queue_of(["a", "b"]).save("storage")?
+        std.sys.write_text("$QUEUE/notes.json", "my notes")?
+        assert crawlee.RequestQueue.load("storage")?.total_count() == 2
+        queue_of(["a"]).save("storage")?
+        assert names_in(QUEUE)? == ["__metadata__.json", FILE_OF_A, "notes.json"]
+        assert std.sys.Fs.read_text("$QUEUE/notes.json")? == "my notes"
     }
 }
 
@@ -239,7 +287,8 @@ test "a queue saved in the middle of a crawl continues where it stopped" {
 test "requests without a saved position come after the others" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         queue_of(["b", "c"]).save("storage")?
-        std.sys.write_text("$QUEUE/0.json", r#"{"unique_key":"new","url":"https://example.org/new"}"#)?
+        // sha256("new") starts with these 15 digits.
+        std.sys.write_text("$QUEUE/11507a0e2f5e69d.json", r#"{"unique_key":"new","url":"https://example.org/new"}"#)?
         let queue = crawlee.RequestQueue.load("storage")?
         assert next_key(mut queue) == "b"
         assert next_key(mut queue) == "c"
