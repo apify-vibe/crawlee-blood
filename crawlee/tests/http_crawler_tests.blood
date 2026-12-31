@@ -1,0 +1,162 @@
+/// The HTTP crawler against a small site on loopback.
+namespace crawlee.tests
+
+/// What came out of a crawl, and the paths that the site was asked for, in order.
+priv struct SiteCrawl {
+    context: crawlee.Context
+    stats: crawlee.CrawlStats
+    hits: Vec<str>
+}
+
+/// Ten pages under `/page/`, each with links to others, plus paths that answer in special ways.
+priv fn site_response(path: str, earlier_hits: Vec<str>) -> str {
+    match path {
+        "/broken" => http_reply("500 Internal Server Error", "text/html", "broken")
+        "/blocked" => http_reply("403 Forbidden", "text/html", "no")
+        "/missing" => http_reply("404 Not Found", "text/html", "<title>Nothing here</title>")
+        "/data" => http_reply("200 OK", "application/json", r#"{"html":"<title>No</title>"}"#)
+        "/old" => "HTTP/1.1 302 Found\r\nLocation: /page/7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "/flaky" => if earlier_hits.contains(path) {
+            http_reply("200 OK", "text/html", "<title>Up again</title>")
+        } else {
+            http_reply("503 Service Unavailable", "text/html", "later")
+        }
+        _ => page_response(path)
+    }
+}
+
+priv fn page_response(path: str) -> str {
+    let number = if path.starts_with("/page/") { std.num.parse_u64(path[6..]) ?? 99 } else { 99 }
+    if number > 9 { return http_reply("404 Not Found", "text/html", "unknown path") }
+    let next = (number + 1) % 10
+    let far = (number * 3) % 10
+    let links = "<a href='/page/$next'>next</a> <a href='./$far#part'>far</a> <a href='$number'>self</a>"
+    let away = "<a href='http://example.com/page/1'>other host</a> <a href='mailto:a@example.com'>mail</a>"
+    http_reply("200 OK", "text/html; charset=utf-8", "<title>Page $number</title>$links $away")
+}
+
+priv fn http_reply(status: str, content_type: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Answers one connection at a time until `/stop` is requested, and returns the paths before it.
+priv fn serve_site(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    let is_stopped = false
+    while !is_stopped {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        is_stopped = path == "/stop"
+        std.sys.Net.send(peer, site_response(path, hits))?
+        if !is_stopped { hits.push(path) }
+    }
+    hits
+}
+
+/// Starts the site, crawls it from `paths` and stops it again.
+priv fn crawl_site(crawler: crawlee.HttpCrawler, paths: [str]) -> SiteCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("$site$path") for path in paths])
+    scope {
+        let server = fork { serve_site(listener)? }
+        let stats = crawler.run(mut context)
+        let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stopped?
+        SiteCrawl { context, stats, hits }
+    }
+}
+
+priv fn local_crawler(
+    handler: fn(crawlee.Request, mut crawlee.HttpContext) -> Result<(), crawlee.RouteError>,
+    max_request_retries: u64 = 3,
+) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(handler)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { max_request_retries, timeout_ms: 2000, client: LOCAL })
+}
+
+/// Records the status and title, then follows the links.
+priv fn save_and_follow(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let titles = context.page.document.select("title") ?? []
+    let title = if titles.is_empty() { "no title" } else { context.page.document.text(titles[0]) }
+    context.push_data(std.json.Value.Str("${context.page.status} $title"))
+    let _ = context.enqueue_links()
+    .Ok(())
+}
+
+priv fn save_url_and_body(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let path = context.page.url.split("/")
+    context.push_data(std.json.Value.Str(path[path.len() - 1].clone()))
+    context.push_data(std.json.Value.Str(context.page.body.clone()))
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "a site of ten linked pages is crawled completely, each page once" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = crawl_site(local_crawler(save_and_follow), ["/page/0"])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 10 }
+        let hits = crawl.hits.clone()
+        hits.sort()
+        assert hits == ["/page/$n" for n in 0..10]
+        let saved = recorded(crawl.context)
+        saved.sort()
+        assert saved == ["200 Page $n" for n in 0..10]
+    }
+}
+
+@timeout(ms: 20000)
+test "server errors and blocked requests are retried, a 404 reaches the handler" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = local_crawler(save_and_follow, 1)
+        crawler.on_failed(note_failure)
+        let crawl = crawl_site(crawler, ["/flaky", "/broken", "/blocked", "/missing"])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 2, retries: 3 }
+        assert crawl.hits == ["/flaky", "/broken", "/blocked", "/missing", "/flaky", "/broken", "/blocked"]
+        let saved = recorded(crawl.context)
+        assert saved.len() == 4
+        assert saved[0] == "404 Nothing here"
+        assert saved[1] == "200 Up again"
+        assert saved[2].ends_with("/broken responded with status 500")
+        assert saved[3].ends_with("/blocked responded with status 403")
+    }
+}
+
+@timeout(ms: 20000)
+test "the page has the URL after redirects, and other content types keep their body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let redirected = crawl_site(local_crawler(save_url_and_body), ["/old"])?
+        assert redirected.hits == ["/old", "/page/7"]
+        assert recorded(redirected.context)[0] == "7"
+        let json = crawl_site(local_crawler(save_url_and_body), ["/data"])?
+        assert recorded(json.context)[1] == r#"{"html":"<title>No</title>"}"#
+        let parsed = crawl_site(local_crawler(save_and_follow), ["/data"])?
+        assert recorded(parsed.context) == ["200 no title"]
+    }
+}
+
+@timeout(ms: 20000)
+test "a request that can't be fetched fails after its retries" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // Plain HTTP is off by default, so nothing leaves the machine.
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_and_follow)
+        let crawler = crawlee.HttpCrawler.new(move router)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://127.0.0.1/")])
+        assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 3 }
+        assert recorded(context).len() == 1
+    }
+}

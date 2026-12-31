@@ -1,0 +1,119 @@
+namespace crawlee
+
+/// A fetched page.
+pub struct Page {
+    /// Where the page came from, after redirects.
+    pub url: str
+    pub status: u16
+    pub headers: http.ClientHeaders
+    /// The body read as UTF-8, whatever charset the server names. Invalid bytes become U+FFFD.
+    pub body: str
+    /// Empty if the response isn't HTML or XML.
+    pub document: crawlee.html.Document
+}
+
+/// What a handler of an `HttpCrawler` works with.
+pub struct HttpContext {
+    pub crawl: Context
+    pub page: Page
+}
+
+@derive(Copy)
+pub struct HttpCrawlerOptions {
+    /// How often a request is tried again after its first failure.
+    pub max_request_retries: u64 = 3
+    /// Counts for each redirect hop, see `fetch`.
+    pub timeout_ms: u64 = 30_000
+    /// Plain HTTP and private addresses are refused unless this allows them.
+    pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
+}
+
+/// Fetches and parses each request, then gives it to the router's handler.
+pub struct HttpCrawler {
+    priv router: Router<HttpContext>
+    priv options: HttpCrawlerOptions
+    priv failed_handler: Option<FailedHandler> = .None
+}
+
+pub fn HttpContext.add_requests(mut context: HttpContext, move requests: Vec<Request>) -> u64 {
+    context.crawl.add_requests(move requests)
+}
+
+pub fn HttpContext.push_data(mut context: HttpContext, move item: std.json.Value) {
+    context.crawl.push_data(move item)
+}
+
+/// Queues the page's links that stay on the same host, as Crawlee does by default, and returns how
+/// many were new. The requests get `label`.
+pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = .None) -> u64 {
+    let requests: Vec<Request> = []
+    let links = context.page.document.links(context.page.url) ?? []
+    for link in links {
+        if !is_same_host(link, context.page.url) { continue }
+        let request = Request.new(link)
+        request.label = label.clone()
+        requests.push(move request)
+    }
+    context.add_requests(move requests)
+}
+
+pub fn HttpCrawler.new(move router: Router<HttpContext>, options: HttpCrawlerOptions = HttpCrawlerOptions {}) -> HttpCrawler {
+    HttpCrawler { router, options }
+}
+
+/// Sets what runs once for a request that is given up on, with its last error.
+pub fn HttpCrawler.on_failed(mut crawler: HttpCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
+    crawler.failed_handler = .Some(FailedHandler { run: handler })
+}
+
+/// Crawls until the queue in `context` is finished. A network error, a server error (5xx) and a
+/// status that means blocked (401, 403 or 429) are retried. Handlers see every other status, 404 too.
+pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let options = CrawlerOptions { max_request_retries: crawler.options.max_request_retries }
+    crawl(mut context, options, crawler.failed_handler) { request, inner =>
+        match try load_page(request.url, crawler.options) {
+            .Err(error) => .Err(error)
+            .Ok(page) => {
+                // The handler's context owns the crawl for the length of the call.
+                let visit = HttpContext { crawl: std.mem.replace(mut inner, Context.new()), page }
+                let outcome = try crawler.router.dispatch(request, mut visit)
+                let HttpContext { crawl: used, .. } = move visit
+                inner = used
+                outcome
+            }
+        }
+    }
+}
+
+priv fn load_page(url: str, options: HttpCrawlerOptions) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let response = fetch(url, options.timeout_ms, options.client) catch {
+        error => fail RouteError.HandlerFailed { message: "$error" }
+    }
+    let status = response.status
+    if status >= 500 || status == 401 || status == 403 || status == 429 {
+        fail RouteError.HandlerFailed { message: "$url responded with status $status" }
+    }
+    let body = std.text.from_utf8_lossy(response.body)
+    let document = crawlee.html.parse(if is_markup(response) { body } else { "" })
+    Page { url: response.url.clone(), status, headers: response.headers.clone(), body, document }
+}
+
+/// A response without a content type counts as HTML, the usual case on small servers.
+priv fn is_markup(response: http.ClientResponse) -> bool {
+    let .Some(value) = response.header("content-type") else { return true }
+    let content_type = std.text.ascii_lower_str(value)
+    content_type.contains("html") || content_type.contains("xml")
+}
+
+/// Whether `link` is an HTTP URL on the host of `page_url`. The port doesn't matter, as in Crawlee.
+priv fn is_same_host(link: str, page_url: str) -> bool {
+    match (try std.url.parse(link), try std.url.parse(page_url)) {
+        (.Ok(a), .Ok(b)) => (a.scheme == "http" || a.scheme == "https") && a.host == b.host
+        _ => false
+    }
+}
