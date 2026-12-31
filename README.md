@@ -1,13 +1,15 @@
-# Crawlee in Blood
+# Crawlee in BLOOD
 
-An unofficial, experimental fork of [Crawlee](https://crawlee.dev) that rewrites it in [Blood](https://blood-lang.org).
+This is an unofficial, experimental fork of [Crawlee](https://crawlee.dev) rewritten in [BLOOD](https://blood-lang.org).
 
 > [!WARNING]
-> This is an experiment, not an official Apify project. Neither Apify nor the Crawlee team supports it. Blood itself is in early pre-alpha. Don't use this in production.
+> **Don't use this fork in production.** BLOOD's cryptography and TLS are unaudited.
+> [BLOOD v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) is pre-alpha. BLOOD offers no backward compatibility before 1.0.
+> Neither Apify nor the Crawlee team supports this fork.
 
 ## Status
 
-There is no code yet. AI coding agents (Claude Code and Codex) write the rewrite and push to this repository as they go, so expect unfinished and broken states.
+Claude Code and Codex are rewriting Crawlee incrementally. Some features may be missing or broken.
 
 ## What it is based on
 
@@ -20,6 +22,6 @@ If you want a crawler that works today, use one of those.
 
 ## License
 
-Crawlee is developed by [Apify](https://apify.com) and its contributors, and licensed under the Apache License 2.0. This fork keeps that license and Crawlee's copyright notices. See [LICENSE](LICENSE).
+[Apify](https://apify.com) and its contributors develop Crawlee. This fork keeps Crawlee's [Apache License 2.0](LICENSE) and copyright notices. See [NOTICE](NOTICE) for credits to both upstream projects.
 
-Blood is a separate project with its own [license](https://github.com/anomalyco/blood/blob/dev/LICENSE).
+BLOOD is a separate project with its own [license](https://github.com/anomalyco/blood/blob/v0.0.28/LICENSE).

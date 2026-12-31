@@ -1,0 +1,12 @@
+Crawlee in BLOOD
+
+This unofficial rewrite builds on two projects by Apify and its contributors
+under the Apache License, Version 2.0.
+
+Crawlee for JavaScript and TypeScript (apify/crawlee)
+https://github.com/apify/crawlee
+Copyright 2018 Apify Technologies s.r.o.
+
+Crawlee for Python (apify/crawlee-python)
+https://github.com/apify/crawlee-python
+Copyright 2023 Apify Technologies s.r.o.
