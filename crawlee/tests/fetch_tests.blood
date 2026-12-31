@@ -1,0 +1,84 @@
+namespace crawlee.tests
+
+priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+test "fetch requires separate opt-ins for HTTP and private addresses" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let url = "http://127.0.0.1/"
+        assert (try crawlee.fetch(url)) is .Err(.Request { kind: .Insecure, .. })
+        let plain = http.ClientFetchConfig { allow_http: true }
+        assert (try crawlee.fetch(url, 1000, plain)) is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+    }
+}
+
+@skip("Public HTTPS needs an online container. The standard suite has loopback only.")
+test "fetch a public HTTPS page" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let response = crawlee.fetch("https://example.org/")?
+        assert response.status == 200
+        assert !response.body.is_empty()
+    }
+}
+
+priv fn reply(listener: std.os.Fd, response: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut buf)?
+    std.sys.Net.send(peer, response)?
+}
+
+@timeout(ms: 5000)
+test "fetch follows a redirect and exposes the final URL, headers, body and status" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                try {
+                    reply(listener, "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    reply(listener, "HTTP/1.1 200 OK\r\nX-Test: yes\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?
+                }
+            }
+            let result = try crawlee.fetch("http://127.0.0.1:$port/start", 2000, LOCAL)
+            assert server.join_ok() is .Ok(_)
+            let response = result?
+            assert response.status == 200
+            assert response.url == "http://127.0.0.1:$port/final"
+            assert response.headers.get("x-test") == .Some("yes")
+            assert response.text()? == "ok"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "fetch returns a 404 with its body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                try reply(listener, "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone")
+            }
+            let result = try crawlee.fetch("http://127.0.0.1:$port/missing", 2000, LOCAL)
+            assert server.join_ok() is .Ok(_)
+            let response = result?
+            assert response.status == 404
+            assert response.text()? == "gone"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "fetch times out when a peer never sends headers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // The kernel accepts the connection into the backlog. No task writes a response.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let result = try crawlee.fetch("http://127.0.0.1:$port/", 50, LOCAL)
+        assert result is .Err(.Request { kind: .Timeout { .. }, .. })
+    }
+}

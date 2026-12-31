@@ -1,6 +1,10 @@
-/// `crawlee`: the crawler library. It has no host access until a module needs it.
+/// The HTTP client declares these capabilities. Callers supply the live providers.
 Package {
     name: "crawlee"
     version: "0.0.1"
-    caps: []
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }

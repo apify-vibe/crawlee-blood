@@ -1,6 +1,6 @@
 # The pinned BLOOD toolchain. To upgrade, change BLOOD_VERSION and both SHA-256 values here,
-# and `toolchain` in workspace.blood, in one commit.
-FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+# update `toolchain` in workspace.blood and regenerate package.lock in the same commit.
+FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS toolchain
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates clang curl \
@@ -25,4 +25,18 @@ RUN set -eu; \
     /opt/blood/blood --version
 
 ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_PKG_CACHE=/opt/blood/pkgs
+
+# Fetch the locked sources during the build. Tests run offline without Git.
+FROM toolchain AS dependencies
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends git
+USER blood
+WORKDIR /opt/blood/deps
+COPY --chown=blood:blood workspace.blood package.lock ./
+COPY --chown=blood:blood crawlee/package.blood ./crawlee/
+RUN blood pkg fetch
+
+FROM toolchain
+COPY --from=dependencies --chown=blood:blood /opt/blood/pkgs /opt/blood/pkgs
 WORKDIR /work

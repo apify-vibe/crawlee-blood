@@ -1,2 +1,5 @@
-# The image copies nothing from the repo. scripts/test.sh mounts it read-only.
+# Only the package manifests and lockfile are needed during the build.
 *
+!workspace.blood
+!crawlee/package.blood
+!package.lock
