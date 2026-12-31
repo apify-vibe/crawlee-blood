@@ -1,0 +1,38 @@
+namespace crawlee.tests
+
+priv fn save_text(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if text == "reject" { return .Err(.HandlerFailed { message: "rejected" }) }
+    context.store.set(request.unique_key, std.json.Value.Str(text.clone()))
+    .Ok(())
+}
+
+priv fn save_error(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    if error is .HandlerFailed(message) {
+        if message != "rejected" { dbg(message.clone()) }
+        context.store.set(request.unique_key, std.json.Value.Str(message.clone()))
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "browser crawler renders JavaScript on a local page and reaps Chromium" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("/usr/bin/chromium")? { return }
+        let context = crawlee.Context.new()
+        let fixture = "data:text/html,<body>before<script>document.body.textContent='after'</script>"
+        assert context.add_requests([
+            crawlee.Request.with_key(fixture, "page"),
+            crawlee.Request.with_key("data:text/html,reject", "other"),
+        ]) == 2
+        let crawler = crawlee.BrowserCrawler.new(save_text, crawlee.CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.on_failed(save_error)
+        let result = crawler.run(mut context)?
+        assert context.store.get("page") == .Some(std.json.Value.Str("after"))
+        assert context.store.get("other") == .Some(std.json.Value.Str("rejected"))
+        assert result.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        assert result.pid > 0
+        let assert .Err(err) = try std.sys.Process.kill(result.pid.to_u64(), 0)
+        assert err.code == std.os.ESRCH
+    }
+}

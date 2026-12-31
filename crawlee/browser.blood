@@ -1,0 +1,84 @@
+namespace crawlee
+
+/// One headless Chromium process and tab per run. Each successful navigation
+/// passes the page's rendered body text to the handler.
+pub struct BrowserCrawler {
+    priv handler: fn(Request, str, mut Context) -> Result<(), RouteError>
+    priv options: CrawlerOptions
+    priv failed_handler: Option<FailedHandler> = .None
+    /// Only for trusted local fixtures in a locked-down, offline container.
+    pub disable_chromium_sandbox: bool = false
+}
+
+@derive(Copy)
+pub struct BrowserRun {
+    pub stats: CrawlStats
+    /// The PID has already been reaped by the time run returns.
+    pub pid: u32
+}
+
+pub fn BrowserCrawler.new(
+    handler: fn(Request, str, mut Context) -> Result<(), RouteError>,
+    move options: CrawlerOptions = CrawlerOptions {},
+) -> BrowserCrawler {
+    BrowserCrawler { handler, options }
+}
+
+/// Called once when a navigation or page handler exhausts its retries.
+pub fn BrowserCrawler.on_failed(mut crawler: BrowserCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
+    crawler.failed_handler = .Some(FailedHandler { run: handler })
+}
+
+priv fn devtools_port(profile: str, mut child: std.sys.IoChild) -> u16
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, CdpError }
+{
+    let path = "$profile/DevToolsActivePort"
+    // Chromium writes the port on line one and the browser socket path on line two.
+    for _ in 0..400 {
+        if child.wait_within(25_000_000)? is .Some(_) {
+            fail CdpError { message: "Chromium exited before DevTools was ready" }
+        }
+        if !std.sys.Fs.exists(path)? { continue }
+        let contents = std.sys.Fs.read_text(path) ?? ""
+        let bytes: [u8] = contents
+        let stop = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+        if stop == bytes.len() { continue }
+        let port = std.num.parse_u64_radix(contents[0..stop], 10) ?? 0
+        if port > 0 && port <= 65535 { return port.to_u16() }
+        fail CdpError { message: "Invalid DevTools port" }
+    }
+    fail CdpError { message: "Timed out waiting for Chromium DevTools" }
+}
+
+pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
+    let profile = "/tmp/crawlee-chromium-$owner-$nonce"
+    std.sys.Fs.create_dir_mode(profile, 0o700)?
+    defer { std.sys.Fs.remove_tree(profile) ?? () }
+    let cmd = std.sys.command("/usr/bin/chromium")
+    cmd.args = [
+        "--headless", "--no-first-run", "--disable-background-networking",
+        "--disable-dev-shm-usage", "--remote-debugging-port=0",
+        "--user-data-dir=$profile",
+    ]
+    if crawler.disable_chromium_sandbox { cmd.args.push("--no-sandbox") }
+    cmd.args.push("about:blank")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    // Abort terminates the entire process group and reaps the leader, including on startup failure.
+    defer std.sys.IoChild.abort(move child)
+    let port = devtools_port(profile, mut child)?
+    let handler = crawler.handler
+    let stats = crawl(mut context, crawler.options, crawler.failed_handler) { request, inner =>
+        match try rendered_text(port, request.url) {
+            .Ok(text) => handler(request, text, mut inner).clone()
+            .Err(error) => .Err(.HandlerFailed { message: error.message.clone() })
+        }
+    }
+    BrowserRun { stats, pid: child.pid() }
+}

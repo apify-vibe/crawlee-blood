@@ -4,7 +4,7 @@ set -uo pipefail
 
 # BLOOD refuses a cache whose nearest existing parent belongs to someone else, and /tmp is root's.
 export HOME=/tmp/home
-install -d -m 700 "$HOME" "$HOME/.cache" "$HOME/.cache/blood"
+install -d -m 700 "$HOME" "$HOME/.cache" "$HOME/.cache/blood" || exit 1
 
 if [ $# -gt 0 ]; then
     exec blood "$@"
@@ -15,7 +15,12 @@ failed=()
 for step in check lint test; do
     printf '\n== blood %s\n' "$step"
     start=$SECONDS
-    blood "$step" || failed+=("$step")
+    if [ "$step" = test ] && [ ! -x /usr/bin/chromium ]; then
+        echo "Skipping chromium tests because /usr/bin/chromium is missing"
+        blood test --skip-tag chromium || failed+=("$step")
+    else
+        blood "$step" || failed+=("$step")
+    fi
     printf '== %s: %ss\n' "$step" "$((SECONDS - start))"
 done
 

@@ -1,0 +1,41 @@
+namespace crawlee
+
+test "CDP selects a local page target and rejects redirected sockets" {
+    let targets = r#"[
+        {"type":"worker","webSocketDebuggerUrl":"ws://127.0.0.1:1234/devtools/page/worker"},
+        {"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:12345/devtools/page/other"},
+        {"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:1234/devtools/page/tab"}
+    ]"#
+    assert page_socket(1234, targets)? == "ws://127.0.0.1:1234/devtools/page/tab"
+    assert (try page_socket(4321, targets)) is .Err(_)
+    assert (try page_socket(1234, "[]")) is .Err(_)
+    assert (try page_socket(1234, "[")) is .Err(_)
+}
+
+test "CDP encodes a command with an integer ID and structured parameters" {
+    let command = cdp_command(42, "Page.navigate", r#"{"url":"data:text/plain,\"test\""}"#)?
+    let parsed = std.json.Value.parse(command)?
+    assert (try parsed.get("jsonrpc")) is .Err(_)
+    assert parsed.get("id")?.as_i64() == .Some(42)
+    assert parsed.get("method")?.as_str() == .Some("Page.navigate")
+    assert parsed.get("params")?.get("url")?.as_str() == .Some("data:text/plain,\"test\"")
+    assert (try cdp_command(1, "Page.navigate", "{")) is .Err(_)
+}
+
+test "CDP tracks load only for the document named in lifecycle events" {
+    let loaded = std.json.Value.parse(r#"{"method":"Page.lifecycleEvent","params":{"name":"load","loaderId":"A"}}"#)?
+    assert loaded_document(loaded) == .Some("A")
+    let pending = std.json.Value.parse(r#"{"method":"Page.lifecycleEvent","params":{"name":"init","loaderId":"B"}}"#)?
+    assert loaded_document(pending) is .None
+    let unrelated = std.json.Value.parse(r#"{"method":"Page.other","params":{"name":"load","loaderId":"B"}}"#)?
+    assert loaded_document(unrelated) is .None
+}
+
+test "CDP distinguishes empty rendered text from an exception or an invalid result" {
+    let empty = std.json.Value.parse(r#"{"result":{"type":"string","value":""}}"#)?
+    assert evaluate_text(empty)? == ""
+    let thrown = std.json.Value.parse(r#"{"result":{"value":"ignored"},"exceptionDetails":{}}"#)?
+    assert (try evaluate_text(thrown)) is .Err(_)
+    let missing = std.json.Value.parse(r#"{"result":{"type":"undefined"}}"#)?
+    assert (try evaluate_text(missing)) is .Err(_)
+}

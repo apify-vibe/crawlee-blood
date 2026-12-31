@@ -1,0 +1,164 @@
+namespace crawlee
+
+@derive(Eq, Show)
+pub struct CdpError {
+    pub message: str
+}
+
+priv fn cdp_field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+/// Ignore worker and extension targets. Never let a discovery response turn the
+/// permission to dial loopback into a connection to a different host or port.
+priv fn page_socket(port: u16, text: str) -> str fails { CdpError } {
+    let targets = std.json.Value.parse(text) catch {
+        _ => fail CdpError { message: "Invalid DevTools target list" }
+    }
+    for i in 0..targets.len() {
+        let target = targets.at(i) ?? std.json.Value.Null
+        if cdp_field(target, "type").as_str() != .Some("page") { continue }
+        let socket = cdp_field(target, "webSocketDebuggerUrl").as_str() ?? ""
+        if socket.starts_with("ws://127.0.0.1:$port/devtools/page/") { return socket }
+    }
+    fail CdpError { message: "No local DevTools page target" }
+}
+
+priv fn discover_page(port: u16) -> str
+    needs { http.Client }
+    fails { CdpError }
+{
+    let request = http.ClientRequest.get("http://127.0.0.1:$port/json/list").with_timeout(http.ClientTimeout { total_ms: 2000 })
+    let response = http.Client.execute(request) catch {
+        _ => fail CdpError { message: "Could not reach Chromium on port $port" }
+    }
+    if response.status != 200 { fail CdpError { message: "DevTools discovery returned HTTP ${response.status}" } }
+    let text = response.text() catch {
+        _ => fail CdpError { message: "Invalid DevTools discovery response" }
+    }
+    page_socket(port, text)?
+}
+
+priv fn cdp_command(id: i64, method: str, params: str) -> str fails { CdpError } {
+    let encoded = jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.int(id), method: method.clone(), params: .Some(params.clone())
+    }) catch {
+        _ => fail CdpError { message: "Invalid parameters for $method" }
+    }
+    // CDP rejects the JSON-RPC version member. Strip only the known leading
+    // member emitted by the pinned codec, never matching inside user data.
+    let prefix = r#"{"jsonrpc":"2.0","#
+    if !encoded.starts_with(prefix) { fail CdpError { message: "Unexpected JSON-RPC envelope" } }
+    let message = "{"
+    message.push(encoded[prefix.len()..])
+    message
+}
+
+priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { CdpError }
+{
+    loop {
+        if std.sys.Clock.now() >= deadline { fail CdpError { message: "$method timed out" } }
+        let event = socket.next_event(deadline) catch {
+            err => fail CdpError { message: "$method receive failed: $err" }
+        }
+        let text = match event {
+            .Some(.Message(.Text(data))) => data.clone()
+            .None | .Some(.Closed(_)) => fail CdpError { message: "DevTools disconnected during $method" }
+            _ => continue
+        }
+        break std.json.Value.parse(text) catch {
+            _ => fail CdpError { message: "Malformed DevTools message during $method" }
+        }
+    }
+}
+
+priv fn loaded_document(message: std.json.Value) -> Option<str> {
+    if cdp_field(message, "method").as_str() != .Some("Page.lifecycleEvent") { return .None }
+    let params = cdp_field(message, "params")
+    if cdp_field(params, "name").as_str() != .Some("load") { return .None }
+    cdp_field(params, "loaderId").as_str()
+}
+
+/// Chromium interleaves events and replies on the same connection. Reply
+/// envelopes omit the JSON-RPC version, so inspect their IDs directly.
+priv fn cdp_call(mut socket: http.WsConn, deadline: u64, id: i64, method: str, params: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { CdpError }
+{
+    let payload = cdp_command(id, method, params)?
+    socket.send_text(payload, deadline) catch {
+        err => fail CdpError { message: "$method send failed: $err" }
+    }
+    let loaded: Vec<str> = []
+    let result = loop {
+        let reply = next_message(mut socket, deadline, method)?
+        if loaded_document(reply) is .Some(loader) { loaded.push(loader.clone()) }
+        let reply_id = cdp_field(reply, "id").as_i64()
+        if reply_id is .Some(other) && other != id { continue }
+        // A malformed envelope can trigger a protocol error without an ID.
+        if (try reply.get("error")) is .Ok(error) {
+            let reason = cdp_field(error, "message").as_str() ?? "protocol error"
+            fail CdpError { message: "$method failed: $reason" }
+        }
+        if reply_id is .None { continue }
+        break reply.get("result") catch {
+            _ => fail CdpError { message: "Missing result from $method" }
+        }
+    }
+    // A previous page or iframe may also finish loading. Wait only for this
+    // navigation's loader. Same-document changes do not get a new loader.
+    if method == "Page.navigate" {
+        if cdp_field(result, "errorText").as_str() is .Some(reason) {
+            fail CdpError { message: "Navigation failed: $reason" }
+        }
+        if cdp_field(result, "loaderId").as_str() is .Some(loader) {
+            if !loaded.contains(loader) {
+                loop {
+                    let event = next_message(mut socket, deadline, method)?
+                    if loaded_document(event) == .Some(loader.clone()) { break }
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn evaluate_text(reply: std.json.Value) -> str fails { CdpError } {
+    if (try reply.get("exceptionDetails")) is .Ok(_) {
+        fail CdpError { message: "JavaScript evaluation threw an exception" }
+    }
+    let result = cdp_field(reply, "result")
+    let .Some(text) = cdp_field(result, "value").as_str() else {
+        fail CdpError { message: "Runtime.evaluate did not return text" }
+    }
+    text
+}
+
+/// Navigate the first page of a local Chromium instance and read its rendered
+/// text, including synchronous script changes and load event handlers.
+pub fn rendered_text(port: u16, url: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { CdpError }
+{
+    provide { http.LiteralLookup, tls.Unaudited } {
+        let endpoint = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            discover_page(port)?
+        }
+        let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000 }
+        let socket = http.WsConn.connect(endpoint, [], .None, config) catch {
+            err => fail CdpError { message: "DevTools connection failed: $err" }
+        }
+        defer socket.close(http.WsClose.normal(), 500)
+        let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
+        let _ = cdp_call(mut socket, deadline, 1, "Page.enable", "{}")?
+        let _ = cdp_call(mut socket, deadline, 2, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+        let params = std.json.object()
+        params.push("url", std.json.Value.Str(url.clone()))
+        let _ = cdp_call(mut socket, deadline, 3, "Page.navigate", params.finish().encode())?
+        let evaluation = r#"{"expression":"document.body.innerText","returnByValue":true}"#
+        let reply = cdp_call(mut socket, deadline, 4, "Runtime.evaluate", evaluation)?
+        evaluate_text(reply)?
+    }
+}

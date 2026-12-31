@@ -38,5 +38,9 @@ COPY --chown=blood:blood crawlee/package.blood ./crawlee/
 RUN blood pkg fetch
 
 FROM toolchain
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/*
+USER blood
 COPY --from=dependencies --chown=blood:blood /opt/blood/pkgs /opt/blood/pkgs
 WORKDIR /work
