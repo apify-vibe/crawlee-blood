@@ -1,0 +1,39 @@
+namespace crawlee
+
+/// Append-only records in insertion order.
+pub struct Dataset {
+    priv items: Vec<std.json.Value>,
+}
+
+pub fn Dataset.new() -> Dataset {
+    Dataset { items: Vec.new<std.json.Value>() }
+}
+
+pub fn Dataset.push_data(mut dataset: Dataset, move item: std.json.Value) {
+    dataset.items.push(move item)
+}
+
+/// Return an owned page. Clamp the count before adding to avoid overflow.
+pub fn Dataset.get_data(dataset: Dataset, offset: u64 = 0, limit: u64 = u64.MAX) -> Vec<std.json.Value> {
+    let len = dataset.items.len()
+    if offset >= len { return Vec.new<std.json.Value>() }
+    let count = if limit < len - offset { limit } else { len - offset }
+    dataset.items.slice(offset, offset + count)
+}
+
+/// INPUT is an ordinary key. A stored JSON null is distinct from a missing key.
+pub struct KeyValueStore {
+    priv values: std.Map<str, std.json.Value>,
+}
+
+pub fn KeyValueStore.new() -> KeyValueStore {
+    KeyValueStore { values: std.Map.new<str, std.json.Value>() }
+}
+
+pub fn KeyValueStore.set(mut store: KeyValueStore, key: str, move value: std.json.Value) {
+    store.values.insert(key.clone(), move value)
+}
+
+pub fn KeyValueStore.get(store: KeyValueStore, key: str) -> Option<std.json.Value> {
+    store.values.get_cloned_str(key)
+}

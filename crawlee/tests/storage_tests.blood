@@ -1,0 +1,42 @@
+namespace crawlee.tests
+
+test "dataset pages preserve insertion order and duplicates" {
+    let dataset = crawlee.Dataset.new()
+    assert dataset.get_data().is_empty()
+    let a = std.json.Value.parse(r#"{"id":2}"#)?
+    let b = std.json.Value.parse(r#"{"id":1}"#)?
+    dataset.push_data(a.clone())
+    dataset.push_data(b.clone())
+    dataset.push_data(a.clone())
+    let all = dataset.get_data()
+    assert all.len() == 3
+    assert all[0] == a
+    assert all[1] == b
+    assert all[2] == a
+    let page = dataset.get_data(1, 1)
+    assert page.len() == 1
+    assert page[0] == b
+    assert dataset.get_data(1).len() == 2
+    assert dataset.get_data(2, 10).len() == 1
+}
+
+test "dataset returns empty pages for zero limit and out of range offsets" {
+    let dataset = crawlee.Dataset.new()
+    dataset.push_data(std.json.Value.from_u64(42))
+    assert dataset.get_data(0, 0).is_empty()
+    assert dataset.get_data(1).is_empty()
+    assert dataset.get_data(u64.MAX).is_empty()
+}
+
+test "key value store overwrites INPUT independently of other keys" {
+    let store = crawlee.KeyValueStore.new()
+    assert store.get("INPUT") is .None
+    let input = std.json.Value.parse(r#"{"urls":["https://example.org"]}"#)?
+    store.set("INPUT", input.clone())
+    assert store.get("INPUT") == .Some(input.clone())
+    store.set("other", std.json.Value.parse("null")?)
+    store.set("INPUT", std.json.Value.from_u64(2))
+    assert store.get("INPUT") == .Some(std.json.Value.from_u64(2))
+    assert store.get("other") == .Some(std.json.Value.parse("null")?)
+    assert store.get("missing") is .None
+}
