@@ -1,0 +1,442 @@
+/// Saves the in-memory storages to a storage directory and loads them again. The model is
+/// crawlee-python, `src/crawlee/storage_clients/_file_system`: file names, snake_case metadata and
+/// two-space JSON are the same. A missing directory loads as an empty storage.
+///
+/// Every file is written next to its target and then renamed, so a crash leaves the old file or
+/// the new one, never half of one.
+namespace crawlee
+
+/// A file that isn't valid, or a value that Crawlee's format has no place for.
+@derive(Eq, Show)
+pub struct StorageError {
+    pub path: str
+    pub reason: str
+}
+
+priv const METADATA: str = "__metadata__.json"
+priv const RECORD_METADATA_SUFFIX: str = ".__metadata__.json"
+/// The queue keeps its order in the default key-value store, under this prefix and its own ID.
+priv const QUEUE_STATE_PREFIX: str = "__RQ_STATE_"
+priv const JSON_TYPE: str = "application/json; charset=utf-8"
+priv const TEXT_TYPE: str = "text/plain; charset=utf-8"
+priv const NULL_TYPE: str = "application/x-none"
+
+/// What the metadata files of all storages share. A key-value store has nothing else.
+@derive(std.Json)
+priv struct StorageMetadata {
+    id: str
+    name: Option<str>
+    accessed_at: str
+    created_at: str
+    modified_at: str
+}
+
+@derive(std.Json)
+priv struct DatasetMetadata {
+    @std.Json(flatten)
+    base: StorageMetadata
+    item_count: u64
+}
+
+@derive(std.Json)
+priv struct QueueMetadata {
+    @std.Json(flatten)
+    base: StorageMetadata
+    had_multiple_clients: bool
+    handled_request_count: u64
+    pending_request_count: u64
+    total_request_count: u64
+}
+
+@derive(std.Json)
+priv struct RecordMetadata {
+    key: str
+    content_type: str
+    size: Option<u64>
+}
+
+priv struct Record {
+    content_type: str
+    content: str
+}
+
+/// Crawlee's own request file. Fields that `Request` doesn't have are written with their defaults
+/// and ignored when read. The label is part of `user_data`.
+@derive(std.Json)
+priv struct StoredRequest {
+    unique_key: str
+    url: str
+    method: str = "GET"
+    payload: Option<str> = .None
+    headers: Map<str, str> = Map.new()
+    user_data: std.json.Value = empty_user_data()
+    retry_count: u64 = 0
+    no_retry: bool = false
+    loaded_url: Option<str> = .None
+    handled_at: Option<str> = .None
+}
+
+/// Smaller numbers come first. Requests in progress are in `regular_requests` too.
+@derive(std.Json)
+priv struct QueueState {
+    sequence_counter: u64 = 0
+    forefront_sequence_counter: u64 = 0
+    forefront_requests: Map<str, u64> = Map.new()
+    regular_requests: Map<str, u64> = Map.new()
+    in_progress_requests: Vec<str> = []
+    handled_requests: Vec<str> = []
+}
+
+priv struct ItemFile {
+    number: u64
+    path: str
+}
+
+// --- dataset ---
+
+/// Makes `datasets/default` hold exactly these items, as `000000001.json` and so on. Items past the
+/// last one, from an earlier dataset, are removed.
+pub fn Dataset.save(dataset: Dataset, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let folder = dataset_folder(storage_dir)
+    let base = open_metadata(folder)?
+    let count = dataset.items.len()
+    for index in 0..count { write_json(item_path(folder, index + 1), dataset.items[index])? }
+    for file in item_files(folder)? {
+        if file.number > count { std.sys.Fs.remove(file.path)? }
+    }
+    write_json(std.path.join(folder, METADATA), DatasetMetadata { base, item_count: count })?
+}
+
+pub fn Dataset.load(storage_dir: str) -> Dataset needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let dataset = Dataset.new()
+    for file in item_files(dataset_folder(storage_dir))? {
+        dataset.push_data(read_json<std.json.Value>(file.path)?)
+    }
+    dataset
+}
+
+priv fn dataset_folder(storage_dir: str) -> str {
+    std.path.join(storage_dir, "datasets/default")
+}
+
+priv fn item_path(folder: str, number: u64) -> str {
+    let digits = "$number"
+    let name = ""
+    for _ in digits.len()..9 { name.push("0") }
+    std.path.join(folder, "$name$digits.json")
+}
+
+/// The item files by number, as the names alone would put 1000000000 before 999999999.
+priv fn item_files(folder: str) -> Vec<ItemFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<ItemFile> = []
+    for name in file_names(folder)? {
+        if !name.ends_with(".json") { continue }
+        let number: Option<u64> = try std.num.parse_u64(name[0..name.len() - 5])
+        if number is .Some(number) {
+            files.push(ItemFile { number, path: std.path.join(folder, name) })
+        }
+    }
+    files.sort_by_key { file => file.number }
+    files
+}
+
+// --- key-value store ---
+
+/// Writes every record to `key_value_stores/default`. Records under other keys stay as they are,
+/// so an `INPUT` that was put there by hand survives.
+pub fn KeyValueStore.save(store: KeyValueStore, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let folder = store_folder(storage_dir)
+    let base = open_metadata(folder)?
+    for key in store.values.keys_view() {
+        if store.values.get_cloned_str(key) is .Some(value) { save_record(folder, key, value)? }
+    }
+    write_json(std.path.join(folder, METADATA), base)?
+}
+
+/// Records that aren't JSON or text, such as screenshots, are skipped: the store can't hold them.
+pub fn KeyValueStore.load(storage_dir: str) -> KeyValueStore needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let store = KeyValueStore.new()
+    let folder = store_folder(storage_dir)
+    for name in file_names(folder)? {
+        if !name.ends_with(RECORD_METADATA_SUFFIX) { continue }
+        let record = read_json<RecordMetadata>(std.path.join(folder, name))?
+        if record.key.starts_with(QUEUE_STATE_PREFIX) { continue }
+        let path = record_path(folder, record.key)?
+        if "$path$RECORD_METADATA_SUFFIX" != std.path.join(folder, name) { continue }
+        if !std.sys.Fs.exists(path)? { continue }
+        if read_record(path, record.content_type)? is .Some(value) { store.set(record.key, value.clone()) }
+    }
+    // People write this file by hand, without the metadata file next to it.
+    let input = std.path.join(folder, "INPUT.json")
+    if store.get("INPUT") is .None && std.sys.Fs.exists(input)? {
+        store.set("INPUT", read_json<std.json.Value>(input)?)
+    }
+    store
+}
+
+priv fn store_folder(storage_dir: str) -> str {
+    std.path.join(storage_dir, "key_value_stores/default")
+}
+
+/// The percent-encoded key without an extension. As in the Apify SDK, an existing `INPUT.json` is
+/// the file for `INPUT`.
+priv fn record_path(folder: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.path.join(folder, "INPUT.json")
+    if key == "INPUT" && std.sys.Fs.exists(input)? { return input }
+    let name = ""
+    std.url.encode_component(mut name, key)
+    std.path.join(folder, name)
+}
+
+priv fn save_record(folder: str, key: str, value: std.json.Value)
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
+    let path = record_path(folder, key)?
+    if key == METADATA || key.ends_with(RECORD_METADATA_SUFFIX) {
+        fail StorageError { path, reason: "the key is reserved for metadata" }
+    }
+    write_record(path, key, to_record(value))?
+}
+
+/// Crawlee stores numbers and booleans as text and reads them back as strings. JSON keeps their type.
+priv fn to_record(value: std.json.Value) -> Record {
+    match value {
+        .Null => Record { content_type: NULL_TYPE, content: "" }
+        .Str { value: text } => Record { content_type: TEXT_TYPE, content: text.clone() }
+        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            Record { content_type: JSON_TYPE, content: std.json.encode_pretty(value) }
+        }
+    }
+}
+
+priv fn write_record(path: str, key: str, record: Record) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, record.content)?
+    write_json("$path$RECORD_METADATA_SUFFIX", RecordMetadata {
+        key: key.clone()
+        content_type: record.content_type.clone()
+        size: .Some(record.content.len())
+    })?
+}
+
+priv fn read_record(path: str, content_type: str) -> Option<std.json.Value>
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
+    if content_type == NULL_TYPE { return .Some(.Null) }
+    if content_type.contains("application/json") { return .Some(read_json<std.json.Value>(path)?) }
+    if !content_type.starts_with("text/") { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { at } => fail StorageError { path: path.clone(), reason: "invalid UTF-8 at byte $at" }
+        _ => ?
+    }
+    .Some(.Str { value: text })
+}
+
+// --- request queue ---
+
+/// Makes `request_queues/default` hold exactly these requests, one file each, and writes their order
+/// to the key-value store. Request files come first: a crash before the order is written loses none.
+pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let folder = queue_folder(storage_dir)
+    let base = open_metadata(folder)?
+    let state = QueueState {}
+    let saved: Set<str> = Set.new()
+    for entry in queue.entries {
+        let key = entry.request.unique_key
+        let path = request_path(folder, key)
+        let handled_at: Option<str> = match entry.state {
+            .Handled => {
+                state.handled_requests.push(key.clone())
+                .Some(first_handled_at(path)?)
+            }
+            .InProgress => {
+                // It was fetched before everything that still waits, so it goes first again.
+                state.in_progress_requests.push(key.clone())
+                add_to_order(mut state, key)
+                .None
+            }
+            .Pending => .None
+        }
+        write_json(path, to_stored(entry.request, move handled_at, path)?)?
+        let _ = saved.insert(path)
+    }
+    for position in 0..queue.pending.len() {
+        if queue.pending.get(position) is .Some(entry) {
+            add_to_order(mut state, queue.entries[entry].request.unique_key)
+        }
+    }
+    for path in request_files(folder)? {
+        if !saved.contains(path) { std.sys.Fs.remove(path)? }
+    }
+    let store = store_folder(storage_dir)
+    std.sys.Fs.make_dir_all(store)?
+    let state_key = "$QUEUE_STATE_PREFIX${base.id}"
+    let record = Record { content_type: "application/json", content: std.json.encode_pretty(state) }
+    write_record(std.path.join(store, state_key), state_key, record)?
+    write_json(std.path.join(folder, METADATA), QueueMetadata {
+        base
+        had_multiple_clients: false
+        handled_request_count: queue.handled_count()
+        pending_request_count: queue.pending_count()
+        total_request_count: queue.total_count()
+    })?
+}
+
+/// Handled requests stay handled. All others wait again in their old order, also those that were in
+/// progress. Requests without a known position come last.
+pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let queue = RequestQueue.new()
+    let folder = queue_folder(storage_dir)
+    let waiting: Vec<Request> = []
+    for path in request_files(folder)? {
+        let stored = read_json<StoredRequest>(path)?
+        let request = from_stored(stored)
+        if stored.handled_at is .None {
+            waiting.push(request)
+        } else if queue.add(request.clone()) {
+            // Nothing else waits yet, so this fetches the request that was just added.
+            let _ = queue.fetch_next()
+            let handled = try queue.mark_handled(request)
+            assert handled is .Ok(_)
+        }
+    }
+    let order = load_order(storage_dir)?
+    waiting.sort_by_key { request => order.get_cloned_str(request.unique_key) ?? u64.MAX }
+    for request in move waiting { let _ = queue.add(move request) }
+    queue
+}
+
+priv fn queue_folder(storage_dir: str) -> str {
+    std.path.join(storage_dir, "request_queues/default")
+}
+
+/// Crawlee names a request file after the first 15 hex digits of the key's SHA-256.
+priv fn request_path(folder: str, unique_key: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256(unique_key))
+    std.path.join(folder, "${hash[0..15]}.json")
+}
+
+priv fn request_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [std.path.join(folder, name) for name in file_names(folder)? if name.ends_with(".json") && name != METADATA]
+}
+
+priv fn add_to_order(mut state: QueueState, unique_key: str) {
+    state.regular_requests.insert(unique_key.clone(), state.sequence_counter)
+    state.sequence_counter += 1
+}
+
+priv fn load_order(storage_dir: str) -> Map<str, u64> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let metadata = std.path.join(queue_folder(storage_dir), METADATA)
+    if !std.sys.Fs.exists(metadata)? { return Map.new() }
+    let id = read_json<StorageMetadata>(metadata)?.id
+    let path = std.path.join(store_folder(storage_dir), "$QUEUE_STATE_PREFIX$id")
+    if !std.sys.Fs.exists(path)? { return Map.new() }
+    read_json<QueueState>(path)?.regular_requests
+}
+
+/// Saving again must not move the time when a request was handled.
+priv fn first_handled_at(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, StorageError } {
+    if !std.sys.Fs.exists(path)? { return timestamp() }
+    read_json<StoredRequest>(path)?.handled_at ?? timestamp()
+}
+
+priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
+    let .Object { keys, values } = request.user_data else {
+        fail StorageError { path: path.clone(), reason: "user_data of ${request.unique_key} isn't a JSON object" }
+    }
+    let user_data = std.json.object()
+    if request.label is .Some(label) { user_data.push("label", .Str { value: label.clone() }) }
+    for index in 0..keys.len() {
+        if keys[index] != "label" || request.label is .None { user_data.push(keys[index], values[index]) }
+    }
+    StoredRequest {
+        unique_key: request.unique_key.clone()
+        url: request.url.clone()
+        user_data: user_data.finish()
+        retry_count: request.retry_count
+        handled_at
+    }
+}
+
+priv fn from_stored(stored: StoredRequest) -> Request {
+    let label: Option<str> = .None
+    let user_data = std.json.object()
+    if stored.user_data is .Object { keys, values } {
+        for index in 0..keys.len() {
+            if keys[index] == "label" && values[index].as_str() is .Some(text) {
+                label = .Some(text)
+            } else {
+                user_data.push(keys[index], values[index])
+            }
+        }
+    }
+    Request {
+        url: stored.url.clone()
+        unique_key: stored.unique_key.clone()
+        label
+        user_data: user_data.finish()
+        retry_count: stored.retry_count
+    }
+}
+
+// --- files ---
+
+/// Creates the folder if needed. The ID and the creation time of an existing storage stay.
+priv fn open_metadata(folder: str) -> StorageMetadata
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    std.sys.Fs.make_dir_all(folder)?
+    let now = timestamp()
+    let path = std.path.join(folder, METADATA)
+    if std.sys.Fs.exists(path)? {
+        let old = read_json<StorageMetadata>(path)?
+        return StorageMetadata { accessed_at: now.clone(), modified_at: now, ..old }
+    }
+    StorageMetadata { id: random_id(path)?, name: .None, accessed_at: now.clone(), created_at: now.clone(), modified_at: now }
+}
+
+priv fn random_id(path: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let id = ""
+    for _ in 0..17 {
+        let at = std.rand.below(62) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path)
+        }
+        id.push(letters[at..at + 1])
+    }
+    id
+}
+
+/// The current time as Python prints a UTC `datetime`: `2026-12-31 22:15:00.123456+00:00`.
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let nanoseconds = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%F %T.%N")
+    "${nanoseconds[0..nanoseconds.len() - 3]}+00:00"
+}
+
+/// The names of the files in a folder, sorted. A missing folder has none.
+priv fn file_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { return [] }
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)? if entry.kind == .File]
+    names.sort()
+    names
+}
+
+priv fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.json.encode_pretty(value))?
+}
+
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let content = std.sys.Fs.read(path)?
+    std.json.decode_bytes<T>(content) catch {
+        bad => fail StorageError { path: path.clone(), reason: bad.format_in(content) }
+    }
+}

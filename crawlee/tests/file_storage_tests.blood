@@ -1,0 +1,288 @@
+namespace crawlee.tests
+
+priv const DATASET: str = "storage/datasets/default"
+priv const STORE: str = "storage/key_value_stores/default"
+priv const QUEUE: str = "storage/request_queues/default"
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn numbers(count: u64) -> crawlee.Dataset {
+    let dataset = crawlee.Dataset.new()
+    for number in 1..=count { dataset.push_data(std.json.Value.from_u64(number)) }
+    dataset
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+/// The file name comes from `hashlib.sha256(unique_key.encode()).hexdigest()[:15]`.
+priv const FILE_OF_A: str = "ca978112ca1bbdc.json"
+
+test "the real file system: layout, names and a reload of all three storages" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "crawlee")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("storage")?
+
+        let dataset = crawlee.Dataset.new()
+        dataset.push_data(json(r#"{"title":"Žluťoučký kůň","price":1.50}"#)?)
+        dataset.push_data(json("[]")?)
+        dataset.save(dir)?
+        let store = crawlee.KeyValueStore.new()
+        store.set("INPUT", json(r#"{"urls":["https://example.org"]}"#)?)
+        store.save(dir)?
+        let queue = queue_of(["a", "b"])
+        assert next_key(mut queue) == "a"
+        queue.mark_handled(request("a"))?
+        queue.save(dir)?
+
+        assert names_in(dir)? == ["datasets", "key_value_stores", "request_queues"]
+        assert names_in("$dir/datasets")? == ["default"]
+        assert names_in("$dir/datasets/default")? == ["000000001.json", "000000002.json", "__metadata__.json"]
+        assert names_in("$dir/request_queues/default")?.contains(FILE_OF_A)
+        assert crawlee.Dataset.load(dir)?.get_data() == dataset.get_data()
+        assert crawlee.KeyValueStore.load(dir)?.get("INPUT") == store.get("INPUT")
+        let loaded = crawlee.RequestQueue.load(dir)?
+        assert loaded.handled_count() == 1
+        assert next_key(mut loaded) == "b"
+
+        // Saving over existing files replaces them and leaves no temporary files.
+        dataset.save(dir)?
+        assert names_in("$dir/datasets/default")?.len() == 3
+    }
+}
+
+test "dataset files: 9-digit names, indented JSON and metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dataset = numbers(11)
+        dataset.push_data(json(r#"{"name":"ž","tags":[],"nested":{"a":null}}"#)?)
+        dataset.save("storage")?
+        let names = names_in(DATASET)?
+        assert names.len() == 13
+        assert names[0] == "000000001.json"
+        assert names[10] == "000000011.json"
+        assert std.sys.Fs.read_text("$DATASET/000000012.json")? == """
+            {
+              "name": "ž",
+              "tags": [],
+              "nested": {
+                "a": null
+              }
+            }
+            """.trim()
+        let metadata = json(std.sys.Fs.read_text("$DATASET/__metadata__.json")?)?
+        assert metadata.get("id")?.as_str() is .Some(id) && id.len() == 17
+        assert metadata.get("name")?.is_null()
+        assert metadata.get("item_count")? == std.json.Value.from_u64(12)
+        for field in ["accessed_at", "created_at", "modified_at"] {
+            assert metadata.get(field)?.as_str() == .Some("1970-01-01 00:00:00.000000+00:00")
+        }
+    }
+}
+
+test "a dataset reloads in number order and saves without leftovers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        numbers(3).save("storage")?
+        std.sys.write_text("$DATASET/1000000000.json", "5")?
+        std.sys.write_text("$DATASET/999999999.json", "4")?
+        std.sys.write_text("$DATASET/notes.json", "ignored")?
+        assert crawlee.Dataset.load("storage")?.get_data() == numbers(5).get_data()
+        numbers(2).save("storage")?
+        assert names_in(DATASET)? == ["000000001.json", "000000002.json", "__metadata__.json", "notes.json"]
+    }
+}
+
+test "saving again keeps the ID and creation time of a storage" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        numbers(1).save("storage")?
+        let before = json(std.sys.Fs.read_text("$DATASET/__metadata__.json")?)?
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        numbers(2).save("storage")?
+        let after = json(std.sys.Fs.read_text("$DATASET/__metadata__.json")?)?
+        assert after.get("id")? == before.get("id")?
+        assert after.get("created_at")? == before.get("created_at")?
+        assert after.get("modified_at")?.as_str() == .Some("1970-01-01 00:00:01.500000+00:00")
+        assert after.get("item_count")? == std.json.Value.from_u64(2)
+    }
+}
+
+test "key-value store files: encoded names, record metadata and types" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = crawlee.KeyValueStore.new()
+        let records = [("INPUT", r#"{"a":1}"#), ("a/b č", r#""plain ž""#), ("none", "null"), ("number", "42"), ("flag", "true")]
+        for (key, text) in records { store.set(key, json(text)?) }
+        store.save("storage")?
+        assert names_in(STORE)? == [
+            "INPUT", "INPUT.__metadata__.json", "__metadata__.json",
+            "a%2Fb%20%C4%8D", "a%2Fb%20%C4%8D.__metadata__.json",
+            "flag", "flag.__metadata__.json", "none", "none.__metadata__.json", "number", "number.__metadata__.json",
+        ]
+        assert std.sys.Fs.read_text("$STORE/a%2Fb%20%C4%8D")? == "plain ž"
+        assert json(std.sys.Fs.read_text("$STORE/a%2Fb%20%C4%8D.__metadata__.json")?)?
+            == json(r#"{"key":"a/b č","content_type":"text/plain; charset=utf-8","size":8}"#)?
+        assert json(std.sys.Fs.read_text("$STORE/none.__metadata__.json")?)?
+            == json(r#"{"key":"none","content_type":"application/x-none","size":0}"#)?
+        assert json(std.sys.Fs.read_text("$STORE/INPUT.__metadata__.json")?)?
+            == json(r#"{"key":"INPUT","content_type":"application/json; charset=utf-8","size":12}"#)?
+        let loaded = crawlee.KeyValueStore.load("storage")?
+        for (key, text) in records { assert loaded.get(key) == .Some(json(text)?) }
+    }
+}
+
+test "a hand-written INPUT.json is the input, before and after a save" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all(STORE)?
+        std.sys.write_text("$STORE/INPUT.json", r#"{"depth": 1}"#)?
+        let store = crawlee.KeyValueStore.load("storage")?
+        assert store.get("INPUT") == .Some(json(r#"{"depth":1}"#)?)
+        store.save("storage")?
+        assert names_in(STORE)? == ["INPUT.json", "INPUT.json.__metadata__.json", "__metadata__.json"]
+        std.sys.write_text("$STORE/INPUT.json", r#"{"depth": 2}"#)?
+        assert crawlee.KeyValueStore.load("storage")?.get("INPUT") == .Some(json(r#"{"depth":2}"#)?)
+    }
+}
+
+test "binary records stay on disk but aren't loaded, and metadata names can't be keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all(STORE)?
+        std.sys.write_text("$STORE/shot", "PNG")?
+        std.sys.write_text("$STORE/shot.__metadata__.json", r#"{"key":"shot","content_type":"image/png","size":3}"#)?
+        let store = crawlee.KeyValueStore.load("storage")?
+        assert store.get("shot") is .None
+        store.save("storage")?
+        assert std.sys.Fs.read_text("$STORE/shot")? == "PNG"
+        store.set("__metadata__.json", json("1")?)
+        let saved: Option<()> = try store.save("storage")
+        assert saved is .None
+    }
+}
+
+test "a request file has Crawlee's fields, with the label in user_data" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let queue = crawlee.RequestQueue.new()
+        let original = crawlee.Request {
+            url: "https://example.org/#x"
+            unique_key: "a"
+            label: .Some("detail")
+            user_data: json(r#"{"page":2}"#)?
+            retry_count: 1
+        }
+        assert queue.add(original.clone())
+        queue.save("storage")?
+        assert json(std.sys.Fs.read_text("$QUEUE/$FILE_OF_A")?)? == json(r#"
+            {"unique_key":"a","url":"https://example.org/#x","method":"GET","payload":null,"headers":{},
+             "user_data":{"label":"detail","page":2},"retry_count":1,"no_retry":false,"loaded_url":null,
+             "handled_at":null}
+        "#)?
+        let loaded = crawlee.RequestQueue.load("storage")?
+        assert loaded.fetch_next() == .Some(original)
+    }
+}
+
+test "user_data that isn't an object can't be saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let queue = crawlee.RequestQueue.new()
+        assert queue.add(crawlee.Request { url: "https://example.org/", unique_key: "a", user_data: json("[1]")? })
+        let saved: Option<()> = try queue.save("storage")
+        assert saved is .None
+    }
+}
+
+test "a queue saved in the middle of a crawl continues where it stopped" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let queue = queue_of(["a", "b", "c", "d"])
+        assert next_key(mut queue) == "a"
+        queue.mark_handled(request("a"))?
+        let assert .Some(retried) = queue.fetch_next()
+        retried.retry_count = 2
+        queue.reclaim(move retried)?
+        assert next_key(mut queue) == "c"
+        queue.save("storage")?
+
+        let metadata = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        assert metadata.get("had_multiple_clients")? == json("false")?
+        assert metadata.get("handled_request_count")? == json("1")?
+        assert metadata.get("pending_request_count")? == json("3")?
+        assert metadata.get("total_request_count")? == json("4")?
+        let id = metadata.get("id")?.as_str() ?? ""
+        assert json(std.sys.Fs.read_text("$STORE/__RQ_STATE_$id")?)? == json(r#"
+            {"sequence_counter":3,"forefront_sequence_counter":0,"forefront_requests":{},
+             "regular_requests":{"c":0,"d":1,"b":2},"in_progress_requests":["c"],"handled_requests":["a"]}
+        "#)?
+        assert crawlee.KeyValueStore.load("storage")?.get("__RQ_STATE_$id") is .None
+
+        let loaded = crawlee.RequestQueue.load("storage")?
+        assert loaded.handled_count() == 1
+        assert loaded.pending_count() == 3
+        assert !loaded.add(request("a"))
+        assert next_key(mut loaded) == "c"
+        assert next_key(mut loaded) == "d"
+        let assert .Some(last) = loaded.fetch_next()
+        assert last.unique_key == "b"
+        assert last.retry_count == 2
+        assert loaded.fetch_next() is .None
+
+        // The time when "a" was handled stays the same in later saves.
+        let handled = std.sys.Fs.read_text("$QUEUE/$FILE_OF_A")?
+        assert !json(handled)?.get("handled_at")?.is_null()
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        loaded.save("storage")?
+        assert std.sys.Fs.read_text("$QUEUE/$FILE_OF_A")? == handled
+    }
+}
+
+test "requests without a saved position come after the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        queue_of(["b", "c"]).save("storage")?
+        std.sys.write_text("$QUEUE/0.json", r#"{"unique_key":"new","url":"https://example.org/new"}"#)?
+        let queue = crawlee.RequestQueue.load("storage")?
+        assert next_key(mut queue) == "b"
+        assert next_key(mut queue) == "c"
+        assert next_key(mut queue) == "new"
+        queue_of(["c"]).save("storage")?
+        assert crawlee.RequestQueue.load("storage")?.total_count() == 1
+    }
+}
+
+test "a missing directory loads as empty storages and isn't created" {
+    provide { std.sys.MemFs } {
+        assert crawlee.Dataset.load("storage")?.get_data().is_empty()
+        assert crawlee.KeyValueStore.load("storage")?.get("INPUT") is .None
+        assert crawlee.RequestQueue.load("storage")?.is_finished()
+        assert !std.sys.Fs.exists("storage")?
+    }
+}
+
+test "a damaged file is an error that names the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        numbers(2).save("storage")?
+        std.sys.write_text("$DATASET/000000002.json", r#"{"a": "#)?
+        let dataset = try { let _ = crawlee.Dataset.load("storage")?; "" } catch {
+            crawlee.StorageError { path, reason } => "$path: $reason"
+            std.sys.IoError { .. } => "I/O error"
+        }
+        assert dataset.starts_with("$DATASET/000000002.json: ")
+        assert dataset.contains("1:7")
+
+        std.sys.Fs.make_dir_all(STORE)?
+        std.sys.write_text("$STORE/INPUT.json", "{depth: 1}")?
+        let store = try { let _ = crawlee.KeyValueStore.load("storage")?; "" } catch {
+            crawlee.StorageError { path, reason } => "$path: $reason"
+            std.sys.IoError { .. } => "I/O error"
+        }
+        assert store.starts_with("$STORE/INPUT.json: ")
+
+        queue_of(["a"]).save("storage")?
+        std.sys.write_text("$QUEUE/$FILE_OF_A", r#"{"unique_key":"a"}"#)?
+        let queue = try { let _ = crawlee.RequestQueue.load("storage")?; "" } catch {
+            crawlee.StorageError { path, reason } => "$path: $reason"
+            std.sys.IoError { .. } => "I/O error"
+        }
+        assert queue.starts_with("$QUEUE/$FILE_OF_A: field `url`")
+    }
+}
