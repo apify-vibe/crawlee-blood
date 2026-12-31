@@ -1,0 +1,23 @@
+FROM docker.io/library/node:22-bookworm-slim AS javascript
+WORKDIR /bench/js
+COPY js/package*.json ./
+RUN npm ci --no-audit --no-fund --ignore-scripts
+
+FROM docker.io/library/python:3.13-slim AS runtime
+WORKDIR /bench
+COPY python/requirements.txt python/
+RUN python -m venv --without-pip /venv \
+    && python -m pip --python /venv install --disable-pip-version-check --no-cache-dir -r python/requirements.txt
+COPY --from=javascript /usr/local/bin/node /usr/local/bin/node
+COPY --from=javascript /bench/js/ js/
+RUN node -v && /venv/bin/python -c 'from crawlee.crawlers import BeautifulSoupCrawler'
+RUN apt-get update && apt-get install -y --no-install-recommends procps
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER 1000:1000
+WORKDIR /tmp
+
+FROM runtime
+COPY js/crawl.mjs /bench/js/
+COPY python/crawl.py /bench/python/
+COPY fixture.py measure.py /bench/
+ENTRYPOINT ["python", "/bench/measure.py"]

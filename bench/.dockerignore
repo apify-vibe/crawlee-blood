@@ -1,0 +1,9 @@
+*
+!Containerfile
+!js/package.json
+!js/package-lock.json
+!python/requirements.txt
+!js/crawl.mjs
+!python/crawl.py
+!fixture.py
+!measure.py
