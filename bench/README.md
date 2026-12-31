@@ -7,6 +7,22 @@ fetches the images and pinned dependencies at build time. The measurement
 container has no external network. It writes results to stdout and the
 launcher saves the JSON and Markdown under `bench/results/<UTC timestamp>-<commit>`.
 
+## Results on a shared VM
+
+At [`e67db5e`](results/2026-12-31T222517Z-e67db5e803ca.md), the median
+client CPU time for 10,000 pages was 0.37 seconds for BLOOD, 12.27 seconds
+for Python, and 26.05 seconds for JavaScript. All [30 samples](results/2026-12-31T222517Z-e67db5e803ca.json)
+passed the checks for extracted rows and GET counts.
+
+Other jobs used the VM during this run. The single-threaded Python server
+also limits throughput because each client waits for a response before
+requesting the next page. BLOOD ranged from 4,816.74 to 13,749.49 pages
+per second at 10,000 pages. Use the ranges when comparing wall times.
+
+These results cover small, static pages on loopback with one request in
+flight. BLOOD uses a limited HTML parser and selector subset. A site with
+complex markup, network latency, or concurrent requests can give different results.
+
 ## Workload
 
 The fixture generates the HTML once per size with seed 1729. A four-way tree
