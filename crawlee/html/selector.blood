@@ -1,0 +1,173 @@
+/// CSS selectors for `Document.select`: `tag`, `*`, `.class`, `#id`, `[attr]`, `[attr=value]`, the
+/// descendant combinator (a space) and the child combinator (`>`).
+namespace crawlee.html
+
+/// The selector is malformed, or uses CSS that isn't supported. `at` is the byte where reading stopped.
+@derive(Copy, Eq, Show)
+pub struct BadSelector {
+    pub at: u64
+}
+
+/// How a step relates to the step before it.
+@derive(Copy, Eq)
+priv enum Combinator {
+    Descendant
+    Child
+}
+
+priv enum Condition {
+    Has(str)
+    Equals { name: str, value: str }
+    Class(str)
+}
+
+/// One part of a selector, such as `a.next[href]`. An empty `tag` matches every element.
+priv struct Step {
+    combinator: Combinator
+    tag: str
+    conditions: Vec<Condition>
+}
+
+/// Every element that matches the selector, in document order.
+pub fn Document.select(document: Document, selector: str) -> Vec<Element> fails { BadSelector } {
+    let steps = parse_selector(selector)?
+    let found: Vec<Element> = []
+    for id in 1..document.nodes.len() {
+        if matches_steps(document.nodes, id, steps, steps.len() - 1) { found.push(Element { node: id }) }
+    }
+    found
+}
+
+/// Whether node `id` matches step `last` and its ancestors match the steps before it.
+priv fn matches_steps(nodes: [Node], id: u64, steps: [Step], last: u64) -> bool {
+    if !matches_step(nodes[id], steps[last]) { return false }
+    if last == 0 { return true }
+    let ancestor = nodes[id].parent
+    if steps[last].combinator == .Child {
+        return ancestor != 0 && matches_steps(nodes, ancestor, steps, last - 1)
+    }
+    while ancestor != 0 {
+        if matches_steps(nodes, ancestor, steps, last - 1) { return true }
+        ancestor = nodes[ancestor].parent
+    }
+    false
+}
+
+priv fn matches_step(node: Node, step: Step) -> bool {
+    if node.tag.is_empty() { return false }
+    if !step.tag.is_empty() && step.tag != node.tag { return false }
+    for condition in step.conditions {
+        if !holds(condition, node.attributes) { return false }
+    }
+    true
+}
+
+priv fn holds(condition: Condition, attributes: [Attribute]) -> bool {
+    match condition {
+        .Has(name) => attribute_value(attributes, name) is .Some(_)
+        .Equals { name, value } => match attribute_value(attributes, name) {
+            .Some(actual) => actual == value
+            .None => false
+        }
+        .Class(name) => match attribute_value(attributes, "class") {
+            .Some(classes) => has_word(classes, name)
+            .None => false
+        }
+    }
+}
+
+priv fn has_word(text: str, word: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let (start, stop) = std.text.next_word(text, at)
+        if start < stop && text[start..stop] == word { return true }
+        at = stop
+    }
+    false
+}
+
+// --- parsing ---
+
+priv fn parse_selector(selector: str) -> Vec<Step> fails { BadSelector } {
+    let bytes: [u8] = selector
+    let steps: Vec<Step> = []
+    let combinator: Combinator = .Descendant
+    let at = skip_spaces(bytes, 0)
+    while at < bytes.len() {
+        let (step, stop) = read_step(selector, at, combinator)?
+        steps.push(step)
+        at = skip_spaces(bytes, stop)
+        if at == bytes.len() { break }
+        combinator = if bytes[at] == '>' { .Child } else { .Descendant }
+        if combinator == .Child {
+            at = skip_spaces(bytes, at + 1)
+            if at == bytes.len() { fail BadSelector { at } }
+        } else if at == stop {
+            fail BadSelector { at }
+        }
+    }
+    if steps.is_empty() { fail BadSelector { at } }
+    steps
+}
+
+/// Reads one step and returns it with the position after it.
+priv fn read_step(selector: str, at: u64, combinator: Combinator) -> (Step, u64) fails { BadSelector } {
+    let bytes: [u8] = selector
+    let next = identifier_end(bytes, at)
+    let tag = std.text.ascii_lower_str(selector[at..next])
+    if next == at && bytes[at] == '*' { next += 1 }
+    let conditions: Vec<Condition> = []
+    while next < bytes.len() {
+        let mark = bytes[next]
+        if mark == '[' {
+            next = read_attribute_condition(mut conditions, selector, next)?
+        } else if mark == '.' || mark == '#' {
+            let stop = identifier_end(bytes, next + 1)
+            if stop == next + 1 { fail BadSelector { at: stop } }
+            let name = selector[next + 1..stop].clone()
+            conditions.push(if mark == '.' { Condition.Class(name) } else { Condition.Equals { name: "id", value: name } })
+            next = stop
+        } else {
+            break
+        }
+    }
+    if next == at { fail BadSelector { at } }
+    (Step { combinator, tag, conditions }, next)
+}
+
+/// Reads `[name]` or `[name=value]`, where `at` is the bracket, and returns the position after it.
+priv fn read_attribute_condition(mut conditions: Vec<Condition>, selector: str, at: u64) -> u64 fails { BadSelector } {
+    let bytes: [u8] = selector
+    let name_at = skip_spaces(bytes, at + 1)
+    let name_end = identifier_end(bytes, name_at)
+    let equals = skip_spaces(bytes, name_end)
+    if name_end == name_at || equals == bytes.len() { fail BadSelector { at: equals } }
+    let name = std.text.ascii_lower_str(selector[name_at..name_end])
+    if bytes[equals] == ']' {
+        conditions.push(Condition.Has(name))
+        return equals + 1
+    }
+    let value_at = skip_spaces(bytes, equals + 1)
+    if bytes[equals] != '=' || value_at == bytes.len() { fail BadSelector { at: equals } }
+
+    let quote = bytes[value_at]
+    let is_quoted = quote == '"' || quote == '\''
+    let from = if is_quoted { value_at + 1 } else { value_at }
+    let to = if is_quoted { std.bytes.find_byte(bytes, from, bytes.len(), quote) } else { identifier_end(bytes, from) }
+    if to == bytes.len() || (to == from && !is_quoted) { fail BadSelector { at: to } }
+    let bracket = skip_spaces(bytes, if is_quoted { to + 1 } else { to })
+    if bracket == bytes.len() || bytes[bracket] != ']' { fail BadSelector { at: bracket } }
+    conditions.push(Condition.Equals { name, value: selector[from..to].clone() })
+    bracket + 1
+}
+
+/// Where a name made of letters, digits, `-`, `_` and non-ASCII characters ends.
+priv fn identifier_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && is_identifier_byte(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn is_identifier_byte(b: u8) -> bool {
+    b == '-' || b == '_' || b >= 0x80 || std.text.is_ascii_alnum(b)
+}

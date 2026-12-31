@@ -1,0 +1,383 @@
+/// Forgiving HTML parsing for crawlers: `parse` never fails, whatever the page looks like.
+///
+/// This is not a full WHATWG tree builder. It adds no missing `html`, `head`, `body` or `tbody`,
+/// and it doesn't reorder misnested formatting tags. It decodes numeric character references and
+/// `amp`, `lt`, `gt`, `quot`, `apos` and `nbsp`, and leaves other named ones as they are.
+namespace crawlee.html
+
+/// Longest character reference that `decode` looks at, from `&` to `;`.
+priv const MAX_REFERENCE: u64 = 16
+
+/// One attribute. The name is lowercase, and character references in the value are decoded.
+pub struct Attribute {
+    pub name: str
+    pub value: str
+}
+
+/// An element, or a text node if `tag` is empty. Node 0 is the document itself.
+priv struct Node {
+    parent: u64
+    tag: str
+    text: str
+    attributes: Vec<Attribute>
+}
+
+/// A parsed page. Its nodes are in document order, so the descendants of a node directly follow it.
+pub struct Document {
+    priv nodes: Vec<Node>
+}
+
+/// An element of the `Document` that returned it. Don't use it with another document.
+@derive(Copy, Eq, Show)
+pub struct Element {
+    pub node: u64
+}
+
+/// The nodes read so far and the path of elements that are still open. `open[0]` is the document.
+priv struct Tree {
+    nodes: Vec<Node>
+    open: Vec<u64>
+}
+
+/// Parses a whole page or a fragment.
+pub fn parse(source: str) -> Document {
+    let bytes: [u8] = source
+    let root = Node { parent: 0, tag: "", text: "", attributes: [] }
+    let tree = Tree { nodes: [root], open: [0] }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let next = std.bytes.find_byte(bytes, at, bytes.len(), '<')
+        add_text(mut tree, decode(source[at..next]))
+        at = if next < bytes.len() { read_markup(mut tree, source, next) } else { next }
+    }
+    let Tree { nodes, .. } = move tree
+    Document { nodes }
+}
+
+/// The lowercase tag name.
+pub fn Document.tag(document: Document, element: Element) -> str {
+    document.nodes[element.node].tag.clone()
+}
+
+/// All text inside the element, like `textContent` in a browser. That includes scripts and styles.
+pub fn Document.text(document: Document, element: Element) -> str {
+    let out = ""
+    let id = element.node + 1
+    while id < document.nodes.len() && document.nodes[id].parent >= element.node {
+        out.push(document.nodes[id].text)
+        id += 1
+    }
+    out
+}
+
+/// The value of an attribute, by its lowercase name. An attribute without a value gives `""`.
+pub fn Document.attribute(document: Document, element: Element, name: str) -> Option<str> {
+    match attribute_value(document.nodes[element.node].attributes, name) {
+        .Some(value) => .Some(value.to_owned())
+        .None => .None
+    }
+}
+
+/// The absolute URL of every `a[href]`, in document order and with duplicates. `page_url` is where
+/// the page came from. A `base` element changes what links resolve against, as in a browser.
+/// Links that aren't valid URLs are left out. Other schemes, such as `mailto:`, are kept.
+pub fn Document.links(document: Document, page_url: str) -> Vec<str> fails { std.Malformed } {
+    let root = std.url.parse(page_url)?.href()
+    for node in document.nodes {
+        if node.tag != "base" { continue }
+        let .Some(href) = attribute_value(node.attributes, "href") else { continue }
+        if absolute_url(root, href) is .Some(url) { root = url }
+        break
+    }
+    let links: Vec<str> = []
+    for node in document.nodes {
+        if node.tag != "a" { continue }
+        let .Some(href) = attribute_value(node.attributes, "href") else { continue }
+        if absolute_url(root, href) is .Some(url) { links.push(url) }
+    }
+    links
+}
+
+priv fn absolute_url(root: str, reference: str) -> Option<str> {
+    match try std.url.resolve(root, reference) {
+        .Ok(url) => .Some(url.href())
+        .Err(_) => .None
+    }
+}
+
+priv fn attribute_value(attributes: [Attribute], name: str) -> Option<view str> from { attributes } {
+    for attribute in attributes {
+        if attribute.name == name { break Option<view str>.Some(attribute.value) }
+    } else {
+        Option<view str>.None
+    }
+}
+
+// --- reading markup: `at` is the position of `<`, the result is where to go on ---
+
+priv fn read_markup(mut tree: Tree, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    let next: u8 = if at + 1 < bytes.len() { bytes[at + 1] } else { 0 }
+    if next == '!' || next == '?' { return skip_declaration(bytes, at) }
+    if next == '/' { return read_end_tag(mut tree, source, at) }
+    if std.text.is_ascii_alpha(next) { return read_start_tag(mut tree, source, at) }
+    add_text(mut tree, "<")
+    at + 1
+}
+
+/// Skips a comment, a doctype or a processing instruction.
+priv fn skip_declaration(bytes: [u8], at: u64) -> u64 {
+    let is_comment = at + 4 <= bytes.len() && bytes[at + 2] == '-' && bytes[at + 3] == '-'
+    // The search starts at the opening dashes, because `<!-->` is a complete comment.
+    if is_comment { skip_past(bytes, at + 2, "-->") } else { skip_past(bytes, at, ">") }
+}
+
+priv fn read_end_tag(mut tree: Tree, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    let name_at = at + 2
+    let stop = tag_name_end(bytes, name_at)
+    close_element(mut tree, std.text.ascii_lower_str(source[name_at..stop]))
+    skip_past(bytes, stop, ">")
+}
+
+priv fn read_start_tag(mut tree: Tree, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    let next = tag_name_end(bytes, at + 1)
+    let tag = std.text.ascii_lower_str(source[at + 1..next])
+    let attributes: Vec<Attribute> = []
+    let self_closing = false
+    while next < bytes.len() && bytes[next] != '>' {
+        self_closing = bytes[next] == '/'
+        if self_closing || std.text.is_ascii_space(bytes[next]) {
+            next += 1
+        } else {
+            next = read_attribute(mut attributes, source, next)
+        }
+    }
+    // Browsers drop a tag that the page ends in the middle of.
+    if next == bytes.len() { return next }
+
+    let content_at = next + 1
+    close_implied(mut tree, tag)
+    let foreign = is_foreign(tag) || is_inside_foreign(tree)
+    let is_empty = if foreign { self_closing } else { is_void(tag) }
+    let content_end = if !foreign && holds_only_text(tag) { end_tag_at(bytes, content_at, tag) } else { content_at }
+    let has_references = tag == "title" || tag == "textarea"
+    let id = add_node(mut tree, move tag, "", move attributes)
+    if is_empty { return content_at }
+
+    tree.open.push(id)
+    let content: view str = source[content_at..content_end]
+    add_text(mut tree, if has_references { decode(content) } else { content.to_owned() })
+    content_end
+}
+
+/// Reads one attribute and returns where it ends. The first of two with the same name counts.
+priv fn read_attribute(mut attributes: Vec<Attribute>, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    // A leading `=` belongs to the name, so this always moves forward.
+    let stop = at + 1
+    while stop < bytes.len() && bytes[stop] != '=' && !ends_tag_name(bytes[stop]) { stop += 1 }
+    let name = std.text.ascii_lower_str(source[at..stop])
+    let (value_at, value_end, next) = attribute_value_span(bytes, stop)
+    if attribute_value(attributes, name) is .None {
+        attributes.push(Attribute { name, value: decode(source[value_at..value_end]) })
+    }
+    next
+}
+
+/// Where the value after an attribute name starts and ends, and where to go on after it.
+priv fn attribute_value_span(bytes: [u8], name_end: u64) -> (u64, u64, u64) {
+    let equals = skip_spaces(bytes, name_end)
+    if equals == bytes.len() || bytes[equals] != '=' { return (name_end, name_end, name_end) }
+    let at = skip_spaces(bytes, equals + 1)
+    if at == bytes.len() { return (at, at, at) }
+    let quote = bytes[at]
+    if quote == '"' || quote == '\'' {
+        let stop = std.bytes.find_byte(bytes, at + 1, bytes.len(), quote)
+        return (at + 1, stop, if stop < bytes.len() { stop + 1 } else { stop })
+    }
+    let stop = at
+    while stop < bytes.len() && bytes[stop] != '>' && !std.text.is_ascii_space(bytes[stop]) { stop += 1 }
+    (at, stop, stop)
+}
+
+/// The position of the end tag that closes a `script`, `style` or similar, or the end of the page.
+priv fn end_tag_at(bytes: [u8], from: u64, tag: str) -> u64 {
+    let at = std.bytes.find_byte(bytes, from, bytes.len(), '<')
+    while at < bytes.len() {
+        let name_at = at + 2
+        let stop = name_at + tag.len()
+        if stop <= bytes.len()
+            && bytes[at + 1] == '/'
+            && std.bytes.eq_ignore_ascii_case(bytes, name_at, stop, tag)
+            && (stop == bytes.len() || ends_tag_name(bytes[stop])) {
+            return at
+        }
+        at = std.bytes.find_byte(bytes, at + 1, bytes.len(), '<')
+    }
+    at
+}
+
+priv fn skip_past(bytes: [u8], from: u64, marker: str) -> u64 {
+    let found = std.bytes.find(bytes, from, bytes.len(), marker)
+    if found == bytes.len() { found } else { found + marker.len() }
+}
+
+priv fn skip_spaces(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && std.text.is_ascii_space(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn tag_name_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && !ends_tag_name(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn ends_tag_name(b: u8) -> bool {
+    b == '>' || b == '/' || std.text.is_ascii_space(b)
+}
+
+// --- building the tree ---
+
+priv fn add_node(mut tree: Tree, move tag: str, move text: str, move attributes: Vec<Attribute>) -> u64 {
+    let id = tree.nodes.len()
+    let parent = tree.open[tree.open.len() - 1]
+    tree.nodes.push(Node { parent, tag, text, attributes })
+    id
+}
+
+priv fn add_text(mut tree: Tree, move text: str) {
+    if !text.is_empty() {
+        let _ = add_node(mut tree, "", move text, [])
+    }
+}
+
+/// Closes the innermost open `tag` and everything inside it. An end tag that matches nothing is ignored.
+priv fn close_element(mut tree: Tree, tag: str) {
+    let depth = tree.open.len() - 1
+    while depth > 0 {
+        if tree.nodes[tree.open[depth]].tag == tag {
+            tree.open.truncate(depth)
+            return
+        }
+        depth -= 1
+    }
+}
+
+/// Closes the element whose end tag may be left out before `tag`, such as an `li` before the next one.
+priv fn close_implied(mut tree: Tree, tag: str) {
+    let depth = tree.open.len() - 1
+    while depth > 0 {
+        let is_ended = ends_before(tree.nodes[tree.open[depth]].tag, tag)
+        let is_limit = limits_implied_end(tree.nodes[tree.open[depth]].tag)
+        if is_ended { tree.open.truncate(depth) }
+        if is_ended || is_limit { return }
+        depth -= 1
+    }
+}
+
+priv fn ends_before(open: str, tag: str) -> bool {
+    match tag {
+        "li" => open == "li"
+        "dt" | "dd" => open == "dt" || open == "dd"
+        "td" | "th" => open == "td" || open == "th"
+        "tr" => open == "tr"
+        "tbody" | "thead" | "tfoot" => open == "tbody" || open == "thead" || open == "tfoot"
+        "option" | "optgroup" => open == "option"
+        "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset"
+        | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        | "header" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section" | "table" | "ul" => open == "p"
+        _ => false
+    }
+}
+
+/// Whether an implied end tag can't reach past this element: a nested list doesn't end the outer `li`.
+priv fn limits_implied_end(open: str) -> bool {
+    match open {
+        "ul" | "ol" | "menu" | "dl" | "table" | "select" | "button" => true
+        _ => false
+    }
+}
+
+priv fn is_void(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img"
+        | "input" | "link" | "meta" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}
+
+/// Whether `<` inside this element is text and not a tag.
+priv fn holds_only_text(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "title" | "textarea" | "iframe" | "noembed" | "noframes" | "xmp" => true
+        _ => false
+    }
+}
+
+/// `<path/>` closes itself in SVG and MathML. In HTML the slash means nothing.
+priv fn is_foreign(tag: str) -> bool {
+    tag == "svg" || tag == "math"
+}
+
+priv fn is_inside_foreign(tree: Tree) -> bool {
+    for id in tree.open {
+        if is_foreign(tree.nodes[id].tag) { return true }
+    }
+    false
+}
+
+// --- character references ---
+
+priv fn decode(text: str) -> str {
+    let bytes: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = std.bytes.find_byte(bytes, at, bytes.len(), '&')
+        out.push(text[at..start])
+        if start == bytes.len() { break }
+        let limit = std.num.min(start + MAX_REFERENCE, bytes.len())
+        let stop = std.bytes.find_byte(bytes, start, limit, ';')
+        let code: Option<u32> = if stop < limit { reference_code(text[start + 1..stop]) } else { .None }
+        match code {
+            .Some(c) => {
+                std.text.push_scalar(mut out, c)
+                at = stop + 1
+            }
+            .None => {
+                out.push("&")
+                at = start + 1
+            }
+        }
+    }
+    out
+}
+
+/// The code point for what stands between `&` and `;`.
+priv fn reference_code(name: str) -> Option<u32> {
+    if name.starts_with("#") { return numeric_code(name[1..]) }
+    match name {
+        "amp" => .Some(0x26)
+        "lt" => .Some(0x3c)
+        "gt" => .Some(0x3e)
+        "quot" => .Some(0x22)
+        "apos" => .Some(0x27)
+        "nbsp" => .Some(0xa0)
+        _ => .None
+    }
+}
+
+priv fn numeric_code(digits: str) -> Option<u32> {
+    let is_hex = digits.starts_with("x") || digits.starts_with("X")
+    let code = if is_hex {
+        std.num.parse_u64_radix(digits[1..], 16) ?? std.u64.MAX
+    } else {
+        std.num.parse_u64_radix(digits, 10) ?? std.u64.MAX
+    }
+    if code == std.u64.MAX { return .None }
+    .Some(if code == 0 || code > 0x10_ffff { 0xfffd } else { code.to_u32() })
+}

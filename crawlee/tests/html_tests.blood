@@ -1,0 +1,168 @@
+/// Parsing, selectors and links on fixture HTML. No network.
+namespace crawlee.tests
+
+priv const SHOP: str = r#"<!DOCTYPE html>
+<html><head><title>Tea &amp; Co</title><script>if (a < b) { x("<p>no</p>") }</script></head>
+<body>
+<nav id="top"><a href="/">Home</a><a class="item active" href="about">About</a></nav>
+<!-- <a href="/hidden">Hidden</a> -->
+<main>
+  <article class="card"><h2>Green</h2><p data-price="5">Five</p></article>
+  <article class="card sale"><h2>Black</h2><div><p data-price="3">Three</p></div></article>
+</main>
+</body></html>"#
+
+priv fn texts(source: str, selector: str) -> Vec<str> fails { crawlee.html.BadSelector } {
+    let page = crawlee.html.parse(source)
+    let found = page.select(selector)?
+    [page.text(element) for element in found]
+}
+
+priv fn page_links(source: str, page_url: str) -> Vec<str> fails { std.Malformed } {
+    crawlee.html.parse(source).links(page_url)?
+}
+
+priv fn selector_error(selector: str) -> Option<u64> {
+    match try texts("<p>x</p>", selector) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.at)
+    }
+}
+
+test "a tag selector finds every element in document order" {
+    assert texts(SHOP, "h2")? == ["Green", "Black"]
+    assert texts(SHOP, "H2")? == ["Green", "Black"]
+    assert texts(SHOP, "video")?.is_empty()
+    assert texts("<b>1</b><i>2</i>", "*")? == ["1", "2"]
+}
+
+test "a class selector matches whole words" {
+    assert texts(SHOP, ".active")? == ["About"]
+    assert texts(SHOP, ".act")?.is_empty()
+    assert texts(SHOP, "article.card.sale h2")? == ["Black"]
+}
+
+test "an id selector" {
+    assert texts(SHOP, "#top")? == ["HomeAbout"]
+    assert texts(SHOP, "main#top")?.is_empty()
+}
+
+test "attribute selectors, with and without a value" {
+    assert texts(SHOP, "[data-price]")? == ["Five", "Three"]
+    assert texts(SHOP, "[data-price=3]")? == ["Three"]
+    assert texts(SHOP, r#"p[data-price="5"]"#)? == ["Five"]
+    assert texts(SHOP, "[ data-price = '5' ]")? == ["Five"]
+    assert texts("<input disabled><p>x</p>", "[disabled]")? == [""]
+}
+
+test "descendant and child combinators" {
+    assert texts(SHOP, "article p")? == ["Five", "Three"]
+    assert texts(SHOP, "article > p")? == ["Five"]
+    assert texts(SHOP, "article>div>p")? == ["Three"]
+    assert texts(SHOP, "main .sale p")? == ["Three"]
+    assert texts(SHOP, "nav p")?.is_empty()
+}
+
+test "a descendant step tries every ancestor" {
+    let nested = "<div class=a><section><div><section><p>x</p></section></div></section></div>"
+    assert texts(nested, ".a > section p")? == ["x"]
+}
+
+test "unsupported and malformed selectors fail where reading stopped" {
+    assert selector_error("") == .Some(0)
+    assert selector_error("  ") == .Some(2)
+    assert selector_error("a, b") == .Some(1)
+    assert selector_error("a:hover") == .Some(1)
+    assert selector_error("a >") == .Some(3)
+    assert selector_error("> a") == .Some(0)
+    assert selector_error("p.") == .Some(2)
+    assert selector_error("[href") == .Some(5)
+    assert selector_error("[href^=x]") == .Some(5)
+    assert selector_error("p") == .None
+}
+
+test "attributes and tag names" {
+    let page = crawlee.html.parse("<A HREF='/x' href='/y' Data-Q=\"a &quot;b&quot;\" hidden>x</A>")
+    let found = page.select("a")?
+    assert found.len() == 1
+    assert page.tag(found[0]) == "a"
+    assert page.attribute(found[0], "href") == .Some("/x")
+    assert page.attribute(found[0], "data-q") == .Some("a \"b\"")
+    assert page.attribute(found[0], "hidden") == .Some("")
+    assert page.attribute(found[0], "title") == .None
+}
+
+test "relative links become absolute" {
+    let source = r##"<a href="/root">1</a><a href="next?p=2&amp;q=x">2</a><a href="../up">3</a>
+        <a href="//cdn.example.com/f">4</a><a href="https://other.example/">5</a><a href="#part">6</a>
+        <a>no href</a><a href="http://[bad">bad</a>"##
+    assert page_links(source, "https://example.com/shop/tea/list.html")? == [
+        "https://example.com/root",
+        "https://example.com/shop/tea/next?p=2&q=x",
+        "https://example.com/shop/up",
+        "https://cdn.example.com/f",
+        "https://other.example/",
+        "https://example.com/shop/tea/list.html#part",
+    ]
+}
+
+test "a base element changes what links resolve against" {
+    assert page_links("<base href='/docs/'><a href='intro'>x</a>", "https://example.com/a/b")? == ["https://example.com/docs/intro"]
+}
+
+test "links in comments and scripts don't count" {
+    assert page_links(SHOP, "https://example.com/")? == ["https://example.com/", "https://example.com/about"]
+}
+
+test "a page URL that isn't absolute fails" {
+    assert (try page_links("<a href='/x'>x</a>", "not a url")) is .Err(_)
+}
+
+test "character references" {
+    assert texts(SHOP, "title")? == ["Tea & Co"]
+    assert texts("<p>&lt;b&gt; &#65;&#x42; &apos;&quot;</p>", "p")? == ["<b> AB '\""]
+    assert texts("<p>a & b &unknown; &; &#; &#xzz;</p>", "p")? == ["a & b &unknown; &; &#; &#xzz;"]
+    assert texts("<p>&#0;&#xD800;&#99999999;</p>", "p")? == ["\u{fffd}\u{fffd}\u{fffd}"]
+}
+
+test "end tags that HTML lets you leave out" {
+    assert texts("<ul><li>1<ul><li>1a<li>1b</ul><li>2</ul>", "ul > li")? == ["11a1b", "1a", "1b", "2"]
+    assert texts("<p>one<p>two<div>three</div>", "p")? == ["one", "two"]
+    assert texts("<table><tr><td>a<td>b<tr><td>c</table>", "tr")? == ["ab", "c"]
+    assert texts("<br><img src=x><p>after</p>", "br")? == [""]
+}
+
+test "self-closing tags count in SVG, not in HTML" {
+    assert texts("<svg><path/><text>t</text></svg><p>x</p>", "svg > text")? == ["t"]
+    assert texts("<div/>inside", "div")? == ["inside"]
+}
+
+test "script and style content is text" {
+    assert texts(SHOP, "script")? == [r#"if (a < b) { x("<p>no</p>") }"#]
+    assert texts("<style>a > b {}</STYLE ><p>x</p>", "p")? == ["x"]
+}
+
+test "malformed HTML still gives the readable parts" {
+    assert texts("</div><p>a</b>b</p></p>", "p")? == ["ab"]
+    assert texts("<p>1 < 2 <3", "p")? == ["1 < 2 <3"]
+    assert texts("<p =x a='1' 'b\">x", "p")? == ["x"]
+    assert texts("<p><!-->shown<!-- never closed", "p")? == ["shown"]
+    assert texts("<p>x</p><a href='/never", "p")? == ["x"]
+    assert texts("<p>x</", "p")? == ["x"]
+    assert texts("<p title=ž>Žluťoučký</p>", "[title=ž]")? == ["Žluťoučký"]
+}
+
+test "a page cut off at any byte doesn't crash" {
+    for stop in 0..SHOP.len() {
+        let page = crawlee.html.parse(SHOP[0..stop])
+        assert page.select("*")?.len() <= stop
+        assert page.links("https://example.com/")?.len() <= 2
+    }
+}
+
+test "deep nesting doesn't crash" {
+    let source = ""
+    for _ in 0..2000 { source.push("<div>") }
+    source.push("x")
+    assert texts(source, "div")?.len() == 2000
+}
