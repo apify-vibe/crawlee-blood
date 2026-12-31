@@ -19,5 +19,5 @@ WORKDIR /tmp
 FROM runtime
 COPY js/crawl.mjs /bench/js/
 COPY python/crawl.py /bench/python/
-COPY fixture.py measure.py /bench/
+COPY fixture.py measure.py test_fixture.py /bench/
 ENTRYPOINT ["python", "/bench/measure.py"]

@@ -16,6 +16,7 @@ from fixture import SEED, Site, serve
 CLIENTS = {
     "CheerioCrawler": ["node", "/bench/js/crawl.mjs"],
     "BeautifulSoupCrawler": ["/venv/bin/python", "/bench/python/crawl.py"],
+    "BLOOD HttpCrawler": ["/tmp/blood/client"],
 }
 CONCURRENCY = 1
 METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib")
@@ -39,6 +40,8 @@ def metadata():
         "memory_max": Path("/sys/fs/cgroup/memory.max").read_text().strip(),
         "node": invoke("node", "--version"),
         "python": platform.python_version(),
+        "blood": Path("/tmp/blood/compiler.txt").read_text().strip(),
+        "blood_binary_bytes": Path("/tmp/blood/client").stat().st_size,
         "crawlee_js": json.loads(Path("/bench/js/node_modules/@crawlee/cheerio/package.json").read_text())["version"],
         "crawlee_python": invoke("/venv/bin/python", "-c", "from importlib.metadata import version;print(version('crawlee'))"),
     }
@@ -87,10 +90,14 @@ def summarize(runs):
 
 def benchmark(revision, smoke):
     sizes, repeats = ([31], 1) if smoke else ([1000, 10000], 5)
-    installs = {"CheerioCrawler": size_mib("/bench/js/node_modules"),
-                "BeautifulSoupCrawler": size_mib("/venv/lib/python3.13/site-packages")}
+    machine = metadata()
+    installs = {
+        "CheerioCrawler": size_mib("/bench/js/node_modules"),
+        "BeautifulSoupCrawler": size_mib("/venv/lib/python3.13/site-packages"),
+        "BLOOD HttpCrawler": machine["blood_binary_bytes"] / 2**20,
+    }
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
-                  machine=metadata(), seed=SEED, concurrency=CONCURRENCY,
+                  machine=machine, seed=SEED, concurrency=CONCURRENCY,
                   repetitions=repeats, results=[])
     for size in sizes:
         site = Site(size)

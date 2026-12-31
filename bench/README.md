@@ -1,7 +1,8 @@
 # Local crawl benchmark
 
-From the repository root, run `bench/run.sh --smoke` to check a 31-page crawl.
-Run `bench/run.sh` from a committed checkout for the full comparison. Podman
+From the repository root, run `bench/run.sh --smoke` to test the validator
+and check that all three crawlers finish a 31-page crawl.
+Run `bench/run.sh` from a clean checkout for all 30 measurements. Podman
 fetches the images and pinned dependencies at build time. The measurement
 container has no external network. It writes results to stdout and the
 launcher saves the JSON and Markdown under `bench/results/<UTC timestamp>-<commit>`.
@@ -20,6 +21,16 @@ storage are off. The JavaScript client uses the last 3.x API so it can disable
 sessions. The Python client uses BeautifulSoup with the Python HTML parser.
 This workload measures a small local site and excludes public network latency.
 
+The BLOOD client uses the repository's sequential `HttpCrawler`. It permits
+plain HTTP on loopback, collects rows in memory and prints them after the
+crawl. The other clients print each row from their handlers. All three pay
+for producing output within the timed process.
+
+The pinned toolchain builds the release executable offline in temporary
+storage. Only the temporary package copy gets the benchmark entry point
+and permission to read arguments and write output. The runner receives
+the executable and compiler version before it starts the measurements.
+
 ## Measurement
 
 Each client starts in a fresh process and directory. The harness rotates
@@ -32,7 +43,9 @@ The table shows medians and ranges. Avoid simultaneous CPU-heavy jobs on the VM.
   Fixture generation, validation and the loopback server are outside those
   measurements. The server and crawler share a four-CPU, 4 GiB container.
 - Install size sums regular files in `node_modules` or the virtual environment's
-  `site-packages`, excluding symlinks, bytecode, package managers and runtimes.
-  It is constant across runs. Sizes use binary MiB.
+  `site-packages`, excluding symlinks, bytecode, Node.js and Python themselves.
+  For BLOOD it counts the release executable, including any linked runtime
+  code. All sizes exclude the compiler, system libraries and container images.
+  Sizes use binary MiB and stay constant across runs.
 - The report records architecture, kernel, CPU quota and memory limit as
   seen by the container. Host background load and filesystem caches can vary.
