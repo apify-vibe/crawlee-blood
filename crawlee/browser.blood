@@ -2,6 +2,7 @@ namespace crawlee
 
 /// One headless Chromium process and tab per run. Each successful navigation
 /// passes the page's rendered body text to the handler.
+@derive(Copy)
 pub struct BrowserCrawler {
     priv handler: fn(Request, str, mut Context) -> Result<(), RouteError>
     priv options: CrawlerOptions
