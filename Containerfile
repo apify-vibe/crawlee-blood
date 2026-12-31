@@ -1,0 +1,28 @@
+# The pinned BLOOD toolchain. To upgrade, change BLOOD_VERSION and both SHA-256 values here,
+# and `toolchain` in workspace.blood, in one commit.
+FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl \
+    && useradd --create-home --uid 1000 blood \
+    && install -d -o blood -g blood /opt/blood /work
+
+USER blood
+ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_SHA256_AMD64=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+ARG BLOOD_SHA256_ARM64=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) host=linux-x86_64; sha="$BLOOD_SHA256_AMD64" ;; \
+        arm64) host=linux-arm64; sha="$BLOOD_SHA256_ARM64" ;; \
+        *) echo "BLOOD has no Linux build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --proto '=https' --retry 3 -o /tmp/blood.tar.gz \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${host}.tar.gz"; \
+    echo "$sha  /tmp/blood.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/blood.tar.gz -C /opt/blood; \
+    rm /tmp/blood.tar.gz; \
+    /opt/blood/blood --version
+
+ENV PATH="/opt/blood:${PATH}"
+WORKDIR /work

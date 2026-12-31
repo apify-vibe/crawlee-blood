@@ -1,0 +1,6 @@
+/// Shows that the toolchain finds, compiles and runs tests against the public API.
+namespace crawlee.tests
+
+test "the library exposes its version" {
+    assert crawlee.VERSION == "0.0.1"
+}

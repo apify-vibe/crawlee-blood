@@ -1,0 +1,6 @@
+/// `crawlee`: the crawler library. It has no host access until a module needs it.
+Package {
+    name: "crawlee"
+    version: "0.0.1"
+    caps: []
+}

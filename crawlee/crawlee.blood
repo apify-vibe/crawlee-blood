@@ -1,0 +1,5 @@
+/// Crawlee, rewritten in Blood.
+namespace crawlee
+
+/// Version of this library. Matches `version` in `package.blood`.
+pub const VERSION: str = "0.0.1"
