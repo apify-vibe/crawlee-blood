@@ -37,12 +37,22 @@ fi
 image=localhost/crawlee-blood-toolchain
 "$engine" build -t "$image" -f Containerfile . >&2
 
-"$engine" run --rm --init \
-    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --memory 4g --memory-swap 4g --cpus 4 --pids-limit 512 \
-    --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
-    -e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" \
-    "$image" bash scripts/in-container.sh "$@"
+run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
+    --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
+    --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
+suite=(-e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash scripts/in-container.sh)
+
+if [[ ${1:-test} == test ]]; then
+    # Transfer the unmodified queue between offline containers. Neither writes to the checkout.
+    fixture=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
+    "${run[@]}" -v "$PWD/scripts/python_queue.py:/python_queue.py:ro" \
+        --entrypoint sh "$fixture" -ec '
+            /venv/bin/python /python_queue.py >&2
+            tar -C /tmp -cf - python-queue
+        ' | "${run[@]}" -i "${suite[@]}" "$@"
+else
+    "${run[@]}" "${suite[@]}" "$@"
+fi
 
 if [[ $# == 0 ]]; then
     echo "== HTTP example and three-client smoke test"

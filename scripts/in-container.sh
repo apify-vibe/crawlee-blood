@@ -6,6 +6,10 @@ set -uo pipefail
 export HOME=/tmp/home
 install -d -m 700 "$HOME" "$HOME/.cache" "$HOME/.cache/blood" || exit 1
 
+if [[ ${1:-test} == test ]]; then
+    tar -xf - -C /tmp || exit 1
+fi
+
 if [ $# -gt 0 ]; then
     exec blood "$@"
 fi

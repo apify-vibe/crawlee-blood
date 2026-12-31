@@ -15,7 +15,11 @@ Chromium, and dependencies. The tests and examples run offline in containers.
 
 The command runs BLOOD checks, lint, tests, both examples, and a 31-page
 [benchmark smoke test](bench/README.md) with BLOOD, JavaScript, and Python.
-The public HTTPS test stays off. To run either example on its own, use
+The [queue test](scripts/python_queue.py) uses crawlee-python 1.11.9 in the
+benchmark image to write a fresh queue for BLOOD to load. The public HTTPS
+test stays off.
+
+To run either example on its own, use
 
 ```sh
 scripts/test.sh example http

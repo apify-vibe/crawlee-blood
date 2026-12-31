@@ -507,3 +507,28 @@ test "saving over a queue from crawlee-python keeps its ID, order and request de
         assert waiting_pages(mut again) ==["newest", "first", "2", "3", "1"]
     }
 }
+
+/// scripts/test.sh streams the real files from the benchmark image into this container.
+test "load a queue written by crawlee-python 1.11.9" {
+    provide { std.sys.SystemFs } {
+        let queue = crawlee.RequestQueue.load("/tmp/python-queue")?
+        assert queue.total_count() == 6
+        assert queue.handled_count() == 1
+        assert queue.pending_count() == 5
+        assert !queue.add(crawlee.Request.new("https://example.org/list"))
+
+        // Front requests come first, then the interrupted page, the pending page and the retry.
+        for page in ["newest", "first", "2", "3"] {
+            let assert .Some(next) = queue.fetch_next()
+            assert next.url == "https://example.org/$page"
+            queue.mark_handled(next)?
+        }
+        let assert .Some(retry) = queue.fetch_next()
+        assert retry.url == "https://example.org/1"
+        assert retry.retry_count == 1
+        assert retry.label == .Some("DETAIL")
+        assert retry.user_data == json(r#"{"page":1}"#)?
+        queue.mark_handled(retry)?
+        assert queue.is_finished()
+    }
+}
