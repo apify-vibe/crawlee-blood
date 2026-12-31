@@ -29,7 +29,7 @@ for producing output within the timed process.
 The pinned toolchain builds the release executable offline in temporary
 storage. Only the temporary package copy gets the benchmark entry point
 and permission to read arguments and write output. The runner receives
-the executable and compiler version before it starts the measurements.
+the executable, compiler version and a small C program that measures all three clients.
 
 ## Measurement
 
@@ -40,6 +40,9 @@ The table shows medians and ranges. Avoid simultaneous CPU-heavy jobs on the VM.
 - Wall time includes startup, crawling, extraction, output and shutdown.
   Throughput divides the number of verified pages by that time.
 - Linux `wait4` reports the client's user plus system CPU time and peak RSS.
+  The C program forks each client so the Python fixture's memory before
+  exec does not inflate the peak. The harness tests this with a 32 MiB
+  allocation and checks that a failed process stops the run.
   Fixture generation, validation and the loopback server are outside those
   measurements. The server and crawler share a four-CPU, 4 GiB container.
 - Install size sums regular files in `node_modules` or the virtual environment's

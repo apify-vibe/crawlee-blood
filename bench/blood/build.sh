@@ -11,4 +11,5 @@ sed -i -e '/^    name: /a\    entry: "crawlee.main"' \
        -e 's/^    caps: \[/    caps: [.Env, .Stdio, /' crawlee/package.blood
 blood --version > /tmp/compiler.txt
 blood build --release --offline crawlee.main -o /tmp/client >&2
-tar -C /tmp -cf - client compiler.txt
+clang -O2 -Wall -Wextra -Werror /work/bench/blood/meter.c -o /tmp/meter
+tar -C /tmp -cf - client compiler.txt meter

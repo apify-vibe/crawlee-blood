@@ -7,7 +7,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,37 +46,44 @@ def metadata():
     }
 
 
+def measure(command, output):
+    with tempfile.TemporaryDirectory() as work:
+        metrics = Path(work) / "metrics"
+        with subprocess.Popen(["/tmp/blood/meter", metrics, *command], cwd=work, stdout=output,
+                              env={**os.environ, "HOME": work}, start_new_session=True) as child:
+            try:
+                status = child.wait(timeout=900)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                raise TimeoutError(f"{command[0]} exceeded 900 seconds") from None
+            if status:
+                raise RuntimeError(f"{command[0]} exited {status}")
+        wall, cpu, rss = metrics.read_text().split()
+        return dict(wall_s=float(wall), cpu_s=float(cpu), peak_rss_mib=int(rss) / 1024)
+
+
+def check_meter():
+    # A tiny process should not inherit the size of the in-memory fixture.
+    padding = bytearray(32 * 2**20)
+    sample = measure(["true"], subprocess.DEVNULL)
+    if sample["peak_rss_mib"] >= len(padding) / 2**20:
+        raise RuntimeError("client peak RSS includes fixture memory")
+    try:
+        measure(["false"], subprocess.DEVNULL)
+    except RuntimeError as error:
+        if str(error) == "false exited 1":
+            return
+        raise
+    raise RuntimeError("meter ignored a failed client")
+
+
 def run_client(command, origin, site, install):
     site.hits.clear()
-    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile(mode="w+t") as output:
-        start = time.perf_counter()
-        with subprocess.Popen([*command, origin + "/p/0", str(CONCURRENCY)],
-                              cwd=work, stdout=output, env={**os.environ, "HOME": work}) as child:
-            # wait4 returns resource use for this child only, excluding the fixture.
-            timed_out = False
-
-            def expire(*_):
-                nonlocal timed_out
-                timed_out = True
-                child.kill()
-
-            signal.signal(signal.SIGALRM, expire)
-            signal.alarm(900)
-            try:
-                _, status, usage = os.wait4(child.pid, 0)
-                wall = time.perf_counter() - start
-                child.returncode = os.waitstatus_to_exitcode(status)
-            finally:
-                signal.alarm(0)
-            if timed_out:
-                raise TimeoutError(f"{command[0]} exceeded 900 seconds")
-            if child.returncode:
-                raise RuntimeError(f"{command[0]} exited {child.returncode}")
+    with tempfile.TemporaryFile(mode="w+t") as output:
+        sample = measure([*command, origin + "/p/0", str(CONCURRENCY)], output)
         output.seek(0)
         site.validate(origin, output)
-    return dict(pages_per_s=len(site.pages) / wall, wall_s=wall,
-                peak_rss_mib=usage.ru_maxrss / 1024, cpu_s=usage.ru_utime + usage.ru_stime,
-                install_mib=install)
+    return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=install, **sample)
 
 
 def summarize(runs):
@@ -90,6 +96,7 @@ def summarize(runs):
 
 def benchmark(revision, smoke):
     sizes, repeats = ([31], 1) if smoke else ([1000, 10000], 5)
+    check_meter()
     machine = metadata()
     installs = {
         "CheerioCrawler": size_mib("/bench/js/node_modules"),

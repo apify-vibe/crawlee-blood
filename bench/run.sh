@@ -18,7 +18,7 @@ run=(podman run --rm --init --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
 
-# Only the binary and compiler version cross from the builder to the runner.
+# Only the client, meter and compiler version cross from the builder to the runner.
 # The two containers share neither a writable mount nor a network.
 measure() {
     "${run[@]}" -e BLOOD_OFFLINE=1 \
