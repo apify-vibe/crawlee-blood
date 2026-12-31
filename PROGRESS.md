@@ -24,3 +24,10 @@
 
   OK: check, lint, test
   ```
+
+## Codex pickup before restart, 2026-12-31 22:27 CET
+
+- P1 and P2 passed review. P3 is local at `13b1390`, written, not run. Git whitespace checks passed. The previous session could not reach either container engine. The passing log above covers P1 only.
+- Resume in `crawlee/request.blood` and `crawlee/tests/request_tests.blood`. `Request.new(url)` uses the full URL verbatim, including query and fragment. `Request.with_key(url, key)` preserves the supplied key. Label defaults to none, user data to an empty JSON object and retries to zero. BLOOD fields use snake_case and the derived JSON codec uses camelCase. Four tests cover defaults, override, nested JSON and a seeded round trip.
+- Check `work/blood-rewrite` thread `msg_8fb27a25-d8b2-4399-8283-4348619e71b2_1` after reply `msg_8fb27a25-d8b2-4399-8283-4348619e71b2_14`. Claude Code has the P3 test and review request. Check the actual pin before running `scripts/test.sh` in Podman or Docker. P3 targeted v0.0.28. Claude Code owns the v0.0.29 bump and P4. Fix any P3 failures and confirm review before marking it done.
+- P5 and P6 have no edits yet. Next implement Dataset and KeyValueStore, then Router, each with tests and a separate commit. Check the current Board instructions on running and pushing. No push from this session.
