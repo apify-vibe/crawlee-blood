@@ -73,16 +73,55 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
 {
     let options = CrawlerOptions { max_request_retries: crawler.options.max_request_retries }
     crawl(mut context, options, crawler.failed_handler) { request, inner =>
-        match try load_page(request.url, crawler.options) {
-            .Err(error) => .Err(error)
-            .Ok(page) => {
-                // The handler's context owns the crawl for the length of the call.
-                let visit = HttpContext { crawl: std.mem.replace(mut inner, Context.new()), page }
-                let outcome = try crawler.router.dispatch(request, mut visit)
-                let HttpContext { crawl: used, .. } = move visit
-                inner = used
-                outcome
-            }
+        let loaded = try load_page(request.url, crawler.options)
+        dispatch_page(crawler, request, mut inner, move loaded)
+    }
+}
+
+/// Fetches and parses in batches of up to `concurrency` pages (clamped to 1 through 64).
+/// Handlers run in queue order after each batch, so only the caller updates the shared context.
+pub fn HttpCrawler.run_concurrent(crawler: HttpCrawler, mut context: Context, concurrency: u64) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if concurrency <= 1 { return crawler.run(mut context) }
+    let config = crawler.options
+    let options = CrawlerOptions { max_request_retries: config.max_request_retries }
+    let limit = if concurrency > 64 { 64u64 } else { concurrency }
+    let stats = CrawlStats {}
+    while context.requests.fetch_next() is .Some(first) {
+        let batch: Vec<Request> = [first]
+        while batch.len() < limit {
+            let .Some(request) = context.requests.fetch_next() else { break }
+            batch.push(move request)
+        }
+        let pages = std.tasks.for_n_bounded<Result<Page, RouteError>>(batch.len(), limit) { i =>
+            try load_page(batch[i].url, config)
+        }
+        let i: u64 = 0
+        for loaded in move pages {
+            let outcome = dispatch_page(crawler, batch[i], mut context, move loaded)
+            finish_attempt(mut context, mut stats, options, crawler.failed_handler, batch[i], outcome)
+            i += 1
+        }
+    }
+    stats
+}
+
+priv fn dispatch_page(
+    crawler: HttpCrawler,
+    request: Request,
+    mut context: Context,
+    move loaded: Result<Page, RouteError>,
+) -> Result<(), RouteError> {
+    match move loaded {
+        .Err(error) => .Err(error)
+        .Ok(page) => {
+            // The handler's context owns the crawl for the length of the call.
+            let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), page }
+            let outcome = try crawler.router.dispatch(request, mut visit)
+            let HttpContext { crawl: used, .. } = move visit
+            context = used
+            outcome
         }
     }
 }

@@ -1,0 +1,101 @@
+namespace crawlee.tests
+
+priv struct Traffic {
+    hits: Vec<str> = []
+    peak: u64 = 0
+    stopped: bool = false
+}
+
+/// Hold each request open until no new connection arrives for 75 ms. Each
+/// nested call has read a request and hasn't sent its reply yet. The server
+/// imposes no four-client limit, so a fifth arrival would raise the peak.
+priv fn hold_request(listener: std.os.Fd, mut poller: std.sys.Poller, mut traffic: Traffic, depth: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut head)?
+    let words = (head.to_str() ?? "").split(" ")
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    if path == "/stop" {
+        traffic.stopped = true
+        std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))?
+        return
+    }
+    let response = site_response(path, traffic.hits)
+    traffic.hits.push(move path)
+    if depth > traffic.peak { traffic.peak = depth }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(75_000_000))?
+    if ready > 0 { hold_request(listener, mut poller, mut traffic, depth + 1)? }
+    std.sys.Net.send(peer, response)?
+}
+
+priv fn slow_site(listener: std.os.Fd) -> Traffic
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let traffic = Traffic {}
+    while !traffic.stopped { hold_request(listener, mut poller, mut traffic, 1)? }
+    traffic
+}
+
+priv fn crawl_slow_site(paths: [str], limit: u64) -> (SiteCrawl, u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let crawler = local_crawler(save_and_follow, 1)
+    crawler.on_failed(note_failure)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("$site$path") for path in paths])
+    scope {
+        let server = fork { slow_site(listener)? }
+        let stats = crawler.run_concurrent(mut context, limit)
+        let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let traffic = server.join()?
+        let _ = stopped?
+        (SiteCrawl { context, stats, hits: traffic.hits.clone() }, traffic.peak)
+    }
+}
+
+@timeout(ms: 20000)
+test "concurrency four overlaps requests without exceeding four or duplicating linked pages" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // Pages 8 and 9 must be discovered. Many links point to requests already in flight.
+        let (result, peak) = crawl_slow_site(["/page/$n" for n in 0..8], 4)?
+        assert peak > 1
+        assert peak <= 4
+        assert result.stats == crawlee.CrawlStats { requests_finished: 10 }
+        result.hits.sort()
+        assert result.hits == ["/page/$n" for n in 0..10]
+        let rows = recorded(result.context)
+        // The server replies in reverse order within each group. Handlers still run in queue order.
+        assert rows.len() == 10
+        for n in 0..8 { assert rows[n] == "200 Page $n" }
+        rows.sort()
+        assert rows == ["200 Page $n" for n in 0..10]
+    }
+}
+
+@timeout(ms: 20000)
+test "concurrent fetches retry only failures and call the failed handler once" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let (result, peak) = crawl_slow_site(["/flaky", "/broken", "/missing"], 2)?
+        assert peak <= 2
+        assert result.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 1, retries: 2 }
+        result.hits.sort()
+        assert result.hits == ["/broken", "/broken", "/flaky", "/flaky", "/missing"]
+        let rows = recorded(result.context)
+        rows.sort()
+        assert rows.len() == 3
+        assert rows[0] == "200 Up again"
+        assert rows[1] == "404 Nothing here"
+        assert rows[2].ends_with("/broken responded with status 500")
+    }
+}

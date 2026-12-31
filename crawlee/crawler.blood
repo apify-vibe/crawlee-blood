@@ -66,7 +66,7 @@ pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlSta
     }
 }
 
-/// The loop that every crawler shares. `handle` is one attempt at one request.
+/// The sequential loop. `handle` is one attempt at one request.
 priv fn crawl(
     mut context: Context,
     options: CrawlerOptions,
@@ -75,29 +75,42 @@ priv fn crawl(
 ) -> CrawlStats {
     let stats = CrawlStats {}
     while context.requests.fetch_next() is .Some(request) {
-        match handle(request, mut context) {
-            .Ok(_) => {
-                finish(mut context, request)
-                stats.requests_finished += 1
-            }
-            .Err(error) => {
-                if can_retry(error) && request.retry_count < options.max_request_retries {
-                    let retry_count = request.retry_count + 1
-                    let reclaimed = try context.requests.reclaim(Request { retry_count, ..request })
-                    assert reclaimed is .Ok(_)
-                    stats.retries += 1
-                } else {
-                    if failed_handler is .Some(handler) {
-                        let run = handler.run
-                        run(request, error, mut context)
-                    }
-                    finish(mut context, request)
-                    stats.requests_failed += 1
+        let outcome = handle(request, mut context)
+        finish_attempt(mut context, mut stats, options, failed_handler, request, outcome)
+    }
+    stats
+}
+
+/// The sequential and concurrent crawlers share the same retry and failure policy.
+priv fn finish_attempt(
+    mut context: Context,
+    mut stats: CrawlStats,
+    options: CrawlerOptions,
+    failed_handler: Option<FailedHandler>,
+    request: Request,
+    outcome: Result<(), RouteError>,
+) {
+    match outcome {
+        .Ok(_) => {
+            finish(mut context, request)
+            stats.requests_finished += 1
+        }
+        .Err(error) => {
+            if can_retry(error) && request.retry_count < options.max_request_retries {
+                let retry_count = request.retry_count + 1
+                let reclaimed = try context.requests.reclaim(Request { retry_count, ..request.clone() })
+                assert reclaimed is .Ok(_)
+                stats.retries += 1
+            } else {
+                if failed_handler is .Some(handler) {
+                    let run = handler.run
+                    run(request, error, mut context)
                 }
+                finish(mut context, request)
+                stats.requests_failed += 1
             }
         }
     }
-    stats
 }
 
 /// Handlers can't reach the queue, so a fetched request is always still in progress here.
