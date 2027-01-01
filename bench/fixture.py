@@ -1,6 +1,7 @@
 """One static product tree, generated before the clock starts."""
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from random import Random
@@ -9,6 +10,8 @@ from threading import Barrier, BrokenBarrierError, Lock, Thread
 SEED = 1729
 FIRST_CHILDREN = {"/p/1", "/p/2", "/p/3", "/p/4"}
 OVERLAP_TIMEOUT_S = 5
+# Keep spare workers so a fifth simultaneous GET can still fail validation.
+SERVER_WORKERS = 16
 
 
 def product_page(i, model, price, children):
@@ -154,7 +157,14 @@ class Site:
 
 @contextmanager
 def serve(site):
+    class ShopServer(ThreadingHTTPServer):
+        def process_request(self, request, client_address):
+            workers.submit(self.process_request_thread, request, client_address)
+
     class Handler(BaseHTTPRequestHandler):
+        # A partial request must not keep the pool alive after a failed crawl.
+        timeout = 15
+
         def do_GET(self):
             with site.request(self.path) as body:
                 if body is not None:
@@ -171,7 +181,7 @@ def serve(site):
         def log_message(self, *args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with ThreadPoolExecutor(SERVER_WORKERS) as workers, ShopServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:

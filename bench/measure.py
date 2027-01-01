@@ -8,10 +8,11 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fixture import SEED, Site, serve
+from fixture import SEED, SERVER_WORKERS, Site, serve
 
 CLIENTS = {
     "CheerioCrawler": ["node", "/bench/js/crawl.mjs"],
@@ -94,7 +95,10 @@ def check_meter():
 def run_client(command, origin, site, install):
     site.reset()
     with tempfile.TemporaryFile(mode="w+t") as output:
+        # The parent runs the shop and waits for the meter. Child CPU is separate.
+        started = time.process_time()
         sample = measure([*command, origin + "/p/0", str(site.concurrency)], output)
+        sample["harness_cpu_s"] = time.process_time() - started
         output.seek(0)
         site.validate(origin, output)
     return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=install,
@@ -133,7 +137,8 @@ def benchmark(revision, concurrency, smoke):
     }
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
                   machine=machine, seed=SEED, concurrency=concurrency,
-                  fixture="daypack-v2", threaded=True, repetitions=repeats, results=[])
+                  fixture="daypack-v2", threaded=True, server_workers=SERVER_WORKERS,
+                  repetitions=repeats, results=[])
     for size in sizes:
         site = Site(size, concurrency=concurrency)
         digest = fixture_sha256(site.pages)
@@ -160,6 +165,9 @@ def markdown(report):
     print(f"{report['repetitions']} run(s) per cell at concurrency {report['concurrency']}. "
           "Values show the median followed by the minimum and maximum.\n")
     if report.get("threaded"):
+        if "server_workers" in report:
+            print(f"The shop reused a pool of up to {report['server_workers']} threads. "
+                  "CPU in the table covers the client only.\n")
         if "fixture" in report:
             print(f"Fixture `{report['fixture']}` uses nested HTML, scripts, comments, "
                   "character references, and malformed tags.\n")

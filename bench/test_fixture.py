@@ -2,10 +2,11 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
+from threading import current_thread
 from unittest.mock import patch
 from urllib.request import urlopen
 
-from fixture import Site, serve
+from fixture import SERVER_WORKERS, Site, serve
 from measure import fixture_sha256
 
 ORIGIN = "http://127.0.0.1:8000"
@@ -77,6 +78,23 @@ class ProductLinks(HTMLParser):
 
 
 class ThreadedFixtureTests(unittest.TestCase):
+    def test_server_reuses_workers_and_joins_them_on_exit(self):
+        shop = Site(1)
+        threads = set()
+        request = shop.request
+
+        def record_worker(path):
+            threads.add(current_thread())
+            return request(path)
+
+        with patch.object(shop, "request", record_worker), serve(shop) as origin:
+            for _ in range(SERVER_WORKERS + 1):
+                with urlopen(origin + "/p/0", timeout=5) as response:
+                    self.assertEqual(response.read(), shop.pages["/p/0"])
+        self.assertGreater(len(threads), 0)
+        self.assertLessEqual(len(threads), SERVER_WORKERS)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+
     def test_same_pages_and_expected_rows_at_both_limits(self):
         serial = Site(31)
         shop = Site(31, concurrency=4)
