@@ -20,6 +20,25 @@ The build downloads the images and dependencies. The measurement container
 has no external network. The launcher saves the raw JSON and Markdown under
 `bench/results/<UTC timestamp>-<commit>`.
 
+## Same shop at both limits
+
+At `8a79a74`, all 60 runs passed the row, GET and request peak checks.
+The SHA-256 digests match across limits at each size. Pages range from
+6,267 to 6,638 bytes. The [host and VM checks](results/2027-01-01T110410Z-8a79a745900b.load.md)
+found no competing jobs in the log or live samples.
+
+| Request limit | Median and range | Five samples per client and size |
+|---:|---|---|
+| 1 | [Report](results/2027-01-01T110410Z-8a79a745900b.md) | [JSON](results/2027-01-01T110410Z-8a79a745900b.json) |
+| 4 | [Report](results/2027-01-01T110744Z-8a79a745900b.md) | [JSON](results/2027-01-01T110744Z-8a79a745900b.json) |
+
+At 10,000 pages, raising the limit from one to four reduced median wall
+time for JavaScript (12.77 to 11.25 seconds) and Python (18.02 to 16.83).
+BLOOD stayed fastest, but its median changed from 1.58 to 1.60 seconds.
+At 1,000 pages Python took longer at four, and BLOOD's median rounded
+to 0.17 seconds at both limits. These runs came in sequence, with the
+single-request runs first. Host load rose during the second run.
+
 ## Earlier fixtures
 
 These runs used the original handwritten parser and different pages at each
@@ -82,9 +101,14 @@ headings, prices, and links. Following either fake link fails the GET check.
 Clients parse static HTML without running JavaScript or fetching images.
 
 Retries, session pools, robots checks, and persistent storage are off.
-The JavaScript client uses the last 3.x API so it can disable
-sessions. The Python client uses BeautifulSoup with the Python HTML parser.
-This workload measures a small local site and excludes public network latency.
+The [JavaScript client](js/crawl.mjs) uses Crawlee 3.18.4 so it can disable
+sessions. Its CheerioCrawler calls htmlparser2's `parseDocument` and then
+loads the same HTML into Cheerio with `_useHtmlParser2: true`. The
+[Python client](python/crawl.py) uses Beautiful Soup with `html.parser`.
+The BLOOD client uses its own tree builder and `pkg/html` for character
+references. These timings include the full crawler and its parser choices.
+The [Chromium tests](../crawlee/tests/markup/README.md) check more difficult
+markup and a wider range of selectors separately.
 
 The BLOOD client permits plain HTTP on loopback, collects rows in memory,
 and prints them after the crawl. The other clients print each row from

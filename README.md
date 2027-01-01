@@ -79,48 +79,53 @@ See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and esti
 
 ## Local crawl benchmarks
 
-On 10,000 product pages with a limit of four simultaneous requests, BLOOD
-finished in 1.56 seconds, JavaScript in 10.77 seconds, and Python in 15.05 seconds.
-Each crawler followed the same links and extracted the URL, name, and price.
-All 60 runs across both workloads returned the expected rows with one GET per page.
+On 10,000 local product pages with one request at a time, BLOOD took
+**1.58 seconds**, JavaScript 12.77 seconds and Python 18.02 seconds.
+BLOOD had the highest median throughput and the lowest median wall time,
+client CPU time and peak memory in all four comparisons.
 
-Each cell shows the median of five runs. Wall time includes process startup,
-crawling, output, and shutdown. Peak RSS measures the client's resident memory.
+**Four concurrent requests didn't speed up BLOOD.** On 10,000 pages its median rose to
+1.60 seconds. The ranges overlap (1.55–1.60 seconds at one, 1.55–1.62 at four).
+Client CPU time rose from 0.52 to 0.78 seconds and peak RSS from 9.54 to
+11.67 MiB. JavaScript and Python both finished the 10,000 pages sooner at four.
+BLOOD waits for each batch to finish before running its handlers.
+
+All 60 runs at `8a79a74` returned the expected URL, name and price with one GET
+per page. Both limits used identical HTML for each size. Each cell shows the
+median of five fresh processes, including startup, output and shutdown.
 
 | Request limit | Pages | Client | Pages/s | Wall (s) | Client CPU (s) | Peak RSS (MiB) | Install (MiB) |
 |---:|---:|:---|---:|---:|---:|---:|---:|
-| 1 | 1,000 | BLOOD | 13,729.21 | 0.07 | 0.02 | 3.04 | 1.44 |
-| 1 | 1,000 | JavaScript | 424.00 | 2.36 | 1.86 | 273.54 | 23.50 |
-| 1 | 1,000 | Python | 1,162.24 | 0.86 | 0.76 | 63.73 | 36.90 |
-| 1 | 10,000 | BLOOD | 14,451.33 | 0.69 | 0.22 | 9.54 | 1.44 |
-| 1 | 10,000 | JavaScript | 1,038.38 | 9.63 | 10.24 | 335.64 | 23.50 |
-| 1 | 10,000 | Python | 1,599.33 | 6.25 | 5.37 | 93.10 | 36.90 |
-| 4 | 1,000 | BLOOD | 6,116.91 | 0.16 | 0.07 | 4.42 | 1.63 |
-| 4 | 1,000 | JavaScript | 421.28 | 2.37 | 1.99 | 293.71 | 23.50 |
-| 4 | 1,000 | Python | 611.99 | 1.63 | 1.72 | 69.29 | 36.90 |
-| 4 | 10,000 | BLOOD | 6,409.79 | 1.56 | 0.69 | 10.29 | 1.63 |
-| 4 | 10,000 | JavaScript | 928.20 | 10.77 | 12.83 | 352.38 | 23.50 |
-| 4 | 10,000 | Python | 664.51 | 15.05 | 16.03 | 102.54 | 36.90 |
+| 1 | 1,000 | BLOOD | 5,909.97 | 0.17 | 0.05 | 3.16 | 1.56 |
+| 1 | 1,000 | JavaScript | 383.56 | 2.61 | 2.17 | 292.19 | 23.50 |
+| 1 | 1,000 | Python | 492.18 | 2.03 | 1.85 | 69.09 | 36.90 |
+| 1 | 10,000 | BLOOD | 6,330.96 | 1.58 | 0.52 | 9.54 | 1.56 |
+| 1 | 10,000 | JavaScript | 783.13 | 12.77 | 13.78 | 337.48 | 23.50 |
+| 1 | 10,000 | Python | 555.03 | 18.02 | 16.41 | 102.33 | 36.90 |
+| 4 | 1,000 | BLOOD | 5,805.40 | 0.17 | 0.08 | 4.42 | 1.75 |
+| 4 | 1,000 | JavaScript | 402.02 | 2.49 | 2.13 | 296.13 | 23.50 |
+| 4 | 1,000 | Python | 429.09 | 2.33 | 1.93 | 70.34 | 36.90 |
+| 4 | 10,000 | BLOOD | 6,232.07 | 1.60 | 0.78 | 11.67 | 1.75 |
+| 4 | 10,000 | JavaScript | 888.67 | 11.25 | 13.45 | 353.43 | 23.50 |
+| 4 | 10,000 | Python | 594.28 | 16.83 | 17.82 | 103.72 | 36.90 |
 
-Compare clients within each workload. The [single-request run](bench/results/2026-12-31T232906Z-3334414a811f.md)
-used small static pages and a serial server. The [four-request rerun](bench/results/2027-01-01T004013Z-1920f0ab3e2c.md)
-used a threaded server and 5,357–5,520 bytes of HTML per page, including a
-gallery, specifications, and reviews. These changes prevent isolating the
-effect of concurrency. The [VM checks](bench/results/2027-01-01T004013Z-1920f0ab3e2c.load.md)
-showed no competing containers during the rerun.
+The static shop tests nested text, encoded links, character references,
+script and comment decoys, and a few missing or stray end tags. It tests
+two extraction selectors, `h1` and `span.price`. JavaScript's CheerioCrawler
+uses `htmlparser2` here. Python's BeautifulSoupCrawler uses `html.parser`.
+Matching these rows says little about harder cases such as misnested links
+or tables. See the [separate Chromium comparisons](crawlee/tests/markup/README.md).
 
-BLOOD led all five medians at both sizes in both workloads. It gives up HTML
-and selector coverage compared with Cheerio and Beautiful Soup. It also waits
-for the slowest page in each batch before running handlers. Loopback traffic
-doesn't capture delays on public sites.
+The crawler and threaded Python server shared four CPUs and 4 GiB. Waiting
+for the server counts toward wall time. CPU and peak RSS cover only the
+client. BLOOD's executable was smaller than either dependency directory,
+but install sizes exclude Node.js and Python themselves. These runs exclude
+public network latency, TLS handshakes and browser execution.
 
-Each client shared four CPUs and 4 GiB with the Python server. Server delays count
-toward wall time, while CPU and RSS cover only the client. Install size counts
-the BLOOD executable or the dependencies for JavaScript and Python, excluding
-Node.js and Python themselves.
-
-See the [method, raw samples, ranges, and host load](bench/README.md).
-Run `bench/run.sh` and `bench/run.sh --concurrency 4` separately to repeat the two workloads.
+See the [single-request ranges](bench/results/2027-01-01T110410Z-8a79a745900b.md),
+[four-request ranges](bench/results/2027-01-01T110744Z-8a79a745900b.md),
+[host and VM checks](bench/results/2027-01-01T110410Z-8a79a745900b.load.md) and
+[method, raw samples and commands](bench/README.md).
 
 ## What it is based on
 
