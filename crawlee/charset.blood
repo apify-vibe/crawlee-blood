@@ -177,6 +177,55 @@ priv fn charset_parameter(value: str) -> str {
     ""
 }
 
+/// WHATWG HTML "algorithm for extracting a character encoding from a meta element".
+priv fn meta_content_charset(content: str) -> str {
+    let lower = std.text.ascii_lower_str(content)
+    let raw: [u8] = lower
+    let pos: u64 = 0
+    while pos + 7 <= raw.len() {
+        let found: Option<u64> = .None
+        let scan = pos
+        while scan + 7 <= raw.len() {
+            if raw[scan] == 'c'
+                && raw[scan + 1] == 'h'
+                && raw[scan + 2] == 'a'
+                && raw[scan + 3] == 'r'
+                && raw[scan + 4] == 's'
+                && raw[scan + 5] == 'e'
+                && raw[scan + 6] == 't'
+            {
+                found = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        let .Some(match_pos) = found else { return "" }
+        let cursor = match_pos + 7
+        while cursor < raw.len() && is_ascii_whitespace(raw[cursor]) { cursor += 1 }
+        if cursor >= raw.len() { return "" }
+        if raw[cursor] != '=' {
+            pos = cursor
+            continue
+        }
+        cursor += 1
+        while cursor < raw.len() && is_ascii_whitespace(raw[cursor]) { cursor += 1 }
+        if cursor >= raw.len() { return "" }
+        let first = raw[cursor]
+        if first == '"' || first == '\'' {
+            let start = cursor + 1
+            let close = std.bytes.find_byte(raw, start, raw.len(), first)
+            if close == raw.len() { return "" }
+            return lower[start..close].clone()
+        }
+        let start = cursor
+        while cursor < raw.len() && !is_ascii_whitespace(raw[cursor]) && raw[cursor] != ';' {
+            cursor += 1
+        }
+        return lower[start..cursor].clone()
+    }
+    ""
+}
+
 priv fn meta_encoding(prefix: [u8]) -> Option<Encoding> {
     let source = std.text.from_utf8_lossy(prefix)
     if !std.text.ascii_lower_str(source).contains("charset") { return .None }
@@ -184,9 +233,7 @@ priv fn meta_encoding(prefix: [u8]) -> Option<Encoding> {
     for element in document.select("meta") ?? [] {
         let label = document.attribute(element, "charset") ?? ""
         if label.is_empty() && std.text.eq_ignore_ascii_case(document.attribute(element, "http-equiv") ?? "", "content-type") {
-            let content = std.text.ascii_lower_str(document.attribute(element, "content") ?? "")
-            label = charset_parameter(content)
-            if label.is_empty() { label = charset_parameter(";$content") }
+            label = meta_content_charset(document.attribute(element, "content") ?? "")
         }
         if label.is_empty() { continue }
         let .Some(encoding) = resolve_encoding(label) else { continue }
@@ -201,13 +248,32 @@ priv fn meta_encoding(prefix: [u8]) -> Option<Encoding> {
     .None
 }
 
+/// WHATWG Encoding Standard §14.2.1 shared UTF-16 decoder.
 priv fn decode_wide(bytes: [u8], big: bool) -> str {
-    let units: Vec<u16> = []
+    let out = ""
+    let lead_surrogate: Option<u32> = .None
     for i in 0..(bytes.len() / 2) {
-        units.push(if big { std.bytes.load_u16_be(bytes, i * 2) } else { std.bytes.load_u16_le(bytes, i * 2) })
+        let unit = (if big { std.bytes.load_u16_be(bytes, i * 2) } else { std.bytes.load_u16_le(bytes, i * 2) }).to_u32()
+        if lead_surrogate is .Some(lead) {
+            lead_surrogate = .None
+            if unit >= 0xdc00 && unit <= 0xdfff {
+                std.text.push_scalar(mut out, 0x10000 + ((lead - 0xd800) << 10) + (unit - 0xdc00))
+                continue
+            }
+            std.text.push_scalar(mut out, 0xfffd)
+        }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            lead_surrogate = .Some(unit)
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            std.text.push_scalar(mut out, 0xfffd)
+        } else {
+            std.text.push_scalar(mut out, unit)
+        }
     }
-    if bytes.len() % 2 != 0 { units.push(0xfffd) }
-    std.utf16.utf16_to_utf8_lossy(units)
+    if bytes.len() % 2 != 0 || lead_surrogate is .Some(_) {
+        std.text.push_scalar(mut out, 0xfffd)
+    }
+    out
 }
 
 priv fn decode_single_byte(bytes: [u8], table_index: u64) -> str {

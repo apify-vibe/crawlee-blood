@@ -719,14 +719,16 @@ pages and finds the same elements as Chromium's `querySelectorAll`. Namespaces,
 unsupported. `:nth-child()` slows down with thousands of siblings.
 
 The [text decoder](crawlee/charset.blood) implements the WHATWG Encoding
-Standard across all 40 encodings and 228 labels: UTF-8, UTF-16LE/BE, all 28
-single-byte encodings, `x-user-defined`, `replacement`, and the CJK multi-byte
-encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`, `EUC-KR`, `GBK`/`gb18030`,
-and `Big5` with HKSCS). It checks a byte order mark first, then the HTTP
-`Content-Type` charset, and finally HTML `<meta>` declarations in the first
-1,024 bytes (mapping UTF-16 labels in `<meta>` to UTF-8 and `x-user-defined`
-to Windows-1252). Missing or unsupported labels fall back to UTF-8 with
-replacement characters.
+Standard across all 40 encodings and the strict 228-label table: UTF-8,
+UTF-16LE/BE, all 28 single-byte encodings, `x-user-defined`, `replacement`,
+and the CJK multi-byte encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`,
+`EUC-KR`, `GBK`/`gb18030`, and `Big5` with HKSCS). It checks a byte order
+mark first, then the HTTP `Content-Type` charset, and finally HTML `<meta>`
+declarations in the first 1,024 bytes (mapping UTF-16 labels in `<meta>` to
+UTF-8 and `x-user-defined` to Windows-1252). It follows the strict 228-label
+WHATWG table and no longer accepts four non-standard aliases from earlier
+revisions (`utf16le`, `utf16be`, `latin-1`, and `latin-2`). Missing or
+unsupported labels fall back to UTF-8 with replacement characters.
 
 `BrowserCrawler` reuses one
 Chromium tab and passes rendered body text to the handler. The DevTools

@@ -93,11 +93,81 @@ test "charset HTML meta maps UTF-16 labels to UTF-8 and x-user-defined to window
     assert text_body("text/html", xud_html)?.ends_with("€é")
 }
 
+test "charset HTML meta http-equiv extracts charset per WHATWG algorithm" {
+    // Missing semicolon between media type and charset parameter.
+    let no_semi = concat_bytes(b"<meta http-equiv=\"content-type\" content=\"text/html charset=windows-1252\">", [0x80, 0xe9], [])
+    assert text_body("text/html", no_semi)?.ends_with("€é")
+
+    // ASCII whitespace around '=' and unquoted/quoted values.
+    let spaced = concat_bytes(b"<meta http-equiv=Content-Type content=\"text/html CHARSET \t = \n windows-1252 foo=bar\">", [0x80, 0xe9], [])
+    assert text_body("text/html", spaced)?.ends_with("€é")
+
+    let dquoted = concat_bytes(b"<meta http-equiv=Content-Type content='text/html charset = \" windows-1252 \"'>", [0x80, 0xe9], [])
+    assert text_body("text/html", dquoted)?.ends_with("€é")
+
+    let squoted = concat_bytes(b"<meta http-equiv=Content-Type content=\"text/html charset='windows-1252'\">", [0x80, 0xe9], [])
+    assert text_body("text/html", squoted)?.ends_with("€é")
+
+    // Normal semicolon-delimited form with trailing parameters.
+    let semi = concat_bytes(b"<meta http-equiv=Content-Type content=\"text/html; charset=windows-1252; foo=bar\">", [0x80, 0xe9], [])
+    assert text_body("text/html", semi)?.ends_with("€é")
+
+    // Non-'=' occurrence of "charset" is skipped and scanning continues from that byte.
+    let skipped = concat_bytes(b"<meta http-equiv=Content-Type content=\"text/html; charset; charset=windows-1252\">", [0x80, 0xe9], [])
+    assert text_body("text/html", skipped)?.ends_with("€é")
+
+    let adjacent = concat_bytes(b"<meta http-equiv=Content-Type content=\"text/html charsetcharset=windows-1252\">", [0x80, 0xe9], [])
+    assert text_body("text/html", adjacent)?.ends_with("€é")
+
+    // Unclosed or mismatched quotes return nothing (falling back to UTF-8 or a later valid <meta>).
+    let unclosed_dq = concat_bytes(b"<meta http-equiv=Content-Type content='text/html charset=\"windows-1252'>", [0x80, 0xe9], [])
+    assert text_body("text/html", unclosed_dq)?.ends_with("\u{fffd}\u{fffd}")
+
+    let unclosed_sq = concat_bytes(b"<meta http-equiv=Content-Type content=\"text/html charset='windows-1252\">", [0x80, 0xe9], [])
+    assert text_body("text/html", unclosed_sq)?.ends_with("\u{fffd}\u{fffd}")
+
+    let fallback_after_unclosed = concat_bytes(
+        b"<meta http-equiv=Content-Type content='text/html charset=\"windows-1252'><meta http-equiv=Content-Type content=\"text/html charset=windows-1252\">",
+        [0x80, 0xe9],
+        [],
+    )
+    assert text_body("text/html", fallback_after_unclosed)?.ends_with("€é")
+
+    // HTTP Content-Type header parsing remains strict and still requires a ';'.
+    assert text_body("text/plain charset=windows-1252", [0x80, 0xe9])? == "\u{fffd}\u{fffd}"
+}
+
 test "charset UTF-16 handles byte order, surrogate pairs and truncated input" {
     assert text_body("text/plain", [0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde])? == "😀"
     assert text_body("text/plain; charset=utf-8", [0xfe, 0xff, 0x00, 0x41])? == "A"
     assert text_body("text/plain; charset=UTF-16BE", [0, 0x61, 0])? == "a\u{fffd}"
-    assert text_body("text/plain; charset=utf-16le", [0, 0xd8])? == "\u{fffd}"
+
+    // Verified against Node v22 WHATWG TextDecoder("utf-16le") / TextDecoder("utf-16be").
+    assert text_body("text/plain; charset=utf-16le", [])? == ""
+    assert text_body("text/plain; charset=utf-16be", [])? == ""
+    assert text_body("text/plain; charset=utf-16le", [0x41])? == "\u{fffd}"
+    assert text_body("text/plain; charset=utf-16be", [0x41])? == "\u{fffd}"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8])? == "\u{fffd}"
+    assert text_body("text/plain; charset=utf-16be", [0xd8, 0x00])? == "\u{fffd}"
+    // Lead surrogate + single odd trailing byte emits ONE U+FFFD per WHATWG §14.3 step 1.
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8, 0x41])? == "\u{fffd}"
+    assert text_body("text/plain; charset=utf-16be", [0xd8, 0x00, 0x41])? == "\u{fffd}"
+    assert text_body("text/plain", [0xff, 0xfe, 0x00, 0xd8, 0x41])? == "\u{fffd}"
+    assert text_body("text/plain", [0xfe, 0xff, 0xd8, 0x00, 0x41])? == "\u{fffd}"
+    // Lead surrogate followed by non-trail code unit emits U+FFFD and reprocesses the unit.
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8, 0x00, 0x41])? == "\u{fffd}\u{4100}"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8, 0x41, 0x00])? == "\u{fffd}A"
+    assert text_body("text/plain; charset=utf-16be", [0xd8, 0x00, 0x00, 0x41])? == "\u{fffd}A"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8, 0x00, 0xd8, 0x00, 0xdc])? == "\u{fffd}\u{10000}"
+    assert text_body("text/plain; charset=utf-16be", [0xd8, 0x00, 0xd8, 0x00, 0xdc, 0x00])? == "\u{fffd}\u{10000}"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8, 0x00, 0xd8, 0x41])? == "\u{fffd}\u{fffd}"
+    // Valid surrogate pairs, lone trail surrogates, and trailing odd bytes after them.
+    assert text_body("text/plain; charset=utf-16le", [0x3d, 0xd8, 0x00, 0xde])? == "😀"
+    assert text_body("text/plain; charset=utf-16be", [0xd8, 0x3d, 0xde, 0x00])? == "😀"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xdc, 0x41, 0x00])? == "\u{fffd}A"
+    assert text_body("text/plain; charset=utf-16be", [0xdc, 0x00, 0x00, 0x41])? == "\u{fffd}A"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xdc, 0x41])? == "\u{fffd}\u{fffd}"
+    assert text_body("text/plain; charset=utf-16le", [0x00, 0xd8, 0x00, 0xdc, 0x41])? == "\u{10000}\u{fffd}"
 }
 
 test "charset resolves all 228 official WHATWG labels with ASCII whitespace trimming" {
@@ -436,6 +506,8 @@ test "charset loopback HTTP crawler sniffs HTML meta charset and http-equiv decl
             ("meta-big5", "<meta charset=\"big5\">", [0xc1, 0x63, 0xc5, 0xe9, 0x87, 0x45, 0x88, 0x62], "繁體𧉧\u{ca}\u{304}")
             ("meta-utf16", "<meta charset=\"utf-16\">", [0x43, 0x61, 0x66, 0xc3, 0xa9], "Café")
             ("meta-xud", "<meta charset=\"x-user-defined\">", [0x80, 0xe9], "€é")
+            ("meta-no-semi", "<meta http-equiv=\"content-type\" content=\"text/html charset=windows-1252\">", [0x80, 0x20, 0x43, 0x61, 0x66, 0xe9], "€ Café")
+            ("meta-spaced-eq", "<meta http-equiv=\"content-type\" content=\"text/html charset = 'windows-1252'\">", [0x80, 0xe9], "€é")
         ]
         let routes: Vec<(str, str, Vec<u8>)> = []
         for (name, meta_tag, title_bytes, _) in cases {
