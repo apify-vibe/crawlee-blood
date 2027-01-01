@@ -39,6 +39,10 @@ scripts/test.sh example browser
   saves the rendered text and prints it. Keep this example on trusted fixtures.
   It disables Chromium's sandbox inside the isolated container.
 
+`BrowserCrawler.run` and `rendered_text` use the caller's DNS provider.
+`std.sys.Host` supplies it. Programs that list providers individually
+need to include `std.sys.Dns.Live` for live lookups.
+
 ## Run the example Actor offline
 
 The [page-title Actor](examples/actor.blood) takes 1 to 100 start URLs,
