@@ -114,6 +114,8 @@ def separate_runs(port):
                "/s/no/but-this": html("C"), "/s/hop": moved("/s/no/b")}
     plain = {"Content-Type": "text/plain"}
     one = {"concurrency": 1}
+    # The handler saves the page and its links, and then takes 2.5 times as long as it may.
+    limited = {**one, "handlerTimeoutMs": 1000}
 
     def at_root(pages):
         return {path: page if isinstance(page, Page) else Page(page) for path, page in pages.items()}
@@ -124,6 +126,11 @@ def separate_runs(port):
         "order with one retry": (
             at_root({**{f"/s/{k}": v for k, v in wide.items()}, "/s/c1": Page(html("C1"), faults=("500",))}),
             ["/s/a"], one),
+        "handler waits past its time limit": (
+            at_root({"/s/slow-first/a": html(links=["../b"]), "/s/slow-always/c": html("C"), "/s/b": html("B")}),
+            ["/s/slow-first/a", "/s/slow-always/c"], limited),
+        "handler blocks past its time limit": (
+            at_root({"/s/busy-first/a": html(links=["../b"]), "/s/b": html("B")}), ["/s/busy-first/a"], limited),
         "429 once": (at_root({"/s/a": Page(html(), faults=("429",)), "/s/b": html("B")}), ["/s/a", "/s/b"], one),
         "429 with Retry-After: 1": (
             at_root({"/s/a": Page(html(), faults=("429:1",)), "/s/b": html("B")}), ["/s/a", "/s/b"], one),

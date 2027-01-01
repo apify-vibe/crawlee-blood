@@ -145,6 +145,30 @@ You can also return `Skipped` or `Critical` from `on_retry`. Both bypass
 If you match every variant, add the three new cases. `CrawlStats` and
 `BrowserRun` now own the error message, so they no longer implement `Copy`.
 
+### Limit the time of a handler
+
+Set `request_handler_timeout_ms` in `HttpCrawlerOptions` or, for `BasicCrawler`
+and `BrowserCrawler`, in `CrawlerOptions`. The default is 60,000 (60 seconds),
+as in Crawlee. Zero means no limit.
+
+**A handler that never returns still stops the crawl.** BLOOD can't interrupt a
+running handler, so the crawler checks the time when it returns. If a handler
+succeeded but took longer, the attempt fails with `HandlerFailed`, and its rows,
+key-value writes and new requests are undone. The request is then retried within
+its budget and goes to `on_failed` after that. POST and PATCH aren't retried.
+
+- Only the handler's own time counts. Fetching, parsing, rendering and waiting
+  for the rest of a batch don't.
+- An error that comes late keeps its meaning. `Critical` still stops the run,
+  `Skipped` still skips the request, and `Permanent` isn't retried.
+- `on_retry` and `on_failed` have no limit. Crawlee for JavaScript and Python
+  stop waiting for theirs after twice the handler's limit, but at least 5 minutes.
+- `BasicCrawler.run` has no clock and never applies the limit. Use `run_timed`,
+  `run_timed_with` or `run_with_checkpoints`.
+- Crawlee for JavaScript and Python can only stop waiting while a handler awaits
+  something. One that blocks for too long and then succeeds [passes there and
+  fails here](docs/parity.md).
+
 ### Keep cookies and change sessions
 
 ```blood

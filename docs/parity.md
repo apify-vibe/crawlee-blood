@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 71 of 106 scenarios all three did the same.
-The other 35 are below.
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 71 of 108 scenarios all three did the same.
+The other 37 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
@@ -30,7 +30,7 @@ BLOOD lacks the feature. 5 scenarios.
 
 ## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it. 12 scenarios.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 13 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -42,6 +42,7 @@ BLOOD differs from at least one Crawlee, and there is a reason for it. 12 scenar
 | content type text/plain | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
 | content type image/png | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
 | content type application/octet-stream | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
+| handler blocks past its time limit | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | The handler may take 1 second and blocks for 2.5 without an `await`. Both Crawlees notice the limit only when the handler gives control back, and by then it has succeeded. BLOOD checks the time when the handler returns, so the attempt fails and is retried. |
 | 429 once | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session. |
 | 429 with Retry-After: 1 | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session. |
 | 429 with Retry-After: 3600 | no row, no failure<br>GET `a` | `a failed`<br>`b 200 "B"`<br>GET `a b a a a a a a a a a` | `a failed`<br>`b 200 "B"`<br>GET `a b a` | BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`. |
@@ -49,7 +50,7 @@ BLOOD differs from at least one Crawlee, and there is a reason for it. 12 scenar
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 18 scenarios.
+BLOOD does the same as one of them. 19 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -70,4 +71,5 @@ BLOOD does the same as one of them. 18 scenarios.
 | link: in a template | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | JavaScript follows links inside a `template`. BLOOD and Python don't, and a browser doesn't show them. |
 | seeds with two fragments | `a#1 200 "T"`<br>GET `a` | `a#1 -> a 200 "T"`<br>GET `a` | `a#1 200 "T"`<br>GET `a` | Python removes the fragment from the loaded URL. The pages fetched are the same. |
 | handler fails after saving | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | JavaScript keeps the rows that a handler saved before it failed, so the retry saves them again. BLOOD and Python drop them. |
+| handler waits past its time limit | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a slow-always/c b` | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a slow-always/c b` | `b 200 "B"`<br>`slow-always/c 200 "C"`<br>`slow-always/c 200 "C"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a b slow-always/c` | The handler may take 1 second and takes 2.5. All three fail the attempt and retry it. JavaScript keeps the rows that a handler saved before its time was up, so each attempt saves them again. BLOOD and Python drop them. |
 | robots.txt fails with 500 | no row, no failure<br>GET `/robots.txt` | no row, no failure<br>GET `/robots.txt` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/b no/but-this hop no/b` | BLOOD and Python skip a site whose robots.txt fails with a server error, as RFC 9309 asks. JavaScript crawls it. |

@@ -2197,6 +2197,62 @@
    "gets": "a c0 c1 c2 c3 c4 c5 c1"
   }
  },
+ "handler waits past its time limit": {
+  "blood": {
+   "result": [
+    "b 200 \"B\"",
+    "slow-always/c failed",
+    "slow-first/a 200 \"T\""
+   ],
+   "gets": "slow-first/a slow-always/c slow-first/a slow-always/c b"
+  },
+  "python": {
+   "result": [
+    "b 200 \"B\"",
+    "slow-always/c failed",
+    "slow-first/a 200 \"T\""
+   ],
+   "gets": "slow-first/a slow-always/c slow-first/a slow-always/c b"
+  },
+  "js": {
+   "result": [
+    "b 200 \"B\"",
+    "slow-always/c 200 \"C\"",
+    "slow-always/c 200 \"C\"",
+    "slow-always/c failed",
+    "slow-first/a 200 \"T\"",
+    "slow-first/a 200 \"T\""
+   ],
+   "gets": "slow-first/a slow-always/c slow-first/a b slow-always/c"
+  },
+  "verdict": "split",
+  "why": "The handler may take 1 second and takes 2.5. All three fail the attempt and retry it. JavaScript keeps the rows that a handler saved before its time was up, so each attempt saves them again. BLOOD and Python drop them."
+ },
+ "handler blocks past its time limit": {
+  "blood": {
+   "result": [
+    "b 200 \"B\"",
+    "busy-first/a 200 \"T\""
+   ],
+   "gets": "busy-first/a busy-first/a b"
+  },
+  "python": {
+   "result": [
+    "b 200 \"B\"",
+    "busy-first/a 200 \"T\""
+   ],
+   "gets": "busy-first/a b"
+  },
+  "js": {
+   "result": [
+    "b 200 \"B\"",
+    "busy-first/a 200 \"T\""
+   ],
+   "gets": "busy-first/a b"
+  },
+  "verdict": "choice",
+  "why": "The handler may take 1 second and blocks for 2.5 without an `await`. Both Crawlees notice the limit only when the handler gives control back, and by then it has succeeded. BLOOD checks the time when the handler returns, so the attempt fails and is retried."
+ },
  "429 once": {
   "blood": {
    "result": [

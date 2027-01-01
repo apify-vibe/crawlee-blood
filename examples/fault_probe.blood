@@ -9,6 +9,8 @@ priv struct Job {
     concurrency: u64 = 1
     max_retries: u64 = 3
     timeout_ms: u64 = 1000
+    /// Without it the crawler's default applies. Slow handlers take 2.5 times as long.
+    handler_timeout_ms: Option<u64> = .None
     /// Requests per run. The probe starts runs until one finds nothing to do.
     max_requests: Option<u64> = .None
     max_depth: Option<u64> = .None
@@ -37,6 +39,31 @@ priv fn page_row(request: crawlee.Request, page: crawlee.Page) -> std.json.Value
     row.finish()
 }
 
+priv fn burn(rounds: u64) -> u64 {
+    let word: u64 = 1
+    for i in 0..rounds { word = std.u64.black_box(word ^ (word << 7) ^ i) ^ (word >> 9) }
+    word
+}
+
+/// How many rounds keep this machine busy for at least about `ms`. Handlers have no clock, so a slow one
+/// has to count. The fastest of five samples counts, because other programs can only slow one down.
+priv fn rounds_for(ms: u64) -> u64 needs { std.sys.Clock } {
+    let sample: u64 = 4_000_000
+    let fastest = u64.MAX
+    for _ in 0..5 {
+        let start = std.sys.Clock.now()
+        let _ = burn(sample)
+        fastest = std.num.min(fastest, std.sys.Clock.now() - start)
+    }
+    sample * ms / std.num.max(fastest / 1000, 1) * 1000
+}
+
+/// Slow handlers save everything first. In the other two crawlers `slow` waits and `busy` blocks.
+priv fn is_slow(request: crawlee.Request) -> bool {
+    let first = request.url.contains("/slow-first/") || request.url.contains("/busy-first/")
+    request.url.contains("/slow-always/") || (first && request.retry_count == 0)
+}
+
 /// The fixture picks the failure, before or after the row was saved, on the first attempt. Scenarios
 /// name it in the path, so that the other crawlers can do the same. The soak puts it in the page.
 priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
@@ -48,6 +75,10 @@ priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Resu
     let marked = context.page.document.select("meta[name=handler][content=fail-last]") ?? []
     if (request.url.contains("/fail-last/") || !marked.is_empty()) && request.retry_count == 0 {
         return .Err(.HandlerFailed { message: "first attempt, after saving" })
+    }
+    if is_slow(request) {
+        let rounds = (context.crawl.store.get("rounds") ?? .Null).as_u64() ?? 0
+        context.crawl.store.set("burned", std.json.Value.from_u64(burn(rounds) % 2))
     }
     .Ok(())
 }
@@ -83,6 +114,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if !address.starts_with("http://127.0.0.1:") { return 2 }
             let _ = context.add_requests([crawlee.Request.new(address)])
         }
+        if job.handler_timeout_ms is .Some(limit) {
+            context.store.set("rounds", std.json.Value.from_u64(rounds_for(limit * 5 / 2)))
+        }
         let router = crawlee.Router.new<crawlee.HttpContext>()
         router.add_default_handler(save)
         let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
@@ -90,6 +124,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             max_requests: job.max_requests ?? u64.MAX
             max_depth: job.max_depth ?? u64.MAX
             timeout_ms: job.timeout_ms
+            request_handler_timeout_ms: job.handler_timeout_ms ?? 60_000
             respect_robots_txt: job.respect_robots
             same_domain_delay_ms: job.delay_ms
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }

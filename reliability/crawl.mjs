@@ -1,6 +1,7 @@
 // The Crawlee JS counterpart of examples/fault_probe.blood: same job, same rows.
 // Everything that the job doesn't name keeps Crawlee's default, the session pool included.
 import { mkdtempSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { CheerioCrawler } from '@crawlee/cheerio';
 import { Configuration, log, LogLevel } from '@crawlee/core';
@@ -21,6 +22,7 @@ const crawler = new CheerioCrawler({
     maxRequestRetries: job.maxRetries,
     navigationTimeoutSecs: job.timeoutMs / 1000,
     respectRobotsTxtFile: job.respectRobots,
+    ...(job.handlerTimeoutMs === undefined ? {} : { requestHandlerTimeoutSecs: job.handlerTimeoutMs / 1000 }),
     ...(job.maxRequests === undefined ? {} : { maxRequestsPerCrawl: job.maxRequests }),
     ...(job.maxDepth === undefined ? {} : { maxCrawlDepth: job.maxDepth }),
     async requestHandler({ request, response, $, enqueueLinks, pushData }) {
@@ -36,6 +38,12 @@ const crawler = new CheerioCrawler({
         });
         if ($) await enqueueLinks({ strategy: 'same-hostname' });
         if (request.url.includes('/fail-last/') && request.retryCount === 0) throw new Error('first attempt, after saving');
+        const slowMs = (job.handlerTimeoutMs ?? 0) * 2.5;
+        if (request.url.includes('/slow-always/') || (request.url.includes('/slow-first/') && request.retryCount === 0)) await sleep(slowMs);
+        if (request.url.includes('/busy-first/') && request.retryCount === 0) {
+            const end = Date.now() + slowMs;
+            while (Date.now() < end);
+        }
     },
     failedRequestHandler({ request }, error) {
         print({ event: 'failed', url: request.url, retries: request.retryCount, error: String(error.message).slice(0, 300) });

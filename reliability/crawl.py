@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from datetime import timedelta
 
 from crawlee import ConcurrencySettings
@@ -31,6 +32,7 @@ async def main(job) -> None:
         storage_client=MemoryStorageClient(),
         max_request_retries=job.get("maxRetries", 3),
         navigation_timeout=timedelta(milliseconds=job.get("timeoutMs", 1000)),
+        **({"request_handler_timeout": timedelta(milliseconds=job["handlerTimeoutMs"])} if "handlerTimeoutMs" in job else {}),
         max_requests_per_crawl=job.get("maxRequests"),
         max_crawl_depth=job.get("maxDepth"),
         respect_robots_txt_file=job.get("respectRobots", False),
@@ -48,6 +50,11 @@ async def main(job) -> None:
         await context.enqueue_links(strategy="same-hostname")
         if "/fail-last/" in request.url and request.retry_count == 0:
             raise RuntimeError("first attempt, after saving")
+        slow_s = job.get("handlerTimeoutMs", 0) / 1000 * 2.5
+        if "/slow-always/" in request.url or ("/slow-first/" in request.url and request.retry_count == 0):
+            await asyncio.sleep(slow_s)
+        if "/busy-first/" in request.url and request.retry_count == 0:
+            time.sleep(slow_s)
 
     @crawler.failed_request_handler
     async def note_failed(context: BasicCrawlingContext, error: Exception) -> None:
