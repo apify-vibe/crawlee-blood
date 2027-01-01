@@ -49,14 +49,14 @@ call `client.add_request(request.url, request.unique_key)`.
 
 ## What the runtime does
 
-- [Actor.init](https://github.com/apify-vibe/apify-sdk-blood/blob/e022dd352e68c72926f2892db1f782a5c4d6016b/sdk/actor.blood) reads the run environment. Local runs
+- [Actor.init](https://github.com/apify-vibe/apify-sdk-blood/blob/0aa8839ca7496bfc9d9864015a8552b7babf06af/sdk/actor.blood) reads the run environment. Local runs
   use `APIFY_LOCAL_STORAGE_DIR` or `./storage`. `get_input` reads the default
   key-value store. `ACTOR_INPUT_KEY` or `APIFY_INPUT_KEY` can override `INPUT`.
 - `push_data` writes one JSON object at a time. Local files start at
   `datasets/default/000000001.json`. Use one writer per directory.
   The item and dataset metadata are separate atomic writes.
   `exit` closes the Actor and releases the client.
-- On the platform, `APIFY_IS_AT_HOME=1` selects the [API client](https://github.com/apify-vibe/apify-client-blood/blob/353c33f53846e4e15a3ae2a77bf49d91ba4457b3/client/client.blood).
+- On the platform, `APIFY_IS_AT_HOME=1` selects the [API client](https://github.com/apify-vibe/apify-client-blood/blob/f4f331225c18bbcb9291bade5099473c572cf8f7/client/client.blood).
   It requires the run's `APIFY_TOKEN` and the default dataset, key-value
   store and request queue IDs. It reads `ACTOR_DEFAULT_DATASET_ID`,
   `ACTOR_DEFAULT_KEY_VALUE_STORE_ID` and `ACTOR_DEFAULT_REQUEST_QUEUE_ID`

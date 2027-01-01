@@ -4,8 +4,8 @@ Lock {
       name: "apify_client"
       url: "https://github.com/apify-vibe/apify-client-blood.git"
       version: "0.0.1"
-      commit: "353c33f53846e4e15a3ae2a77bf49d91ba4457b3"
-      hash: "blake3:3af7bf09d3d59d1a93428f51c00ce71a721262ab1ead9d14664c71bf14ef2863"
+      commit: "f4f331225c18bbcb9291bade5099473c572cf8f7"
+      hash: "blake3:9f46f180c22b6e0330a18e16507b6f538307fae8147330693c6896b9964cea82"
       path: "client"
       deps: ["html", "http", "tls"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -14,8 +14,8 @@ Lock {
       name: "apify_sdk"
       url: "https://github.com/apify-vibe/apify-sdk-blood.git"
       version: "0.0.1"
-      commit: "e022dd352e68c72926f2892db1f782a5c4d6016b"
-      hash: "blake3:2a13825da5995413fbdb67f0184ef627a442117eab9eda704d303fbcc5425927"
+      commit: "0aa8839ca7496bfc9d9864015a8552b7babf06af"
+      hash: "blake3:30606c4bca08df4ce66678e6187e5dc21ba9cbf5289cf21343b847a208ae605c"
       path: "sdk"
       deps: ["apify_client", "html", "http", "tls"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
