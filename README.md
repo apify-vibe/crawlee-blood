@@ -178,7 +178,8 @@ as in Crawlee. Zero means no limit.
 running handler, so the crawler checks the time when it returns. If a handler
 succeeded but took longer, the attempt fails with `HandlerFailed`, and its rows,
 key-value writes and new requests are undone. The request is then retried within
-its budget and goes to `on_failed` after that. POST and PATCH aren't retried.
+its budget and goes to `on_failed` after that. `HttpCrawler` doesn't retry POST
+and PATCH.
 
 - Only the handler's own time counts. Fetching, parsing, rendering and waiting
   for the rest of a batch don't.

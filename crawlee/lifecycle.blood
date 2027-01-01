@@ -78,9 +78,9 @@ priv fn end_handler(
     now_ns: u64,
 ) -> Result<(), RouteError> {
     let took_ns = now_ns - std.num.min(now_ns, call.started_at_ns)
-    if outcome is .Ok(_) && limit_ms > 0 && took_ns > to_ns(limit_ms) {
-        // Rounded up, so that the message never shows a time within the limit.
-        let took_ms = (took_ns - 1) / 1_000_000 + 1
+    // Rounded up, so that a part of a millisecond counts, and the message never shows a time within the limit.
+    let took_ms = took_ns / 1_000_000 + (if took_ns % 1_000_000 > 0 { 1u64 } else { 0u64 })
+    if outcome is .Ok(_) && limit_ms > 0 && took_ms > limit_ms {
         outcome = .Err(.HandlerFailed { message: "Request handler timed out: it took $took_ms ms, the limit is $limit_ms ms" })
     }
     end_writes(mut context, call.writes, outcome)

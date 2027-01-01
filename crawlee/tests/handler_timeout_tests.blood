@@ -131,6 +131,26 @@ test "the default limit is 60 seconds, and zero means no limit" {
     }
 }
 
+test "a limit of more than 34 years isn't cut short" {
+    // 2^40 ms is the longest wait between requests. It doesn't bound this limit.
+    let long: u64 = 1_099_511_627_776
+    for (limit_ms, took_ms, is_late) in [
+        (long + 1, long + 1, false), (long + 1, long + 2, true), (u64.MAX, long + 1, false), (long, long + 1, true)
+    ] {
+        provide { std.sys.Clock.Test } {
+            let options = crawlee.CrawlerOptions { max_request_retries: 0, request_handler_timeout_ms: limit_ms }
+            let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([keyed("long")])
+            let stats = crawler.run_timed_with(mut context) { _, _ =>
+                std.time.sleep(std.time.millis(took_ms.to_i64()))
+                .Ok(())
+            }
+            assert stats == (if is_late { crawlee.CrawlStats { requests_failed: 1 } } else { crawlee.CrawlStats { requests_finished: 1 } })
+        }
+    }
+}
+
 /// Moves on by `step` nanoseconds with each reading, and by the whole time of a sleep.
 priv layer SteppingClock(step: u64): std.sys.Clock {
     let time: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
