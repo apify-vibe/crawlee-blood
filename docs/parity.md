@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 68 of 106 scenarios all three did the same.
-The other 38 are below.
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 71 of 106 scenarios all three did the same.
+The other 35 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
@@ -14,16 +14,6 @@ Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
 It covers HTTP crawls only, not `BrowserCrawler`.
-
-## BLOOD should change (3)
-
-Both Crawlees agree here and BLOOD's behavior can hurt a crawl.
-
-| Scenario | BLOOD | Python | JavaScript | Why |
-|---|---|---|---|---|
-| redirect to another host | `a -> other:b 200 "B"`<br>`other:c 200 "C"`<br>GET `a, b, c` | `a -> other:b 200 "B"`<br>GET `a, b` | `a -> other:b 200 "B"`<br>GET `a, b` | `enqueue_links` compares links with the host of the loaded page, so a redirect takes the crawl to another site and it stays there. Both Crawlees compare with the host of the request. |
-| garbage once | `a failed`<br>GET `a` | `a 200 "T"`<br>GET `a x2` | `a 200 "T"`<br>GET `a x2` | The HTTP package calls an unreadable answer permanent, so there is no retry. The page would have worked the second time. |
-| garbage always | `a failed`<br>GET `a` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | Same cause as `garbage once`: no retry after an unreadable answer. |
 
 ## Not built yet (5)
 

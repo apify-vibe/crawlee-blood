@@ -509,10 +509,9 @@
  "redirect to another host": {
   "blood": {
    "result": [
-    "a -> other:b 200 \"B\"",
-    "other:c 200 \"C\""
+    "a -> other:b 200 \"B\""
    ],
-   "gets": "a, b, c"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -525,9 +524,7 @@
     "a -> other:b 200 \"B\""
    ],
    "gets": "a, b"
-  },
-  "verdict": "fix",
-  "why": "`enqueue_links` compares links with the host of the loaded page, so a redirect takes the crawl to another site and it stays there. Both Crawlees compare with the host of the request."
+  }
  },
  "relative links after a redirect": {
   "blood": {
@@ -695,9 +692,9 @@
  "garbage once": {
   "blood": {
    "result": [
-    "a failed"
+    "a 200 \"T\""
    ],
-   "gets": "a"
+   "gets": "a x2"
   },
   "python": {
    "result": [
@@ -710,9 +707,7 @@
     "a 200 \"T\""
    ],
    "gets": "a x2"
-  },
-  "verdict": "fix",
-  "why": "The HTTP package calls an unreadable answer permanent, so there is no retry. The page would have worked the second time."
+  }
  },
  "500 once": {
   "blood": {
@@ -821,7 +816,7 @@
    "result": [
     "a failed"
    ],
-   "gets": "a"
+   "gets": "a x2"
   },
   "python": {
    "result": [
@@ -834,9 +829,7 @@
     "a failed"
    ],
    "gets": "a x2"
-  },
-  "verdict": "fix",
-  "why": "Same cause as `garbage once`: no retry after an unreadable answer."
+  }
  },
  "body slower than the timeout": {
   "blood": {
