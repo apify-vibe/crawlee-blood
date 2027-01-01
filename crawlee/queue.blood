@@ -17,8 +17,6 @@ priv struct QueuedRequest {
     request: Request
     state: RequestState
     depth: u64
-    /// The request as it was added, if a retry has changed it.
-    first: Option<Request> = .None
     /// Waiting after a 429. A fresh seed may pass it on restart.
     postponed: bool = false
     /// Monotonic sequence number for pending or in-progress forefront entries (> 0; higher fetches
@@ -31,6 +29,9 @@ priv struct QueuedRequest {
 pub struct RequestQueue {
     priv entries: Vec<QueuedRequest>
     priv entry_by_key: Map<str, u64>
+    /// Requests as they were added, by `unique_key`, but only those that a retry has changed. A field
+    /// in `QueuedRequest` would double the size of every entry.
+    priv first_versions: Map<str, Request> = Map.new()
     /// Positions in `entries` that wait to be fetched.
     priv pending: std.VecDeque<u64>
     priv handled: u64
@@ -132,8 +133,8 @@ pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fail
     let entry = entry_in_progress(queue, request.unique_key)?
     let front = changed_seed(queue, queue.entries[entry].request, request)
     let before = std.mem.replace(mut queue.entries[entry].request, request)
-    if queue.entries[entry].first is .None && before != queue.entries[entry].request {
-        queue.entries[entry].first = .Some(before)
+    if before != queue.entries[entry].request && !queue.first_versions.contains_str(before.unique_key) {
+        queue.first_versions.insert(before.unique_key.clone(), before)
     }
     queue.entries[entry].state = .Pending
     if front {

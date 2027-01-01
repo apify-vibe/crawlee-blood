@@ -407,11 +407,11 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
         let path = request_path(folder, entry.request.unique_key)
         let is_new = !std.sys.Fs.exists(path)?
         if is_new {
-            let first = entry.first.clone() ?? entry.request.clone()
+            let first = queue.first_versions.get_cloned_str(entry.request.unique_key) ?? entry.request.clone()
             // A retry may have repaired what the format can't hold.
             write_json(path, stored_request(first, entry.depth, .None, path) ?? stored_entry(entry, .None, path)?)?
         }
-        is_written.push(is_new && entry.state != .Handled && entry.first is .None)
+        is_written.push(is_new && entry.state != .Handled && !queue.first_versions.contains_str(entry.request.unique_key))
         let _ = saved.insert(path)
     }
     for index in 0..queue.entries.len() {

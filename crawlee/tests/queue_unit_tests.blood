@@ -1,0 +1,24 @@
+namespace crawlee
+
+test "an entry costs little more than its request" {
+    // The queue keeps every entry until the end of the crawl, so a second request in it doubles the memory.
+    assert std.mem.size_of<QueuedRequest>() <= std.mem.size_of<Request>() + 32
+}
+
+test "the queue keeps the first version of a request only if a retry changed it" {
+    let queue = RequestQueue.new()
+    for key in ["same", "changed", "other"] { let _ = queue.add(Request.with_key("https://example.org/", key)) }
+    let assert .Some(same) = queue.fetch_next()
+    queue.reclaim(move same)?
+    assert queue.first_versions.is_empty()
+    let assert .Some(changed) = queue.fetch_next()
+    let as_added = changed.clone()
+    for retry in 1u64..4 {
+        changed.retry_count = retry
+        queue.reclaim(changed.clone())?
+        assert queue.first_versions.len() == 1
+        assert queue.first_versions.get_cloned_str("changed") == .Some(as_added.clone())
+        while queue.fetch_next() is .Some(next) && next.unique_key != "changed" {}
+    }
+    assert queue.entries[1].request.retry_count == 3
+}
