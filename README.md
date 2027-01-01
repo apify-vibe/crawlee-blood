@@ -188,6 +188,8 @@ session can get another proxy than its lookup.
 
 - **If a proxy refuses, can't be reached or loses the tunnel before TLS is up**, its
   session is retired and the retry takes another proxy, within `max_request_retries`.
+- **On plain `http://` pages, status 407, 502 or 504 counts as a proxy that refuses**,
+  even if the site itself sent the 502 or 504. The crawler can't tell them apart.
 - **If the connection breaks later**, the request is retried as without a proxy. The
   session keeps its proxy, and its error score goes up by 1.
 - POST and PATCH aren't retried. An invalid proxy URL or a bad certificate fails the
@@ -203,6 +205,8 @@ session can get another proxy than its lookup.
 - **One Apify Proxy URL per session needs a bridge that doesn't exist yet.** The
   function can't hold state, such as the password or the `ProxyConfiguration` of
   the Apify SDK. A list of finished URLs works.
+- **Sitemaps don't go through the proxies.** `discover_sitemaps`, `Sitemap.load` and
+  `SitemapRequestLoader` always connect directly, so the site sees your own address.
 - Checkpoints don't save which session has which proxy.
 
 ### Continue after a crash
@@ -390,8 +394,9 @@ or error tracking.
   failed requests), the `request_retry_histogram`, HTTP status code counts
   (`requests_with_status_code` records HTTP page responses including 401/403/429/5xx
   and `robots.txt` `429`s once per HTTP response, omitting normal `robots.txt`
-  200/4xx lookups, intermediate redirect hops, and Chromium page statuses), and
-  per-minute rates. `BasicCrawler.run` uses a fixed clock (`0`); use
+  200/4xx lookups, intermediate redirect hops, Chromium page statuses, and
+  407/502/504 on plain HTTP pages through a proxy, see [Use proxies](#use-proxies)),
+  and per-minute rates. `BasicCrawler.run` uses a fixed clock (`0`); use
   `BasicCrawler.run_timed`, `run_timed_with`, or `run_with_checkpoints` for
   request durations and throughput timings.
 - `error_tracker` (final failures and critical stops) and `error_tracker_retry`
