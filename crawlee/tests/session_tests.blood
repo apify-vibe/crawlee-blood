@@ -289,27 +289,19 @@ priv fn note_session(request: crawlee.Request, mut context: crawlee.HttpContext)
         .None => "none"
     }
     context.push_data(std.json.Value.Str("$name $id"))
-    if name == "fail" && context.session is .Some(_) { add_cookie(mut context.session, request.url) }
-    if name == "retire" && context.session is .Some(_) { change_session(mut context.session, true) }
-    if name == "bad" && context.session is .Some(_) { change_session(mut context.session, false) }
+    if name == "fail" { assert context.set_session_cookie(request.url, "handler=1") }
+    if name == "retire" { context.retire_session() }
+    if name == "bad" { context.mark_session_bad() }
+    if name == "forgiven" {
+        context.mark_session_good()
+        return .Err(.Permanent { message: "not the session's fault" })
+    }
     if name == "fail" && request.retry_count == 0 { return .Err(.HandlerFailed { message: "again" }) }
     if name == "b" {
         let root = request.url.replace("/set/b", "")
         let _ = context.add_requests([crawlee.Request.new("$root/show")])
     }
     .Ok(())
-}
-
-priv fn change_session(mut session: Option<crawlee.Session>, retire: bool) {
-    let .Some(taken) = std.mem.replace(mut session, .None) else { return }
-    if retire { taken.retire() } else { taken.mark_bad() }
-    session = .Some(taken)
-}
-
-priv fn add_cookie(mut session: Option<crawlee.Session>, url: str) {
-    let .Some(taken) = std.mem.replace(mut session, .None) else { return }
-    assert taken.set_cookie(url, "handler=1")
-    session = .Some(taken)
 }
 
 /// Crawls `paths` with a pool of `pool_size` sessions, or none. The second list is from a server on
@@ -402,9 +394,9 @@ test "cookies stay with their host when a redirect leaves it and comes back" {
 @timeout(ms: 20000)
 test "without a pool there is no session and no cookie" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        let (crawl, _) = crawl_with_sessions(["/login", "/page"], 0)?
-        assert crawl.hits == ["/login", "/home", "/page"]
-        assert recorded(crawl.context) == ["login none", "page none"]
+        let (crawl, _) = crawl_with_sessions(["/login", "/page", "/bad", "/retire"], 0)?
+        assert crawl.hits == ["/login", "/home", "/page", "/bad", "/retire"]
+        assert recorded(crawl.context) == ["login none", "page none", "bad none", "retire none"]
     }
 }
 
@@ -555,5 +547,14 @@ test "a POST isn't retried, but its failure still counts against the session or 
             assert crawl.context.sessions.sessions.len() == pooled
             if pooled == 1 { assert crawl.context.sessions.sessions[0].error_score() == 1.0 }
         }
+    }
+}
+
+@timeout(ms: 20000)
+test "a handler can fail without blaming its session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let (crawl, _) = crawl_with_sessions(["/bad", "/forgiven"], 1)?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        assert crawl.context.sessions.sessions[0].error_score() == 0.5
     }
 }

@@ -104,6 +104,36 @@ pub fn Session.set_cookie(mut session: Session, url: str, set_cookie: str) -> bo
     store_cookie(mut session, ReceivedCookie { url: target, header: set_cookie.clone(), at: session.wall_secs })
 }
 
+/// Handlers change their session with these four, because `is .Some(session)` only binds a copy.
+/// Without a session pool they do nothing. See `Session.mark_good`.
+pub fn HttpContext.mark_session_good(mut context: HttpContext) {
+    let .Some(session) = std.mem.replace(mut context.session, .None) else { return }
+    session.mark_good()
+    context.session = .Some(session)
+}
+
+/// See `Session.mark_bad`.
+pub fn HttpContext.mark_session_bad(mut context: HttpContext) {
+    let .Some(session) = std.mem.replace(mut context.session, .None) else { return }
+    session.mark_bad()
+    context.session = .Some(session)
+}
+
+/// See `Session.retire`.
+pub fn HttpContext.retire_session(mut context: HttpContext) {
+    let .Some(session) = std.mem.replace(mut context.session, .None) else { return }
+    session.retire()
+    context.session = .Some(session)
+}
+
+/// See `Session.set_cookie`.
+pub fn HttpContext.set_session_cookie(mut context: HttpContext, url: str, set_cookie: str) -> bool {
+    let .Some(session) = std.mem.replace(mut context.session, .None) else { return false }
+    let is_stored = session.set_cookie(url, set_cookie)
+    context.session = .Some(session)
+    is_stored
+}
+
 /// A `Set-Cookie` header, with what is needed to store it again in another jar.
 priv struct ReceivedCookie {
     url: http.Url
