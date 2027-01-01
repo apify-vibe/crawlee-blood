@@ -210,6 +210,36 @@ visits up to 50 distinct request keys across the seeds and their direct links.
   `enqueue_links`, is one level deeper. At the limit the handler still runs,
   but additions return zero. Set `max_depth: 0` to visit only seeds.
 
+### Resume a request list
+
+Use `RequestList.new` for a fixed set of seeds. For input that arrives in
+chunks, call `RequestList.stream()`, `add(request)` for each seed, then
+`close()` after the last chunk. An empty stream stays open until you close it.
+
+```blood
+let seeds = crawlee.RequestList.new([crawlee.Request.new(url) for url in urls])
+let job = crawlee.RequestManagerTandem.new(move seeds)
+let _ = job.refill(100)
+job.save("job.json")?
+let stats = crawler.run(mut job.context)
+job.save("job.json")?
+```
+
+On restart, use `let job = crawlee.RequestManagerTandem.load("job.json")?`.
+Repeat the refill, run, and save steps until `job.is_finished()`. Stop on
+critical errors and respect postponed requests. If an open stream runs dry,
+wait for more input. You can replay a chunk using the same unique keys.
+
+`refill(100)` tops up the queue to 100 pending requests. Links already in
+the queue take priority. The queue handles retries and ignores known keys,
+including completed ones. Use `max_requests` to cap each crawl separately.
+
+Save between runs. Each save atomically replaces one JSON file with the
+list, queue, request depths, dataset, and key-value records. Keep credentials
+out of requests and use a separate path per job. A restart can repeat work
+since the last save, so make external writes safe to retry. The job keeps
+all known keys and queued records in memory.
+
 ### Adjust HTTP concurrency to load
 
 Use `run_autoscaled` to change the number of simultaneous fetches between

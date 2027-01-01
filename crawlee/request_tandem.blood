@@ -1,0 +1,133 @@
+namespace crawlee
+
+/// Pair one source with one crawler context. Only the queue dispatches work.
+pub struct RequestManagerTandem {
+    pub list: RequestList
+    pub context: Context
+}
+
+pub fn RequestManagerTandem.new(move list: RequestList) -> RequestManagerTandem {
+    RequestManagerTandem { list, context: Context.new() }
+}
+
+/// Top up between runs. Existing work, including links found by handlers, takes priority.
+pub fn RequestManagerTandem.refill(mut manager: RequestManagerTandem, capacity: u64) -> u64 {
+    let pending = manager.context.requests.pending_count()
+    if pending >= capacity { return 0 }
+    manager.list.enqueue_into(mut manager.context, capacity - pending)
+}
+
+pub fn RequestManagerTandem.is_finished(manager: RequestManagerTandem) -> bool {
+    manager.list.is_finished() && manager.context.requests.is_finished()
+}
+
+@derive(std.Json)
+priv struct TandemEntry {
+    request: Request
+    depth: u64
+}
+
+/// One file keeps list progress and queue ownership on the same side of a restart.
+@derive(std.Json)
+priv struct TandemSnapshot {
+    version: u64
+    closed: bool
+    transferred: Vec<str>
+    remaining: Vec<Request>
+    handled: Vec<TandemEntry>
+    waiting: Vec<TandemEntry>
+    rows: Vec<std.json.Value>
+    records: Map<str, std.json.Value>
+}
+
+priv fn tandem_entry(entry: QueuedRequest) -> TandemEntry {
+    TandemEntry { request: entry.request.clone(), depth: entry.depth }
+}
+
+/// Save between runs to a dedicated file. Interrupted attempts go before the waiting FIFO.
+pub fn RequestManagerTandem.save(manager: RequestManagerTandem, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
+    if manager.context.store.recording {
+        fail StorageError { path: path.clone(), reason: "cannot save a request list inside a handler" }
+    }
+    let queue = manager.context.requests
+    for key in manager.list.transferred {
+        if !queue.entry_by_key.contains_str(key) {
+            fail StorageError { path: path.clone(), reason: "transferred request missing from the queue" }
+        }
+    }
+    let handled: Vec<TandemEntry> = []
+    let waiting: Vec<TandemEntry> = []
+    for entry in queue.entries {
+        match entry.state {
+            .Handled => handled.push(tandem_entry(entry))
+            .InProgress => waiting.push(tandem_entry(entry))
+            .Pending => {}
+        }
+    }
+    for i in 0..queue.pending.len() {
+        let assert .Some(index) = queue.pending.get(i)
+        waiting.push(tandem_entry(queue.entries[index]))
+    }
+    if waiting.len() != queue.pending_count() {
+        fail StorageError { path: path.clone(), reason: "save the request list between runs" }
+    }
+    let remaining: Vec<Request> = []
+    for i in 0..manager.list.pending.len() {
+        let assert .Some(request) = manager.list.pending.get(i)
+        remaining.push(request.to_owned())
+    }
+    write_json(path, TandemSnapshot {
+        version: 1
+        closed: manager.list.closed
+        transferred: manager.list.transferred.clone()
+        remaining
+        handled
+        waiting
+        rows: manager.context.dataset.items.clone()
+        records: manager.context.store.values.clone()
+    })?
+}
+
+/// Restore only a complete snapshot. A missing file is an error, never a fresh start.
+pub fn RequestManagerTandem.load(path: str) -> RequestManagerTandem
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
+    let snapshot = read_json<TandemSnapshot>(path)?
+    if snapshot.version != 1 {
+        fail StorageError { path: path.clone(), reason: "unknown request list snapshot version" }
+    }
+    let context = Context.new()
+    for entry in move snapshot.handled {
+        let TandemEntry { request, depth } = move entry
+        if !add_at_depth(mut context.requests, move request, depth) {
+            fail StorageError { path: path.clone(), reason: "duplicate queue key" }
+        }
+        let assert .Some(done) = context.requests.fetch_next()
+        let assert .Ok(_) = try context.requests.mark_handled(done)
+    }
+    for entry in move snapshot.waiting {
+        let TandemEntry { request, depth } = move entry
+        if !add_at_depth(mut context.requests, move request, depth) {
+            fail StorageError { path: path.clone(), reason: "duplicate queue key" }
+        }
+    }
+    let list = RequestList.stream()
+    for key in move snapshot.transferred {
+        if list.seen.contains(key) || !context.requests.entry_by_key.contains_str(key) {
+            fail StorageError { path: path.clone(), reason: "invalid transferred request key" }
+        }
+        let _ = list.seen.insert(key.clone())
+        list.transferred.push(move key)
+    }
+    for request in move snapshot.remaining {
+        if !list.add(move request) {
+            fail StorageError { path: path.clone(), reason: "duplicate request list key" }
+        }
+    }
+    if snapshot.closed { list.close() }
+    context.dataset.items = snapshot.rows
+    context.store.values = snapshot.records
+    RequestManagerTandem { list, context }
+}
