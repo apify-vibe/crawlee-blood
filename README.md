@@ -196,10 +196,11 @@ It goes on from the last checkpoint and ignores start URLs that it already knows
   replayed requests to be counted again in persisted statistics. Sessions and
   their cookies aren't saved either.
 
-`BasicCrawler` and `HttpCrawler` have `run_with_checkpoints`. For `HttpCrawler` it
-takes the concurrency as its last argument, and `run_autoscaled_with_checkpoints`
-adjusts it to the load. `BrowserCrawler` has no checkpoints. Call `context.save`
-after its run.
+Use `run_with_checkpoints` on `BasicCrawler`, `HttpCrawler`, or `BrowserCrawler`.
+For HTTP, pass a fixed concurrency as the last argument or use
+`run_autoscaled_with_checkpoints` to adjust it between batches. For browser
+crawls, checkpoints work with and without robots.txt checks. Each new run
+starts Chromium with a fresh profile. The browser starts with fresh cookies and checks robots.txt again if enabled.
 
 ### Limit a crawl
 
@@ -283,16 +284,26 @@ let stats = crawler.run_autoscaled(mut context, mut pool)
 ```
 
 The pool clamps concurrency to 1 through 64. By default it samples at batch
-boundaries at least 1 second apart. It reads Linux cgroup v2 counters through
-`std.sys.Fs`. For memory, it subtracts `inactive_file` in `memory.stat` from
-`memory.current`. If that counter is missing, invalid, or larger than the
-current charge, the pool uses the full charge.
+boundaries at least 1 second apart. On Linux, the monitor reads cgroup v2
+or v1 counters. It accounts for CPU quotas and subtracts inactive file cache
+from memory usage when the counters agree. Without cgroup readings, it can
+use CPU time from `/proc/stat` and available memory from `/proc/meminfo`.
+The `/proc` readings describe the host. CPU utilization needs two samples
+from the same source. For v1, mount the memory, CPU, and CPU accounting
+controllers under `/sys/fs/cgroup`. The two CPU controllers can share a mount.
 
 Check `pool.current_status().cpu_missing` and `memory_missing` if concurrency
 stays flat. Each flag is true until the first sample and whenever the latest
-sample lacks that reading. Either gap prevents growth. With the defaults,
-concurrency stays at 1 on macOS, on cgroup v1, or without a readable `cpu.max`.
-Use `run_concurrent` to set a fixed width there.
+sample lacks that reading. Either gap prevents growth. On macOS, use
+`run_concurrent` for a fixed width.
+
+To resume autoscaling, call `Context.load` and pass the restored context
+and a new pool to `run_autoscaled_with_checkpoints`. The queue metadata
+stores the desired concurrency. The pool applies its current minimum and
+maximum to that target. Older checkpoints use the pool's starting value.
+The new pool starts with empty load history. Plain `run_autoscaled` uses
+the pool you pass in and ignores the saved target. If you then call
+`Context.save`, it records the latest target for the next checkpointed run.
 
 The pool estimates event-loop lag from timer overshoot and synchronous
 dispatch time for the **whole batch**. At 64 pages, even 0.8 ms per handler
