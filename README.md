@@ -183,6 +183,37 @@ drops all three headers. With robots enabled, the crawler still sends
 `User-Agent: CrawleeBlood`.
 These headers leave the TLS handshake, HTTP transport and Chromium unchanged.
 
+### Extract text and structured data
+
+Use the [parsed document](crawlee/html/html.blood) in an `HttpCrawler` handler.
+For saved HTML, start with `crawlee.html.parse(source)`.
+
+```blood
+let text = context.page.document.to_text()
+let graph = context.page.document.parse_open_graph()
+let items = context.page.document.extract_microdata() ?? []
+let blocks = context.page.document.extract_json_ld()
+```
+
+- `to_text()` returns body text with line breaks between blocks and tabs after
+  table cells. It preserves whitespace inside `pre` and skips scripts, styles,
+  and templates. If the source omits `<body>`, it includes the title too.
+- `parse_open_graph()` returns a JSON object with the built-in crawlee-rs
+  fields. For example, `og:image` and `og:image:width` become
+  `{"image":{"imageValue":"photo.jpg","width":"640"}}`.
+- `extract_microdata()` returns top-level JSON items with `properties` and
+  optional `type` and `id`. It follows `itemref`, keeps nested items under their
+  property names, and leaves relative URLs intact. Both Open Graph and microdata
+  keep repeated values in arrays in document order.
+- `extract_json_ld()` returns one JSON object or array per valid inline
+  `application/ld+json` script. It skips malformed blocks and preserves
+  duplicates and `@graph` without fetching external contexts.
+
+The [microdata reader](crawlee/html/microdata.blood) reports `MicrodataLimit`
+if expansion exceeds 32 item levels, 100,000 items and property values combined,
+or 16 MiB of names and text. The example uses an empty list in that case.
+See the [loopback test](crawlee/tests/page_data_tests.blood) for how to save the results.
+
 ### Keep retries from duplicating rows
 
 All three crawlers roll back a failed handler's in-memory dataset appends,
