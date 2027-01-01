@@ -162,7 +162,8 @@ test "binary records stay on disk but aren't loaded" {
 
 test "keys that Crawlee uses for its own files are refused before anything is written" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        for key in ["__metadata__.json", "page.__metadata__.json", "__RQ_STATE_abc"] {
+        // INPUT.json is the file of INPUT once it exists, so the two keys would overwrite each other.
+        for key in ["__metadata__.json", "page.__metadata__.json", "__RQ_STATE_abc", "INPUT.json"] {
             let store = crawlee.KeyValueStore.new()
             store.set("INPUT", json("1")?)
             store.set(key, json("2")?)

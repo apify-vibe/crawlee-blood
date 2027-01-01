@@ -7,7 +7,14 @@
 /// - Between two checkpoints: the directory holds the last one. All requests that were handled after
 ///   it, or were in progress, run again. Their rows weren't saved, so no row appears twice.
 /// - During a checkpoint: rows may already be saved while their requests still count as waiting. Those
-///   requests run again, and their rows appear twice. No request counts as handled without its rows.
+///   requests run again, and their rows appear twice. No request counts as handled without its rows,
+///   or without the requests that it added.
+///
+/// In the second case a handler can find in the key-value store or the dataset what its first run
+/// stored there, or find a record missing whose type was just changing. One that stores a cursor and
+/// skips the links before it would then skip a link that was never queued. Make handlers safe to
+/// repeat: add every link each time, as the queue ignores those that it knows, and don't decide from
+/// stored data what to leave out.
 ///
 /// Handlers that change something outside the crawl have to expect a second call in both cases. So do
 /// sites that get a POST or PATCH request. After a crash it is sent again unless a checkpoint was

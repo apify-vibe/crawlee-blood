@@ -24,6 +24,11 @@ layer CutFs(changes: u64): std.sys.Fs needs { std.sys.Fs } {
         take_change(left)?
         std.sys.Fs.remove(path)?
     }
+    /// A program that was killed doesn't clean up its temporary files.
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if left.load(.SeqCst) == 0 { fail program_is_gone() }
+        std.sys.Fs.remove_os(path)?
+    }
     ..
 }
 
@@ -40,6 +45,8 @@ layer StopAfter(checkpoints: u64): std.sys.Fs needs { std.sys.Fs } {
 }
 
 priv const EVERY_REQUEST: crawlee.CheckpointOptions = crawlee.CheckpointOptions { storage_dir: "storage", interval_ms: 0 }
+/// Only at the start and at the end, so one checkpoint has all that the crawl did.
+priv const AT_THE_END: crawlee.CheckpointOptions = crawlee.CheckpointOptions { storage_dir: "storage", interval_ms: 3_600_000 }
 
 /// Adds the request with the next number, so its depth is its number.
 priv fn follows_chain(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
@@ -55,60 +62,141 @@ priv fn chain_crawler(max_requests: u64 = u64.MAX) -> crawlee.BasicCrawler {
     crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 3, max_requests })
 }
 
+/// What a crawl has to do, however often it is killed.
+priv struct Plan {
+    crawler: crawlee.BasicCrawler
+    seed: str
+    /// The rows of a crawl that nothing interrupts, in order. Each is the key of a request.
+    rows: Vec<str>
+    /// Which request adds which.
+    links: Vec<(str, str)>
+}
+
+/// Whether every request that counts as handled has its row and the requests that it added.
+priv fn is_consistent(context: crawlee.Context, links: [(str, str)]) -> bool {
+    let rows = recorded(context)
+    for entry in context.requests.entries {
+        let key = entry.request.unique_key
+        if entry.state != .Handled { continue }
+        if !rows.contains(key) { return false }
+        for (parent, child) in links {
+            if parent == key && !context.requests.entry_by_key.contains_str(child) { return false }
+        }
+    }
+    true
+}
+
 /// Kills a crawl after this many changes to the files and lets another one go on from what is there,
-/// which has to find everything. `links` names which request adds which. Returns how many rows
-/// there are at the end, or `.None` if the first crawl got to its end.
-priv fn survives_cut(crawler: crawlee.BasicCrawler, expected: [str], links: [(str, str)], cut: u64) -> Option<u64>
+/// which has to find everything. Returns how many rows there are at the end, or `.None` if the first
+/// crawl got to its end.
+priv fn survives_cut(plan: Plan, options: crawlee.CheckpointOptions, cut: u64) -> Option<u64>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
     fails { std.sys.IoError, crawlee.StorageError }
 {
     let is_complete = provide { CutFs(cut) } {
         let context = crawlee.Context.new()
-        let _ = context.add_requests([keyed(expected[0])])
-        let stats: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut context, EVERY_REQUEST)
+        let _ = context.add_requests([keyed(plan.seed)])
+        let stats: Option<crawlee.CrawlStats> = try plan.crawler.run_with_checkpoints(mut context, options)
         // The queue in memory is whole again after a failure.
-        let _ = crawler.run(mut context)
-        assert recorded(context) == expected.to_vec()
+        let _ = plan.crawler.run(mut context)
+        assert recorded(context) == plan.rows
         stats is .Some(_)
     }
     let context = crawlee.Context.load("storage")?
-    let rows = recorded(context)
-    for entry in context.requests.entries {
-        let key = entry.request.unique_key
-        if entry.state != .Handled { continue }
-        assert rows.contains(key)
-        for (parent, child) in links { assert parent != key || context.requests.entry_by_key.contains_str(child) }
-    }
-    let _ = context.add_requests([keyed(expected[0])])
-    let _ = crawler.run_with_checkpoints(mut context, EVERY_REQUEST)?
+    assert is_consistent(context, plan.links)
+    let _ = context.add_requests([keyed(plan.seed)])
+    let _ = plan.crawler.run_with_checkpoints(mut context, options)?
     assert context.requests.is_finished()
     let all = recorded(context)
-    for row in expected { assert all.contains(row) }
-    for row in all { assert expected.to_vec().contains(row) }
+    for row in plan.rows { assert all.contains(row) }
+    for row in all { assert plan.rows.contains(row) }
     if is_complete { .None } else { .Some(all.len()) }
 }
 
+/// Tries every cut and returns the most rows that a crawl had at its end.
+priv fn most_rows(plan: Plan, options: crawlee.CheckpointOptions) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let cut: u64 = 0
+    let most: u64 = 0
+    while survives_cut(plan, options, cut)? is .Some(rows) {
+        most = std.num.max(most, rows)
+        cut += 1
+        std.sys.Fs.remove_tree("storage") ?? ()
+    }
+    assert cut > 10
+    most
+}
+
 test "a crawl killed anywhere loses nothing, and repeats only what wasn't marked as handled" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        let links = [("home", "a"), ("home", "b"), ("b", "c")]
-        let cut: u64 = 0
-        let most_rows: u64 = 0
-        while provide { std.sys.MemFs } { survives_cut(crawler_with(follows_links), ["home", "a", "b", "c"], links, cut)? } is .Some(rows) {
-            most_rows = std.num.max(most_rows, rows)
-            cut += 1
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let plan = Plan {
+            crawler: crawler_with(follows_links), seed: "home", rows: ["home", "a", "b", "c"]
+            links: [("home", "a"), ("home", "b"), ("b", "c")]
         }
-        assert cut > 20
-        // Killed inside a checkpoint, one row was there before its request was marked as handled.
-        assert most_rows == 5
+        // Killed inside a checkpoint, the rows of one request are there before it is marked as handled.
+        assert most_rows(plan, EVERY_REQUEST)? == 5
+        std.sys.Fs.remove_tree("storage")?
+        // Here the checkpoint has the rows of the whole crawl.
+        assert most_rows(plan, AT_THE_END)? == 8
     }
 }
 
 test "max_depth counts from the seeds after a restart too, wherever the crawl was killed" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        let links = [("0", "1"), ("1", "2"), ("2", "3")]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let plan = Plan {
+            crawler: chain_crawler(), seed: "0", rows: ["0", "1", "2", "3"]
+            links: [("0", "1"), ("1", "2"), ("2", "3")]
+        }
+        let _ = most_rows(plan, EVERY_REQUEST)?
+        std.sys.Fs.remove_tree("storage")?
+        let _ = most_rows(plan, AT_THE_END)?
+    }
+}
+
+/// The first attempt at `flaky` fails.
+priv fn fails_first(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.unique_key == "flaky" && request.retry_count == 0 { return .Err(.HandlerFailed { message: "later" }) }
+    visit(request, mut context)
+}
+
+priv fn adds_extra(mut _request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    let _ = context.add_requests([keyed("extra")])
+    .Ok(())
+}
+
+test "a request that the retry handler added isn't lost when the retry is saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let crawler = crawler_with(fails_first)
+        crawler.on_retry(adds_extra)
+        let plan = Plan { crawler, seed: "flaky", rows: ["extra", "flaky"], links: [("flaky", "extra")] }
+        let _ = most_rows(plan, EVERY_REQUEST)?
+        std.sys.Fs.remove_tree("storage")?
+        let _ = most_rows(plan, AT_THE_END)?
+    }
+}
+
+test "a loaded crawl is saved to another directory without a handled request whose child is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let links = [("$n", "${n + 1}") for n in 0..11]
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("0")])
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(follows_chain)
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 11 })
+        let _ = crawler.run_with_checkpoints(mut context, AT_THE_END)?
+        // A load gives the handled requests in the order of their file names.
+        let loaded = crawlee.Context.load("storage")?
         let cut: u64 = 0
-        while provide { std.sys.MemFs } { survives_cut(chain_crawler(), ["0", "1", "2", "3"], links, cut)? } is .Some(_) { cut += 1 }
-        assert cut > 20
+        loop {
+            let saved: Option<()> = provide { CutFs(cut) } { try loaded.save("copy") }
+            assert is_consistent(crawlee.Context.load("copy")?, links)
+            std.sys.Fs.remove_tree("copy") ?? ()
+            if saved is .Some(_) { break }
+            cut += 1
+        }
+        assert cut > 24
     }
 }
 
@@ -143,19 +231,67 @@ test "a directory that can't be written stops the crawl before its first request
     }
 }
 
-test "a record that changes its type never makes the store unreadable" {
+/// Saves one value over another and is killed after this many changes. The store has to load, with one
+/// of the two values or without the record. Returns whether the save got to its end.
+priv fn replaces_record(key: str, before: std.json.Value, after: std.json.Value, cut: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError, std.json.Bad, std.Malformed }
+{
+    let has_input_file = std.sys.Fs.exists("$STORE/INPUT.json")?
+    let store = crawlee.KeyValueStore.new()
+    store.set(key, before.clone())
+    store.save("storage")?
+    assert crawlee.KeyValueStore.load("storage")?.get(key) == .Some(before.clone())
+    store.set(key, after.clone())
+    let saved: Option<()> = provide { CutFs(cut) } { try store.save("storage") }
+    let loaded = crawlee.KeyValueStore.load("storage")?.get(key)
+    if has_input_file {
+        // An Actor reads this file as JSON, whatever the metadata says.
+        let on_disk = json(std.sys.Fs.read_text("$STORE/INPUT.json")?)?
+        assert on_disk == before || on_disk == after
+        assert loaded == .Some(on_disk)
+    } else {
+        assert loaded is .None || loaded == .Some(before.clone()) || loaded == .Some(after.clone())
+    }
+    store.save("storage")?
+    assert crawlee.KeyValueStore.load("storage")?.get(key) == .Some(after.clone())
+    saved is .Some(_)
+}
+
+test "a record that changes its type never makes the store unreadable, nor INPUT.json invalid" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        for cut in 0..10 {
+        let values = [json(r#"{"page":1}"#)?, json(r#""not { JSON""#)?, json("null")?, json("7")?]
+        for (key, has_input_file) in [("state", false), ("INPUT", false), ("INPUT", true)] {
+            for before in values {
+                for after in values {
+                    let cut: u64 = 0
+                    while !(provide { std.sys.MemFs } {
+                        if has_input_file {
+                            std.sys.Fs.make_dir_all(STORE)?
+                            std.sys.write_text("$STORE/INPUT.json", "{}")?
+                        }
+                        replaces_record(key, before, after, cut)?
+                    }) { cut += 1 }
+                    assert cut > 1
+                }
+            }
+        }
+    }
+}
+
+test "an INPUT.json that an older version left as plain text becomes JSON, wherever the save is killed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for cut in 0..6 {
             provide { std.sys.MemFs } {
-                let store = crawlee.KeyValueStore.new()
-                store.set("state", json(r#"{"page":1}"#)?)
+                std.sys.Fs.make_dir_all(STORE)?
+                std.sys.write_text("$STORE/INPUT.json", "plain { text")?
+                std.sys.write_text("$STORE/INPUT.json.__metadata__.json", r#"{"key":"INPUT","content_type":"text/plain; charset=utf-8","size":12}"#)?
+                let store = crawlee.KeyValueStore.load("storage")?
+                assert store.get("INPUT") == .Some(.Str { value: "plain { text" })
+                let _: Option<()> = provide { CutFs(cut) } { try store.save("storage") }
+                assert crawlee.KeyValueStore.load("storage")?.get("INPUT") is .Some(_)
                 store.save("storage")?
-                store.set("state", json(r#""not { JSON""#)?)
-                provide { CutFs(cut) } { let _: Option<()> = try store.save("storage") }
-                let loaded = crawlee.KeyValueStore.load("storage")?.get("state")
-                assert loaded is .None || loaded == store.get("state") || loaded == .Some(json(r#"{"page":1}"#)?)
-                store.save("storage")?
-                assert crawlee.KeyValueStore.load("storage")?.get("state") == store.get("state")
+                assert json(std.sys.Fs.read_text("$STORE/INPUT.json")?)? == .Str { value: "plain { text" }
             }
         }
     }
@@ -242,21 +378,24 @@ priv fn sends_form(request: crawlee.Request, mut context: crawlee.Context) -> Re
 
 test "a restart keeps the method, headers and payload, and never finds rows of a failed attempt" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        let cut: u64 = 0
-        while provide { std.sys.MemFs } {
-            let rows = survives_cut(crawler_with(sends_form), ["home", "form"], [("home", "form")], cut)?
-            let queue = crawlee.RequestQueue.load("storage")?
-            assert queue.total_count() == 2
-            for entry in queue.entries {
-                if entry.request.unique_key != "form" { continue }
-                assert entry.depth == 1
-                assert entry.request.method == "POST"
-                assert entry.request.payload == .Some("čaj=1")
-                assert entry.request.headers.get_cloned_str("X-Form") == .Some("kept")
-            }
-            rows
-        } is .Some(_) { cut += 1 }
-        assert cut > 10
+        let plan = Plan { crawler: crawler_with(sends_form), seed: "home", rows: ["home", "form"], links: [("home", "form")] }
+        for options in [EVERY_REQUEST, AT_THE_END] {
+            let cut: u64 = 0
+            while provide { std.sys.MemFs } {
+                let rows = survives_cut(plan, options, cut)?
+                let queue = crawlee.RequestQueue.load("storage")?
+                assert queue.total_count() == 2
+                for entry in queue.entries {
+                    if entry.request.unique_key != "form" { continue }
+                    assert entry.depth == 1
+                    assert entry.request.method == "POST"
+                    assert entry.request.payload == .Some("čaj=1")
+                    assert entry.request.headers.get_cloned_str("X-Form") == .Some("kept")
+                }
+                rows
+            } is .Some(_) { cut += 1 }
+            assert cut > 10
+        }
     }
 }
 
