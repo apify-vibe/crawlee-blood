@@ -1063,7 +1063,7 @@
  "charset in the header": {
   "blood": {
    "result": [
-    "a 200 \"Caf�\""
+    "a 200 \"Café\""
    ],
    "gets": "a"
   },
@@ -1078,14 +1078,12 @@
     "a 200 \"Café\""
    ],
    "gets": "a"
-  },
-  "verdict": "missing",
-  "why": "BLOOD reads every body as UTF-8."
+  }
  },
  "charset in a meta tag": {
   "blood": {
    "result": [
-    "a 200 \"Caf�\""
+    "a 200 \"Café\""
    ],
    "gets": "a"
   },
@@ -1101,8 +1099,8 @@
    ],
    "gets": "a"
   },
-  "verdict": "missing",
-  "why": "BLOOD reads every body as UTF-8. JavaScript misses the meta tag too."
+  "verdict": "split",
+  "why": "JavaScript doesn't read the encoding from the meta tag. BLOOD and Python do."
  },
  "invalid UTF-8": {
   "blood": {
@@ -2094,7 +2092,6 @@
   "blood": {
    "result": [
     "b 200 \"B\"",
-    "fail-last/a 200 \"T\"",
     "fail-last/a 200 \"T\""
    ],
    "gets": "b, fail-last/a x2"
@@ -2114,8 +2111,8 @@
    ],
    "gets": "b, fail-last/a x2"
   },
-  "verdict": "fix",
-  "why": "Rows that a handler saved before it failed stay, so the retry saves them again. Python drops them. JavaScript has the same problem as BLOOD."
+  "verdict": "split",
+  "why": "JavaScript keeps the rows that a handler saved before it failed, so the retry saves them again. BLOOD and Python drop them."
  },
  "at most 3 requests": {
   "blood": {

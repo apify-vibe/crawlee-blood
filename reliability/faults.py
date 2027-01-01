@@ -35,7 +35,8 @@ class Hit:
     path: str
     fault: str | None
     started: float
-    ended: float = 0
+    # None while the connection is open.
+    ended: float | None = None
     # The whole answer was handed to the kernel. The client may still have given up on it.
     complete: bool = False
 
@@ -61,6 +62,16 @@ class FaultSite:
             hit = Hit(path, fault, time.monotonic())
             self.hits.append(hit)
         return page, hit
+
+    def settle(self, grace_s):
+        """Wait until every connection has ended. Returns the requests that are still open after that."""
+        end = time.monotonic() + grace_s
+        while True:
+            with self.lock:
+                still_open = [hit for hit in self.hits if hit.ended is None]
+            if not still_open or time.monotonic() >= end:
+                return still_open
+            time.sleep(0.01)
 
     def by_path(self):
         found = defaultdict(list)

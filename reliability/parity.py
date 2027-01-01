@@ -136,6 +136,10 @@ def measure():
     return found
 
 
+def differs(seen):
+    return any(seen[client] != seen["blood"] for client in CLIENTS)
+
+
 def compare(found, recorded):
     """What to fix before the recorded differences are right again."""
     wrong = [f"{name}: in parity.json only" for name in recorded.keys() - found.keys()]
@@ -145,9 +149,9 @@ def compare(found, recorded):
             if seen[client] != known.get(client):
                 wrong.append(f"{name}: {client} now does {json.dumps(seen[client], ensure_ascii=False)}, "
                              f"recorded is {json.dumps(known.get(client), ensure_ascii=False)}")
-        differs = any(seen[client] != seen["blood"] for client in CLIENTS)
-        if differs != ("why" in known) or differs != (known.get("verdict") in parity_doc.VERDICTS):
-            wrong.append(f"{name}: " + ("needs a verdict and a reason" if differs else "no longer differs, drop the reason"))
+        explained = "why" in known and known.get("verdict") in parity_doc.VERDICTS
+        if differs(seen) != explained:
+            wrong.append(f"{name}: " + ("no longer differs, drop the reason" if explained else "needs a verdict and a reason"))
     return wrong
 
 
@@ -159,7 +163,8 @@ def main(arguments):
     recorded = json.loads((HERE / "parity.json").read_text())
     if arguments == ["--record"]:
         for name, seen in found.items():
-            seen.update({key: recorded[name][key] for key in ("verdict", "why") if key in recorded.get(name, {})})
+            if differs(seen):
+                seen.update({key: recorded[name][key] for key in ("verdict", "why") if key in recorded.get(name, {})})
         print(json.dumps(found, indent=1, ensure_ascii=False))
         return 0
     wrong = compare(found, recorded)

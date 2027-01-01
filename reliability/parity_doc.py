@@ -5,7 +5,7 @@ from pathlib import Path
 
 # In the order of the document.
 VERDICTS = {
-    "fix": ("BLOOD should change", "This can hurt a crawl, and at least one Crawlee does better."),
+    "fix": ("BLOOD should change", "Both Crawlees agree here and BLOOD's behavior can hurt a crawl."),
     "missing": ("Not built yet", "BLOOD lacks the feature."),
     "choice": ("Different on purpose", "BLOOD differs from at least one Crawlee, and there is a reason for it."),
     "split": ("The two Crawlees disagree", "BLOOD does the same as one of them."),

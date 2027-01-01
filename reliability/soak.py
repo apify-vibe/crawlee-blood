@@ -22,6 +22,10 @@ MAX_FAULTS = 3
 # Two more than the worst page needs, so that a busy machine doesn't fail the round.
 MAX_RETRIES = MAX_FAULTS + 2
 DEADLINE_S = 120
+# After the crawler has exited, its connections close at once.
+GRACE_S = 3
+# The HTTP package repeats a GET once by itself if the connection ends before the answer begins.
+REPEATED = ("close", "reset")
 
 
 def options_for(seed):
@@ -68,9 +72,14 @@ def problems(rows, site, origin, alive, failed, job):
         number = row["url"].rsplit("/", 1)[1]
         if (row["status"], row["title"], row["end"]) != (200, f"Page {number}", f"END {number}"):
             found.append(f"wrong content: {row}")
+    for row in rows:
+        if row["event"] == "failed" and row["retries"] != MAX_RETRIES:
+            found.append(f"rows: {row['url']} was given up after {row['retries']} retries, expected {MAX_RETRIES}")
 
     stats = [row for row in rows if row["event"] == "stats"]
-    for name, want in (("finished", len(alive)), ("failed", len(failed)), ("skipped", 0), ("postponed", 0)):
+    retries = sum(row["retries"] for row in rows if row["event"] in ("page", "failed"))
+    for name, want in (("finished", len(alive)), ("failed", len(failed)), ("skipped", 0), ("postponed", 0),
+                       ("retries", retries)):
         have = sum(run[name] for run in stats)
         if have != want:
             found.append(f"stats: {name} is {have}, expected {want}")
@@ -79,22 +88,38 @@ def problems(rows, site, origin, alive, failed, job):
             if run["finished"] + run["failed"] > job["maxRequests"]:
                 found.append(f"stats: more than {job['maxRequests']} requests in {run}")
 
+    for hit in site.settle(GRACE_S):
+        found.append(f"server: a request for {hit.path} is still open after the crawl")
     hits = site.by_path()
     for path in set(hits) - {f"/p/{i}" for i in alive | failed} - {"/robots.txt"}:
         found.append(f"server: {path} was asked for, which no page links to")
+    for row in rows:
+        if row["event"] == "page":
+            # Each retry asks the page again, or robots.txt if that lookup failed.
+            asked = len(hits[row["url"].removeprefix(origin)]) + len(hits.get("/robots.txt", ()))
+            if row["retries"] >= asked:
+                found.append(f"rows: {row['url']} says {row['retries']} retries, the server was asked {asked} times")
     for i in alive:
-        good = [hit for hit in hits[f"/p/{i}"] if hit.complete]
+        path = f"/p/{i}"
+        if not any(hit.complete for hit in hits[path]):
+            found.append(f"server: {path} was never sent completely")
         # An answer that took half the timeout may have come too late for the client.
-        on_time = [hit for hit in good if hit.ended - hit.started < TIMEOUT_MS / 2000]
-        if len(on_time) > 1:
-            found.append(f"server: /p/{i} was fetched {len(on_time)} times after it worked")
+        for first in hits[path]:
+            if first.complete and first.ended is not None and first.ended - first.started < TIMEOUT_MS / 2000:
+                if later := [hit for hit in hits[path] if hit is not first and hit.started >= first.started]:
+                    found.append(f"server: {path} was fetched {len(later)} times after it worked")
+                break
     for i in failed:
-        if len(hits[f"/p/{i}"]) < MAX_RETRIES + 1:
-            found.append(f"server: /p/{i} was given up after {len(hits[f'/p/{i}'])} tries, expected {MAX_RETRIES + 1}")
+        path = f"/p/{i}"
+        fewest = MAX_RETRIES + 1
+        most = fewest * 2 if site.pages[path].always in REPEATED else fewest
+        if not fewest <= len(hits[path]) <= most:
+            found.append(f"server: {path} was asked for {len(hits[path])} times, expected {fewest} to {most}")
     for path, asked in hits.items():
         for hit in asked:
-            if hit.fault in STALLS and hit.ended - hit.started > TIMEOUT_MS / 1000 + 3:
-                found.append(f"server: {path} was held for {hit.ended - hit.started:.1f} s, past the timeout")
+            held = (time.monotonic() if hit.ended is None else hit.ended) - hit.started
+            if hit.fault in STALLS and held > TIMEOUT_MS / 1000 + 3:
+                found.append(f"server: {path} was held for {held:.1f} s, past the timeout")
     return found
 
 

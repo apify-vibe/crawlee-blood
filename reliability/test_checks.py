@@ -1,6 +1,8 @@
 """The soak has to notice every kind of defect that it claims to rule out."""
 import copy
+import time
 import unittest
+from unittest import mock
 
 import soak
 from faults import FaultSite, Hit, random_site
@@ -16,11 +18,12 @@ class ProblemTests(unittest.TestCase):
         self.origin = "http://127.0.0.1:1"
         self.job = {"maxRequests": 1000}
         self.rows = [
-            {"event": "page", "url": f"{self.origin}/p/{i}", "status": 200, "title": f"Page {i}", "end": f"END {i}"}
+            {"event": "page", "url": f"{self.origin}/p/{i}", "status": 200, "title": f"Page {i}", "end": f"END {i}",
+             "retries": 0}
             for i in sorted(self.alive)]
-        self.rows += [{"event": "failed", "url": f"{self.origin}/p/{i}"} for i in sorted(self.failed)]
+        self.rows += [{"event": "failed", "url": f"{self.origin}/p/{i}", "retries": soak.MAX_RETRIES} for i in sorted(self.failed)]
         self.rows.append({"event": "stats", "finished": len(self.alive), "failed": len(self.failed),
-                          "skipped": 0, "postponed": 0, "retries": 0})
+                          "skipped": 0, "postponed": 0, "retries": soak.MAX_RETRIES * len(self.failed)})
         self.site.hits = [Hit(f"/p/{i}", None, 0, 0.01, True) for i in self.alive]
         self.site.hits += [Hit(f"/p/{i}", "500", 0, 0.01) for i in self.failed for _ in range(soak.MAX_RETRIES + 1)]
 
@@ -54,17 +57,62 @@ class ProblemTests(unittest.TestCase):
         self.job = {"maxRequests": 5}
         self.assert_found("stats: more than 5")
 
-    def test_page_fetched_again_after_success(self):
-        self.site.hits.append(self.site.hits[0])
-        self.assert_found("times after it worked")
+        self.job = {}
+        rows[-1]["finished"] += 1
+        rows[-1]["retries"] += 1
+        self.assert_found("stats: retries", rows)
 
-    def test_too_few_tries_unknown_page_and_held_connection(self):
-        self.site.hits.pop()
-        self.assert_found("was given up after")
+    def test_saved_without_a_complete_answer(self):
+        self.site.hits.pop(0)
+        self.assert_found("was never sent completely")
+
+    def test_page_fetched_again_after_success(self):
+        path = self.site.hits[0].path
+        for again in (Hit(path, None, 0, 0.01, True), Hit(path, None, 0.2, 0.9, True), Hit(path, "500", 5, 5.1)):
+            with self.subTest(again=again):
+                self.site.hits.append(again)
+                self.assert_found("times after it worked")
+                self.site.hits.pop()
+
+    def test_an_answer_that_came_too_late_may_be_fetched_again(self):
+        path = self.site.hits[0].path
+        self.site.hits[0] = Hit(path, None, 0, 0.9, True)
+        self.site.hits.append(Hit(path, None, 1, 1.01, True))
+        self.assertEqual(self.found(), [])
+
+    def test_wrong_number_of_tries(self):
+        dead = self.site.hits[-1]
+        self.site.pages[dead.path].always = "500"
+        self.site.hits.append(dead)
+        self.assert_found("was asked for")
+        # The HTTP package may double the requests, but not add more.
+        self.site.pages[dead.path].always = "close"
+        self.site.hits += [dead] * soak.MAX_RETRIES
+        self.assertEqual(self.found(), [])
+        self.site.hits.append(dead)
+        self.assert_found("was asked for")
+        del self.site.hits[-soak.MAX_RETRIES - 3:]
+        self.assert_found("was asked for")
+
+    def test_wrong_number_of_retries_in_the_rows(self):
+        rows = copy.deepcopy(self.rows)
+        rows[0]["retries"] = soak.MAX_RETRIES
+        self.assert_found("the server was asked 1 times", rows)
+        rows = copy.deepcopy(self.rows)
+        rows[-2]["retries"] -= 1
+        self.assert_found("was given up after", rows)
+
+    def test_unknown_page_and_held_connection(self):
         self.site.hits.append(Hit("/trap", None, 0, 0.01, True))
         self.assert_found("which no page links to")
-        self.site.hits.append(Hit("/p/0", "stall", 0, 60))
+        self.site.hits.append(Hit("/p/0", "stall", -60, 0))
         self.assert_found("past the timeout")
+
+    def test_connection_that_never_ended(self):
+        self.site.hits.append(Hit("/p/0", "stall", time.monotonic() - 5))
+        with mock.patch.object(soak, "GRACE_S", 0.05):
+            self.assert_found("still open after the crawl")
+            self.assert_found("past the timeout")
 
     def test_crawl_that_never_ends(self):
         probe, soak.PROBE = soak.PROBE, "sleep"  # It gets the job as its argument.

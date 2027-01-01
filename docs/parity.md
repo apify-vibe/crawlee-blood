@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 67 of 106 scenarios all three did the same.
-The other 39 are below.
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 68 of 106 scenarios all three did the same.
+The other 38 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
@@ -15,25 +15,22 @@ This file is generated from [parity.json](../reliability/parity.json). `scripts/
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
 It covers HTTP crawls only, not `BrowserCrawler`.
 
-## BLOOD should change (4)
+## BLOOD should change (3)
 
-This can hurt a crawl, and at least one Crawlee does better.
+Both Crawlees agree here and BLOOD's behavior can hurt a crawl.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
 | redirect to another host | `a -> other:b 200 "B"`<br>`other:c 200 "C"`<br>GET `a, b, c` | `a -> other:b 200 "B"`<br>GET `a, b` | `a -> other:b 200 "B"`<br>GET `a, b` | `enqueue_links` compares links with the host of the loaded page, so a redirect takes the crawl to another site and it stays there. Both Crawlees compare with the host of the request. |
 | garbage once | `a failed`<br>GET `a` | `a 200 "T"`<br>GET `a x2` | `a 200 "T"`<br>GET `a x2` | The HTTP package calls an unreadable answer permanent, so there is no retry. The page would have worked the second time. |
 | garbage always | `a failed`<br>GET `a` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | Same cause as `garbage once`: no retry after an unreadable answer. |
-| handler fails after saving | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | Rows that a handler saved before it failed stay, so the retry saves them again. Python drops them. JavaScript has the same problem as BLOOD. |
 
-## Not built yet (7)
+## Not built yet (5)
 
 BLOOD lacks the feature.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
-| charset in the header | `a 200 "Caf�"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | BLOOD reads every body as UTF-8. |
-| charset in a meta tag | `a 200 "Caf�"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "Caf�"`<br>GET `a` | BLOOD reads every body as UTF-8. JavaScript misses the meta tag too. |
 | gzip body | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>GET `a` | `a 200 "T"`<br>GET `a` | BLOOD doesn't decompress. It also doesn't notice: the page counts as finished, with unreadable text and no links. It doesn't ask for compression, so only servers that compress anyway are affected. |
 | link: query in another order | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>`b?y=2&x=1 200 "B"`<br>GET `a, b?x=1&y=2, b?y=2&x=1` | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>GET `a, b?x=1&y=2` | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>GET `a, b?x=1&y=2` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
 | link: utm parameters | `a 200 "A"`<br>`b 200 "B"`<br>`b?utm_source=x 200 "B"`<br>GET `a, b, b?utm_source=x` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
@@ -59,7 +56,7 @@ BLOOD differs from at least one Crawlee, and there is a reason for it.
 | 429 with Retry-After: 3600 | no row, no failure<br>GET `a` | `a failed`<br>`b 200 "B"`<br>GET `a b a a a a a a a a a` | `a failed`<br>`b 200 "B"`<br>GET `a b a` | BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`. |
 | robots.txt | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page. |
 
-## The two Crawlees disagree (16)
+## The two Crawlees disagree (18)
 
 BLOOD does the same as one of them.
 
@@ -74,10 +71,12 @@ BLOOD does the same as one of them.
 | status 404 with a link | `a 404 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | `a 404 "T"`<br>`b 200 "B"`<br>GET `a, b` | Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler. |
 | content type application/json | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 null end=None`<br>GET `a` | Python parses every body as HTML. BLOOD and JavaScript don't parse JSON. |
 | content type None | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses a page without a content type. BLOOD and Python read it as HTML. |
+| charset in a meta tag | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "Caf�"`<br>GET `a` | JavaScript doesn't read the encoding from the meta tag. BLOOD and Python do. |
 | link: same page, two fragments | `a 200 "A"`<br>`b#1 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b#1 -> b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b#1 200 "B"`<br>GET `a, b` | Python removes the fragment from the loaded URL. The pages fetched are the same. |
 | link: upper and lower case | `B 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `B, a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `B 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `B, a, b` | Python ignores upper and lower case in the whole URL and loses the second page. BLOOD and JavaScript fetch both. |
 | link: escaped letter | `%62 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `%62, a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `%62 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `%62, a, b` | Python treats `%62` and `b` as one URL. BLOOD and JavaScript fetch both. |
 | link: backslash | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`x%5C..%5Cb failed`<br>GET `a, x%5C..%5Cb` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | Python escapes the backslash. BLOOD and JavaScript read it as a slash, as browsers do. |
 | link: in a template | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | JavaScript follows links inside a `template`. BLOOD and Python don't, and a browser doesn't show them. |
 | seeds with two fragments | `a#1 200 "T"`<br>GET `a` | `a#1 -> a 200 "T"`<br>GET `a` | `a#1 200 "T"`<br>GET `a` | Python removes the fragment from the loaded URL. The pages fetched are the same. |
+| handler fails after saving | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | `b 200 "B"`<br>`fail-last/a 200 "T"`<br>`fail-last/a 200 "T"`<br>GET `b, fail-last/a x2` | JavaScript keeps the rows that a handler saved before it failed, so the retry saves them again. BLOOD and Python drop them. |
 | robots.txt fails with 500 | no row, no failure<br>GET `/robots.txt` | no row, no failure<br>GET `/robots.txt` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/b no/but-this hop no/b` | BLOOD and Python skip a site whose robots.txt fails with a server error, as RFC 9309 asks. JavaScript crawls it. |
