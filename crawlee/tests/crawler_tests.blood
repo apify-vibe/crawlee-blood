@@ -47,6 +47,7 @@ priv fn follows_links(request: crawlee.Request, mut context: crawlee.Context) ->
 priv fn note_failure(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
     let reason = match error {
         .HandlerFailed(message) => message.clone()
+        .RateLimited { message, .. } => message.clone()
         .NoHandler(_) => "no handler"
     }
     record(mut context, "${request.unique_key} failed: $reason")

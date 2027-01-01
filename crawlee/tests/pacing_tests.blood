@@ -1,0 +1,142 @@
+/// When requests may go out, on a clock that moves only when something sleeps.
+namespace crawlee
+
+priv fn queued(urls: [str]) -> Context {
+    let context = Context.new()
+    let _ = context.add_requests([Request.new(url) for url in urls])
+    context
+}
+
+/// The next request's URL and the second at which it starts.
+priv fn next_at(mut pacer: Pacer, mut context: Context) -> str needs { std.sys.Clock } {
+    match next_request(mut pacer, mut context) {
+        .Some(request) => {
+            note_start(mut pacer, request.url, std.sys.Clock.now())
+            "${request.url} at ${std.sys.Clock.now() / 1_000_000_000}"
+        }
+        .None => "nothing at ${std.sys.Clock.now() / 1_000_000_000}"
+    }
+}
+
+/// How many seconds the pause lasts if the host refuses a request now.
+priv fn pause_after_refusal(mut pacer: Pacer, mut context: Context, retry_after_ms: Option<u64> = .None) -> u64
+    needs { std.sys.Clock }
+{
+    let .Some(request) = next_request(mut pacer, mut context) else { return 0 }
+    let refused_at = std.sys.Clock.now()
+    refuse(mut pacer, request, retry_after_ms)
+    (pacer.hosts[0].backoff_until - refused_at) / 1_000_000_000
+}
+
+priv const DAY_MS: u64 = 86_400_000
+
+test "a delay holds back only requests to the same host" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://a.test/2", "http://a.test:81/3", "http://b.test/1"])
+        let pacer = new_pacer(5000, DAY_MS)
+        assert next_at(mut pacer, mut context) == "http://a.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://b.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://a.test/2 at 5"
+        assert next_at(mut pacer, mut context) == "http://a.test:81/3 at 10"
+        assert next_at(mut pacer, mut context) == "nothing at 10"
+    }
+}
+
+test "a batch never holds two requests to one host, however long it takes to fill" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://b.test/1", "http://a.test/2"])
+        let pacer = new_pacer(1, DAY_MS)
+        assert take_turn(mut pacer, mut context) is .Go(_)
+        assert take_turn(mut pacer, mut context) is .Go(_)
+        std.time.sleep(std.time.seconds(5))
+        assert !(take_turn(mut pacer, mut context) is .Go(_))
+        // The delay counts from the start, not from when the request was taken.
+        note_start(mut pacer, "http://a.test/1", std.sys.Clock.now())
+        note_start(mut pacer, "http://b.test/1", std.sys.Clock.now())
+        assert !(take_turn(mut pacer, mut context) is .Go(_))
+        std.time.sleep(std.time.millis(1))
+        assert take_turn(mut pacer, mut context) is .Go(_)
+    }
+}
+
+test "without a delay the order is the queue's" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://b.test/1", "http://a.test/2"])
+        let pacer = new_pacer(0, DAY_MS)
+        assert next_at(mut pacer, mut context) == "http://a.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://b.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://a.test/2 at 0"
+        assert next_at(mut pacer, mut context) == "nothing at 0"
+    }
+}
+
+test "the pause doubles up to a minute, and starts again after a quiet time" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1"])
+        let pacer = new_pacer(0, DAY_MS)
+        for seconds in [2u64, 4, 8, 16, 32, 60, 60] {
+            assert pause_after_refusal(mut pacer, mut context) == seconds
+        }
+        // Once more than the last pause, counted from its end.
+        std.time.sleep(std.time.seconds(120))
+        assert pause_after_refusal(mut pacer, mut context) == 2
+    }
+}
+
+test "the time that the site names counts, also above a minute" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1"])
+        let pacer = new_pacer(0, DAY_MS)
+        assert pause_after_refusal(mut pacer, mut context, .Some(7000)) == 7
+        assert pause_after_refusal(mut pacer, mut context, .Some(300_000)) == 300
+        // Zero asks for nothing, so the third pause in a row takes its usual length.
+        assert pause_after_refusal(mut pacer, mut context, .Some(0)) == 8
+    }
+}
+
+test "requests refused together count once, keep their place and wait for the longest time" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://a.test/2", "http://a.test/3", "http://b.test/1"])
+        let pacer = new_pacer(0, DAY_MS)
+        let .Some(first) = next_request(mut pacer, mut context) else { assert false; return }
+        let .Some(second) = next_request(mut pacer, mut context) else { assert false; return }
+        refuse(mut pacer, second, .Some(9000))
+        refuse(mut pacer, first, .None)
+        assert pacer.hosts[0].pauses == 1
+        assert next_at(mut pacer, mut context) == "http://b.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://a.test/1 at 9"
+        assert next_at(mut pacer, mut context) == "http://a.test/2 at 9"
+        assert next_at(mut pacer, mut context) == "http://a.test/3 at 9"
+    }
+}
+
+test "a host that refuses for too long is given up, and its requests stay in the queue" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://a.test/2", "http://b.test/1"])
+        let pacer = new_pacer(0, 10_000)
+        // 2, 4 and 8 seconds: the third pause would end after 14.
+        assert pause_after_refusal(mut pacer, mut context) == 2
+        assert next_at(mut pacer, mut context) == "http://b.test/1 at 0"
+        assert pause_after_refusal(mut pacer, mut context) == 4
+        assert pause_after_refusal(mut pacer, mut context) == 8
+        assert next_at(mut pacer, mut context) == "nothing at 6"
+        assert return_to_queue(mut pacer, mut context) == 2
+        let again = new_pacer(0, 10_000)
+        assert next_at(mut again, mut context) == "http://a.test/1 at 6"
+        assert next_at(mut again, mut context) == "http://a.test/2 at 6"
+    }
+}
+
+test "another answer ends the count of the time that a host refuses" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1"])
+        let pacer = new_pacer(0, 10_000)
+        assert pause_after_refusal(mut pacer, mut context, .Some(8000)) == 8
+        accept(mut pacer, "http://a.test/0")
+        assert pause_after_refusal(mut pacer, mut context, .Some(8000)) == 8
+        assert next_at(mut pacer, mut context) == "http://a.test/1 at 16"
+        // Longer than the limit, so there is no point in waiting.
+        refuse(mut pacer, Request.new("http://a.test/1"), .Some(std.u64.MAX))
+        assert pacer.hosts[0].given_up
+    }
+}

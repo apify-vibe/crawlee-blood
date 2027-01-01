@@ -21,6 +21,9 @@ pub struct CrawlStats {
     /// Requests excluded by crawl policy, without retries or a failed handler.
     pub requests_skipped: u64 = 0
     pub retries: u64 = 0
+    /// Requests that are still in the queue because their host answered 429 for too long. Another
+    /// `run` tries them again. Only `HttpCrawler` gives up on a host.
+    pub requests_postponed: u64 = 0
 }
 
 @derive(Copy)
@@ -124,7 +127,7 @@ priv fn finish(mut context: Context, request: Request) {
 /// A request that no handler matches would fail the same way every time.
 priv fn can_retry(error: RouteError) -> bool {
     match error {
-        .HandlerFailed(_) => true
+        .HandlerFailed(_) | .RateLimited { .. } => true
         .NoHandler(_) => false
     }
 }

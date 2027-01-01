@@ -1,0 +1,184 @@
+/// How long requests wait: between two to the same host, and after a host answered 429.
+/// The rules follow the `ThrottlingRequestManager` of Crawlee for Python and for Rust. Different
+/// here: every host is watched, a long `Retry-After` isn't cut short, and a host that refuses for
+/// too long is given up for the run.
+namespace crawlee
+
+priv const FIRST_BACKOFF_NS: u64 = 2_000_000_000
+priv const MAX_BACKOFF_NS: u64 = 60_000_000_000
+/// About 35 years. Longer waits count as this long, so that adding them up can't overflow.
+priv const MAX_WAIT_MS: u64 = 1_099_511_627_776
+
+priv const NOT_STARTED: u64 = 18_446_744_073_709_551_615
+
+/// What is known about a host. All times are readings of `Clock.now`.
+priv struct Host {
+    /// Requests taken from the queue that may not go out yet.
+    waiting: std.VecDeque<Request>
+    /// When the delay between two requests is over. `NOT_STARTED` while a request is taken but
+    /// hasn't started, because the delay counts from its start.
+    delay_until: u64 = 0
+    /// When the pause after a 429 is over.
+    backoff_until: u64 = 0
+    /// A 429 after this time starts again with the shortest pause.
+    forget_at: u64 = 0
+    /// How many pauses there were in a row.
+    pauses: u64 = 0
+    /// When the host began to answer nothing but 429.
+    refused_since: Option<u64> = .None
+    given_up: bool = false
+}
+
+/// Hands out the requests of a queue, each when its host may be asked again.
+priv struct Pacer {
+    delay_ns: u64
+    max_refusal_ns: u64
+    hosts: Vec<Host> = []
+    host_by_name: Map<str, u64> = Map.new()
+}
+
+priv enum Turn {
+    Go(Request)
+    /// Requests are left, but none may go out before this time.
+    WaitUntil(u64)
+    Done
+}
+
+priv fn new_pacer(same_domain_delay_ms: u64, max_rate_limit_ms: u64) -> Pacer {
+    Pacer { delay_ns: to_ns(same_domain_delay_ms), max_refusal_ns: to_ns(max_rate_limit_ms) }
+}
+
+priv fn to_ns(ms: u64) -> u64 {
+    std.num.min(ms, MAX_WAIT_MS) * 1_000_000
+}
+
+/// The next request, after waiting for it if necessary.
+priv fn next_request(mut pacer: Pacer, mut context: Context) -> Option<Request> needs { std.sys.Clock } {
+    loop {
+        match take_turn(mut pacer, mut context) {
+            .Go(request) => return .Some(request)
+            .WaitUntil(time) => std.time.sleep(std.time.nanos(time - std.num.min(time, std.sys.Clock.now())))
+            .Done => return .None
+        }
+    }
+}
+
+/// The next request that may go out now. Those of other hosts pass the ones that have to wait. With a
+/// delay the host gives out no other request until `note_start`.
+priv fn take_turn(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sys.Clock } {
+    // Without a delay and before the first 429 there is nothing to look up.
+    if pacer.delay_ns == 0 && pacer.hosts.is_empty() {
+        return match context.requests.fetch_next() {
+            .Some(request) => .Go(request)
+            .None => .Done
+        }
+    }
+    let now = std.sys.Clock.now()
+    let first: Option<u64> = .None
+    for i in 0..pacer.hosts.len() {
+        if !pacer.hosts[i].waiting.is_empty() { first = earlier_host(pacer, first, i) }
+    }
+    if first is .Some(i) {
+        if opens_at(pacer.hosts[i]) <= now {
+            if pacer.hosts[i].waiting.pop_front() is .Some(request) {
+                if pacer.delay_ns > 0 { pacer.hosts[i].delay_until = NOT_STARTED }
+                return .Go(request)
+            }
+        }
+    }
+    while context.requests.fetch_next() is .Some(request) {
+        let i = host_index(mut pacer, request.url)
+        if !pacer.hosts[i].given_up && opens_at(pacer.hosts[i]) <= now {
+            if pacer.delay_ns > 0 { pacer.hosts[i].delay_until = NOT_STARTED }
+            return .Go(request)
+        }
+        pacer.hosts[i].waiting.push_back(request)
+        first = earlier_host(pacer, first, i)
+    }
+    match first {
+        .Some(i) => .WaitUntil(opens_at(pacer.hosts[i]))
+        .None => .Done
+    }
+}
+
+/// The host that may be asked first: the one found so far, or host `i`. Given up hosts don't count.
+priv fn earlier_host(pacer: Pacer, found: Option<u64>, i: u64) -> Option<u64> {
+    if pacer.hosts[i].given_up { return found }
+    match found {
+        .Some(other) if opens_at(pacer.hosts[other]) <= opens_at(pacer.hosts[i]) => .Some(other)
+        _ => .Some(i)
+    }
+}
+
+priv fn opens_at(host: Host) -> u64 {
+    std.num.max(host.delay_until, host.backoff_until)
+}
+
+/// Hosts are told apart by name, without the port, as in Crawlee.
+priv fn host_index(mut pacer: Pacer, url: str) -> u64 {
+    let name = match try std.url.parse(url) {
+        .Ok(parsed) => parsed.host.clone()
+        .Err(_) => ""
+    }
+    if pacer.host_by_name.get_cloned_str(name) is .Some(i) { return i }
+    let i = pacer.hosts.len()
+    pacer.hosts.push(Host { waiting: std.VecDeque.new() })
+    pacer.host_by_name.insert(name, i)
+    i
+}
+
+/// Starts the delay for the host of a request that was taken, from the time at which it started.
+priv fn note_start(mut pacer: Pacer, url: str, started: u64) {
+    if pacer.delay_ns == 0 { return }
+    let i = host_index(mut pacer, url)
+    pacer.hosts[i].delay_until = started + pacer.delay_ns
+}
+
+/// Puts a request back in front after its host answered 429. `retry_after_ms` is what the host asked
+/// for. Without it the pause doubles each time, from 2 seconds up to 60.
+priv fn refuse(mut pacer: Pacer, move request: Request, retry_after_ms: Option<u64>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let i = host_index(mut pacer, request.url)
+    pacer.hosts[i].waiting.push_front(request)
+    let since = pacer.hosts[i].refused_since ?? now
+    pacer.hosts[i].refused_since = .Some(since)
+
+    let asked = to_ns(retry_after_ms ?? 0)
+    // Requests that were out together are refused together, and that counts as one time.
+    let is_new = now >= pacer.hosts[i].backoff_until
+    if is_new {
+        if now >= pacer.hosts[i].forget_at { pacer.hosts[i].pauses = 0 }
+        let doubled = FIRST_BACKOFF_NS << std.num.min(pacer.hosts[i].pauses, 5).to_u32()
+        pacer.hosts[i].pauses += 1
+        pause(mut pacer.hosts[i], now, if asked > 0 { asked } else { std.num.min(doubled, MAX_BACKOFF_NS) })
+    } else if now + asked > pacer.hosts[i].backoff_until {
+        pause(mut pacer.hosts[i], now, asked)
+    }
+    pacer.hosts[i].given_up = pacer.hosts[i].backoff_until - since > pacer.max_refusal_ns
+}
+
+priv fn pause(mut host: Host, now: u64, length: u64) {
+    host.backoff_until = now + length
+    host.forget_at = now + 2 * length
+}
+
+/// Notes that the host of this URL gave an answer other than 429.
+priv fn accept(mut pacer: Pacer, url: str) {
+    if pacer.hosts.is_empty() { return }
+    let i = host_index(mut pacer, url)
+    pacer.hosts[i].refused_since = .None
+    pacer.hosts[i].given_up = false
+}
+
+/// Puts the requests of given up hosts back into the queue, for a later run, and returns how many.
+priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
+    let returned: u64 = 0
+    for i in 0..pacer.hosts.len() {
+        while pacer.hosts[i].waiting.pop_front() is .Some(request) {
+            let reclaimed = try context.requests.reclaim(request)
+            assert reclaimed is .Ok(_)
+            returned += 1
+        }
+    }
+    returned
+}

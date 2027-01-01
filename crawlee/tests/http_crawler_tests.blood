@@ -21,6 +21,14 @@ priv fn site_response(path: str, earlier_hits: Vec<str>) -> str {
         } else {
             http_reply("503 Service Unavailable", "text/html", "later")
         }
+        "/limited" => if earlier_hits.contains(path) {
+            http_reply("200 OK", "text/html", "<title>Welcome back</title>")
+        } else { limited_reply("1") }
+        // The test clock starts in 1970.
+        "/limited-until" => if earlier_hits.contains(path) {
+            http_reply("200 OK", "text/html", "<title>On the date</title>")
+        } else { limited_reply("Thu, 01 Jan 1970 00:02:00 GMT") }
+        "/closed" => limited_reply("3600")
         _ => page_response(path)
     }
 }
@@ -37,6 +45,10 @@ priv fn page_response(path: str) -> str {
 
 priv fn http_reply(status: str, content_type: str, body: str) -> str {
     "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn limited_reply(retry_after: str) -> str {
+    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: $retry_after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 }
 
 /// Answers one connection at a time until `/stop` is requested, and returns the paths before it.
@@ -158,5 +170,61 @@ test "a request that can't be fetched fails after its retries" {
         let _ = context.add_requests([crawlee.Request.new("http://127.0.0.1/")])
         assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 3 }
         assert recorded(context).len() == 1
+    }
+}
+
+/// Starts a crawler with the given delay and limit that gives up on a request after its first failure.
+priv fn paced_crawler(same_domain_delay_ms: u64, max_rate_limit_ms: u64) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_url_and_status)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        max_request_retries: 0, timeout_ms: 2000, client: LOCAL, same_domain_delay_ms, max_rate_limit_ms
+    })
+}
+
+priv fn save_url_and_status(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(std.json.Value.Str("${context.page.status}"))
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "status 429 pauses the host for as long as the site asks, without counting as a retry" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let start = std.sys.Clock.now()
+        let crawl = crawl_site(paced_crawler(0, 10_000), ["/limited", "/data"])?
+        assert std.sys.Clock.now() - start >= 1_000_000_000
+        assert crawl.hits == ["/limited", "/limited", "/data"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(crawl.context) == ["200", "200"]
+    }
+}
+
+@timeout(ms: 20000)
+test "a Retry-After date is understood" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = crawl_site(paced_crawler(0, 900_000), ["/limited-until"])?
+        assert std.sys.Clock.now() >= 120_000_000_000
+        assert crawl.hits == ["/limited-until", "/limited-until"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1 }
+    }
+}
+
+@timeout(ms: 20000)
+test "requests to a host that is closed for too long stay in the queue" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = crawl_site(paced_crawler(0, 900_000), ["/data", "/closed", "/page/1"])?
+        assert crawl.hits == ["/data", "/closed"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_postponed: 2 }
+    }
+}
+
+@timeout(ms: 20000)
+test "the delay separates requests to one host" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let start = std.sys.Clock.now()
+        let crawl = crawl_site(paced_crawler(150, 0), ["/page/1", "/page/2", "/page/3"])?
+        assert std.sys.Clock.now() - start >= 300_000_000
+        assert crawl.hits == ["/page/1", "/page/2", "/page/3"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 3 }
     }
 }

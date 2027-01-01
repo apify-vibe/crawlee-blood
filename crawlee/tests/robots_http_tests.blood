@@ -1,7 +1,7 @@
 namespace crawlee.tests
 
 /// Reuse the linked site and its /old redirect, but serve a policy on this port.
-priv fn serve_robots_site(listener: std.os.Fd, policy: str, drops: u64 = 0) -> Vec<str>
+priv fn serve_robots_site(listener: std.os.Fd, policy: str, drops: u64 = 0, limited: u64 = 0) -> Vec<str>
     needs { std.sys.Net } fails { std.sys.IoError }
 {
     let hits: Vec<str> = []
@@ -25,7 +25,11 @@ priv fn serve_robots_site(listener: std.os.Fd, policy: str, drops: u64 = 0) -> V
                 hits.push(move path)
                 continue
             }
-            std.sys.Net.send(peer, policy)?
+            if hits.len() < limited {
+                std.sys.Net.send(peer, limited_reply("1"))?
+            } else {
+                std.sys.Net.send(peer, policy)?
+            }
         } else {
             std.sys.Net.send(peer, site_response(path, hits))?
         }
@@ -128,15 +132,13 @@ test "robots rules skip a seed, a discovered link and a redirect target before f
 }
 
 @timeout(ms: 20000)
-test "a 429 or 503 on robots.txt denies that origin while a 404 allows the other" {
+test "a 503 on robots.txt denies that origin while a 404 allows the other" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        for status in ["503 Service Unavailable", "429 Too Many Requests"] {
-            let (crawl, other) = crawl_with_robots(http_reply(status, "text/plain", "later"), false)?
-            assert crawl.hits == ["/robots.txt"]
-            assert other == ["/robots.txt", "/data", "/missing"]
-            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 3 }
-            assert recorded(crawl.context) == ["200 no title", "404 Nothing here"]
-        }
+        let (crawl, other) = crawl_with_robots(http_reply("503 Service Unavailable", "text/plain", "later"), false)?
+        assert crawl.hits == ["/robots.txt"]
+        assert other == ["/robots.txt", "/data", "/missing"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 3 }
+        assert recorded(crawl.context) == ["200 no title", "404 Nothing here"]
     }
 }
 
@@ -151,5 +153,34 @@ test "robots allows a redirect and passes the destination URL to the handler" {
         let crawl = crawl_site(crawler, ["/old"])?
         assert crawl.hits == ["/robots.txt", "/old", "/page/7"]
         assert recorded(crawl.context)[0] == "7"
+    }
+}
+
+@timeout(ms: 20000)
+test "a 429 on robots.txt pauses the host, and the file is asked for once per pause" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_and_follow)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            respect_robots_txt: true, client: LOCAL, timeout_ms: 2000, max_request_retries: 0
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/data"), crawlee.Request.new("$site/missing")])
+        let start = std.sys.Clock.now()
+        scope {
+            let server = fork { serve_robots_site(listener, http_reply("404 Not Found", "text/plain", ""), 0, 1)? }
+            let stats = crawler.run_concurrent(mut context, 2)
+            let took = std.sys.Clock.now() - start
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert took >= 1_000_000_000
+            assert hits[0..2].to_vec() == ["/robots.txt", "/robots.txt"]
+            assert hits.len() == 4
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+        }
     }
 }

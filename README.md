@@ -51,6 +51,11 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
 - `HttpCrawler` supports GET, redirects, and same-host link discovery. It runs
   sequentially by default. `run_concurrent` fetches and parses in batches of
   up to 64 pages, then runs handlers in queue order.
+- `HttpCrawler` can keep a delay between requests to one host. Status 429 pauses
+  the host for the time in `Retry-After`, or for 2 seconds, doubling up to 60. It
+  doesn't count as a retry. After 15 minutes of nothing but 429, the host's
+  requests stay in the queue and the crawl ends without them. Both go by the host
+  of the queued URL, also if it redirects elsewhere.
 - Datasets, key-value stores, and request queues run in memory. Call `save` and
   `load` explicitly. Use a dedicated storage directory because saving replaces
   the previous dataset and queue files.
@@ -88,7 +93,7 @@ HTTP assumes UTF-8 and doesn't decompress responses. `BrowserCrawler` reuses one
 Chromium tab and passes rendered body text to the handler. A URL or text over 1 MiB fails.
 
 This port lacks session pools, proxies, sitemaps,
-throttling, autoscaling, adaptive crawling, and automatic crawl recovery.
+autoscaling, adaptive crawling, and automatic crawl recovery.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
 ## Local crawl benchmarks

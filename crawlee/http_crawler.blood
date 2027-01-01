@@ -27,6 +27,13 @@ pub struct HttpCrawlerOptions {
     pub max_redirects: u32 = 10
     /// Look up the CrawleeBlood rules once per origin before fetching a page.
     pub respect_robots_txt: bool = false
+    /// The shortest time between the starts of two requests to the same host. This and the pause
+    /// after a 429 go by the host of the queued URL: a page that redirects to another host counts
+    /// for the first one.
+    pub same_domain_delay_ms: u64 = 0
+    /// How long a host may answer nothing but 429, including the pause it asks for. After that its
+    /// requests stay in the queue, and the crawl ends without them.
+    pub max_rate_limit_ms: u64 = 900_000
     /// Plain HTTP and private addresses are refused unless this allows them.
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
 }
@@ -70,22 +77,47 @@ pub fn HttpCrawler.on_failed(mut crawler: HttpCrawler, handler: fn(Request, Rout
 }
 
 /// Crawls until the queue in `context` is finished. A network error, a server error (5xx) and a
-/// status that means blocked (401, 403 or 429) are retried. Handlers see every other status, 404 too.
+/// status that means blocked (401 or 403) are retried. Status 429 pauses all requests to the host,
+/// see `RouteError.RateLimited`. Handlers see every other status, 404 too.
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     if crawler.options.respect_robots_txt {
         provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1) }
     }
-    let options = CrawlerOptions { max_request_retries: crawler.options.max_request_retries }
-    crawl(mut context, options, crawler.failed_handler) { request, inner =>
+    let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms)
+    let stats = CrawlStats {}
+    while next_request(mut pacer, mut context) is .Some(request) {
+        note_start(mut pacer, request.url, std.sys.Clock.now())
         let loaded = try load_page(request.url, crawler.options)
-        dispatch_page(crawler, request, mut inner, move loaded)
+        let outcome = dispatch_page(crawler, request, mut context, move loaded)
+        if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+            refuse(mut pacer, request, retry_after_ms)
+        } else {
+            settle(mut pacer, mut context, mut stats, crawler, request, outcome)
+        }
     }
+    stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    stats
+}
+
+/// Finishes an attempt whose answer wasn't 429.
+priv fn settle(
+    mut pacer: Pacer,
+    mut context: Context,
+    mut stats: CrawlStats,
+    crawler: HttpCrawler,
+    request: Request,
+    outcome: Result<(), RouteError>,
+) {
+    accept(mut pacer, request.url)
+    let options = CrawlerOptions { max_request_retries: crawler.options.max_request_retries }
+    finish_attempt(mut context, mut stats, options, crawler.failed_handler, request, outcome)
 }
 
 /// Fetches and parses in batches of up to `concurrency` pages (clamped to 1 through 64).
 /// Handlers run in queue order after each batch, so only the caller updates the shared context.
+/// With `same_domain_delay_ms` a batch holds at most one page of each host.
 pub fn HttpCrawler.run_concurrent(crawler: HttpCrawler, mut context: Context, concurrency: u64) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -98,28 +130,35 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
 {
     let config = crawler.options
     let policies: Map<str, CachedRobots> = Map.new()
-    let options = CrawlerOptions { max_request_retries: config.max_request_retries }
     let limit = if concurrency > 64 { 64u64 } else { concurrency }
+    let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms)
     let stats = CrawlStats {}
-    while context.requests.fetch_next() is .Some(first) {
+    while next_request(mut pacer, mut context) is .Some(first) {
         let batch: Vec<Request> = [first]
         while batch.len() < limit {
-            let .Some(request) = context.requests.fetch_next() else { break }
+            let .Go(request) = take_turn(mut pacer, mut context) else { break }
             batch.push(move request)
         }
-        let pages = if config.respect_robots_txt {
+        let attempts = if config.respect_robots_txt {
             checked_pages(batch, config, mut policies)
         } else {
-            std.tasks.for_n_bounded<Option<Result<Page, RouteError>>>(batch.len(), limit) { i =>
-                .Some(try load_page(batch[i].url, config))
+            std.tasks.for_n_bounded<Attempt>(batch.len(), limit) { i =>
+                Attempt { started: std.sys.Clock.now(), loaded: .Some(try load_page(batch[i].url, config)) }
             }
         }
         let i: u64 = 0
-        for result in move pages {
-            match move result {
-                .Some(loaded) => {
-                    let outcome = dispatch_page(crawler, batch[i], mut context, move loaded)
-                    finish_attempt(mut context, mut stats, options, crawler.failed_handler, batch[i], outcome)
+        let refused: Vec<(u64, Option<u64>)> = []
+        for attempt in move attempts {
+            let Attempt { started, loaded } = move attempt
+            note_start(mut pacer, batch[i].url, started)
+            match move loaded {
+                .Some(page) => {
+                    let outcome = dispatch_page(crawler, batch[i], mut context, move page)
+                    if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+                        refused.push((i, retry_after_ms))
+                    } else {
+                        settle(mut pacer, mut context, mut stats, crawler, batch[i], outcome)
+                    }
                 }
                 .None => {
                     finish(mut context, batch[i])
@@ -128,8 +167,20 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
             }
             i += 1
         }
+        // Each goes in front of the others, so from last to first they keep their order.
+        refused.reverse()
+        for (position, retry_after_ms) in refused { refuse(mut pacer, batch[position].clone(), retry_after_ms) }
     }
+    stats.requests_postponed = return_to_queue(mut pacer, mut context)
     stats
+}
+
+/// What came of one request in a batch.
+priv struct Attempt {
+    /// When its last hop began, by `Clock.now`, or 0 if it never went out.
+    started: u64 = 0
+    /// `None` if robots.txt forbids the page.
+    loaded: Option<Result<Page, RouteError>> = .None
 }
 
 priv fn dispatch_page(
@@ -161,14 +212,24 @@ priv fn load_page(url: str, options: HttpCrawlerOptions) -> Page
     page_from_response(url, response)?
 }
 
-priv fn page_from_response(url: str, response: http.ClientResponse) -> Page fails { RouteError } {
+priv fn page_from_response(url: str, response: http.ClientResponse) -> Page needs { std.sys.Clock } fails { RouteError } {
     let status = response.status
-    if status >= 500 || status == 401 || status == 403 || status == 429 {
+    if status == 429 {
+        fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: retry_after_ms(response) }
+    }
+    if status >= 500 || status == 401 || status == 403 {
         fail RouteError.HandlerFailed { message: "$url responded with status $status" }
     }
     let body = std.text.from_utf8_lossy(response.body)
     let document = crawlee.html.parse(if is_markup(response) { body } else { "" })
     Page { url: response.url.clone(), status, headers: response.headers.clone(), body, document }
+}
+
+/// The pause that the `Retry-After` header asks for, which is a number of seconds or a date.
+priv fn retry_after_ms(response: http.ClientResponse) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(value) = response.header("retry-after") else { return .None }
+    let .Some(wait_ns) = http.parse_retry_after_ns(value) else { return .None }
+    .Some(wait_ns / 1_000_000)
 }
 
 /// A response without a content type counts as HTML, the usual case on small servers.

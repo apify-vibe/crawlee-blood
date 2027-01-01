@@ -15,7 +15,7 @@ priv fn identified_get(url: str, timeout_ms: u64) -> http.ClientRequest fails { 
 }
 
 /// RFC 9309 section 2.3. Apply a redirected policy to the original origin.
-/// Treat rate limiting as temporary unavailability and skip that origin too.
+/// Status 429 pauses the host as it does for a page, and the lookup runs again after that.
 priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRules>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
@@ -28,10 +28,13 @@ priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRul
             error => fail RouteError.HandlerFailed { message: "$origin/robots.txt lookup failed: $error" }
         }
     }
+    if response.status == 429 {
+        fail RouteError.RateLimited { message: "$origin/robots.txt responded with status 429", retry_after_ms: retry_after_ms(response) }
+    }
     if response.is_ok() {
         return .Some(parse_robots(std.text.from_utf8_lossy(response.body), ROBOTS_AGENT))
     }
-    if response.status >= 400 && response.status < 500 && response.status != 429 { return .Some(RobotsRules {}) }
+    if response.status >= 400 && response.status < 500 { return .Some(RobotsRules {}) }
     .None
 }
 
@@ -54,6 +57,11 @@ priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<s
 priv enum PageHop {
     Page(Page)
     Redirect(str)
+}
+
+priv struct HopReply {
+    started: u64
+    hop: Result<PageHop, RouteError>
 }
 
 /// Fetch one hop so the next URL goes back through the same policy check.
@@ -84,41 +92,53 @@ priv fn page_hop(url: http.Url, config: HttpCrawlerOptions, hops: u32) -> PageHo
 /// Resolve policies on the caller before releasing workers. Only redirects
 /// re-enter the loop. Each result keeps its original position for dispatch.
 priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
-    -> Vec<Option<Result<Page, RouteError>>>
+    -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    let pages: Vec<Option<Result<Page, RouteError>>> = [.None for _ in 0..batch.len()]
+    let attempts: Vec<Attempt> = [Attempt {} for _ in 0..batch.len()]
     let pending = [(i, batch[i].url.clone()) for i in 0..batch.len()]
     let hops: u32 = 0
+    // A failed lookup isn't cached, but it counts for everything in this batch.
+    let failures: Map<str, RouteError> = Map.new()
     while !pending.is_empty() {
         let allowed: Vec<(u64, http.Url)> = []
         for (i, address) in pending {
             let .Ok(url) = try http.parse_url(address) else {
-                pages[i] = .Some(.Err(.HandlerFailed { message: "Invalid HTTP URL" }))
+                attempts[i].loaded = .Some(.Err(.HandlerFailed { message: "Invalid HTTP URL" }))
+                continue
+            }
+            let origin = http.origin(url)
+            if failures.get_cloned_str(origin) is .Some(error) {
+                attempts[i].loaded = .Some(.Err(error))
                 continue
             }
             match try check_policy(url, config, mut cache) {
                 .Ok(true) => allowed.push((i, url))
                 .Ok(false) => ()
-                .Err(error) => pages[i] = .Some(.Err(error.clone()))
+                .Err(error) => {
+                    attempts[i].loaded = .Some(.Err(error.clone()))
+                    failures.insert(origin, error.clone())
+                }
             }
         }
         if allowed.is_empty() { break }
-        let replies = std.tasks.for_n_bounded<Result<PageHop, RouteError>>(allowed.len(), allowed.len()) { j =>
-            try page_hop(allowed[j].1, config, hops)
+        let replies = std.tasks.for_n_bounded<HopReply>(allowed.len(), allowed.len()) { j =>
+            HopReply { started: std.sys.Clock.now(), hop: try page_hop(allowed[j].1, config, hops) }
         }
         pending = []
         let j: u64 = 0
         for reply in move replies {
             let i = allowed[j].0
-            match move reply {
-                .Err(error) => pages[i] = .Some(.Err(error))
-                .Ok(.Page(page)) => pages[i] = .Some(.Ok(page))
+            let HopReply { started, hop } = move reply
+            attempts[i].started = started
+            match move hop {
+                .Err(error) => attempts[i].loaded = .Some(.Err(error))
+                .Ok(.Page(page)) => attempts[i].loaded = .Some(.Ok(page))
                 .Ok(.Redirect(address)) => pending.push((i, address))
             }
             j += 1
         }
         if !pending.is_empty() { hops += 1 }
     }
-    pages
+    attempts
 }

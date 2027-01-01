@@ -32,8 +32,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let context = crawlee.Context.new()
         let _ = context.add_requests([crawlee.Request.new(args[0])])
         let stats = crawler.run(mut context)
-        if stats.requests_failed != 0 {
-            std.sys.Stdio.eprintln("${stats.requests_failed} failed requests")
+        if stats.requests_failed != 0 || stats.requests_postponed != 0 {
+            std.sys.Stdio.eprintln("${stats.requests_failed} failed and ${stats.requests_postponed} postponed requests")
             return 1
         }
         for item in context.dataset.get_data() {

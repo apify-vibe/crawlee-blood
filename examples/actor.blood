@@ -58,7 +58,7 @@ priv fn run(actor: crawlee.Actor, local_test: bool)
     let crawler = crawlee.HttpCrawler.new(move router, options)
     let stats = crawler.run(mut context)
     for row in context.dataset.get_data() { actor.push_data(row)? }
-    if stats.requests_failed != 0 { fail crawlee.ActorError { message: "Some pages failed" } }
+    if stats.requests_failed != 0 || stats.requests_postponed != 0 { fail crawlee.ActorError { message: "Some pages failed" } }
 }
 
 pub fn main() -> u8 {

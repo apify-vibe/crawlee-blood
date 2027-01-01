@@ -5,6 +5,11 @@ namespace crawlee
 pub enum RouteError {
     NoHandler { label: Option<str> }
     HandlerFailed { message: str }
+    /// The site asks for fewer requests. `HttpCrawler` then pauses all requests to the host, for
+    /// `retry_after_ms` if the site named a time, and tries again without counting it as a retry.
+    /// It makes this error from status 429, and handlers can return it too. Other crawlers treat it
+    /// like `HandlerFailed`.
+    RateLimited { message: str, retry_after_ms: Option<u64> }
 }
 
 @derive(Copy)

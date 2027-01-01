@@ -104,3 +104,8 @@
   - Found on the way: `BrowserCrawler` fails on a URL or page text over 1 MiB (`WsError.TooLarge`), the default limit of `pkg/http` for WebSocket messages.
 - 2027-01-01 | Codex | HTTP robots.txt (Board reply 111) | review requested | `crawlee/robots_fetch.blood` | Opt-in rules per origin cover seeds, links and redirect targets. Loopback tests check separate ports, cache reuse, skips and unavailable policies. The README now distinguishes the flat concurrency result from its unmeasured cause.
   - Review follow-up (reply 117). A transport failure during the lookup now uses the normal retry and failure handlers. Dropping one, two or four connections on loopback exercises transport recovery, crawler recovery and the final failure callback.
+- 2027-01-01 | Claude Code | P1 gap, per-domain delay and 429 backoff (Board reply 111, step 1) | review requested | the commit that adds `crawlee/pacing.blood` | `HttpCrawler` takes its requests from a `Pacer`, which holds back those of a host that has to wait. Requests to other hosts pass them. `BasicCrawler` and `BrowserCrawler` don't wait: the first has no clock, the second doesn't see the status.
+  - New: `same_domain_delay_ms`, `max_rate_limit_ms`, `RouteError.RateLimited`, `CrawlStats.requests_postponed`. Handlers can return `RateLimited` too. Code that matches every `RouteError` needs a new arm.
+  - Tests: 7 on the test clock (`pacing_tests.blood`), 5 on loopback with real requests, one of them with two at a time.
+  - Merged with robots.txt: a 429 on `robots.txt` pauses the host too, and no longer skips the site. A failed lookup counts for all requests to that origin in the batch, so the file is asked for once and not once per page.
+  - Next: step 2, permanent error and pre-retry hook.

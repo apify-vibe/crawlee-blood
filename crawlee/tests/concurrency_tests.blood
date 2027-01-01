@@ -99,3 +99,17 @@ test "concurrent fetches retry only failures and call the failed handler once" {
         assert rows[2].ends_with("/broken responded with status 500")
     }
 }
+
+@timeout(ms: 20000)
+test "concurrent requests to a limited host are tried again after its pause" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let start = std.sys.Clock.now()
+        let (result, peak) = crawl_slow_site(["/limited", "/data", "/missing"], 2)?
+        assert std.sys.Clock.now() - start >= 1_000_000_000
+        assert peak <= 2
+        // The third request waits for the pause too, behind the refused one.
+        assert result.hits.len() == 4
+        assert result.hits[2] == "/limited" || result.hits[3] == "/limited"
+        assert result.stats == crawlee.CrawlStats { requests_finished: 3 }
+    }
+}
