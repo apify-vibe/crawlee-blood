@@ -15,6 +15,41 @@ test "HTTP request fields survive JSON and request queue persistence" {
     }
 }
 
+/// Read a complete HTTP request, returning the ASCII header block and raw body bytes.
+priv fn capture_http_bytes(listener: std.os.Fd, response: str) -> (str, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let received = std.bytes.Bytes.new()
+    let head_end: u64 = 0
+    let content_length: u64 = 0
+    let has_head = false
+    while std.sys.Net.recv(peer, mut received)? > 0 {
+        let raw = received.view_of()
+        if !has_head {
+            let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+            if end == raw.len() { continue }
+            has_head = true
+            head_end = end
+            let head_text = std.text.from_utf8_lossy(raw[0..end])
+            for line in head_text.split("\r\n") {
+                if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                    content_length = std.num.parse_u64(line[15..].trim()) ?? 0
+                }
+            }
+        }
+        if raw.len() >= head_end + 4 + content_length { break }
+    }
+    std.sys.Net.send(peer, response)?
+    let raw = received.view_of()
+    if !has_head { return (std.text.from_utf8_lossy(raw), []) }
+    let head = std.text.from_utf8_lossy(raw[0..head_end])
+    let body_start = head_end + 4
+    let body_end = std.num.min(raw.len(), body_start + content_length)
+    let body: Vec<u8> = []
+    for i in body_start..body_end { body.push(raw[i]) }
+    (head, body)
+}
+
 /// Read a complete HTTP request, including a body sent after the headers.
 priv fn capture_http(listener: std.os.Fd, response: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let peer = std.sys.Net.accept(listener)?
@@ -265,6 +300,457 @@ test "HTTP request 429 pauses the host but never requeues a POST, even on a redi
                 // Only /data remains queued. Counting the POST as postponed would replay it on resume.
                 assert stats == crawlee.CrawlStats { requests_failed: 1, requests_postponed: 1 }
             }
+        }
+    }
+}
+
+priv fn sample_binary_body() -> Vec<u8> {
+    [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x80, 0xfe, 0xff]
+}
+
+test "HTTP binary request fields survive JSON and request queue persistence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let binary = crawlee.Request.with_key("https://example.org/upload", "upload:bin")
+        binary.method = "POST"
+        binary.payload_bytes = .Some(sample_binary_body())
+        binary.headers.insert("Content-Type", "application/protobuf")
+        assert crawlee.Request.decode(binary.encode())? == binary
+
+        let empty = crawlee.Request.with_key("https://example.org/upload", "upload:empty")
+        empty.method = "PUT"
+        empty.payload_bytes = .Some([])
+        assert crawlee.Request.decode(empty.encode())? == empty
+
+        let queue = crawlee.RequestQueue.new()
+        assert queue.add(binary.clone())
+        assert queue.add(empty.clone())
+        queue.save("http-bin-storage")?
+        let saved = crawlee.RequestQueue.load("http-bin-storage")?
+        assert saved.fetch_next() == .Some(binary)
+        assert saved.fetch_next() == .Some(empty)
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP binary request bodies reach the server across all body methods, including on 307 and 308 redirects" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = local_crawler(save_url_and_status, 0)
+        let payload = sample_binary_body()
+        for (method, code, custom_ct) in [
+            ("POST", "307", false),
+            ("PUT", "308", true),
+            ("PATCH", "307", true),
+            ("DELETE", "308", false),
+            ("OPTIONS", "307", true),
+        ] {
+            let request = crawlee.Request.new("$site/send")
+            request.method = method.clone()
+            request.headers.insert("X-Test", "kept")
+            if custom_ct { request.headers.insert("Content-Type", "application/protobuf") }
+            request.payload_bytes = .Some(payload.clone())
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request])
+            scope {
+                let server = fork {
+                    let first = capture_http_bytes(listener, "HTTP/1.1 $code Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")?
+                    let second = capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))?
+                    (first, second)
+                }
+                let stats = crawler.run(mut context)
+                let ((first_head, first_body), (second_head, second_body)) = server.join()?
+                assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                assert first_head.starts_with("$method /send HTTP/1.1")
+                assert second_head.starts_with("$method /echo HTTP/1.1")
+                let expected_ct = if custom_ct { "Content-Type: application/protobuf" } else { "Content-Type: application/octet-stream" }
+                for head in [first_head, second_head] {
+                    assert head.contains("X-Test: kept")
+                    assert head.contains(expected_ct)
+                    assert head.split("Content-Type:").len() == 2
+                }
+                assert first_body == payload
+                assert second_body == payload
+            }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP empty binary request body sends zero bytes with application/octet-stream" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let empty = crawlee.Request.new("$site/empty")
+        empty.method = "POST"
+        empty.payload_bytes = .Some([])
+        let empty_context = crawlee.Context.new()
+        let _ = empty_context.add_requests([empty])
+        let crawler = local_crawler(save_url_and_status, 0)
+        scope {
+            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))? }
+            let stats = crawler.run(mut empty_context)
+            let (head, body) = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert head.starts_with("POST /empty HTTP/1.1")
+            assert head.contains("Content-Type: application/octet-stream")
+            assert body.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP binary request never sends a payload across origins on 307 or 308" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move b)
+        let from = "http://127.0.0.1:${std.sys.Net.local_port(a)?}/send"
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}"
+        let payload = sample_binary_body()
+        let request = crawlee.Request.new(from)
+        request.method = "POST"
+        request.payload_bytes = .Some(payload.clone())
+        for code in ["307", "308"] {
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request.clone()])
+            let response = "HTTP/1.1 $code Redirect\r\nLocation: $to/done\r\nContent-Length: 0\r\n\r\n"
+            let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+            scope {
+                let first = fork { (capture_http_bytes(a, response)?, capture_http_bytes(a, response)?) }
+                let other = fork { serve_site(b)? }
+                let stats = redirect_crawler(false).run(mut context)
+                let streamed = try crawlee.download(request, options, 1024) { _ => true }
+                let stop = try crawlee.fetch("$to/stop", 2000, LOCAL)
+                let hits = other.join()
+                let ((_, page_body), (_, file_body)) = first.join()?
+                let _ = stop?
+                assert page_body == payload && file_body == payload
+                assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                assert streamed is .Err(.Permanent { message: "Refusing to send a payload to another origin" })
+                assert hits?.is_empty()
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP binary request on a cross-origin 303 loses the payload and private headers, including with robots" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move b)
+        let from = "http://127.0.0.1:${std.sys.Net.local_port(a)?}/send"
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}/done"
+        let payload = sample_binary_body()
+        for robots in [false, true] {
+            let request = crawlee.Request.new(from)
+            request.method = "POST"
+            request.payload_bytes = .Some(payload.clone())
+            for name in ["Cookie", "X-Private", "Authorization"] {
+                request.headers.insert(name.clone(), "first origin only")
+            }
+            let crawler = redirect_crawler(robots)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request])
+            scope {
+                let server = fork {
+                    let policy = http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /")
+                    let a_policy = if robots { capture_http(a, policy)? } else { "" }
+                    let start = capture_http_bytes(a, "HTTP/1.1 303 See Other\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
+                    let b_policy = if robots { capture_http(b, policy)? } else { "" }
+                    let finish = capture_http_bytes(b, http_reply("200 OK", "text/plain", "ok"))?
+                    (a_policy, start, b_policy, finish)
+                }
+                let stats = crawler.run_concurrent(mut context, 2)
+                let (a_policy, (start_head, start_body), b_policy, (finish_head, finish_body)) = server.join()?
+                assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                assert recorded(context) == ["done", "ok"]
+                assert start_head.starts_with("POST /send ") && start_body == payload
+                assert start_head.contains("X-Private: first origin only")
+                assert finish_head.starts_with("GET /done ") && !finish_head.contains("Content-Type:")
+                assert finish_body.is_empty()
+                for wire in [a_policy, b_policy, finish_head] {
+                    assert !wire.contains("first origin only")
+                    if robots { assert wire.contains("User-Agent: CrawleeBlood") }
+                }
+            }
+        }
+    }
+}
+
+priv fn serve_binary_site(listener: std.os.Fd) -> Vec<(str, str, Vec<u8>)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<(str, str, Vec<u8>)> = []
+    loop {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let received = std.bytes.Bytes.new()
+        let head_end: u64 = 0
+        let content_length: u64 = 0
+        let has_head = false
+        while std.sys.Net.recv(peer, mut received)? > 0 {
+            let raw = received.view_of()
+            if !has_head {
+                let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+                if end == raw.len() { continue }
+                has_head = true
+                head_end = end
+                let head_text = std.text.from_utf8_lossy(raw[0..end])
+                for line in head_text.split("\r\n") {
+                    if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                        content_length = std.num.parse_u64(line[15..].trim()) ?? 0
+                    }
+                }
+            }
+            if raw.len() >= head_end + 4 + content_length { break }
+        }
+        let raw = received.view_of()
+        let head = std.text.from_utf8_lossy(if has_head { raw[0..head_end] } else { raw })
+        let words = head.split(" ")
+        let method = if words.len() > 0 { words[0].clone() } else { "" }
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        let body: Vec<u8> = []
+        if has_head {
+            let body_start = head_end + 4
+            let body_end = std.num.min(raw.len(), body_start + content_length)
+            for i in body_start..body_end { body.push(raw[i]) }
+        }
+        let response = match path {
+            "/stop" => http_reply("200 OK", "text/plain", "done")
+            "/robots.txt" => http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /")
+            "/broken" => http_reply("500 Internal Server Error", "text/plain", "boom")
+            _ => http_reply("200 OK", "text/plain", "ok")
+        }
+        std.sys.Net.send(peer, response)?
+        if path == "/stop" { break }
+        hits.push((method, path, body))
+    }
+    hits
+}
+
+@timeout(ms: 20000)
+test "HTTP binary request validation, Expect handling and non-replayable writes" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, respect_robots_txt: true, timeout_ms: 2000
+        })
+        let get_bin = crawlee.Request.with_key("$site/get-bin", "get-bin")
+        get_bin.payload_bytes = .Some([0u8, 255])
+        let get_empty = crawlee.Request.with_key("$site/get-empty", "get-empty")
+        get_empty.payload_bytes = .Some([])
+        let head_bin = crawlee.Request.with_key("$site/head-bin", "head-bin")
+        head_bin.method = "HEAD"
+        head_bin.payload_bytes = .Some([0u8, 255])
+        let head_empty = crawlee.Request.with_key("$site/head-empty", "head-empty")
+        head_empty.method = "HEAD"
+        head_empty.payload_bytes = .Some([])
+        let both = crawlee.Request.with_key("$site/both", "both")
+        both.method = "POST"
+        both.payload = .Some("text")
+        both.payload_bytes = .Some([1u8])
+        let empty_expect = crawlee.Request.with_key("$site/empty-expect", "empty-expect")
+        empty_expect.method = "POST"
+        empty_expect.payload_bytes = .Some([])
+        empty_expect.headers.insert("Expect", "100-continue")
+
+        let payload = sample_binary_body()
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([get_bin, get_empty, head_bin, head_empty, both, empty_expect])
+        scope {
+            let server = fork { serve_binary_site(listener)? }
+            let invalid = crawler.run(mut context)
+            let post = crawlee.Request.with_key("$site/broken", "post-broken")
+            post.method = "POST"
+            post.payload_bytes = .Some(payload.clone())
+            let patch = crawlee.Request.with_key("$site/broken", "patch-broken")
+            patch.method = "PATCH"
+            patch.payload_bytes = .Some(payload.clone())
+            let _ = context.add_requests([post, patch])
+            let failed = crawler.run(mut context)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert hits == [
+                ("GET", "/robots.txt", []),
+                ("POST", "/broken", payload.clone()),
+                ("PATCH", "/broken", payload.clone()),
+            ]
+            assert invalid == crawlee.CrawlStats { requests_failed: 6 }
+            assert failed == crawlee.CrawlStats { requests_failed: 2 }
+        }
+
+        // Expect: 100-continue is accepted when payload_bytes is non-empty.
+        let with_expect = crawlee.Request.new("$site/expect")
+        with_expect.method = "POST"
+        with_expect.payload_bytes = .Some(payload.clone())
+        with_expect.headers.insert("Expect", "100-continue")
+        let ok_context = crawlee.Context.new()
+        let _ = ok_context.add_requests([with_expect])
+        scope {
+            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))? }
+            let stats = local_crawler(save_url_and_status, 0).run(mut ok_context)
+            let (head, body) = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert head.contains("Expect: 100-continue")
+            assert body == payload
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "download streams a response for a binary request body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let payload = sample_binary_body()
+        let request = crawlee.Request.new("$site/upload")
+        request.method = "POST"
+        request.headers.insert("Content-Type", "image/png")
+        request.payload_bytes = .Some(payload.clone())
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+        let reply_bytes: Vec<u8> = [0x00u8, 0xde, 0xad, 0xbe, 0xef]
+        let response_head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+        let response = std.bytes.Bytes.new()
+        response.push_str(response_head)
+        response.push_bytes(reply_bytes.view_of())
+        let output: Vec<u8> = []
+        scope {
+            let server = fork {
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let received = std.bytes.Bytes.new()
+                let head_end: u64 = 0
+                let content_length: u64 = 0
+                let has_head = false
+                while std.sys.Net.recv(peer, mut received)? > 0 {
+                    let raw = received.view_of()
+                    if !has_head {
+                        let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+                        if end == raw.len() { continue }
+                        has_head = true
+                        head_end = end
+                        let head_text = std.text.from_utf8_lossy(raw[0..end])
+                        for line in head_text.split("\r\n") {
+                            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                                content_length = std.num.parse_u64(line[15..].trim()) ?? 0
+                            }
+                        }
+                    }
+                    if raw.len() >= head_end + 4 + content_length { break }
+                }
+                std.sys.Net.send(peer, response.view_of())?
+                let raw = received.view_of()
+                let head = std.text.from_utf8_lossy(raw[0..head_end])
+                let body: Vec<u8> = []
+                for i in (head_end + 4)..std.num.min(raw.len(), head_end + 4 + content_length) { body.push(raw[i]) }
+                (head, body)
+            }
+            let streamed = try crawlee.download(request, options, 1024) { chunk =>
+                for byte in chunk { output.push(byte) }
+                true
+            }
+            let (head, body) = server.join()?
+            let info = streamed?
+            assert head.starts_with("POST /upload HTTP/1.1")
+            assert head.contains("Content-Type: image/png")
+            assert body == payload
+            assert info.status == 200 && info.bytes_written == 5
+            assert output == reply_bytes
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP binary request body and download pass verbatim through a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_url = "http://127.0.0.1:${std.sys.Net.local_port(proxy_listener)?}"
+        let proxies = crawlee.ProxyConfiguration.new([proxy_url])?
+        proxies.allow_private_ips = true
+        let options = crawlee.HttpCrawlerOptions {
+            client: LOCAL,
+            proxies: .Some(proxies),
+            timeout_ms: 2000,
+            max_request_retries: 0,
+        }
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, options)
+
+        let payload = sample_binary_body()
+        let req = crawlee.Request.new("http://127.0.0.1:9/upload")
+        req.method = "POST"
+        req.headers.insert("X-Test", "proxy")
+        req.payload_bytes = .Some(payload.clone())
+
+        let dl_req = crawlee.Request.new("http://127.0.0.1:9/download")
+        dl_req.method = "PUT"
+        dl_req.headers.insert("Content-Type", "application/protobuf")
+        dl_req.payload_bytes = .Some(payload.clone())
+
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([req])
+        let output: Vec<u8> = []
+        scope {
+            let server = fork {
+                let first = capture_http_bytes(proxy_listener, http_reply("200 OK", "text/plain", "ok"))?
+                let second = capture_http_bytes(proxy_listener, http_reply("200 OK", "application/octet-stream", "done"))?
+                (first, second)
+            }
+            let stats = crawler.run(mut context)
+            let streamed = try crawlee.download(dl_req, options, 1024) { chunk =>
+                for byte in chunk { output.push(byte) }
+                true
+            }
+            let ((head1, body1), (head2, body2)) = server.join()?
+            let info = streamed?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert head1.starts_with("POST http://127.0.0.1:9/upload HTTP/1.1")
+            assert head1.contains("X-Test: proxy")
+            assert head1.contains("Content-Type: application/octet-stream")
+            assert body1 == payload
+            assert head2.starts_with("PUT http://127.0.0.1:9/download HTTP/1.1")
+            assert head2.contains("Content-Type: application/protobuf")
+            assert body2 == payload
+            assert info.status == 200 && info.bytes_written == 4
+            assert output == [100u8, 111, 110, 101]
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP legacy bodyless POST with user_data.__crawlee.payloadBase64 sends no outbound body" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let seed = crawlee.Request.with_key("$site/legacy", "a")
+        seed.method = "POST"
+        seed.user_data = std.json.Value.parse(r#"{"__crawlee":{"payloadBase64":"YWJj"}}"#)?
+        let initial = crawlee.Context.new()
+        let _ = initial.add_requests([seed])
+        initial.save("legacy-http")?
+        let reloaded = crawlee.Context.load("legacy-http")?
+        let crawler = local_crawler(save_url_and_status, 0)
+        scope {
+            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))? }
+            let stats = crawler.run(mut reloaded)
+            let (head, body) = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert head.starts_with("POST /legacy HTTP/1.1")
+            assert !head.contains("Content-Type:")
+            assert body.is_empty()
         }
     }
 }

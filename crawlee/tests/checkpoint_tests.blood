@@ -511,6 +511,55 @@ test "a restart keeps the method, headers and payload, and never finds rows of a
     }
 }
 
+priv fn sends_binary(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    if request.unique_key == "upload" {
+        if request.retry_count == 0 { return .Err(.HandlerFailed { message: "later" }) }
+        return .Ok(())
+    }
+    let upload = keyed("upload")
+    upload.method = "POST"
+    upload.payload_bytes = .Some([0x00u8, 0x89, 0x50, 0xfe, 0xff])
+    upload.headers.insert("Content-Type", "application/octet-stream")
+    let _ = context.add_requests([upload])
+    .Ok(())
+}
+
+test "a restart keeps binary payload_bytes across every checkpoint cut and preflight rejects conflicts" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let plan = Plan { crawler: crawler_with(sends_binary), seed: "home", rows: ["home", "upload"], links: [("home", "upload")] }
+        for options in [EVERY_REQUEST, AT_THE_END] {
+            let cut: u64 = 0
+            while provide { std.sys.MemFs } {
+                let rows = survives_cut(plan, options, cut)?
+                let loaded = crawlee.Context.load("storage")?
+                assert loaded.requests.total_count() == 2
+                for entry in loaded.requests.entries {
+                    if entry.request.unique_key != "upload" { continue }
+                    assert entry.depth == 1
+                    assert entry.request.method == "POST"
+                    assert entry.request.payload is .None
+                    assert entry.request.payload_bytes == .Some([0x00u8, 0x89, 0x50, 0xfe, 0xff])
+                    assert entry.request.headers.get_cloned_str("Content-Type") == .Some("application/octet-stream")
+                }
+                rows
+            } is .Some(_) { cut += 1 }
+            assert cut > 10
+        }
+        provide { std.sys.MemFs } {
+            let context = crawlee.Context.new()
+            let bad = keyed("both")
+            bad.method = "POST"
+            bad.payload = .Some("text")
+            bad.payload_bytes = .Some([0u8])
+            let _ = context.add_requests([bad])
+            let saved: Option<()> = try context.save("conflict-ctx")
+            assert saved is .None
+            assert !std.sys.Fs.exists("conflict-ctx")?
+        }
+    }
+}
+
 test "the last checkpoint after a critical error holds the interrupted request in its old place" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let context = crawlee.Context.new()

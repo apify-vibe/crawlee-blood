@@ -283,6 +283,119 @@ test "requests that would come back changed are refused before anything is writt
     }
 }
 
+test "binary payloads persist in top-level payload_base64 without touching user_data.__crawlee" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("a")])
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler { _req, mut ctx =>
+            let child = keyed("b")
+            child.method = "POST"
+            child.payload_bytes = .Some([0x89u8, 0x50, 0x4e, 0x47, 0x00, 0x80, 0xfe, 0xff])
+            child.label = .Some("UPLOAD")
+            child.user_data = json(r#"{"__crawlee":{"state":6},"page":1}"#) ?? std.json.Value.Null
+            let _ = ctx.add_requests([child])
+            .Ok(())
+        }
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_requests: 1 })
+        let _ = crawler.run(mut context)
+
+        let empty = crawlee.Request.with_key("https://example.org/empty", "empty")
+        empty.method = "PUT"
+        empty.payload_bytes = .Some([])
+        assert context.add_requests([empty.clone()]) == 1
+
+        context.requests.save("storage")?
+        // Non-binary requests omit payload_base64 entirely.
+        let seed_json = json(std.sys.Fs.read_text("$QUEUE/$FILE_OF_A")?)?
+        assert (try seed_json.get("payload_base64")) is .Err(_)
+
+        let child_json = json(std.sys.Fs.read_text("$QUEUE/$FILE_OF_B")?)?
+        assert child_json.get("payload")?.is_null()
+        assert child_json.get("payload_base64")?.as_str() == .Some("iVBORwCA/v8=")
+        assert child_json.get("user_data")? == json(
+            r#"{"__crawlee":{"state":6,"crawlDepth":1},"label":"UPLOAD","page":1}"#
+        )?
+
+        let loaded = crawlee.RequestQueue.load("storage")?
+        assert loaded.entries[1].depth == 1
+        let expected_b = keyed("b")
+        expected_b.method = "POST"
+        expected_b.payload_bytes = .Some([0x89u8, 0x50, 0x4e, 0x47, 0x00, 0x80, 0xfe, 0xff])
+        expected_b.label = .Some("UPLOAD")
+        expected_b.user_data = json(r#"{"__crawlee":{"state":6},"page":1}"#)?
+        assert loaded.fetch_next() == .Some(expected_b)
+        assert loaded.fetch_next() == .Some(empty)
+    }
+}
+
+test "binary payload storage preserves legacy __crawlee.payloadBase64 metadata and empty __crawlee at depth 0" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Regression 1: a legacy bodyless POST with user_data.__crawlee.payloadBase64 stays bodyless.
+        queue_of(["a"]).save("legacy")?
+        std.sys.write_text(
+            "legacy/request_queues/default/$FILE_OF_A",
+            r#"{"unique_key":"a","url":"https://example.org/post","method":"POST","payload":null,"headers":{},"user_data":{"__crawlee":{"payloadBase64":"YWJj"}},"retry_count":0,"no_retry":false,"loaded_url":null,"handled_at":null}"#
+        )?
+        let legacy_loaded = crawlee.RequestQueue.load("legacy")?
+        let assert .Some(legacy_req) = legacy_loaded.fetch_next()
+        assert legacy_req.method == "POST"
+        assert legacy_req.payload is .None
+        assert legacy_req.payload_bytes is .None
+        assert legacy_req.user_data == json(r#"{"__crawlee":{"payloadBase64":"YWJj"}}"#)?
+
+        // Regression 2: a binary POST with an empty user_data.__crawlee: {} at depth 0 preserves it verbatim.
+        let queue = crawlee.RequestQueue.new()
+        let bin_req = crawlee.Request.with_key("https://example.org/post", "a")
+        bin_req.method = "POST"
+        bin_req.payload_bytes = .Some([0x00u8, 0xff])
+        bin_req.user_data = json(r#"{"__crawlee":{}}"#)?
+        assert queue.add(bin_req.clone())
+        queue.save("empty-crawlee")?
+        let reloaded = crawlee.RequestQueue.load("empty-crawlee")?
+        let assert .Some(loaded_bin) = reloaded.fetch_next()
+        assert loaded_bin == bin_req
+        assert loaded_bin.payload_bytes == .Some([0x00u8, 0xff])
+        assert loaded_bin.user_data == json(r#"{"__crawlee":{}}"#)?
+    }
+}
+
+test "conflicting or malformed binary payloads are refused on save and load" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Save refusal before creating any files: both payload and payload_bytes set.
+        let conflict = queue_of(["good"])
+        let bad = crawlee.Request.with_key("https://example.org/", "a")
+        bad.method = "POST"
+        bad.payload = .Some("text")
+        bad.payload_bytes = .Some([1u8, 2])
+        assert conflict.add(bad)
+        let saved_conflict: Option<()> = try conflict.save("conflict-storage")
+        assert saved_conflict is .None
+        assert !std.sys.Fs.exists("conflict-storage")?
+
+        // Load refusals: non-string, malformed base64, non-canonical base64, and payload+payload_base64 conflict.
+        queue_of(["a"]).save("storage")?
+        for bad_val in ["123", "[]", r#""not!base64""#, r#""abc""#, r#""AB==""#] {
+            std.sys.write_text("$QUEUE/$FILE_OF_A", "{\"unique_key\":\"a\",\"url\":\"https://example.org/\",\"payload_base64\":$bad_val}")?
+            let msg = try { let _ = crawlee.RequestQueue.load("storage")?; "" } catch {
+                crawlee.StorageError { path, reason } => "$path: $reason"
+                std.sys.IoError { .. } => "I/O error"
+            }
+            assert msg.starts_with("$QUEUE/$FILE_OF_A: ")
+            assert msg.contains("payload_base64")
+        }
+        std.sys.write_text(
+            "$QUEUE/$FILE_OF_A",
+            r#"{"unique_key":"a","url":"https://example.org/","method":"POST","payload":"hi","payload_base64":"AA=="}"#
+        )?
+        let both_msg = try { let _ = crawlee.RequestQueue.load("storage")?; "" } catch {
+            crawlee.StorageError { path, reason } => "$path: $reason"
+            std.sys.IoError { .. } => "I/O error"
+        }
+        assert both_msg.starts_with("$QUEUE/$FILE_OF_A: request has both payload and payload_base64")
+    }
+}
+
 test "a label in user_data that isn't text is kept" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         assert can_save(.None, r#"{"label":7}"#)?

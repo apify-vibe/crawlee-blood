@@ -14,11 +14,19 @@ priv fn wire_request(request: Request, config: HopOptions) -> http.ClientRequest
     }
     if (try http.parse_url(request.url)) is .Err(_) { fail RouteError.Permanent { message: "Invalid HTTP URL" } }
     let wire = http.ClientRequest.new(method, request.url).with_timeout(http.ClientTimeout { total_ms: config.timeout_ms })
+    if request.payload is .Some(_) && request.payload_bytes is .Some(_) {
+        fail RouteError.Permanent { message: "Request cannot have both payload and payload_bytes" }
+    }
     if request.payload is .Some(data) {
         if method == .Get || method == .Head {
             fail RouteError.Permanent { message: "GET and HEAD requests cannot have a payload" }
         }
         wire.body = .Text { data: data.clone() }
+    } else if request.payload_bytes is .Some(data) {
+        if method == .Get || method == .Head {
+            fail RouteError.Permanent { message: "GET and HEAD requests cannot have a payload" }
+        }
+        wire.body = .Bytes { data: data.clone() }
     }
     // It would reach the page's server.
     for name in request.headers.keys_view() {

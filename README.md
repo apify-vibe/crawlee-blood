@@ -90,9 +90,14 @@ let _ = context.add_requests([request])
 ```
 
 GET is the default. GET and HEAD reject bodies. POST, PUT, PATCH, DELETE
-and OPTIONS accept UTF-8 payloads. Queue deduplication still uses the request
-key, so give different searches distinct keys. Queue files store headers and
-payloads in plain text. Keep credentials out of them.
+and OPTIONS accept UTF-8 text via `payload` (defaulting to
+`text/plain; charset=utf-8`) or raw bytes via `payload_bytes` (defaulting to
+`application/octet-stream`) when `Content-Type` is not set in `headers`.
+Setting both `payload` and `payload_bytes` on one request fails validation.
+Queue deduplication still uses the request key, so give different searches
+distinct keys. Queue files store headers, text payloads and base64-encoded
+binary payloads (in `payload_base64`, omitted for non-binary requests) without
+encryption. Keep credentials out of them.
 
 The HTTP crawler never retries POST or PATCH. A redirect to a different
 origin drops caller headers and fails if it would forward a nonempty body.

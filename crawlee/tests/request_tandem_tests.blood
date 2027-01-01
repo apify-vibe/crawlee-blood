@@ -102,3 +102,60 @@ test "sitemap tandem refuses a plain list or incomplete loader progress" {
         assert partial is .None
     }
 }
+
+test "request list and tandem preserve binary payload_bytes and reject conflicting requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let transferred_bin = Request.with_key("https://a.test/bin", "bin:1")
+        transferred_bin.method = "POST"
+        transferred_bin.payload_bytes = .Some([0x89u8, 0x50, 0x00, 0x80, 0xfe, 0xff])
+        transferred_bin.headers.insert("Content-Type", "application/protobuf")
+
+        let remaining_bin = Request.with_key("https://a.test/bin", "bin:2")
+        remaining_bin.method = "PUT"
+        remaining_bin.payload_bytes = .Some([0x00u8, 0x01, 0xff])
+
+        let remaining_empty = Request.with_key("https://a.test/bin", "bin:empty")
+        remaining_empty.method = "PATCH"
+        remaining_empty.payload_bytes = .Some([])
+
+        let manager = RequestManagerTandem.new(RequestList.stream())
+        let conflict = Request.with_key("https://a.test/bad", "bad:both")
+        conflict.method = "POST"
+        conflict.payload = .Some("text")
+        conflict.payload_bytes = .Some([1u8])
+        assert (try manager.list.add(conflict.clone())) is .Err(_)
+        assert (try manager.list.add_chunk([remaining_bin.clone(), conflict], "cursor-bad")) is .Err(_)
+        assert manager.list.cursor() is .None
+        assert manager.list.pending_count() == 0
+
+        let legacy_meta = Request.with_key("https://a.test/meta", "meta:1")
+        legacy_meta.user_data = std.json.Value.parse(r#"{"__crawlee":{"payloadBase64":"AA=="}}"#)?
+        assert manager.list.add(legacy_meta.clone())?
+
+        assert manager.list.add_chunk([transferred_bin.clone(), remaining_bin.clone(), remaining_empty.clone()], "cursor-1")?
+        manager.list.close()
+        assert manager.refill(2) == 2
+        manager.save("storage")?
+
+        let restored = RequestManagerTandem.load("storage")?
+        assert restored.list.cursor() == .Some("cursor-1")
+        assert restored.refill(4) == 2
+        assert restored.list.is_finished()
+        assert restored.context.requests.fetch_next() == .Some(legacy_meta)
+        assert restored.context.requests.fetch_next() == .Some(transferred_bin)
+        assert restored.context.requests.fetch_next() == .Some(remaining_bin)
+        assert restored.context.requests.fetch_next() == .Some(remaining_empty)
+
+        // Tampered request_list.json with both payload and payloadBytes is rejected on load.
+        let path = request_list_path("storage")
+        let state = read_json<RequestListState>(path)?
+        let bad_remaining = Request.with_key("https://a.test/tampered", "tampered")
+        bad_remaining.method = "POST"
+        bad_remaining.payload = .Some("hi")
+        bad_remaining.payload_bytes = .Some([1u8])
+        state.remaining.push(bad_remaining)
+        write_json(path, state)?
+        let tampered: Option<RequestManagerTandem> = try RequestManagerTandem.load("storage")
+        assert tampered is .None
+    }
+}

@@ -97,6 +97,8 @@ priv struct StoredRequest {
     url: str
     method: str = "GET"
     payload: Option<str> = .None
+    @std.Json(omit_empty)
+    payload_base64: Option<str> = .None
     headers: Map<str, str> = Map.new()
     user_data: std.json.Value = empty_user_data()
     retry_count: u64 = 0
@@ -471,7 +473,7 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
     for path in request_files(folder)? {
         let stored = read_json<StoredRequest>(path)?
         let depth = take_depth(mut stored, path)?
-        let request = from_stored(stored)
+        let request = from_stored(stored, path)?
         if stored.handled_at is .None {
             waiting.push((request, depth))
         } else if add_at_depth(mut queue, request.clone(), depth) {
@@ -550,8 +552,14 @@ priv fn stored_request(request: Request, depth: u64, move handled_at: Option<str
 }
 
 /// The file keeps the label in `user_data.label`. A request that has its own text there, or both,
-/// would come back changed, so it is refused.
+/// would come back changed, so it is refused. A request cannot carry both text and binary payloads.
 priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
+    if request.payload is .Some(_) && request.payload_bytes is .Some(_) {
+        fail StorageError {
+            path: path.clone()
+            reason: "request ${request.unique_key} cannot have both payload and payload_bytes"
+        }
+    }
     let .Object { keys, values } = request.user_data else {
         fail StorageError { path: path.clone(), reason: "user_data of ${request.unique_key} isn't a JSON object" }
     }
@@ -566,11 +574,16 @@ priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> 
         }
         user_data.push(keys[index], values[index])
     }
+    let payload_base64: Option<str> = match request.payload_bytes {
+        .Some(bytes) => .Some(std.enc.base64_str(bytes, .Standard))
+        .None => .None
+    }
     StoredRequest {
         unique_key: request.unique_key.clone()
         url: request.url.clone()
         method: request.method.clone()
         payload: request.payload.clone()
+        payload_base64
         headers: request.headers.clone()
         user_data: user_data.finish()
         retry_count: request.retry_count
@@ -578,7 +591,25 @@ priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> 
     }
 }
 
-priv fn from_stored(stored: StoredRequest) -> Request {
+priv fn from_stored(stored: StoredRequest, path: str) -> Request fails { StorageError } {
+    if stored.payload is .Some(_) && stored.payload_base64 is .Some(_) {
+        fail StorageError {
+            path: path.clone()
+            reason: "request has both payload and payload_base64"
+        }
+    }
+    let payload_bytes: Option<Vec<u8>> = match stored.payload_base64 {
+        .Some(encoded) => {
+            let decoded = std.enc.base64_decode_vec_with(encoded, .Standard, .Strict) catch {
+                std.Malformed { at } => fail StorageError {
+                    path: path.clone()
+                    reason: "payload_base64 isn't valid base64 at byte $at"
+                }
+            }
+            .Some(move decoded)
+        }
+        .None => .None
+    }
     let label: Option<str> = .None
     let user_data = std.json.object()
     if stored.user_data is .Object { keys, values } {
@@ -595,6 +626,7 @@ priv fn from_stored(stored: StoredRequest) -> Request {
         unique_key: stored.unique_key.clone()
         method: stored.method.clone()
         payload: stored.payload.clone()
+        payload_bytes
         headers: stored.headers.clone()
         label
         user_data: user_data.finish()

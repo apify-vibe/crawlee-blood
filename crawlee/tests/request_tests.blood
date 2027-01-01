@@ -33,9 +33,24 @@ test "request JSON uses Crawlee field names and preserves nested user data" {
     let text = request.encode()
     let json = std.json.Value.parse(text)?
     assert json.get("uniqueKey")?.as_str() == .Some("item:1")
+    assert (try json.get("payloadBytes")) is .Err(_)
     assert json.get("userData")? == request.user_data
     assert json.get("retryCount")?.as_u64() == .Some(2)
     assert crawlee.Request.decode(text)? == request
+}
+
+test "request JSON round trips binary payloads, including empty bytes" {
+    let binary = crawlee.Request.with_key("https://example.org/upload", "upload:bin")
+    binary.method = "POST"
+    binary.payload_bytes = .Some([0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x80, 0xfe, 0xff])
+    let encoded = binary.encode()
+    assert crawlee.Request.decode(encoded)? == binary
+
+    let empty = crawlee.Request.with_key("https://example.org/upload", "upload:empty")
+    empty.method = "POST"
+    empty.payload_bytes = .Some([])
+    let empty_encoded = empty.encode()
+    assert crawlee.Request.decode(empty_encoded)? == empty
 }
 
 test "request JSON round trips generated keys, labels and retry counts" (seed: u64, mut t: std.Tape) {

@@ -10,8 +10,13 @@ pub struct Request {
     pub method: str = "GET",
     /// Headers and payload are stored in the queue. Keep credentials out of saved requests.
     pub headers: Map<str, str> = Map.new(),
-    /// UTF-8 bytes. Defaults to text/plain unless the headers set Content-Type.
+    /// UTF-8 bytes. Defaults to text/plain; charset=utf-8 unless the headers set Content-Type.
+    /// Cannot be set together with `payload_bytes`.
     pub payload: Option<str> = .None,
+    /// Raw bytes for binary or non-UTF-8 bodies. Defaults to application/octet-stream unless the
+    /// headers set Content-Type. Cannot be set together with `payload`.
+    @std.Json(omit_empty)
+    pub payload_bytes: Option<Vec<u8>> = .None,
     pub label: Option<str> = .None,
     pub user_data: std.json.Value = empty_user_data(),
     pub retry_count: u64 = 0,
