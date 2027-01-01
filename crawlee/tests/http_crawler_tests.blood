@@ -285,3 +285,64 @@ test "a refused connection is retried" {
         assert local_crawler(save_url_and_status, 2).run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 2 }
     }
 }
+
+/// Gives the same answer for every path except `/home`, which has no links.
+priv fn serve_answer(listener: std.os.Fd, answer: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        if path == "/home" || path == "/stop" {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/html", "<title>Home</title>"))?
+        } else {
+            std.sys.Net.send(peer, answer)?
+        }
+        if path == "/stop" { break }
+        hits.push(move path)
+    }
+    hits
+}
+
+@timeout(ms: 20000)
+test "after a redirect to another host only links back to the first one are followed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port: 0 }, std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move second)
+        let a = "http://127.0.0.1:${std.sys.Net.local_port(first)?}"
+        let b = "http://127.0.0.2:${std.sys.Net.local_port(second)?}"
+        let moved = "HTTP/1.1 302 Found\r\nLocation: $b/moved\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let links = "<title>Moved</title><a href='/relative'>1</a> <a href='$b/absolute'>2</a> <a href='$a/home'>3</a>"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$a/start")])
+        scope {
+            let server = fork { serve_answer(first, moved)? }
+            let other = fork { serve_answer(second, http_reply("200 OK", "text/html", links))? }
+            let stats = local_crawler(save_and_follow, 0).run(mut context)
+            let stop = try crawlee.fetch("$a/stop", 2000, LOCAL)
+            let other_stop = try crawlee.fetch("$b/stop", 2000, LOCAL)
+            let hits = server.join()
+            let other_hits = other.join()?
+            let _ = stop?
+            let _ = other_stop?
+            assert hits? == ["/start", "/home"]
+            assert other_hits == ["/moved"]
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert recorded(context) == ["200 Moved", "200 Home"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "after a redirect on the same host relative links start from the loaded page" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = crawl_site(local_crawler(save_and_follow), ["/old"])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 11 }
+        for hit in crawl.hits { assert hit == "/old" || hit.starts_with("/page/") }
+    }
+}

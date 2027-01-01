@@ -15,6 +15,8 @@ pub struct Page {
 /// What a handler of an `HttpCrawler` works with.
 pub struct HttpContext {
     pub crawl: Context
+    /// The URL of the request, before redirects.
+    pub request_url: str
     pub page: Page
     /// What the page was fetched with, or `None` without a `session_pool`. Unless the handler marks
     /// it, success lowers its error score and an error raises it. Changes stay when the handler fails.
@@ -62,14 +64,15 @@ pub fn HttpContext.push_data(mut context: HttpContext, move item: std.json.Value
     context.crawl.push_data(move item)
 }
 
-/// Queues the page's links that stay on the same host, as Crawlee does by default, and returns how
-/// many were new. The requests get `label`.
+/// Queues the page's links that stay on the host of the request, as Crawlee does by default, and
+/// returns how many were new. If a redirect left that host, relative links lead to the other one and
+/// are dropped. The requests get `label`.
 pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = .None) -> u64 {
     if context.crawl.child_depth is .None { return 0 }
     let requests: Vec<Request> = []
     let links = context.page.document.links(context.page.url) ?? []
     for link in links {
-        if !is_same_host(link, context.page.url) { continue }
+        if !is_same_host(link, context.request_url) { continue }
         let request = Request.new(link)
         request.label = label.clone()
         requests.push(move request)
@@ -317,7 +320,7 @@ priv fn dispatch_page(
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
             let start = begin_writes(mut context)
-            let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), page, session }
+            let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), request_url: request.url.clone(), page, session }
             let outcome = try crawler.router.dispatch(request, mut visit)
             let HttpContext { crawl, session: marked, .. } = move visit
             context = crawl
@@ -381,9 +384,9 @@ priv fn is_markup(response: http.ClientResponse) -> bool {
     content_type.contains("html") || content_type.contains("xml")
 }
 
-/// Whether `link` is an HTTP URL on the host of `page_url`. The port doesn't matter, as in Crawlee.
-priv fn is_same_host(link: str, page_url: str) -> bool {
-    match (try std.url.parse(link), try std.url.parse(page_url)) {
+/// Whether `link` is an HTTP URL on the host of `request_url`. The port doesn't matter, as in Crawlee.
+priv fn is_same_host(link: str, request_url: str) -> bool {
+    match (try std.url.parse(link), try std.url.parse(request_url)) {
         (.Ok(a), .Ok(b)) => (a.scheme == "http" || a.scheme == "https") && a.host == b.host
         _ => false
     }
