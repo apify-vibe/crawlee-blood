@@ -1,0 +1,16 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Request receipts",
+    "properties": {
+        "dataset": {
+            "type": "string",
+            "title": "Request receipts",
+            "template": "{{links.apiDefaultDatasetUrl}}/items"
+        },
+        "receipt": {
+            "type": "string",
+            "title": "Queue receipt",
+            "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/OUTPUT"
+        }
+    }
+}

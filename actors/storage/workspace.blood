@@ -1,0 +1,9 @@
+/// Crawlee in Blood. `toolchain` has to match BLOOD_VERSION in the Containerfile.
+Workspace {
+    members: [".actor"]
+    toolchain: "0.0.29"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

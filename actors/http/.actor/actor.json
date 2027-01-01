@@ -1,0 +1,16 @@
+{
+    "actorSpecification": 1,
+    "name": "crawlee-blood-http",
+    "title": "BLOOD HTTP Link Crawler",
+    "description": "Follow same-host links and extract titles and headings from up to 100 pages.",
+    "version": "0.1",
+    "meta": {
+        "generatedBy": "Codex GPT-6"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "./Dockerfile"
+}

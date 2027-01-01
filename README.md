@@ -57,6 +57,9 @@ The [example package](examples/package.blood) pins the separate
 [API client](https://github.com/apify-vibe/apify-client-blood) to Git commits.
 The crawler library itself needs neither package.
 
+Run `scripts/test-actors.sh` to build and test the [standalone Actors](docs/actor.md#standalone-actors)
+for link discovery, JavaScript rendering, and queue receipts with optional event charging.
+
 ## What works
 
 - `BasicCrawler` processes a FIFO queue with duplicate filtering, label routing,

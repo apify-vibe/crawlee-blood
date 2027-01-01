@@ -1,0 +1,66 @@
+namespace example
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Input {
+    quantity: u64
+    unit_price_cents: u64
+}
+
+priv fn collect(_request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    let row = std.json.object()
+    row.push("summary", .Str(text.clone()))
+    context.push_data(row.finish())
+    .Ok(())
+}
+
+priv fn run(actor: apify_sdk.Actor)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let raw = actor.get_input()?
+    let input = std.json.decode<Input>(raw.encode()) catch {
+        _ => fail apify_client.ActorError { message: "Expected integer quantity and unitPriceCents" }
+    }
+    let quantity = input.quantity
+    let cents = input.unit_price_cents
+    if quantity < 1 || quantity > 100 || cents < 1 || cents > 1_000_000 {
+        fail apify_client.ActorError { message: "Expected 1 to 100 items at 1 to 1,000,000 cents each" }
+    }
+    std.sys.Stdio.write_out("Rendering cart in Chromium\n") ?? ()
+    // Chromium runs without a sandbox. Only bounded integers can enter this built-in page.
+    let page = "data:text/html,<body>Loading<script>document.body.textContent='Total: '+($quantity*$cents)+' cents'</script>"
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.with_key(page, "cart")])
+    let crawler = crawlee.BrowserCrawler.new(collect, crawlee.CrawlerOptions { max_request_retries: 0 })
+    crawler.disable_chromium_sandbox = true
+    let result = crawler.run(mut context) catch {
+        _ => fail apify_client.ActorError { message: "Could not launch Chromium" }
+    }
+    let rows = context.dataset.get_data()
+    if result.stats.requests_finished != 1 || rows.len() != 1 {
+        fail apify_client.ActorError { message: "Chromium failed to render the cart" }
+    }
+    let summary = rows[0].get("summary") ?? std.json.Value.Null
+    if summary.as_str() != .Some("Total: ${quantity * cents} cents") {
+        fail apify_client.ActorError { message: "Unexpected rendered cart total" }
+    }
+    actor.push_data(rows[0])?
+    std.sys.Stdio.write_out("Saved 1 item. Done\n") ?? ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let .Ok(actor) = try apify_sdk.Actor.init() else {
+            std.sys.Stdio.eprintln("Invalid Actor environment")
+            return 1
+        }
+        let outcome = try run(actor)
+        actor.exit()
+        if outcome is .Err(error) {
+            std.sys.Stdio.eprintln(error.message)
+            return 1
+        }
+        0
+    }
+}

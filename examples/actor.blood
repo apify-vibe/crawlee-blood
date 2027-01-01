@@ -26,9 +26,10 @@ priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> 
 }
 
 priv fn run(actor: apify_sdk.Actor, local_test: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
+    std.sys.Stdio.write_out("Starting page crawl\n") ?? ()
     let raw = actor.get_input()?
     let input = std.json.decode<Input>(raw.encode()) catch {
         _ => fail apify_client.ActorError { message: "Expected startUrls with a url per entry" }
@@ -43,6 +44,9 @@ priv fn run(actor: apify_sdk.Actor, local_test: bool)
         }
         let allowed = if local_test { url.scheme == "http" && url.host == "127.0.0.1" } else { url.scheme == "https" }
         if !allowed || !url.userinfo.is_empty() { fail apify_client.ActorError { message: "Disallowed start URL" } }
+        // Queries and fragments can include credentials.
+        let visible = url.text.split("?")[0].split("#")[0]
+        std.sys.Stdio.write_out("Start URL: $visible\n") ?? ()
         let _ = context.add_requests([crawlee.Request.new(url.text)])
     }
     let router = crawlee.Router.new<crawlee.HttpContext>()
@@ -57,7 +61,9 @@ priv fn run(actor: apify_sdk.Actor, local_test: bool)
     } else { crawlee.HttpCrawlerOptions {} }
     let crawler = crawlee.HttpCrawler.new(move router, options)
     let stats = crawler.run(mut context)
-    for row in context.dataset.get_data() { actor.push_data(row)? }
+    let rows = context.dataset.get_data()
+    for row in rows { actor.push_data(row)? }
+    std.sys.Stdio.write_out("Items saved: ${rows.len()}\n") ?? ()
     if stats.requests_failed != 0 || stats.requests_postponed != 0 { fail apify_client.ActorError { message: "Some pages failed" } }
 }
 
@@ -74,6 +80,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(error.message)
             return 1
         }
+        std.sys.Stdio.write_out("Done\n") ?? ()
         0
     }
 }

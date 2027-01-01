@@ -1,6 +1,6 @@
 {
     "actorSpecification": 1,
-    "name": "crawlee-blood",
+    "name": "crawlee-blood-example",
     "title": "Crawlee BLOOD Page Titles",
     "description": "Extract page titles and final URLs from up to 100 public HTTPS pages with this experimental BLOOD port of Crawlee.",
     "version": "0.1",
