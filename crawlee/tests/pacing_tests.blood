@@ -9,7 +9,7 @@ priv fn queued(urls: [str]) -> Context {
 
 /// The next request's URL and the second at which it starts.
 priv fn next_at(mut pacer: Pacer, mut context: Context) -> str needs { std.sys.Clock } {
-    match next_request(mut pacer, mut context) {
+    match next_request(mut pacer, mut context, { _, _ => true }) {
         .Some(request) => {
             note_start(mut pacer, request.url, std.sys.Clock.now())
             "${request.url} at ${std.sys.Clock.now() / 1_000_000_000}"
@@ -22,7 +22,7 @@ priv fn next_at(mut pacer: Pacer, mut context: Context) -> str needs { std.sys.C
 priv fn pause_after_refusal(mut pacer: Pacer, mut context: Context, retry_after_ms: Option<u64> = .None) -> u64
     needs { std.sys.Clock }
 {
-    let .Some(request) = next_request(mut pacer, mut context) else { return 0 }
+    let .Some(request) = next_request(mut pacer, mut context, { _, _ => true }) else { return 0 }
     let refused_at = std.sys.Clock.now()
     refuse(mut pacer, request, retry_after_ms)
     (pacer.hosts[0].backoff_until - refused_at) / 1_000_000_000
@@ -34,10 +34,10 @@ test "route errors: a critical stop returns delayed requests without counting th
     provide { std.sys.Clock.Test } {
         let context = queued(["http://a.test/1", "http://a.test/2", "http://b.test/1"])
         let pacer = new_pacer(5000, DAY_MS)
-        let assert .Some(first) = next_request(mut pacer, mut context)
+        let assert .Some(first) = next_request(mut pacer, mut context, { _, _ => true })
         note_start(mut pacer, first.url, std.sys.Clock.now())
         finish(mut context, first)
-        let assert .Some(second) = next_request(mut pacer, mut context)
+        let assert .Some(second) = next_request(mut pacer, mut context, { _, _ => true })
         assert second.url == "http://b.test/1"
         defer_interrupted(mut pacer.limits, mut context, second)
         assert return_to_queue(mut pacer, mut context) == 0
@@ -130,8 +130,8 @@ test "requests refused together count once, keep their place and wait for the lo
     provide { std.sys.Clock.Test } {
         let context = queued(["http://a.test/1", "http://a.test/2", "http://a.test/3", "http://b.test/1"])
         let pacer = new_pacer(0, DAY_MS)
-        let .Some(first) = next_request(mut pacer, mut context) else { assert false; return }
-        let .Some(second) = next_request(mut pacer, mut context) else { assert false; return }
+        let .Some(first) = next_request(mut pacer, mut context, { _, _ => true }) else { assert false; return }
+        let .Some(second) = next_request(mut pacer, mut context, { _, _ => true }) else { assert false; return }
         refuse(mut pacer, second, .Some(9000))
         refuse(mut pacer, first, .None)
         assert pacer.hosts[0].pauses == 1

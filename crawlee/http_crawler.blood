@@ -95,13 +95,20 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
+    run_pages(crawler, mut context) { _, _ => true }
+}
+
+/// The sequential loop. `save` is `save_if_due`.
+priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u64) -> bool) -> CrawlStats
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
     if crawler.options.respect_robots_txt {
-        provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1) }
+        provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1, save) }
     }
     let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
-    while next_request(mut pacer, mut context) is .Some(request) {
+    while next_request(mut pacer, mut context, save) is .Some(request) {
         note_start(mut pacer, request.url, std.sys.Clock.now())
         let loaded = try load_page(request, crawler.options)
         prepare_children(mut context, request, crawler.options.max_depth)
@@ -112,8 +119,10 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
             settle(mut pacer, mut context, mut stats, crawler, request, outcome)
             if stats.critical_error is .Some(_) { break }
         }
+        if !save(context, 0) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    let _ = save(context, u64.MAX)
     stats
 }
 
@@ -159,14 +168,14 @@ pub fn HttpCrawler.run_concurrent(crawler: HttpCrawler, mut context: Context, co
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     if concurrency <= 1 { return crawler.run(mut context) }
-    run_batches(crawler, mut context, concurrency)
+    run_batches(crawler, mut context, concurrency) { _, _ => true }
 }
 
-priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64) -> CrawlStats
+priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64, save: (Context, u64) -> bool) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let limit = std.num.min(64, concurrency)
-    drive_batches(crawler, mut context, limit, false) { _batch => limit }
+    drive_batches(crawler, mut context, limit, false, save) { _batch => limit }
 }
 
 /// Both scheduling modes use the same queue, pacing, policy checks and dispatch order.
@@ -175,6 +184,7 @@ priv fn drive_batches(
     mut context: Context,
     initial: u64,
     measure: bool,
+    save: (Context, u64) -> bool,
     next_limit: (BatchLoad) -> u64,
 ) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -185,7 +195,7 @@ priv fn drive_batches(
     let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     let stats = CrawlStats {}
-    while next_request(mut pacer, mut context) is .Some(first) {
+    while next_request(mut pacer, mut context, save) is .Some(first) {
         let batch: Vec<Request> = [first]
         while batch.len() < limit {
             let .Go(request) = take_turn(mut pacer, mut context) else { break }
@@ -244,8 +254,10 @@ priv fn drive_batches(
             activity.dispatch_ns = std.sys.Clock.now() - dispatch_start
             limit = next_limit(activity)
         }
+        if !save(context, 0) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    let _ = save(context, u64.MAX)
     stats
 }
 

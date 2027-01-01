@@ -88,7 +88,7 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
         return BrowserRun { stats: checked, pid: child.pid() }
     }
     let handler = crawler.handler
-    let stats = crawl(mut context, crawler.options, crawler.on_failure) { request, inner =>
+    let stats = crawl(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
         match try rendered_text(port, request.url) {
             .Ok(text) => handler(request, text, mut inner).clone()
             .Err(error) => .Err(.HandlerFailed { message: error.message.clone() })
@@ -108,7 +108,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context) 
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
     let handler = crawler.handler
-    while next_request(mut pacer, mut context) is .Some(request) {
+    while next_request(mut pacer, mut context, { _, _ => true }) is .Some(request) {
         let page = try checked_text(port, request.url, mut policies)
         if page is .Err(.RateLimited { retry_after_ms, .. }) {
             refuse(mut pacer, request, retry_after_ms)

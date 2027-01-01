@@ -98,16 +98,17 @@ pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request,
 
 /// Crawls queued requests and handler additions within this run's limits.
 pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
-    crawl(mut context, crawler.options, crawler.on_failure) { request, inner =>
+    crawl(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
         try crawler.router.dispatch(request, mut inner)
     }
 }
 
-/// The sequential loop. `handle` is one attempt at one request.
+/// The sequential loop. `handle` is one attempt at one request, and `save` is `save_if_due`.
 priv fn crawl(
     mut context: Context,
     options: CrawlerOptions,
     on_failure: FailureHandlers,
+    save: (Context, u64) -> bool,
     handle: (Request, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats {
     // A handler may enqueue children, but must return before this same queue can be drained.
@@ -122,8 +123,10 @@ priv fn crawl(
         end_writes(mut context, start, outcome)
         finish_attempt(mut context, mut stats, mut limits, options.max_request_retries, on_failure, request, outcome)
         if stats.critical_error is .Some(_) { break }
+        if !save(context, 0) { break }
     }
     restore_pending(mut limits, mut context)
+    let _ = save(context, u64.MAX)
     stats
 }
 

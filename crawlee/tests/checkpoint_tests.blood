@@ -1,0 +1,319 @@
+/// Crawls that stop at a checkpoint or in the middle of one, and go on from the files.
+namespace crawlee.tests
+
+priv fn program_is_gone() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Invalid, "the program is gone")
+}
+
+/// Takes one of the changes that are left. Fails when there are none.
+priv fn take_change(left: std.sync.Atomic<u64>) fails { std.sys.IoError } {
+    let now = left.load(.SeqCst)
+    if now == 0 { fail program_is_gone() }
+    left.store(now - 1, .SeqCst)
+}
+
+/// A file system that allows this many renames and removals and then refuses them, which leaves the
+/// files as if the program had been killed there.
+layer CutFs(changes: u64): std.sys.Fs needs { std.sys.Fs } {
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new(changes)
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        take_change(left)?
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        take_change(left)?
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// A file system that works until this many checkpoints are complete. The metadata of the queue is
+/// the last file of each.
+layer StopAfter(checkpoints: u64): std.sys.Fs needs { std.sys.Fs } {
+    let left: std.sync.Atomic<u64> = std.sync.Atomic.new(checkpoints)
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if left.load(.SeqCst) == 0 { fail program_is_gone() }
+        std.sys.Fs.rename_os(from, to)?
+        if to.display_safe().ends_with("request_queues/default/__metadata__.json") { take_change(left)? }
+    }
+    ..
+}
+
+priv const EVERY_REQUEST: crawlee.CheckpointOptions = crawlee.CheckpointOptions { storage_dir: "storage", interval_ms: 0 }
+
+/// Adds the request with the next number, so its depth is its number.
+priv fn follows_chain(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    let number = std.num.parse_u64(request.unique_key) ?? 0
+    let _ = context.add_requests([keyed("${number + 1}")])
+    .Ok(())
+}
+
+priv fn chain_crawler(max_requests: u64 = u64.MAX) -> crawlee.BasicCrawler {
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(follows_chain)
+    crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 3, max_requests })
+}
+
+/// Kills a crawl after this many changes to the files and lets another one go on from what is there,
+/// which has to find everything. `links` names which request adds which. Returns how many rows
+/// there are at the end, or `.None` if the first crawl got to its end.
+priv fn survives_cut(crawler: crawlee.BasicCrawler, expected: [str], links: [(str, str)], cut: u64) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let is_complete = provide { CutFs(cut) } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed(expected[0])])
+        let stats: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut context, EVERY_REQUEST)
+        // The queue in memory is whole again after a failure.
+        let _ = crawler.run(mut context)
+        assert recorded(context) == expected.to_vec()
+        stats is .Some(_)
+    }
+    let context = crawlee.Context.load("storage")?
+    let rows = recorded(context)
+    for entry in context.requests.entries {
+        let key = entry.request.unique_key
+        if entry.state != .Handled { continue }
+        assert rows.contains(key)
+        for (parent, child) in links { assert parent != key || context.requests.entry_by_key.contains_str(child) }
+    }
+    let _ = context.add_requests([keyed(expected[0])])
+    let _ = crawler.run_with_checkpoints(mut context, EVERY_REQUEST)?
+    assert context.requests.is_finished()
+    let all = recorded(context)
+    for row in expected { assert all.contains(row) }
+    for row in all { assert expected.to_vec().contains(row) }
+    if is_complete { .None } else { .Some(all.len()) }
+}
+
+test "a crawl killed anywhere loses nothing, and repeats only what wasn't marked as handled" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let links = [("home", "a"), ("home", "b"), ("b", "c")]
+        let cut: u64 = 0
+        let most_rows: u64 = 0
+        while provide { std.sys.MemFs } { survives_cut(crawler_with(follows_links), ["home", "a", "b", "c"], links, cut)? } is .Some(rows) {
+            most_rows = std.num.max(most_rows, rows)
+            cut += 1
+        }
+        assert cut > 20
+        // Killed inside a checkpoint, one row was there before its request was marked as handled.
+        assert most_rows == 5
+    }
+}
+
+test "max_depth counts from the seeds after a restart too, wherever the crawl was killed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let links = [("0", "1"), ("1", "2"), ("2", "3")]
+        let cut: u64 = 0
+        while provide { std.sys.MemFs } { survives_cut(chain_crawler(), ["0", "1", "2", "3"], links, cut)? } is .Some(_) { cut += 1 }
+        assert cut > 20
+    }
+}
+
+test "what happens after the last checkpoint is done again, without repeated rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("0")])
+        let options = crawlee.CheckpointOptions { storage_dir: "storage" }
+        assert chain_crawler(2).run_with_checkpoints(mut context, options)?.requests_finished == 2
+        // This part of the crawl is never saved.
+        assert chain_crawler(1).run(mut context).requests_finished == 1
+        assert recorded(context) == ["0", "1", "2"]
+
+        let resumed = crawlee.Context.load("storage")?
+        assert recorded(resumed) == ["0", "1"]
+        assert resumed.add_requests([keyed("0")]) == 0
+        assert chain_crawler().run_with_checkpoints(mut resumed, options)?.requests_finished == 2
+        assert recorded(resumed) == ["0", "1", "2", "3"]
+        assert recorded(crawlee.Context.load("storage")?) == ["0", "1", "2", "3"]
+    }
+}
+
+test "a directory that can't be written stops the crawl before its first request" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { CutFs(0) } {
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([keyed("home")])
+            let stats: Option<crawlee.CrawlStats> = try crawler_with(follows_links).run_with_checkpoints(mut context, EVERY_REQUEST)
+            assert stats is .None
+            assert recorded(context).is_empty()
+        }
+    }
+}
+
+test "a record that changes its type never makes the store unreadable" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for cut in 0..10 {
+            provide { std.sys.MemFs } {
+                let store = crawlee.KeyValueStore.new()
+                store.set("state", json(r#"{"page":1}"#)?)
+                store.save("storage")?
+                store.set("state", json(r#""not { JSON""#)?)
+                provide { CutFs(cut) } { let _: Option<()> = try store.save("storage") }
+                let loaded = crawlee.KeyValueStore.load("storage")?.get("state")
+                assert loaded is .None || loaded == store.get("state") || loaded == .Some(json(r#"{"page":1}"#)?)
+                store.save("storage")?
+                assert crawlee.KeyValueStore.load("storage")?.get("state") == store.get("state")
+            }
+        }
+    }
+}
+
+/// Crawls the site until this many checkpoints are written, as if the program were killed then, and
+/// goes on from the files. Returns what they held, and the crawl after that.
+priv fn crash_and_resume(crawler: crawlee.HttpCrawler, paths: [str], checkpoints: u64, concurrency: u64 = 1) -> (crawlee.Context, SiteCrawl)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.test.Asserts }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    scope {
+        let server = fork { serve_site(listener)? }
+        let both: Option<(crawlee.Context, crawlee.Context, crawlee.CrawlStats)> = try crawl_twice(crawler, ["$site$path" for path in paths], checkpoints, concurrency)
+        let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stopped?
+        let assert .Some((saved, context, stats)) = both
+        (saved, SiteCrawl { context, stats, hits })
+    }
+}
+
+priv fn crawl_twice(crawler: crawlee.HttpCrawler, urls: [str], checkpoints: u64, concurrency: u64) -> (crawlee.Context, crawlee.Context, crawlee.CrawlStats)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    provide { StopAfter(checkpoints) } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new(url) for url in urls])
+        let stats: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut context, EVERY_REQUEST, concurrency)
+        assert stats is .None
+    }
+    let saved = crawlee.Context.load("storage")?
+    let context = crawlee.Context.load("storage")?
+    let stats = crawler.run_with_checkpoints(mut context, EVERY_REQUEST, concurrency)?
+    (saved, context, stats)
+}
+
+@timeout(ms: 20000)
+test "requests of a paused host are in the checkpoint and run after the restart" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // The checkpoints: at the start, after the refusal, and before the pause, when the crawler
+        // holds both requests. The next one fails after the pause.
+        let (saved, resumed) = crash_and_resume(paced_crawler(0, 10_000), ["/limited", "/data"], 3)?
+        assert saved.requests.pending_count() == 2 && saved.requests.total_count() == 2
+        assert recorded(saved).is_empty()
+        assert resumed.stats == crawlee.CrawlStats { requests_finished: 2 }
+        assert resumed.hits == ["/limited", "/limited", "/limited", "/data"]
+        assert recorded(resumed.context) == ["200", "200"]
+    }
+}
+
+@timeout(ms: 20000)
+test "a linked site goes on at the saved depth over HTTP" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for (robots, concurrency) in [(false, 1u64), (true, 1), (false, 4), (true, 4)] {
+            // Page 1 is saved at depth one. Without its depth the crawl would reach page 4 and more.
+            let (saved, resumed) = crash_and_resume(limited_crawler(100, 2, robots), ["/page/0"], 2, concurrency)?
+            assert recorded(saved) == ["200 Page 0"]
+            assert saved.requests.pending_count() == 1
+            assert resumed.stats.requests_finished == 3
+            assert recorded(resumed.context) == ["200 Page 0", "200 Page 1", "200 Page 2", "200 Page 3"]
+        }
+    }
+}
+
+/// Adds a POST request, whose first attempt writes a row and then fails.
+priv fn sends_form(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    if request.unique_key == "form" {
+        if request.retry_count == 0 { return .Err(.HandlerFailed { message: "later" }) }
+        return .Ok(())
+    }
+    let form = keyed("form")
+    form.method = "POST"
+    form.payload = .Some("čaj=1")
+    form.headers.insert("X-Form", "kept")
+    let _ = context.add_requests([form])
+    .Ok(())
+}
+
+test "a restart keeps the method, headers and payload, and never finds rows of a failed attempt" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let cut: u64 = 0
+        while provide { std.sys.MemFs } {
+            let rows = survives_cut(crawler_with(sends_form), ["home", "form"], [("home", "form")], cut)?
+            let queue = crawlee.RequestQueue.load("storage")?
+            assert queue.total_count() == 2
+            for entry in queue.entries {
+                if entry.request.unique_key != "form" { continue }
+                assert entry.depth == 1
+                assert entry.request.method == "POST"
+                assert entry.request.payload == .Some("čaj=1")
+                assert entry.request.headers.get_cloned_str("X-Form") == .Some("kept")
+            }
+            rows
+        } is .Some(_) { cut += 1 }
+        assert cut > 10
+    }
+}
+
+test "the last checkpoint after a critical error holds the interrupted request in its old place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("skip"), keyed("stop"), keyed("later")])
+        let options = crawlee.CheckpointOptions { storage_dir: "storage" }
+        let stopped = crawler_with(skip_or_stop).run_with_checkpoints(mut context, options)?
+        assert stopped == crawlee.CrawlStats { requests_skipped: 1, critical_error: .Some("stop now") }
+
+        let resumed = crawlee.Context.load("storage")?
+        assert recorded(resumed).is_empty()
+        assert resumed.add_requests([keyed("skip"), keyed("stop")]) == 0
+        assert crawler_with(visit).run(mut resumed) == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(resumed) == ["stop", "later"]
+    }
+}
+
+@timeout(ms: 20000)
+test "a restart after a critical error sends no started POST or PATCH again, also when autoscaled" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for (concurrency, is_scaled) in [(1u64, false), (3, false), (3, true)] {
+            let crawler = stop_writes_crawler(false)
+            let context = crawlee.Context.new()
+            let post = crawlee.Request.new("$site/data")
+            post.method = "POST"
+            let patch = crawlee.Request.new("$site/page/1")
+            patch.method = "PATCH"
+            let _ = context.add_requests([post, patch, crawlee.Request.new("$site/page/2")])
+            let options = crawlee.CheckpointOptions { storage_dir: "storage-$concurrency-$is_scaled" }
+            let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { max_concurrency: 3, initial_concurrency: 3 })
+            scope {
+                let server = fork { serve_site(listener)? }
+                let stopped: Option<crawlee.CrawlStats> = if is_scaled {
+                    try crawler.run_autoscaled_with_checkpoints(mut context, mut pool, options)
+                } else {
+                    try crawler.run_with_checkpoints(mut context, options, concurrency)
+                }
+                let loaded: Option<crawlee.Context> = try crawlee.Context.load(options.storage_dir)
+                let resumed = loaded ?? crawlee.Context.new()
+                let waiting = resumed.requests.pending_count()
+                let stats = crawler.run(mut resumed)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                let failures = if concurrency == 1 { 1u64 } else { 2u64 }
+                assert stopped == .Some(crawlee.CrawlStats { requests_failed: failures, critical_error: .Some("stop now") })
+                assert waiting == 3 - failures
+                assert stats == crawlee.CrawlStats { requests_finished: 3 - failures }
+                assert recorded(resumed) == (if concurrency == 1 { ["POST"] } else { ["POST", "PATCH"] })
+                assert hits.count { path => path == "/data" } == 1
+                assert hits.count { path => path == "/page/1" } == 1
+            }
+        }
+    }
+}

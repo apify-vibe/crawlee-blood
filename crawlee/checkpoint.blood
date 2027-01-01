@@ -1,0 +1,142 @@
+/// Saves a crawl to a storage directory while it runs, so that it can go on after a crash.
+///
+/// A checkpoint writes the dataset and the key-value store first and the request queue last. It never
+/// happens while a handler runs, whose writes may still be undone. What a crash of the program means
+/// for the next `Context.load`:
+///
+/// - Between two checkpoints: the directory holds the last one. All requests that were handled after
+///   it, or were in progress, run again. Their rows weren't saved, so no row appears twice.
+/// - During a checkpoint: rows may already be saved while their requests still count as waiting. Those
+///   requests run again, and their rows appear twice. No request counts as handled without its rows.
+///
+/// Handlers that change something outside the crawl have to expect a second call in both cases. So do
+/// sites that get a POST or PATCH request. After a crash it is sent again unless a checkpoint was
+/// written since it was handled. One that a critical error interrupted isn't: it has failed.
+///
+/// Each checkpoint writes one file per row and per request, old ones too, so its cost grows with the
+/// whole crawl, and all checkpoints together with its square. Choose a longer interval for large crawls.
+namespace crawlee
+
+pub struct CheckpointOptions {
+    /// Use a directory for one crawl only: what it holds is replaced. To go on with a crawl, start
+    /// from `Context.load` with the same directory.
+    pub storage_dir: str
+    /// The time from the end of one checkpoint to the next one. Zero saves after every request.
+    pub interval_ms: u64 = 60_000
+}
+
+priv struct Saver {
+    storage_dir: str
+    interval_ns: u64
+    /// When the next one is due, by `Clock.now`.
+    due: u64 = 0
+    /// Why the last one failed. There are no more after it.
+    failure: Option<SaveFailure> = .None
+}
+
+priv enum SaveFailure {
+    Io(std.sys.IoError)
+    Format(StorageError)
+}
+
+/// The crawl that was saved in this directory, or a new one if there is none. Requests that were in
+/// progress wait again. Adding the same start requests as before does nothing.
+pub fn Context.load(storage_dir: str) -> Context needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    Context {
+        requests: RequestQueue.load(storage_dir)?
+        dataset: Dataset.load(storage_dir)?
+        store: KeyValueStore.load(storage_dir)?
+    }
+}
+
+/// Saves the queue, the dataset and the key-value store. The order matters, see above.
+pub fn Context.save(context: Context, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    context.dataset.save(storage_dir)?
+    context.store.save(storage_dir)?
+    context.requests.save(storage_dir)?
+}
+
+/// Like `run`, with a checkpoint at the start, then at each interval and at the end. If one can't be
+/// written, the crawl stops with that error, and the context can still be used or saved elsewhere.
+/// After a critical error the last checkpoint holds the interrupted requests, ready for another run.
+/// Limits such as `max_requests`, and the statistics, start anew with each run.
+pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Context, options: CheckpointOptions) -> CrawlStats
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let saver = open_saver(context, options)?
+    let stats = crawl(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, current, until) }) { request, inner =>
+        try crawler.router.dispatch(request, mut inner)
+    }
+    raise_failure(saver)?
+    stats
+}
+
+/// Like `run_concurrent`, or like `run` with a `concurrency` of one, with the checkpoints of
+/// `BasicCrawler.run_with_checkpoints`. The pause of a host after status 429 isn't saved: after a
+/// restart the crawler asks the host again.
+pub fn HttpCrawler.run_with_checkpoints(crawler: HttpCrawler, mut context: Context, options: CheckpointOptions, concurrency: u64 = 1) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    let saver = open_saver(context, options)?
+    let stats = if concurrency > 1 {
+        run_batches(crawler, mut context, concurrency) { current, until => save_if_due(mut saver, current, until) }
+    } else {
+        run_pages(crawler, mut context) { current, until => save_if_due(mut saver, current, until) }
+    }
+    raise_failure(saver)?
+    stats
+}
+
+/// Like `run_autoscaled`, with the checkpoints of `BasicCrawler.run_with_checkpoints`. The target of
+/// the pool isn't saved.
+pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, options: CheckpointOptions) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    let saver = open_saver(context, options)?
+    let stats = scale_batches(crawler, mut context, mut pool) { current, until => save_if_due(mut saver, current, until) }
+    raise_failure(saver)?
+    stats
+}
+
+/// Writes the first checkpoint, so that a directory that can't be used fails before any request.
+priv fn open_saver(context: Context, options: CheckpointOptions) -> Saver
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let saver = Saver { storage_dir: options.storage_dir.clone(), interval_ns: to_ns(options.interval_ms) }
+    let _ = save_if_due(mut saver, context, 0)
+    raise_failure(saver)?
+    saver
+}
+
+/// Saves if a checkpoint is due now or comes due before `until`. The crawl loops call it after each
+/// request, before they wait, with the end of the wait, and when they are done, with the highest time.
+/// Returns whether the crawl may go on.
+priv fn save_if_due(mut saver: Saver, context: Context, until: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if saver.failure is .Some(_) { return false }
+    // A handler is running, and its writes may still be undone.
+    if context.store.recording { return true }
+    if std.num.max(std.sys.Clock.now(), until) < saver.due { return true }
+    saver.failure = try { context.save(saver.storage_dir)?; .None } catch {
+        std.sys.IoError { path, kind } => .Some(.Io(std.sys.IoError { path: path.clone(), kind }))
+        StorageError { path, reason } => .Some(.Format(StorageError { path: path.clone(), reason: reason.clone() }))
+    }
+    saver.due = std.sys.Clock.now() + saver.interval_ns
+    saver.failure is .None
+}
+
+priv fn raise_failure(saver: Saver) fails { std.sys.IoError, StorageError } {
+    match saver.failure {
+        .Some(.Io(error)) => fail error.clone()
+        .Some(.Format(error)) => fail error.clone()
+        .None => ()
+    }
+}

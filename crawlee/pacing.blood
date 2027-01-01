@@ -53,12 +53,16 @@ priv fn to_ns(ms: u64) -> u64 {
     std.num.min(ms, MAX_WAIT_MS) * 1_000_000
 }
 
-/// The next request, after waiting for it if necessary.
-priv fn next_request(mut pacer: Pacer, mut context: Context) -> Option<Request> needs { std.sys.Clock } {
+/// The next request, after waiting for it if necessary. `before_wait` gets the end of each wait, and
+/// returns whether the crawl goes on.
+priv fn next_request(mut pacer: Pacer, mut context: Context, before_wait: (Context, u64) -> bool) -> Option<Request> needs { std.sys.Clock } {
     loop {
         match take_turn(mut pacer, mut context) {
             .Go(request) => return .Some(request)
-            .WaitUntil(time) => std.time.sleep(std.time.nanos(time - std.num.min(time, std.sys.Clock.now())))
+            .WaitUntil(time) => {
+                if !before_wait(context, time) { return .None }
+                std.time.sleep(std.time.nanos(time - std.num.min(time, std.sys.Clock.now())))
+            }
             .Done => return .None
         }
     }
