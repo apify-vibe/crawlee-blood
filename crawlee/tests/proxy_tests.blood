@@ -131,11 +131,11 @@ priv fn test_authority() -> Vec<u8> fails { tls.CertWriteError } {
     tls.cert_ca_p256(tls.CertAuthority { common_name: "Test CA", key: [7u8; 32], serial: [1u8; 16], validity: valid_dates() })?
 }
 
-priv fn test_identity() -> tls.ServerIdentity fails { tls.CertWriteError, tls.ServerConfigError } {
+priv fn test_identity(host: str = "shop.example") -> tls.ServerIdentity fails { tls.CertWriteError, tls.ServerConfigError } {
     let ca = test_authority()?
-    let leaf = tls.cert_leaf_p256("shop.example", valid_dates(), ca.view_of(), [7u8; 32], [9u8; 32], [2u8; 16])?
+    let leaf = tls.cert_leaf_p256(host, valid_dates(), ca.view_of(), [7u8; 32], [9u8; 32], [2u8; 16])?
     let key = tls.p256_pkcs8_pem([9u8; 32])?
-    tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()), key.view_of(), ["shop.example"])?
+    tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()), key.view_of(), [host.clone()])?
 }
 
 /// Plays the site at the other end of the tunnel: reads one request and sends the answer, if any.
@@ -246,7 +246,7 @@ priv fn has_login(text: str) -> bool {
 
 priv fn label(proxy: crawlee.Proxy) -> str { "$proxy" }
 
-priv fn broken_proxy_function(_session_id: Option<str>, _number: u64) -> str { "socks5://user:secret@proxy.example" }
+priv fn broken_proxy_function(_session_id: Option<str>, _number: u64) -> str { "socks4://user:secret@proxy.example" }
 
 test "proxies take turns" {
     let config = crawlee.ProxyConfiguration.new(["http://a.example:1", "http://b.example:2", "http://c.example"])?
@@ -258,7 +258,7 @@ test "proxies take turns" {
 test "an invalid proxy URL is refused without quoting it" {
     assert (try crawlee.ProxyConfiguration.new([])) is .Err(_)
     let invalid = [
-        "user:secret@proxy.example", "https://user:secret@proxy.example", "socks5://user:secret@proxy.example",
+        "user:secret@proxy.example", "https://user:secret@proxy.example/path", "socks4://user:secret@proxy.example",
         "http://user:sec/secret@proxy.example", "http://user:1#secret@proxy.example", "http://user:secret@proxy.example/path",
         "http://user:secret%zz@proxy.example", "http://user:secret@proxy.example:0", "http://user:secret@"
     ]

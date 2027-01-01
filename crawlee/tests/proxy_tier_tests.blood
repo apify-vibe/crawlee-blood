@@ -1,0 +1,98 @@
+namespace crawlee
+
+test "proxy tiers require nonempty lists of valid proxies and errors hide logins" {
+    assert (try ProxyConfiguration.from_tiers([])) is .Err(_)
+    assert (try ProxyConfiguration.from_tiers([["http://a.example"], []])) is .Err(_)
+    let bad = try ProxyConfiguration.from_tiers([["http://a.example"], ["socks4://private@example.com"]])
+    let .Err(error) = bad else { assert false; return }
+    assert error.reason.starts_with("tier 2: ") && !error.reason.contains("private")
+}
+
+test "a proxy tier rotates independently until exhausted and starts again after the last tier" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = ProxyConfiguration.from_tiers([
+            ["http://a.example", "http://b.example"], ["http://c.example", "http://d.example"], ["http://e.example"]
+        ])?
+        let options = proxied(config, 0)
+        let context = Context.new()
+        for expected in ["a", "b", "c", "d", "e", "a"] {
+            let attempt = start_attempt(mut context, options, "retry")
+            assert url_of(attempt) == "http://$expected.example"
+            end_attempt(mut context, options, move attempt, false)
+        }
+        // The last retry took a. A new key uses b and does not inherit the escalation.
+        let fresh = start_attempt(mut context, options, "fresh")
+        assert url_of(fresh) == "http://b.example"
+        end_attempt(mut context, options, move fresh, true)
+        let next = start_attempt(mut context, options, "retry")
+        assert url_of(next) == "http://b.example"
+        end_attempt(mut context, options, move next, true)
+        assert context.proxies.failed.len() == 0
+    }
+}
+
+test "proxy tiers try the last tier in every round with and without sessions" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = ProxyConfiguration.from_tiers([["http://a.example"], ["http://b.example"], ["http://c.example"]])?
+        for size in [0u64, 1, 3] {
+            let options = proxied(config, size)
+            let context = Context.new()
+            for _ in 0..3 {
+                for expected in ["a", "b", "c"] {
+                    let attempt = start_attempt(mut context, options, "retry")
+                    assert url_of(attempt) == "http://$expected.example"
+                    end_attempt(mut context, options, move attempt, false)
+                }
+            }
+        }
+    }
+}
+
+test "a higher proxy tier stays sticky only for eligible requests even with a full session pool" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = ProxyConfiguration.from_tiers([["http://a.example"], ["http://b.example", "http://c.example"]])?
+        let options = proxied(config, 1)
+        let context = Context.new()
+        let low = start_attempt(mut context, options, "retry")
+        end_attempt(mut context, options, move low, false)
+        let high = start_attempt(mut context, options, "retry")
+        assert url_of(high) == "http://b.example"
+        let .Some(used) = high.session else { assert false; return }
+        let sticky_id = used.session.id()
+        let again = start_attempt(mut context, options, "retry")
+        let .Some(same) = again.session else { assert false; return }
+        assert same.session.id() == sticky_id && url_of(again) == "http://b.example"
+        end_attempt(mut context, options, move high, true)
+        end_attempt(mut context, options, move again, true)
+        let fresh = start_attempt(mut context, options, "fresh")
+        assert url_of(fresh) == "http://a.example"
+        let .Some(other) = fresh.session else { assert false; return }
+        assert other.session.id() != sticky_id
+        end_attempt(mut context, options, move fresh, false)
+        let next = start_attempt(mut context, options, "fresh")
+        assert url_of(next) == "http://c.example"
+        end_attempt(mut context, options, move next, true)
+        assert context.sessions.sessions.len() == 1
+    }
+}
+
+test "a failed robots lookup advances the proxy tier cursor without consuming a session" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = ProxyConfiguration.from_tiers([["http://a.example", "http://b.example"], ["http://c.example"]])?
+        let options = proxied(config, 2)
+        let context = Context.new()
+        for expected in ["a", "b"] {
+            let .Some(lookup) = lookup_proxy(context, options, "retry") else { assert false; return }
+            assert lookup.url == "http://$expected.example"
+            note_proxy(mut context, options, "retry", .Some(lookup.clone()), .Err(.Session { message: "refused" }))
+        }
+        assert context.sessions.sessions.is_empty()
+        let .Some(fresh) = lookup_proxy(context, options, "new") else { assert false; return }
+        assert fresh.url == "http://a.example"
+        let .Some(higher) = lookup_proxy(context, options, "retry") else { assert false; return }
+        assert higher.url == "http://c.example"
+        let attempt = start_attempt(mut context, options, "retry")
+        assert url_of(attempt) == higher.url
+        end_attempt(mut context, options, move attempt, true)
+    }
+}

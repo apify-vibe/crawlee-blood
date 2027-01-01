@@ -1,0 +1,53 @@
+namespace crawlee.tests
+
+priv fn crawl_proxy_tiers(robots: bool, concurrency: u64, retries: u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let proxies = crawlee.ProxyConfiguration.from_tiers([
+        ["http://first@127.0.0.1:$port", "http://second@127.0.0.1:$port"],
+        ["http://user:secret@127.0.0.1:$port"]
+    ])?
+    proxies.allow_private_ips = true
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        proxies: .Some(proxies.clone()), timeout_ms: 2000, max_request_retries: retries,
+        respect_robots_txt: robots, client: http.ClientFetchConfig { allow_http: true },
+        session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 2 })
+    })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["http://shop$n.example/page/$n" for n in 0..3]))
+    scope {
+        let proxy = fork { run_proxy(listener, .OnlyUser)? }
+        let stats = crawler.run_concurrent(mut context, concurrency)
+        stop_proxy(port)
+        let requests = proxy.join()?
+        let refused = requests.filter { request => !request.contains(LOGIN) }
+        assert refused.len() == 6
+        for request in refused { assert (path_of(request) == "/robots.txt") == robots }
+        if retries == 1 {
+            assert stats == crawlee.CrawlStats { requests_failed: 3, retries: 3 }
+            assert requests.len() == 6
+        } else {
+            assert stats == crawlee.CrawlStats { requests_finished: 3, retries: 6 }
+            assert requests.len() == (if robots { 12u64 } else { 9u64 })
+            for row in recorded(context) { assert row.ends_with(" via http://127.0.0.1:$port") }
+        }
+        assert context.proxies.failed.len() == 0
+    }
+}
+
+@timeout(ms: 30000)
+test "proxy tiers retry refused pages and robots lookups independently in concurrent batches" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for robots in [false, true] {
+            for concurrency in [1u64, 3] {
+                for retries in [1u64, 2] { crawl_proxy_tiers(robots, concurrency, retries)? }
+            }
+        }
+    }
+}

@@ -1,0 +1,44 @@
+namespace crawlee
+
+test "Apify proxy inserts a session in the SDK username without changing escaped credentials" {
+    let endpoint = ":example%40%2F%3A@proxy.example:8000"
+    for (user, expected) in [
+        ("auto", "session-one"),
+        ("groups-A+B", "groups-A+B,session-one"),
+        ("country-US", "session-one,country-US"),
+        ("groups-A+B,country-US_CA", "groups-A+B,session-one,country-US_CA")
+    ] {
+        let config = ProxyConfiguration.from_apify("http://$user$endpoint")?
+        let first = proxy_at(config, .Some("one"), 0)
+        assert first.url == "http://$expected$endpoint"
+        assert "$first" == "http://proxy.example:8000"
+        assert proxy_at(config, .Some("one"), 9).url == first.url
+        assert proxy_at(config, .None, 0).url == "http://$user$endpoint"
+        assert proxy_at(config, .Some("one,groups-A"), 0).url.is_empty()
+    }
+}
+
+test "Apify proxy rejects missing credentials and preselected sessions without echoing the URL" {
+    for user in ["session-existing", "groups-A,session-existing", "groups-", "groups-A+", "country-", "other", "auto,country-US"] {
+        let .Err(error) = try ProxyConfiguration.from_apify("http://$user:fixture@proxy.example:8000") else { assert false; continue }
+        assert !error.reason.contains("fixture")
+    }
+    assert (try ProxyConfiguration.from_apify("http://proxy.example:8000")) is .Err(_)
+    assert (try ProxyConfiguration.from_apify("http://auto:@proxy.example:8000")) is .Err(_)
+}
+
+test "Apify proxy follows the session across requests and switches after retirement" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = proxied(ProxyConfiguration.from_apify("http://auto:fixture@proxy.example:8000")?, 1)
+        let context = Context.new()
+        let first = start_attempt(mut context, options, "first")
+        let url = url_of(first)
+        end_attempt(mut context, options, move first, true)
+        let second = start_attempt(mut context, options, "second")
+        assert url_of(second) == url
+        end_attempt(mut context, options, move second, false)
+        let retry = start_attempt(mut context, options, "second")
+        assert url_of(retry) != url
+        end_attempt(mut context, options, move retry, true)
+    }
+}

@@ -10,8 +10,7 @@ pub struct InvalidProxy {
     pub reason: str
 }
 
-/// The URL of a proxy, `http://user:password@host:port`. Printing it shows only
-/// `http://host:port`, so it can go into messages.
+/// The proxy URL may include a login. Printing it shows only the scheme, host and port.
 pub struct Proxy {
     priv url: str
     /// See `ProxyConfiguration.allow_private_ips`.
@@ -21,7 +20,7 @@ pub struct Proxy {
 impl Show for Proxy {
     fn show(x: Proxy, mut s: str) {
         match try proxy_endpoint(x) {
-            .Ok(endpoint) => s.push("http://${endpoint.host}:${endpoint.port}")
+            .Ok(endpoint) => s.push("${endpoint.scheme}://${endpoint.host}:${endpoint.port}")
             .Err(_) => s.push("with an invalid URL")
         }
     }
@@ -32,10 +31,12 @@ priv struct ProxyFunction {
     run: fn(Option<str>, u64) -> str
 }
 
-/// The proxies of a crawl, from a list or from a function.
+/// The proxies of a crawl, from a list, ordered tiers or a function.
 pub struct ProxyConfiguration {
     priv urls: Vec<str> = []
+    priv tier_ends: Vec<u64> = []
     priv choose: Option<ProxyFunction> = .None
+    priv apify: Option<ApifySessionUrl> = .None
     /// Whether a proxy may have a private address, such as one on this machine. It's refused by
     /// default. `HttpCrawlerOptions.client` has a setting of its own for the pages.
     pub allow_private_ips: bool = false
@@ -44,12 +45,13 @@ pub struct ProxyConfiguration {
 /// Whose turn it is. A `Context` holds one, so that the next run goes on from there.
 pub struct ProxyRotation {
     priv next: u64 = 0
+    priv tier_next: Vec<u64> = []
     /// The URLs that failed for a request that isn't finished yet, by its unique key.
     priv failed: Map<str, Vec<str>> = Map.new()
 }
 
 /// Proxies that take turns in the order of `urls`, which can't be empty. They have to start with
-/// `http://`. Percent-encode special characters in the user name and password.
+/// `http://`, `socks5://` or `https://`. Percent-encode special characters in the user name and password.
 pub fn ProxyConfiguration.new(urls: [str]) -> ProxyConfiguration fails { InvalidProxy } {
     if urls.is_empty() { fail InvalidProxy { reason: "the list of proxies is empty" } }
     for i in 0..urls.len() {
@@ -79,7 +81,9 @@ pub fn ProxyRotation.pick(mut rotation: ProxyRotation, config: ProxyConfiguratio
 }
 
 priv fn proxy_at(config: ProxyConfiguration, session_id: Option<str>, number: u64) -> Proxy {
-    let url = if config.choose is .Some(function) {
+    let url = if config.apify is .Some(parts) && session_id is .Some(id) {
+        apify_session_url(parts, id)
+    } else if config.choose is .Some(function) {
         let run = function.run
         run(session_id, number).clone()
     } else {
@@ -90,6 +94,7 @@ priv fn proxy_at(config: ProxyConfiguration, session_id: Option<str>, number: u6
 
 /// The next number whose proxy isn't among the failed ones. If there is none, the next one.
 priv fn peek_number(rotation: ProxyRotation, config: ProxyConfiguration, session_id: Option<str>, failed: Vec<str>) -> u64 {
+    if !config.tier_ends.is_empty() { return peek_tier(rotation, config, failed) }
     let first = rotation.next
     let tries = if config.choose is .Some(_) { failed.len() + 1 } else { config.urls.len() }
     for number in first..first + tries {
@@ -100,7 +105,8 @@ priv fn peek_number(rotation: ProxyRotation, config: ProxyConfiguration, session
 
 priv fn next_number(mut rotation: ProxyRotation, config: ProxyConfiguration, session_id: Option<str>, failed: Vec<str>) -> u64 {
     let number = peek_number(rotation, config, session_id, failed)
-    rotation.next = number + 1
+    if config.tier_ends.is_empty() { rotation.next = number + 1 }
+    else { advance_tier(mut rotation, eligible_tier(config, failed), number) }
     number
 }
 
@@ -147,15 +153,26 @@ priv fn note_proxy(mut context: Context, options: HttpCrawlerOptions, unique_key
     // Before the handler runs only a proxy makes this error.
     if !(loaded is .Err(.Session(_))) { return }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
+    let first_tier = true
+    // A robots lookup can fail before taking the turn.
+    if !config.tier_ends.is_empty() {
+        let tier = eligible_tier(config, failed)
+        first_tier = tier.index == 0
+        let cursor = tier_cursor(context.proxies, tier)
+        if config.urls[cursor] == used.url { advance_tier(mut context.proxies, tier, cursor) }
+    } else if proxy_at(config, .None, context.proxies.next).url == used.url {
+        context.proxies.next += 1
+    }
     if !failed.contains(used.url) { failed.push(used.url.clone()) }
     if config.choose is .None {
         let untried = config.urls.filter { url => !failed.contains(url) }
-        let others = config.urls.filter { url => url != used.url }
-        if untried.is_empty() { failed = if others.is_empty() { [] } else { [used.url.clone()] } }
+        if untried.is_empty() {
+            // Only a URL in the first tier can repeat immediately when the next round starts.
+            let others = config.urls.filter { url => url != used.url }
+            failed = if first_tier && !others.is_empty() { [used.url.clone()] } else { [] }
+        }
     }
     context.proxies.failed.insert(unique_key.clone(), failed)
-    // A lookup doesn't take the turn, so the others would get the same one.
-    if proxy_at(config, .None, context.proxies.next).url == used.url { context.proxies.next += 1 }
 }
 
 /// Like `fetch_error`, but a proxy that refuses or can't be reached is a fault of the session, which
@@ -181,23 +198,31 @@ priv fn proxy_key(proxy: Option<Proxy>) -> str {
     used.url.clone()
 }
 
-/// Where a proxy listens, and the value of `Proxy-Authorization` if its URL has a user.
+/// Where a proxy listens, with the login encoded for its protocol.
 priv struct ProxyEndpoint {
+    scheme: str = "http"
     host: str
     port: u16
     authorization: Option<str> = .None
+    socks_login: Vec<u8> = []
 }
 
 priv fn proxy_endpoint(proxy: Proxy) -> ProxyEndpoint fails { InvalidProxy } {
     let url = std.url.parse(proxy.url) catch { _ => fail InvalidProxy { reason: "isn't a valid URL" } }
-    if url.scheme != "http" { fail InvalidProxy { reason: "doesn't start with http://" } }
+    if url.scheme != "http" && url.scheme != "https" && url.scheme != "socks5" {
+        fail InvalidProxy { reason: "doesn't start with http://, https:// or socks5://" }
+    }
     // An unescaped # or / in a password cuts the URL there, and the user name becomes the host.
-    if url.path != "/" || url.query is .Some(_) || url.fragment is .Some(_) {
+    if (!url.path.is_empty() && url.path != "/") || url.query is .Some(_) || url.fragment is .Some(_) {
         fail InvalidProxy { reason: "has something after the port" }
     }
-    let port = url.port ?? 80
+    let port = url.port ?? (if url.scheme == "socks5" { 1080u16 } else if url.scheme == "https" { 443u16 } else { 80u16 })
     if url.host.is_empty() || port == 0 { fail InvalidProxy { reason: "has no host or port" } }
-    if url.userinfo.is_empty() { return ProxyEndpoint { host: url.host.clone(), port } }
+    if url.scheme == "socks5" {
+        let login = if url.userinfo.is_empty() { [] } else { socks_login(url.username(), url.password())? }
+        return ProxyEndpoint { scheme: "socks5", host: url.host.clone(), port, socks_login: login }
+    }
+    if url.userinfo.is_empty() { return ProxyEndpoint { scheme: url.scheme.clone(), host: url.host.clone(), port } }
     let login = ""
     try {
         std.url.decode_segment(url.username(), mut login)?
@@ -206,5 +231,5 @@ priv fn proxy_endpoint(proxy: Proxy) -> ProxyEndpoint fails { InvalidProxy } {
     } catch {
         _ => fail InvalidProxy { reason: "has a user name or password with a wrong percent escape" }
     }
-    ProxyEndpoint { host: url.host.clone(), port, authorization: .Some("Basic ${std.enc.base64_str(login, .Standard)}") }
+    ProxyEndpoint { scheme: url.scheme.clone(), host: url.host.clone(), port, authorization: .Some("Basic ${std.enc.base64_str(login, .Standard)}") }
 }

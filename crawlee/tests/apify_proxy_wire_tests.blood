@@ -1,0 +1,32 @@
+namespace crawlee.tests
+
+@timeout(ms: 20000)
+test "Apify proxy sends session credentials to loopback and keeps them out of page labels" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = crawlee.ProxyConfiguration.from_apify("http://groups-A+B,country-US:fixture%40test@127.0.0.1:$port")?
+        config.allow_private_ips = true
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_title_and_proxy)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            proxies: .Some(config), timeout_ms: 2000, max_request_retries: 0,
+            client: http.ClientFetchConfig { allow_http: true },
+            session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests(pages(["http://shop.example/page/1", "http://shop.example/page/2"]))
+        scope {
+            let proxy = fork { run_proxy(listener, .Serve)? }
+            let stats = crawler.run(mut context)
+            stop_proxy(port)
+            let requests = proxy.join()?
+            assert stats.requests_finished == 2 && requests.len() == 2
+            let id = context.sessions.sessions[0].id()
+            let login = std.enc.base64_str("groups-A+B,session-$id,country-US:fixture@test", .Standard)
+            for request in requests { assert request.contains("Proxy-Authorization: Basic $login\r\n") }
+            assert recorded(context) == ["Page 1 via http://127.0.0.1:$port", "Page 2 via http://127.0.0.1:$port"]
+        }
+    }
+}

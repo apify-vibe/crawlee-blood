@@ -1,0 +1,56 @@
+namespace crawlee
+
+/// Insert the session into the username only. The suffix contains the SDK's
+/// escaped password and endpoint, which must never appear in diagnostics.
+priv struct ApifySessionUrl {
+    prefix: str
+    suffix: str
+}
+
+/// Use the sessionless URL from apify_sdk.ProxyConfiguration.apify(...).new_url().
+/// A request without a session (including the initial robots check) uses that URL as is.
+pub fn ProxyConfiguration.from_apify(url: str) -> ProxyConfiguration fails { InvalidProxy } {
+    let config = ProxyConfiguration.new([url.clone()])?
+    let parsed = std.url.parse(url) catch { _ => fail InvalidProxy { reason: "invalid Apify Proxy URL" } }
+    let user = parsed.userinfo.split(":")[0].clone()
+    if !url.starts_with("http://$user:") || parsed.password().is_empty() {
+        fail InvalidProxy { reason: "expected an Apify Proxy URL with a login" }
+    }
+    let before = "http://"
+    let after = url[before.len() + user.len()..].clone()
+    if user != "auto" {
+        let fields = user.split(",")
+        let i: u64 = 0
+        if fields[0].starts_with("groups-") {
+            for group in fields[0][7..].clone().split("+") {
+                if !valid_proxy_component(group) { fail InvalidProxy { reason: "invalid Apify Proxy group" } }
+            }
+            before.push(fields[0])
+            before.push(",")
+            i += 1
+        }
+        if i < fields.len() && fields[i].starts_with("country-") {
+            if !valid_proxy_component(fields[i][8..]) { fail InvalidProxy { reason: "invalid Apify Proxy country" } }
+            after = ",${fields[i]}$after"
+            i += 1
+        }
+        if i != fields.len() { fail InvalidProxy { reason: "expected a sessionless Apify Proxy URL" } }
+    }
+    config.apify = .Some(ApifySessionUrl { prefix: before, suffix: after })
+    config
+}
+
+priv fn valid_proxy_component(value: str) -> bool {
+    if value.is_empty() { return false }
+    let bytes: [u8] = value
+    for byte in bytes {
+        if !std.text.is_ascii_alnum(byte) && byte != '_' { return false }
+    }
+    true
+}
+
+priv fn apify_session_url(parts: ApifySessionUrl, id: str) -> str {
+    // Pool IDs are session_<number>. Fail closed on an invalid restored ID.
+    if id.len() > 50 || !valid_proxy_component(id) { return "" }
+    "${parts.prefix}session-$id${parts.suffix}"
+}

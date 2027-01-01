@@ -329,28 +329,68 @@ id of the session, if there is one, and a number that goes up. The robots.txt lo
 comes before the session and has no id. If your function looks at the id, even a new
 session can get another proxy than its lookup.
 
-- **If a proxy refuses, can't be reached or loses the tunnel before TLS is up**, its
-  session is retired and the retry takes another proxy, within `max_request_retries`.
-- **On plain `http://` pages, status 407, 502 or 504 counts as a proxy that refuses**,
+- If a proxy refuses a request, can't be reached, or fails its own TLS handshake
+  (including certificate verification), Crawlee retires the session and retries
+  with another proxy within `max_request_retries`. The same applies if the tunnel
+  drops before Crawlee establishes TLS with the destination.
+- **For plain HTTP pages through HTTP or HTTPS proxies, status 407, 502 or 504 counts as a proxy refusal**,
   even if the site itself sent the 502 or 504. The crawler can't tell them apart.
+  SOCKS5 reply codes 3 through 6 also count as proxy failures, even when the
+  proxy can't reach the destination.
 - **If the connection breaks later**, the request is retried as without a proxy. The
   session keeps its proxy, and its error score goes up by 1.
-- POST and PATCH aren't retried. An invalid proxy URL or a bad certificate fails the
-  request at once, and so does an `Expect` or `Proxy-Authorization` header on a request.
-- If all sessions of a full pool have a proxy that failed for the request, a new
-  one replaces the session with the highest error score.
-- **Only `http://` proxy URLs work.** HTTPS pages go through a CONNECT tunnel.
-  Percent-encode special characters in the user name and password.
+- Crawlee never retries POST or PATCH. An invalid proxy URL, a bad destination
+  certificate, or an `Expect` or `Proxy-Authorization` header fails the request at once.
+- If every proxy in a full session pool has failed for this request or belongs
+  to another tier, Crawlee replaces the session with the highest error score.
+  This can evict a session still in use and discard its cookies.
+- Use `http://` (default port 80), `https://` (443), or `socks5://` (1080).
+  Percent-encode special characters in the username and password. An HTTPS proxy
+  must pass certificate verification before receiving the login or request.
+  For HTTPS pages, Crawlee verifies the destination separately inside the tunnel.
+  BLOOD's TLS implementation remains unaudited.
+- SOCKS5 uses CONNECT for both HTTP and HTTPS. A status inside the tunnel
+  belongs to the destination. Supply both username and password (1 to 255 bytes
+  each after decoding), or omit both. SOCKS5 sends credentials in cleartext
+  even for HTTPS destinations. Use it only over a trusted connection.
 - A proxy on a private address needs `proxies.allow_private_ips = true`. The proxy
   looks up host names, so the crawler refuses private pages only if the URL has an
   IP address or localhost.
 - `crawlee.download` always uses the first proxy of the list.
-- **One Apify Proxy URL per session needs a bridge that doesn't exist yet.** The
-  function can't hold state, such as the password or the `ProxyConfiguration` of
-  the Apify SDK. A list of finished URLs works.
 - **Sitemaps don't go through the proxies.** `discover_sitemaps`, `Sitemap.load` and
   `SitemapRequestLoader` always connect directly, so the site sees your own address.
 - Checkpoints don't save which session has which proxy.
+
+Use ordered tiers to reserve backup proxies for proxy failures.
+
+```blood
+let proxies = crawlee.ProxyConfiguration.from_tiers([
+    ["https://first.example", "https://second.example"],
+    ["socks5://backup.example"]
+])?
+```
+
+Each request starts in the first tier, even if the pool holds a session from
+a later tier. Each tier rotates independently. Crawlee moves to the next tier
+only after all proxies in the current tier fail for this request. The normal
+retry limit still applies. Retries stay in the same tier if the site blocks
+a page or returns HTTP 500, or if a handler raises `RouteError.Session`.
+
+For Apify Proxy, pass the SDK's sessionless URL to Crawlee.
+
+```blood
+let sdk = apify_sdk.ProxyConfiguration.apify([])?
+let proxies = crawlee.ProxyConfiguration.from_apify(sdk.new_url()?)?
+let options = crawlee.HttpCrawlerOptions {
+    proxies: .Some(proxies)
+    session_pool: .Some(crawlee.SessionPoolOptions {})
+}
+```
+
+Crawlee adds the pool session ID to the proxy username and preserves the
+SDK's groups and location. The initial robots.txt lookup and requests without
+a session use the original URL. Keep that URL out of logs. It contains the
+proxy password.
 
 ### Continue after a crash
 
@@ -584,7 +624,7 @@ or error tracking.
   (`requests_with_status_code` records HTTP page responses including 401/403/429/5xx
   and `robots.txt` `429`s once per HTTP response, omitting normal `robots.txt`
   200/4xx lookups, intermediate redirect hops, Chromium page statuses, and
-  407/502/504 on plain HTTP pages through a proxy, see [Use proxies](#use-proxies)),
+  407/502/504 on plain HTTP pages through HTTP or HTTPS proxies, see [Use proxies](#use-proxies)),
   and per-minute rates. `BasicCrawler.run` uses a fixed clock (`0`); use
   `BasicCrawler.run_timed`, `run_timed_with`, or `run_with_checkpoints` for
   request durations and throughput timings.

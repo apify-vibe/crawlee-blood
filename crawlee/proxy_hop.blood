@@ -1,5 +1,5 @@
-/// One request through an HTTP proxy. pkg/http has no proxy support, so this writes the request
-/// itself, with the full URL for an http page, and through a CONNECT tunnel for an https page.
+/// One request through a proxy. HTTP proxies receive a full URL for HTTP pages.
+/// SOCKS5 carries both HTTP and HTTPS in a tunnel.
 /// Parsing, sockets and TLS come from the public parts of pkg/http and pkg/tls.
 namespace crawlee
 
@@ -61,11 +61,21 @@ priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig
     let started = std.sys.Clock.now()
     let total_at = deadline_after(started, request.timeout.total_ms, u64.MAX)
     let connect_at = deadline_after(started, request.timeout.connect_ms, total_at)
-    let fd = dial_proxy(request, proxy, endpoint, connect_at)?
-    let socket = http.Socket.from_fd(move fd) catch { error => fail lost(request, proxy, .Io { fault: error }) }
+    let socket = proxy_socket(request, proxy, endpoint, connect_at)?
     let stream = ProxyStream { socket }
     errdefer close_stream(move stream)
-    if url.scheme is .Https {
+    let socks = endpoint.scheme == "socks5"
+    if socks {
+        socks_connect(mut stream.socket, endpoint.socks_login, name, url.port, connect_at) catch {
+            SocksFailure { reason } => {
+                if std.tasks.scope_cancelled() { fail hop_error(request, .Cancelled) }
+                fail hop_error(request, .Connect { detail: "SOCKS5 proxy $proxy: $reason" })
+            }
+        }
+        if url.scheme is .Https {
+            start_tls(mut stream, name, connect_at) catch { error => fail unreachable_by(lost(request, proxy, error)) }
+        }
+    } else if url.scheme is .Https {
         open_tunnel(mut stream, request, url, name, proxy, endpoint, connect_at) catch { error => fail unreachable_by(error) }
     }
     let bytes = request_bytes(request, url, endpoint)?
@@ -73,12 +83,12 @@ priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig
     let head_at = deadline_after(std.sys.Clock.now(), request.timeout.headers_ms, total_at)
     let answer = try ask(mut stream, mut rx, request, proxy, bytes.view_of(), head_at)
     // Outside a tunnel a proxy that hangs up without a word has refused. A slow answer can be the page's.
-    if url.scheme is .Http && rx.is_empty() && std.sys.Clock.now() < head_at {
+    if !socks && url.scheme is .Http && rx.is_empty() && std.sys.Clock.now() < head_at {
         if answer is .Err(error) { fail unreachable_by(error) }
     }
     let head = answer?
-    // Outside a tunnel these come from a proxy. A page's own server has no reason to send them.
-    if url.scheme is .Http && (head.status == 407 || head.status == 502 || head.status == 504) {
+    // Outside a tunnel we can't distinguish these from a proxy refusal.
+    if !socks && url.scheme is .Http && (head.status == 407 || head.status == 502 || head.status == 504) {
         fail proxy_refusal(request, proxy, head.status)
     }
     if head.framing is .Sized { len } && len > request.max_response_bytes { fail too_large(request, head.status, len) }
@@ -346,6 +356,49 @@ priv fn read_head(
     fail bad_reply(request, proxy)
 }
 
+/// Verify the proxy before sending its login. The socket owns this outer TLS
+/// connection, so CONNECT and the separate TLS session to the page run over it.
+priv fn proxy_socket(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    if endpoint.scheme != "https" {
+        let fd = dial_proxy(request, proxy, endpoint, deadline)?
+        return http.Socket.from_fd(move fd) catch { error => fail lost(request, proxy, .Io { fault: error }) }
+    }
+    let name = tls.ServerName.parse(endpoint.host) catch {
+        _ => fail hop_error(request, .InvalidUrl { detail: "invalid HTTPS proxy host" })
+    }
+    let random = std.sys.Random.bytes(32) catch {
+        error => fail lost(request, proxy, .Io { fault: std.sys.io_of(error.code, "random") })
+    }
+    let roots = tls.TrustStore.system() catch { error => fail lost(request, proxy, error) }
+    let fd = dial_proxy(request, proxy, endpoint, deadline)?
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        error => {
+            std.sys.Net.close_quiet(move fd)
+            fail lost(request, proxy, .Io { fault: error })
+        }
+    }
+    let config = tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }
+    let handshake = tls.io.Handshake.client_manual(move config, move fd, tls.array32(random), std.sys.Clock.wall()) catch {
+        error => fail proxy_handshake_error(request, proxy, error)
+    }
+    http.Socket.handshake(move handshake, deadline) catch {
+        std.sys.IoError { kind, path } => fail proxy_handshake_error(request, proxy, .Io { fault: std.sys.IoError { kind, path: path.clone() } })
+        error => fail proxy_handshake_error(request, proxy, error)
+    }
+}
+
+/// Only the outer handshake belongs to the proxy. The page's certificate stays a permanent error.
+priv fn proxy_handshake_error(request: http.ClientRequest, proxy: Proxy, error: tls.Error) -> http.ClientError {
+    let failure = lost(request, proxy, error)
+    if failure is .Request { kind: .Tls { detail, .. }, .. } {
+        return hop_error(request, .Connect { detail: detail.clone() })
+    }
+    unreachable_by(failure)
+}
+
 /// Connects to the first address of the proxy that answers. All of them have to be allowed.
 priv fn dial_proxy(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint, deadline: u64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Clock, http.HostLookup }
@@ -395,7 +448,7 @@ priv fn request_bytes(request: http.ClientRequest, url: http.Url, endpoint: Prox
         _ => fail hop_error(request, .InvalidUrl { detail: "the request has an invalid URL or header" })
     }
     let bytes = std.bytes.Bytes.new()
-    if url.scheme is .Http {
+    if url.scheme is .Http && endpoint.scheme != "socks5" {
         let line_end = head.find("\r\n") ?? head.len()
         bytes.push_str("${http.method_name(request.method)} ${http.url_text(url)} HTTP/1.1${login_line(endpoint)}")
         bytes.push_str(head[line_end..])

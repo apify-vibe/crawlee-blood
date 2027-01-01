@@ -1,0 +1,61 @@
+namespace crawlee
+
+/// Each request starts in the first tier. Proxy failures exhaust its URLs before a retry
+/// moves to the next tier. Each tier rotates independently. The crawler's retry limit still
+/// applies, and no tier allows a direct connection.
+pub fn ProxyConfiguration.from_tiers(tiers: [Vec<str>]) -> ProxyConfiguration fails { InvalidProxy } {
+    if tiers.is_empty() { fail InvalidProxy { reason: "the list of proxy tiers is empty" } }
+    let config = ProxyConfiguration {}
+    for i in 0..tiers.len() {
+        let tier = ProxyConfiguration.new(tiers[i]) catch {
+            InvalidProxy { reason } => fail InvalidProxy { reason: "tier ${i + 1}: $reason" }
+        }
+        for url in move tier.urls { config.urls.push(url) }
+        config.tier_ends.push(config.urls.len())
+    }
+    config
+}
+
+/// Proxy numbers are positions in the flattened list, including for sticky sessions.
+@derive(Copy)
+priv struct ProxyTier {
+    index: u64
+    start: u64
+    end: u64
+}
+
+priv fn eligible_tier(config: ProxyConfiguration, failed: Vec<str>) -> ProxyTier {
+    let start: u64 = 0
+    for index in 0..config.tier_ends.len() {
+        let end = config.tier_ends[index]
+        for number in start..end {
+            if !failed.contains(config.urls[number]) { return ProxyTier { index, start, end } }
+        }
+        start = end
+    }
+    // The configuration may have changed since this request's last attempt.
+    ProxyTier { index: 0, start: 0, end: config.tier_ends[0] }
+}
+
+priv fn tier_cursor(rotation: ProxyRotation, tier: ProxyTier) -> u64 {
+    let offset = if tier.index < rotation.tier_next.len() { rotation.tier_next[tier.index] } else { 0u64 }
+    tier.start + offset % (tier.end - tier.start)
+}
+
+priv fn peek_tier(rotation: ProxyRotation, config: ProxyConfiguration, failed: Vec<str>) -> u64 {
+    let tier = eligible_tier(config, failed)
+    let first = tier_cursor(rotation, tier)
+    for i in 0..tier.end - tier.start {
+        let number = tier.start + (first - tier.start + i) % (tier.end - tier.start)
+        if !failed.contains(config.urls[number]) { return number }
+    }
+    first
+}
+
+priv fn advance_tier(mut rotation: ProxyRotation, tier: ProxyTier, number: u64) {
+    if rotation.tier_next.len() <= tier.index {
+        rotation.tier_next.reserve(tier.index + 1 - rotation.tier_next.len())
+        while rotation.tier_next.len() <= tier.index { rotation.tier_next.push(0) }
+    }
+    rotation.tier_next[tier.index] = number - tier.start + 1
+}

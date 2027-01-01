@@ -1,0 +1,96 @@
+/// SOCKS5 CONNECT (RFC 1928) and optional username/password authentication (RFC 1929).
+namespace crawlee
+
+priv struct SocksFailure {
+    reason: str
+}
+
+priv fn socks_login(username: str, password: str) -> Vec<u8> fails { InvalidProxy } {
+    let packet: Vec<u8> = [1]
+    for part in [username.clone(), password.clone()] {
+        let decoded = ""
+        std.url.decode_segment(part, mut decoded) catch {
+            _ => fail InvalidProxy { reason: "has a user name or password with a wrong percent escape" }
+        }
+        if decoded.is_empty() || decoded.len() > 255 {
+            fail InvalidProxy { reason: "needs a SOCKS5 user name and password of 1 to 255 bytes each" }
+        }
+        packet.push(decoded.len().to_u8())
+        packet.push_bytes(decoded)
+    }
+    packet
+}
+
+priv fn socks_number(mut packet: Vec<u8>, value: u64, count: u32) {
+    for index in 0u32..count {
+        packet.push(((value >> ((count - index - 1) * 8)) & 255).to_u8())
+    }
+}
+
+priv fn socks_target(name: tls.ServerName, port: u16) -> Vec<u8> fails { SocksFailure } {
+    let packet: Vec<u8> = [5, 1, 0]
+    match name {
+        .Dns { name: domain } => {
+            if domain.len() > 255 { fail SocksFailure { reason: "host name too long" } }
+            packet.push(3)
+            packet.push(domain.len().to_u8())
+            packet.push_bytes(domain)
+        }
+        .Ip4 { addr } => {
+            packet.push(1)
+            socks_number(mut packet, addr.to_u64(), 4)
+        }
+        .Ip6 { hi, lo } => {
+            packet.push(4)
+            socks_number(mut packet, hi, 8)
+            socks_number(mut packet, lo, 8)
+        }
+    }
+    socks_number(mut packet, port.to_u64(), 2)
+    packet
+}
+
+/// Read exactly one field, leaving the next bytes for TLS or HTTP.
+priv fn socks_read(mut socket: http.Socket, count: u64, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { SocksFailure }
+{
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < count {
+        let got = socket.read(mut bytes, count - bytes.len(), deadline) catch {
+            _ => fail SocksFailure { reason: "could not read reply" }
+        }
+        if got == 0 { fail SocksFailure { reason: "incomplete reply" } }
+    }
+    bytes
+}
+
+priv fn socks_connect(mut socket: http.Socket, login: [u8], name: tls.ServerName, port: u16, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { SocksFailure }
+{
+    // Offer exactly one method. A proxy cannot downgrade a configured login.
+    let method = if login.is_empty() { 0u8 } else { 2u8 }
+    write(mut socket, [5, 1, method], deadline) catch { _ => fail SocksFailure { reason: "could not send greeting" } }
+    let choice = socks_read(mut socket, 2, deadline)?
+    if choice.byte(0) != 5 || choice.byte(1) != method { fail SocksFailure { reason: "authentication method refused" } }
+    if method == 2 {
+        write(mut socket, login, deadline) catch { _ => fail SocksFailure { reason: "could not send login" } }
+        let status = socks_read(mut socket, 2, deadline)?
+        if status.byte(0) != 1 || status.byte(1) != 0 { fail SocksFailure { reason: "authentication failed" } }
+    }
+    let target = socks_target(name, port)?
+    write(mut socket, target, deadline) catch { _ => fail SocksFailure { reason: "could not send CONNECT" } }
+    let reply = socks_read(mut socket, 4, deadline)?
+    if reply.byte(0) != 5 || reply.byte(2) != 0 { fail SocksFailure { reason: "invalid CONNECT reply" } }
+    if reply.byte(1) != 0 { fail SocksFailure { reason: "CONNECT failed with code ${reply.byte(1)}" } }
+    // The proxy's bound address can use a different address family than the destination.
+    let size = match reply.byte(3) {
+        1 => 4u64
+        4 => 16u64
+        3 => socks_read(mut socket, 1, deadline)?.byte(0).to_u64()
+        _ => 0u64
+    }
+    if size == 0 { fail SocksFailure { reason: "invalid bound address" } }
+    let _ = socks_read(mut socket, size + 2, deadline)?
+}

@@ -241,9 +241,14 @@ priv fn least_useful(pool: SessionPool) -> u64 {
 }
 
 priv fn has_failed_proxy(session: Session, proxies: Option<ProxyConfiguration>, failed: Vec<str>) -> bool {
-    if failed.is_empty() { return false }
     let .Some(config) = proxies else { return false }
     let .Some(number) = session.proxy_number else { return false }
+    if !config.tier_ends.is_empty() {
+        let tier = eligible_tier(config, failed)
+        let slot = number % config.urls.len()
+        return slot < tier.start || slot >= tier.end || failed.contains(config.urls[slot])
+    }
+    if failed.is_empty() { return false }
     failed.contains(proxy_at(config, .Some(session.id()), number).url)
 }
 

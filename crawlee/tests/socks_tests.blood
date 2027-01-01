@@ -1,0 +1,158 @@
+namespace crawlee.tests
+
+test "SOCKS5 proxy URL defaults, password lengths and redaction" {
+    let rotation = crawlee.ProxyRotation.new()
+    let config = crawlee.ProxyConfiguration.new(["socks5://user:secret@proxy.example", "socks5://proxy.example:9090"])?
+    assert label(rotation.pick(config)) == "socks5://proxy.example:1080"
+    assert label(rotation.pick(config)) == "socks5://proxy.example:9090"
+    let limit = std.text.join(["x" for _ in 0..255], "")
+    let _ = crawlee.ProxyConfiguration.new(["socks5://$limit:$limit@proxy.example"])?
+    for login in ["user", "user:", ":secret", "user:secret%zz", "user:${limit}x", "${limit}x:secret"] {
+        let .Err(error) = try crawlee.ProxyConfiguration.new(["socks5://$login@proxy.example"]) else { assert false; return }
+        assert !has_login("$error") && !error.reason.contains(limit)
+    }
+}
+
+test "SOCKS5 proxy and page address permissions are independent" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let rotation = crawlee.ProxyRotation.new()
+        let config = crawlee.ProxyConfiguration.new(["socks5://user:secret@127.0.0.1:9"])?
+        let strict = rotation.pick(config)
+        let .Err(refused) = try crawlee.fetch("http://shop.example/", 1000, LOCAL, 0, .Some(strict)) else { assert false; return }
+        assert refused is .Request { kind: .PrivateAddress { .. }, .. } && !has_login("$refused")
+        config.allow_private_ips = true
+        let local = rotation.pick(config)
+        for host in ["127.0.0.1", "10.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "localhost", "a.localhost"] {
+            let got = try crawlee.fetch("https://$host/", 1000, http.ClientFetchConfig {}, 0, .Some(local.clone()))
+            assert got is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+        }
+    }
+}
+
+/// Each stage has to wait for the proxy's answer before sending another byte.
+priv fn expect_packet(peer: std.os.Fd, packet: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < packet.len() {
+        if std.sys.Net.recv(peer, mut bytes)? == 0 { break }
+    }
+    assert bytes.view_of().to_vec() == packet.to_vec()
+}
+
+priv struct SocksCase {
+    authenticated: bool = false
+    choice: Vec<u8> = [5, 0]
+    accepted: bool = true
+    target: Vec<u8> = []
+    reply: Vec<u8> = []
+    status: str = "200 OK"
+    encrypted: bool = false
+    expect_page: bool = true
+}
+
+priv fn serve_socks(listener: std.os.Fd, scenario: SocksCase) -> str
+    needs { std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let method = if scenario.authenticated { 2u8 } else { 0u8 }
+    expect_packet(peer, [5, 1, method])?
+    std.sys.Net.send(peer, scenario.choice)?
+    if scenario.choice != [5, method] { return read_request(peer)? }
+    if scenario.authenticated {
+        expect_packet(peer, b"\x01\x05us:er\x07sec@ret")?
+        if !scenario.accepted {
+            std.sys.Net.send(peer, b"\x01\x01")?
+            return read_request(peer)?
+        }
+        std.sys.Net.send(peer, b"\x01\x00")?
+    }
+    expect_packet(peer, scenario.target)?
+    for byte in scenario.reply { std.sys.Net.send(peer, [byte])? }
+    if !scenario.expect_page { return "" }
+    let answer = http_reply(scenario.status, "text/plain", "done")
+    if scenario.encrypted { return serve_tls(peer, .Some(raw_bytes(answer))) ?? "" }
+    let request = read_request(peer)?
+    std.sys.Net.send(peer, answer)?
+    request
+}
+
+priv fn check_socks(url: str, scenario: SocksCase, status: u16)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let login = if scenario.authenticated { "us%3Aer:sec%40ret@" } else { "" }
+    let rotation = crawlee.ProxyRotation.new()
+    let proxy = rotation.pick(local_proxies(["socks5://${login}127.0.0.1:$port"])?)
+    assert label(proxy) == "socks5://127.0.0.1:$port"
+    scope {
+        let server = fork { serve_socks(listener, scenario)? }
+        let result = try crawlee.fetch(url, 3000, http.ClientFetchConfig { allow_http: true }, 0, .Some(proxy))
+        let request = server.join()?
+        if status == 0 {
+            let .Err(error) = result else { assert false; return }
+            assert error is .Request { kind: .Connect { .. }, .. }
+            assert !"$error".contains("sec@ret") && !"$error".contains("sec%40ret")
+            assert request.is_empty()
+        } else {
+            let response = result?
+            assert response.status == status
+            assert std.text.from_utf8_lossy(response.body) == "done"
+            assert request.starts_with("GET /page?q=1 HTTP/1.1\r\n")
+            assert request.contains("\r\nHost: ")
+            assert !request.contains("Proxy-Authorization") && !request.contains("sec@ret")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "SOCKS5 proxy sends DNS, IPv4 and IPv6 destinations and keeps HTTP in origin form" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_socks("http://shop.example:8080/page?q=1", SocksCase {
+            authenticated: true, choice: [5, 2]
+            target: b"\x05\x01\x00\x03\x0cshop.example\x1f\x90".to_vec()
+            reply: [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        }, 200)?
+        check_socks("http://8.8.4.4/page?q=1", SocksCase {
+            target: [5, 1, 0, 1, 8, 8, 4, 4, 0, 80]
+            reply: [5, 0, 0, 3, 3, 'a', '.', 'b', 0, 80]
+            status: "502 Bad Gateway"
+        }, 502)?
+        check_socks("http://[2001:4860:4860::8888]/page?q=1", SocksCase {
+            target: [5, 1, 0, 4, 32, 1, 72, 96, 72, 96, 0, 0, 0, 0, 0, 0, 0, 0, 136, 136, 0, 80]
+            reply: [5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80]
+        }, 200)?
+    }
+}
+
+@timeout(ms: 20000)
+test "SOCKS5 proxy carries TLS to the destination after CONNECT" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        check_socks("https://shop.example/page?q=1", SocksCase {
+            encrypted: true
+            target: b"\x05\x01\x00\x03\x0cshop.example\x01\xbb".to_vec()
+            reply: [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        }, 200)?
+    }
+}
+
+@timeout(ms: 20000)
+test "SOCKS5 proxy errors refuse a downgrade, failed authentication and malformed replies" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let url = "http://shop.example/page?q=1"
+        check_socks(url, SocksCase { authenticated: true }, 0)?
+        check_socks(url, SocksCase { choice: [5, 255] }, 0)?
+        check_socks(url, SocksCase { authenticated: true, choice: [5, 2], accepted: false }, 0)?
+        let failures: Vec<Vec<u8>> = [[5, 5, 0, 1], [4, 0, 0, 1], [5, 0, 1, 1], [5, 0, 0, 9], [5, 0, 0, 3, 0], [5, 0, 0, 1, 0]]
+        for reply in failures {
+            check_socks(url, SocksCase {
+                target: b"\x05\x01\x00\x03\x0cshop.example\x00\x50".to_vec()
+                reply: reply.clone(), expect_page: false
+            }, 0)?
+        }
+    }
+}

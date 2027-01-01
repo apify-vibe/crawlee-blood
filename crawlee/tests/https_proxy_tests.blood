@@ -1,0 +1,244 @@
+/// Loopback stands in for the HTTPS proxy. Only the proxy may resolve the destination.
+namespace crawlee.tests
+
+priv layer SecureProxyLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "proxy.example" || host == "other.example" { return ["127.0.0.1"] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+priv fn tunnel_chunk(mut socket: http.Socket, mut sealed: Vec<u8>, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error }
+{
+    let chunk = std.bytes.Bytes.new()
+    if socket.read(mut chunk, 4096, deadline)? == 0 { fail tls.Error.Truncated { at: .Connected } }
+    sealed.push_bytes(chunk.view_of())
+}
+
+/// Terminate the inner TLS session as shop.example. Split its response over
+/// two outer records to exercise a partial encrypted record in the tunnel.
+priv fn serve_destination(mut socket: http.Socket, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [test_identity()?], fallback: .Some(0), alpn: ["http/1.1"] })?
+    defer tls.Tls.close_server(move server)
+    let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
+    defer tls.Tls.close(move conn)
+    let sealed: Vec<u8> = []
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut sealed, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if !(step is .NeedMore) { break }
+        tunnel_chunk(mut socket, mut sealed, deadline)?
+    }
+    let plain: Vec<u8> = []
+    while !is_complete(std.text.from_utf8_lossy(plain)) {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if step is .PeerClosed { return "" }
+        if step is .NeedMore { tunnel_chunk(mut socket, mut sealed, deadline)? }
+    }
+    let reply: Vec<u8> = []
+    tls.Tls.seal(conn, http_reply("200 OK", "text/html", "<title>Tunnel</title>"), mut reply)?
+    socket.write_all(reply.view_of()[0..3], deadline)?
+    socket.write_all(reply.view_of()[3..], deadline)?
+    std.text.from_utf8_lossy(plain)
+}
+
+priv fn serve_https_proxy(listener: std.os.Fd) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let server = tls.Tls.open_server(tls.ServerConfig {
+        identities: [test_identity("proxy.example")?], fallback: .Some(0), alpn: ["http/1.1"]
+    })?
+    defer tls.Tls.close_server(move server)
+    let seed = tls.array32(std.sys.Random.bytes(32)?)
+    let fd = std.sys.Net.accept(listener)?
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        error => { std.sys.Net.close_quiet(move fd); fail error }
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let handshake = tls.io.Handshake.server_manual(server, move fd, seed)?
+    let socket = http.Socket.handshake(move handshake, deadline)?
+    defer socket.close_before(0)
+    let rx = std.bytes.Bytes.new()
+    while !is_complete(rx.to_str() ?? "") {
+        if socket.read(mut rx, 4096, deadline)? == 0 { return [] }
+    }
+    let request = rx.to_str() ?? ""
+    if request.starts_with("CONNECT ") {
+        socket.write_all("HTTP/1.1 200 Connection established\r\n\r\n", deadline)?
+        let inner = serve_destination(mut socket, deadline) ?? ""
+        return [request, inner]
+    }
+    socket.write_all(http_reply("200 OK", "text/html", "<title>Absolute</title>"), deadline)?
+    [request]
+}
+
+priv fn secure_hop(url: str, host: str = "proxy.example") -> ProxyCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let proxies = local_proxies(["https://user:secret@$host:$port"])?
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        proxies: .Some(proxies), timeout_ms: 5000, max_request_retries: 0,
+        client: http.ClientFetchConfig { allow_http: true }
+    })
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new(url)])
+    scope {
+        let server = fork { provide { tls.Unaudited } { serve_https_proxy(listener) ?? [] } }
+        let stats = crawler.run(mut context)
+        ProxyCrawl { context, stats, requests: server.join_ok(), label: "https://$host:$port" }
+    }
+}
+
+@timeout(ms: 30000)
+test "an HTTPS proxy gets the full HTTP URL or a CONNECT with independently verified inner TLS" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, SecureProxyLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let rotation = crawlee.ProxyRotation.new()
+        assert label(rotation.pick(local_proxies(["https://user:secret@proxy.example"])?)) == "https://proxy.example:443"
+        let page = secure_hop("http://shop.example/path")?
+        assert page.stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert recorded(page.context) == ["Absolute via ${page.label}"]
+        assert page.requests.len() == 1
+        assert page.requests[0].starts_with("GET http://shop.example/path HTTP/1.1\r\n")
+        assert page.requests[0].contains("\r\n$LOGIN\r\n")
+        let tunnel = secure_hop("https://shop.example/item")?
+        assert tunnel.stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert recorded(tunnel.context) == ["Tunnel via ${tunnel.label}"]
+        assert tunnel.requests.len() == 2
+        assert tunnel.requests[0] == "CONNECT shop.example:443 HTTP/1.1\r\nHost: shop.example:443\r\n$LOGIN\r\n\r\n"
+        assert tunnel.requests[1].starts_with("GET /item HTTP/1.1\r\n")
+        assert !has_login(tunnel.requests[1])
+        assert !std.text.ascii_lower_str(tunnel.requests[1]).contains("proxy-")
+    }
+}
+
+@timeout(ms: 30000)
+test "an HTTPS proxy and its tunnel each reject a wrong name without disclosing a login" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, SecureProxyLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        for outer in [true, false] {
+            let crawl = if outer {
+                secure_hop("https://shop.example/", "other.example")?
+            } else {
+                secure_hop("https://wrong.example/")?
+            }
+            assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 }
+            let errors = recorded(crawl.context)
+            assert errors.len() == 1
+            assert errors[0].contains(crawl.label)
+            assert !has_login(errors[0])
+            if outer {
+                assert crawl.requests.is_empty()
+            } else {
+                assert crawl.requests.len() == 2
+                assert crawl.requests[0].starts_with("CONNECT wrong.example:443 ")
+                assert crawl.requests[1].is_empty()
+            }
+        }
+    }
+}
+
+priv fn check_proxy_certificate(outer: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move first)
+    let backup = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move backup)
+    let port = std.sys.Net.local_port(backup)?
+    let host = if outer { "other.example" } else { "proxy.example" }
+    let url = if outer { "https://shop.example/" } else { "https://wrong.example/" }
+    let proxies = crawlee.ProxyConfiguration.from_tiers([
+        ["https://$host:${std.sys.Net.local_port(first)?}"], ["http://proxy.example:$port"]
+    ])?
+    proxies.allow_private_ips = true
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        proxies: .Some(proxies), timeout_ms: 5000, max_request_retries: 1,
+        session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+    })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new(url)])
+    scope {
+        let secure = fork { provide { tls.Unaudited } { serve_https_proxy(first) ?? [] } }
+        let plain = fork { run_proxy(backup, .Serve)? }
+        let stats = crawler.run(mut context)
+        stop_proxy(port)
+        let requests = secure.join_ok()
+        let fallback = plain.join()?
+        if outer {
+            assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+            assert requests.is_empty()
+            assert fallback.len() == 2
+            assert recorded(context) == ["Behind TLS via http://proxy.example:$port"]
+        } else {
+            assert stats == crawlee.CrawlStats { requests_failed: 1 }
+            assert requests.len() == 2
+            assert fallback.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "proxy tiers retry a bad HTTPS proxy certificate but stop at a bad destination certificate" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, SecureProxyLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        for outer in [true, false] { check_proxy_certificate(outer)? }
+    }
+}
+
+@timeout(ms: 10000)
+test "an HTTPS proxy obeys the address rule and handshake deadline without a plaintext retry" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, SecureProxyLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let address = "https://user:secret@proxy.example:$port"
+        let rotation = crawlee.ProxyRotation.new()
+        let strict = rotation.pick(crawlee.ProxyConfiguration.new([address.clone()])?)
+        let page = "http://shop.example/path"
+        let .Err(refused) = try crawlee.fetch(page, 500, LOCAL, 0, .Some(strict)) else { assert false; return }
+        assert refused is .Request { kind: .PrivateAddress { .. }, .. }
+        assert !has_login("$refused")
+
+        // Leave the connection in the backlog until the client's deadline.
+        let allowed = rotation.pick(local_proxies([address])?)
+        let .Err(timeout) = try crawlee.fetch(page, 500, LOCAL, 0, .Some(allowed)) else { assert false; return }
+        assert timeout is .Request { kind: .Connect { .. }, .. }
+        assert !has_login("$timeout")
+        std.sys.Net.set_nonblocking(listener, true)?
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Net.recv(peer, mut bytes)? > 0 {}
+        assert !bytes.is_empty() && bytes.view_of()[0] == 22
+        let sent = std.text.from_utf8_lossy(bytes.view_of())
+        assert !has_login(sent) && !sent.contains("shop.example")
+        match try std.sys.Net.accept(listener) {
+            .Err(error) => assert error.kind is .WouldBlock
+            .Ok(extra) => {
+                std.sys.Net.close_quiet(move extra)
+                assert false
+            }
+        }
+    }
+}

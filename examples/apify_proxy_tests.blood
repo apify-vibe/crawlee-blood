@@ -1,0 +1,14 @@
+namespace examples.apify_proxy_tests
+
+test "Apify proxy accepts SDK settings from a simulated environment" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sim.Env.set_var("APIFY_PROXY_HOSTNAME", "proxy.example")
+        std.sim.Env.set_var("APIFY_PROXY_PORT", "8000")
+        std.sim.Env.set_var("APIFY_PROXY_PASSWORD", "fixture@:/")
+        let sdk = apify_sdk.ProxyConfiguration.apify(["A", "B"], "us")?
+        let config = crawlee.ProxyConfiguration.from_apify(sdk.new_url()?)?
+        let rotation = crawlee.ProxyRotation.new()
+        let proxy = rotation.pick(config)
+        assert "$proxy" == "http://proxy.example:8000"
+    }
+}

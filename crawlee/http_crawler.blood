@@ -12,7 +12,7 @@ pub struct Page {
     pub body: str
     /// Empty if the response isn't HTML or XML.
     pub document: crawlee.html.Document
-    /// The proxy that the page came through, as `http://host:port` without user name and password.
+    /// The proxy that the page came through, as `scheme://host:port` without user name and password.
     pub proxy: Option<str> = .None
 }
 
