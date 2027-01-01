@@ -19,7 +19,16 @@ The first command runs the validator tests and one 31-page crawl per client.
 The second records five runs per client at each size. Run it alone. The
 default and `--concurrency 1` use the original small pages and serial server.
 
-## Results at 3334414
+## Threaded shop at 06b22b7
+
+All 30 runs reached four simultaneous requests and passed the row and GET
+checks. At 10,000 pages, BLOOD took 1.61 seconds of wall time, JavaScript
+11.02 seconds, and Python 15.98 seconds (medians). See the
+[table](results/2027-01-01T000500Z-06b22b7e1b4d.md),
+[raw samples](results/2027-01-01T000500Z-06b22b7e1b4d.json), and
+[host load](results/2027-01-01T000500Z-06b22b7e1b4d.load.md).
+
+## Small shop at 3334414
 
 On 10,000 local pages, median client CPU time was 0.22 seconds for BLOOD,
 5.37 seconds for Python, and 10.24 seconds for JavaScript. All 30 runs passed

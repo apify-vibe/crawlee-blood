@@ -55,6 +55,50 @@ and passes rendered body text to the handler.
 This port lacks session pools, proxies, robots.txt handling, sitemaps,
 throttling, autoscaling, adaptive crawling, and automatic crawl recovery.
 
+## Local crawl benchmarks
+
+On 10,000 product pages with a limit of four simultaneous requests, BLOOD
+finished in 1.61 seconds, JavaScript in 11.02 seconds, and Python in 15.98 seconds.
+Each crawler followed the same links and extracted the URL, name, and price.
+All 60 runs across both workloads returned the expected rows with one GET per page.
+
+Each cell shows the median of five runs. Wall time includes process startup,
+crawling, output, and shutdown. Peak RSS measures the client's resident memory.
+
+| Request limit | Pages | Client | Pages/s | Wall (s) | Client CPU (s) | Peak RSS (MiB) | Install (MiB) |
+|---:|---:|:---|---:|---:|---:|---:|---:|
+| 1 | 1,000 | BLOOD | 13,729.21 | 0.07 | 0.02 | 3.04 | 1.44 |
+| 1 | 1,000 | JavaScript | 424.00 | 2.36 | 1.86 | 273.54 | 23.50 |
+| 1 | 1,000 | Python | 1,162.24 | 0.86 | 0.76 | 63.73 | 36.90 |
+| 1 | 10,000 | BLOOD | 14,451.33 | 0.69 | 0.22 | 9.54 | 1.44 |
+| 1 | 10,000 | JavaScript | 1,038.38 | 9.63 | 10.24 | 335.64 | 23.50 |
+| 1 | 10,000 | Python | 1,599.33 | 6.25 | 5.37 | 93.10 | 36.90 |
+| 4 | 1,000 | BLOOD | 6,174.78 | 0.16 | 0.07 | 4.29 | 1.63 |
+| 4 | 1,000 | JavaScript | 408.93 | 2.45 | 2.09 | 294.95 | 23.50 |
+| 4 | 1,000 | Python | 586.77 | 1.70 | 1.80 | 69.04 | 36.90 |
+| 4 | 10,000 | BLOOD | 6,213.43 | 1.61 | 0.71 | 10.27 | 1.63 |
+| 4 | 10,000 | JavaScript | 907.16 | 11.02 | 13.13 | 355.04 | 23.50 |
+| 4 | 10,000 | Python | 625.96 | 15.98 | 16.72 | 102.29 | 36.90 |
+
+Compare clients within each workload. The [single-request run](bench/results/2026-12-31T232906Z-3334414a811f.md)
+used small static pages and a serial server. The [four-request run](bench/results/2027-01-01T000500Z-06b22b7e1b4d.md)
+used a threaded server and 5,357–5,520 bytes of HTML per page, including a
+gallery, specifications, and reviews. These changes prevent isolating the
+effect of concurrency.
+
+BLOOD led all five medians at both sizes in both workloads. It gives up HTML
+and selector coverage compared with Cheerio and Beautiful Soup. It also waits
+for the slowest page in each batch before running handlers. Loopback traffic
+doesn't capture delays on public sites.
+
+The Python server and client shared four CPUs and 4 GiB. Server delays count
+toward wall time, while CPU and RSS cover only the client. Install size counts
+the BLOOD executable or the dependencies for JavaScript and Python, excluding
+Node.js and Python themselves.
+
+See the [method, raw samples, ranges, and host load](bench/README.md).
+Run `bench/run.sh` and `bench/run.sh --concurrency 4` separately to repeat the two workloads.
+
 ## What it is based on
 
 Crawlee is a web scraping and browser automation library. This repository rewrites its two editions:
