@@ -9,6 +9,7 @@ pub struct AutoscaleOptions {
     pub scale_interval_ms: u64 = 10_000
     pub max_cpu_percent: u64 = 90
     pub max_memory_percent: u64 = 90
+    /// Applies to the entire batch's synchronous dispatch and to timer overshoot.
     pub max_event_loop_delay_ms: u64 = 50
     pub max_client_error_percent: u64 = 20
 }
@@ -24,6 +25,10 @@ pub struct LoadSnapshot {
 
 @derive(Copy, Eq, Show)
 pub struct SystemStatus {
+    /// Both windows report missing readings from the latest sample. These block growth
+    /// even if earlier samples in the window were healthy. They do not imply overload.
+    pub cpu_missing: bool = false
+    pub memory_missing: bool = false
     pub cpu_overloaded: bool = false
     pub memory_overloaded: bool = false
     pub event_loop_overloaded: bool = false
@@ -52,8 +57,8 @@ pub struct AutoscaledPool {
     priv snapshots: Snapshotter
     priv scaled_at: u64
     priv desired: u64
-    priv current: SystemStatus = SystemStatus {}
-    priv historical: SystemStatus = SystemStatus {}
+    priv current: SystemStatus = SystemStatus { cpu_missing: true, memory_missing: true }
+    priv historical: SystemStatus = SystemStatus { cpu_missing: true, memory_missing: true }
 }
 
 pub fn AutoscaledPool.new(options: AutoscaleOptions = AutoscaleOptions {}) -> AutoscaledPool needs { std.sys.Clock } {
@@ -79,7 +84,7 @@ pub fn AutoscaledPool.current_status(pool: AutoscaledPool) -> SystemStatus { poo
 pub fn AutoscaledPool.historical_status(pool: AutoscaledPool) -> SystemStatus { pool.historical }
 
 /// Use only known samples for each resource. Weight client errors by requests, not batches.
-priv fn system_status(samples: Snapshotter, config: AutoscaleOptions, window: u64) -> SystemStatus {
+priv fn system_status(samples: Snapshotter, config: AutoscaleOptions, window: u64, latest: ResourceUsage) -> SystemStatus {
     let cpu: u64 = 0
     let busy_cpu: u64 = 0
     let memory: u64 = 0
@@ -106,6 +111,8 @@ priv fn system_status(samples: Snapshotter, config: AutoscaleOptions, window: u6
         errors += std.num.min(load.client_errors, load.client_requests).to_f64()
     }
     SystemStatus {
+        cpu_missing: latest.cpu_percent is .None,
+        memory_missing: latest.memory_percent is .None,
         cpu_overloaded: busy_cpu * 100 > cpu * 40,
         memory_overloaded: busy_memory * 100 > memory * 20,
         event_loop_overloaded: delayed * 100 > count * 60,
@@ -129,15 +136,15 @@ pub fn AutoscaledPool.observe(mut pool: AutoscaledPool, load: LoadSnapshot, acti
         let _ = pool.snapshots.history.pop_front()
     }
     pool.snapshots.history.push_back(Reading { at: now, load })
-    pool.current = system_status(pool.snapshots, pool.options, 5 * pool.snapshots.interval)
-    pool.historical = system_status(pool.snapshots, pool.options, history_ns)
+    pool.current = system_status(pool.snapshots, pool.options, 5 * pool.snapshots.interval, load.resources)
+    pool.historical = system_status(pool.snapshots, pool.options, history_ns, load.resources)
     if now - pool.scaled_at < to_ns(pool.options.scale_interval_ms) { return }
     pool.scaled_at = now
     let step = (pool.desired + 19) / 20
     if pool.historical.overloaded() {
         pool.desired = std.num.max(pool.options.min_concurrency, pool.desired - step)
     } else if active >= (9 * pool.desired + 9) / 10 && !pool.current.overloaded()
-        && load.resources.cpu_percent is .Some(_) && load.resources.memory_percent is .Some(_) {
+        && !pool.current.cpu_missing && !pool.current.memory_missing {
         pool.desired = std.num.min(pool.options.max_concurrency, pool.desired + step)
     }
 }

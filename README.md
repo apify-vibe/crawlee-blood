@@ -157,11 +157,23 @@ let stats = crawler.run_autoscaled(mut context, mut pool)
 ```
 
 The pool clamps concurrency to 1 through 64. By default it samples at batch
-boundaries at least 1 second apart. It reads CPU and memory use from Linux
-cgroup v2 through `std.sys.Fs`. Missing readings prevent growth. The pool
-estimates event-loop lag from synchronous dispatch time and timer overshoot.
-It counts transient fetch failures and rate limits against client attempts.
-Handler errors and robots exclusions don't count as client errors.
+boundaries at least 1 second apart. It reads Linux cgroup v2 counters through
+`std.sys.Fs`. For memory, it subtracts `inactive_file` in `memory.stat` from
+`memory.current`. If that counter is missing, invalid, or larger than the
+current charge, the pool uses the full charge.
+
+Check `pool.current_status().cpu_missing` and `memory_missing` if concurrency
+stays flat. Each flag is true until the first sample and whenever the latest
+sample lacks that reading. Either gap prevents growth. With the defaults,
+concurrency stays at 1 on macOS, on cgroup v1, or without a readable `cpu.max`.
+Use `run_concurrent` to set a fixed width there.
+
+The pool estimates event-loop lag from timer overshoot and synchronous
+dispatch time for the **whole batch**. At 64 pages, even 0.8 ms per handler
+adds up to 51.2 ms, above the default `max_event_loop_delay_ms` of 50 ms.
+Wide batches can therefore alternate with batches at the minimum. The client
+error rate counts transient fetch failures and rate limits. It excludes
+handler errors and robots exclusions.
 
 Recent overload cuts the next batch to the minimum. Every 10 seconds, the
 pool checks up to 30 seconds of samples and adjusts its target by 5%, rounded

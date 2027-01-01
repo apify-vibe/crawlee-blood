@@ -24,7 +24,7 @@ pub fn ResourceMonitor.new() -> ResourceMonitor {
 }
 
 /// Sample cgroup v2. CPU needs two observations of the same capacity and an
-/// advancing clock. Memory is the current charge, including the file cache.
+/// advancing clock. Memory excludes inactive file cache when available.
 pub fn ResourceMonitor.sample(mut monitor: ResourceMonitor, now_ns: u64) -> ResourceUsage needs { std.sys.Fs } {
     let dir = cgroup_directory()
     let current = read_cpu(dir, now_ns)
@@ -72,13 +72,17 @@ priv fn read_cpu(dir: str, now_ns: u64) -> Option<CpuPoint> needs { std.sys.Fs }
         (std.num.parse_u64(fields[0]) ?? 0).to_f64() / period.to_f64()
     }
     if cores == 0.0 { return .None }
-    let stat = std.sys.Fs.read_text("$dir/cpu.stat") ?? ""
+    let .Some(usage_us) = read_counter("$dir/cpu.stat", "usage_usec") else { return .None }
+    .Some(CpuPoint { now_ns, usage_us, cores })
+}
+
+priv fn read_counter(path: str, name: str) -> Option<u64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text(path) ?? ""
     for line in stat.split("\n") {
         let pair = resource_fields(line)
-        if pair.len() != 2 || pair[0] != "usage_usec" { continue }
+        if pair.len() != 2 || pair[0] != name { continue }
         let parsed: Option<u64> = try std.num.parse_u64(pair[1])
-        let .Some(usage_us) = parsed else { return .None }
-        return .Some(CpuPoint { now_ns, usage_us, cores })
+        return parsed
     }
     .None
 }
@@ -113,7 +117,10 @@ priv fn read_memory(dir: str) -> Option<u64> needs { std.sys.Fs } {
     let current = std.sys.Fs.read_text("$dir/memory.current") ?? ""
     let parsed: Option<u64> = try std.num.parse_u64(current.trim())
     let .Some(bytes) = parsed else { return .None }
-    .Some(utilization(bytes.to_f64(), capacity))
+    // The files can change between reads. Keep the full charge if they disagree.
+    let inactive = read_counter("$dir/memory.stat", "inactive_file") ?? 0
+    let used = if inactive <= bytes { bytes - inactive } else { bytes }
+    .Some(utilization(used.to_f64(), capacity))
 }
 
 priv fn physical_memory() -> f64 needs { std.sys.Fs } {

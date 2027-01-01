@@ -1,0 +1,32 @@
+namespace crawlee
+
+test "autoscaling measures dispatch time even for requests rejected before transport" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = HttpCrawler.new(Router.new<HttpContext>())
+        let context = Context.new()
+        let request = Request.new("http://example.test/")
+        request.method = "INVALID"
+        let _ = context.add_requests([request])
+        let measured: u64 = 0
+        let stats = drive_batches(crawler, mut context, 1, true) { batch =>
+            measured = batch.dispatch_ns
+            1u64
+        }
+        assert stats.requests_failed == 1
+        assert measured > 0
+    }
+}
+
+test "autoscaling retains the longest whole batch delay between samples" {
+    provide { std.sys.Clock.Test } {
+        let pool = AutoscaledPool.new(AutoscaleOptions { initial_concurrency: 64 })
+        let pending = LoadSnapshot {}
+        record_batch(mut pending, BatchLoad { requests: 64, dispatch_ns: 51_200_000 })
+        record_batch(mut pending, BatchLoad { requests: 2, dispatch_ns: 1_000_000 })
+        assert pending.event_loop_delay_ms == 51
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        pool.observe(pending, 2)
+        assert pool.current_status().event_loop_overloaded
+        assert pool.concurrency() == 1
+    }
+}

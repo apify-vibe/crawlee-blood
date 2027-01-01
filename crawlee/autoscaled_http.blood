@@ -7,6 +7,14 @@ priv struct BatchLoad {
     dispatch_ns: u64 = 0
 }
 
+/// Keep the longest stretch of synchronous dispatch between samples.
+/// Time waiting for HTTP responses falls outside this measurement.
+priv fn record_batch(mut pending: LoadSnapshot, batch: BatchLoad) {
+    pending.client_requests += batch.requests
+    pending.client_errors += batch.errors
+    pending.event_loop_delay_ms = std.num.max(pending.event_loop_delay_ms, batch.dispatch_ns / 1_000_000)
+}
+
 /// Fetch bounded batches, changing the width only after handlers have finished.
 /// The calling thread owns the pool. Use a fresh pool to start with empty history.
 pub fn HttpCrawler.run_autoscaled(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool) -> CrawlStats
@@ -17,11 +25,7 @@ pub fn HttpCrawler.run_autoscaled(crawler: HttpCrawler, mut context: Context, mu
     let pending = LoadSnapshot {}
     let initial = pool.concurrency()
     drive_batches(crawler, mut context, initial, true) { batch =>
-        pending.client_requests += batch.requests
-        pending.client_errors += batch.errors
-        // Handler dispatch runs synchronously. A timer due during that span
-        // waits for the dispatcher, but slow HTTP responses don't count as lag.
-        pending.event_loop_delay_ms = std.num.max(pending.event_loop_delay_ms, batch.dispatch_ns / 1_000_000)
+        record_batch(mut pending, batch)
         let now = std.sys.Clock.now()
         if due(pool.snapshots, now) {
             pending.resources = monitor.sample(now)
