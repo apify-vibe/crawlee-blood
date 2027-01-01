@@ -215,17 +215,20 @@ visits up to 50 distinct request keys across the seeds and their direct links.
 Use `RequestList.new` for a fixed set of seeds. For input that arrives in
 chunks, call `RequestList.stream()`, `add(request)` for each seed, then
 `close()` after the last chunk. An empty stream stays open until you close it.
+For a paged source, call `job.list.add_chunk(requests, next_cursor)` and
+save the job before acknowledging the chunk. After a restart, continue
+from `job.list.cursor()`.
 
 ```blood
 let seeds = crawlee.RequestList.new([crawlee.Request.new(url) for url in urls])
 let job = crawlee.RequestManagerTandem.new(move seeds)
 let _ = job.refill(100)
-job.save("job.json")?
+job.save("storage")?
 let stats = crawler.run(mut job.context)
-job.save("job.json")?
+job.save("storage")?
 ```
 
-On restart, use `let job = crawlee.RequestManagerTandem.load("job.json")?`.
+On restart, use `let job = crawlee.RequestManagerTandem.load("storage")?`.
 Repeat the refill, run, and save steps until `job.is_finished()`. Stop on
 critical errors and respect postponed requests. If an open stream runs dry,
 wait for more input. You can replay a chunk using the same unique keys.
@@ -234,11 +237,16 @@ wait for more input. You can replay a chunk using the same unique keys.
 the queue take priority. The queue handles retries and ignores known keys,
 including completed ones. Use `max_requests` to cap each crawl separately.
 
-Save between runs. Each save atomically replaces one JSON file with the
-list, queue, request depths, dataset, and key-value records. Keep credentials
-out of requests and use a separate path per job. A restart can repeat work
-since the last save, so make external writes safe to retry. The job keeps
-all known keys and queued records in memory.
+Save between runs to a directory dedicated to this job. The tandem saves
+the crawl through `Context.save`, then atomically replaces `request_list.json`
+with the cursor, transferred keys, pending seeds, and stream status.
+If a checkpoint interrupts the crawl, an older list can offer a seed again.
+The queue ignores any key it already knows. Loading fails if a transferred
+key is missing from the queue.
+
+Keep credentials out of requests. The job holds known keys and queued
+records in memory. The [checkpoint limits](#continue-after-a-crash) on
+repeating requests, dataset writes, and external effects also apply here.
 
 ### Adjust HTTP concurrency to load
 

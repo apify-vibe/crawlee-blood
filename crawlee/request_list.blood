@@ -6,6 +6,7 @@ pub struct RequestList {
     priv pending: std.VecDeque<Request>
     priv seen: Set<str>
     priv transferred: Vec<str> = []
+    priv next_cursor: Option<str> = .None
     priv closed: bool
 }
 
@@ -29,6 +30,17 @@ pub fn RequestList.add(mut list: RequestList, move request: Request) -> bool {
     list.pending.push_back(move request)
     true
 }
+
+/// Accept the whole chunk, including any repeated keys, before moving the source cursor.
+/// Resume the producer from the cursor in the last successful tandem save.
+pub fn RequestList.add_chunk(mut list: RequestList, move requests: Vec<Request>, next_cursor: str) -> bool {
+    if list.closed { return false }
+    for request in move requests { let _ = list.add(move request) }
+    list.next_cursor = .Some(next_cursor.clone())
+    true
+}
+
+pub fn RequestList.cursor(list: RequestList) -> Option<str> { list.next_cursor.clone() }
 
 pub fn RequestList.close(mut list: RequestList) {
     list.closed = true

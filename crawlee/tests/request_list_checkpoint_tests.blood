@@ -1,0 +1,63 @@
+namespace crawlee.tests
+
+test "request list replays stale seeds after a checkpoint inside the crawl" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let list = crawlee.RequestList.new([keyed("a"), keyed("b"), keyed("c")])
+        let job = crawlee.RequestManagerTandem.new(move list)
+        job.save("storage")?
+        assert job.refill(2) == 2
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(note_list_seed)
+        let crawler = crawlee.BasicCrawler.new(move router)
+        // The start and first completion reach disk. Losing the next save leaves
+        // a handled, b waiting, and a, b and c still pending in the older list.
+        provide { StopAfter(2) } {
+            let result: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut job.context, EVERY_REQUEST)
+            assert result is .None
+        }
+        let resumed = crawlee.RequestManagerTandem.load("storage")?
+        assert recorded(resumed.context) == ["a"]
+        assert resumed.list.pending_count() == 3
+        assert resumed.refill(3) == 1
+        assert crawler.run(mut resumed.context).requests_finished == 2
+        assert recorded(resumed.context) == ["a", "b", "c"]
+        assert resumed.is_finished()
+    }
+}
+
+priv fn note_list_seed(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    .Ok(())
+}
+
+test "request list advances a stream cursor only after its entire chunk is durable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())
+        assert job.list.add_chunk([keyed("a")], "page-2")
+        job.save("storage")?
+        assert job.list.add_chunk([keyed("b"), keyed("c")], "page-3")
+        assert job.refill(2) == 2
+        // Stop after saving the queue but before replacing request_list.json.
+        provide { StopAfter(1) } {
+            let saved: Option<()> = try job.save("storage")
+            assert saved is .None
+        }
+        let resumed = crawlee.RequestManagerTandem.load("storage")?
+        assert resumed.list.cursor() == .Some("page-2")
+        assert resumed.list.add_chunk([keyed("b"), keyed("c")], "page-3")
+        assert resumed.refill(2) == 0
+        resumed.save("storage")?
+        let last = crawlee.RequestManagerTandem.load("storage")?
+        assert last.list.cursor() == .Some("page-3")
+        last.list.close()
+        assert !last.list.add_chunk([], "page-4")
+        assert last.list.cursor() == .Some("page-3")
+        assert last.refill(3) == 1
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(note_list_seed)
+        let crawler = crawlee.BasicCrawler.new(move router)
+        assert crawler.run(mut last.context).requests_finished == 3
+        assert recorded(last.context) == ["a", "b", "c"]
+        assert last.is_finished()
+    }
+}

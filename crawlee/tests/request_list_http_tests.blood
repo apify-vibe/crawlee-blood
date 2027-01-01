@@ -1,11 +1,11 @@
 namespace crawlee.tests
 
 priv fn restart_tandem(manager: crawlee.RequestManagerTandem) -> crawlee.RequestManagerTandem
-    needs { std.sys.Fs, std.test.Asserts }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
 {
-    let written: Option<()> = try manager.save("job.json")
+    let written: Option<()> = try manager.save("storage")
     assert written is .Some(_)
-    let loaded: Option<crawlee.RequestManagerTandem> = try crawlee.RequestManagerTandem.load("job.json")
+    let loaded: Option<crawlee.RequestManagerTandem> = try crawlee.RequestManagerTandem.load("storage")
     let assert .Some(resumed) = loaded
     resumed
 }
