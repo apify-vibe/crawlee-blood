@@ -192,6 +192,8 @@ priv struct SessionSource {
 priv struct SessionUse {
     session: Session
     received: Vec<ReceivedCookie> = []
+    /// What a browser changed, for which there is no header. A deletion has expired.
+    changed: Vec<SavedCookie> = []
     is_blocked: bool = false
 }
 
@@ -298,11 +300,12 @@ priv fn new_source() -> SessionSource needs { std.sys.Clock, std.sys.Random } {
 /// `keep_session` puts it back. A blocked session is retired.
 priv fn return_session(mut context: Context, move used: Option<SessionUse>) -> Option<Session> needs { std.sys.Clock } {
     let .Some(attempt) = move used else { return .None }
-    let SessionUse { session, received, is_blocked } = move attempt
+    let SessionUse { session, received, changed, is_blocked } = move attempt
     match try context.sessions.sessions.swap_remove(position_of(context.sessions, session.id)) {
         .Ok(pooled) => {
             session = pooled
             for cookie in received { let _ = store_cookie(mut session, cookie) }
+            for cookie in changed { put_cookie(mut session, cookie, unix_secs()) }
         }
         // Another attempt with the same session blocked it or used it up, or a new one replaced it.
         .Err(_) => session.is_retired = true

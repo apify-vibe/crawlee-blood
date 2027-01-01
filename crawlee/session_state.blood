@@ -148,7 +148,11 @@ priv fn to_saved_cookie(cookie: http.StoredCookie) -> SavedCookie {
 
 /// Remembers where a cookie that the jar took can be found again, as `host/path`.
 priv fn note_cookie_place(mut session: Session, host: str, request_path: str, header: str) {
-    let _ = session.cookie_places.insert("$host${cookie_path(request_path, header)}")
+    note_place(mut session, "$host${cookie_path(request_path, header)}")
+}
+
+priv fn note_place(mut session: Session, place: str) {
+    let _ = session.cookie_places.insert(place.clone())
     // Places whose cookie was deleted, expired or moved out add up.
     if session.cookie_places.len() > 2 * session.cookies.len() + 16 {
         let places: Set<str> = Set.new()
@@ -242,6 +246,10 @@ priv fn restore_cookie(mut jar: http.CookieJar, cookie: SavedCookie, now_secs: i
     jar.store_set_cookie(host, "${cookie.path}/", true, header, now)
 }
 
+priv fn put_cookie(mut session: Session, cookie: SavedCookie, now_secs: i64) {
+    if restore_cookie(mut session.cookies, cookie, now_secs) { note_place(mut session, "${cookie.domain}${cookie.path}") }
+}
+
 // --- resume ---
 
 /// Called when a crawler starts, after its first checkpoint, so a first save that fails leaves the
@@ -283,9 +291,7 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         if session.state() != .Usable { continue }
         for cookie in old.cookies {
             if cookie.expires_at is .Some(end) && end <= session.wall_secs { continue }
-            if restore_cookie(mut session.cookies, cookie, session.wall_secs) {
-                let _ = session.cookie_places.insert("${cookie.domain}${cookie.path}")
-            }
+            put_cookie(mut session, cookie, session.wall_secs)
         }
         if proxy_number is .Some(number) { context.proxies.next = std.num.max(context.proxies.next, number + 1) }
         sessions.push(session)

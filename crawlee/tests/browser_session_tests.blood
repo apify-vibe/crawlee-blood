@@ -1,0 +1,822 @@
+/// Browser sessions against loopback pages in the container's Chromium.
+namespace crawlee
+
+/// Each page shows its path, the cookies that its script sees and how often this storage was used.
+priv const SHOW: str = "document.body.textContent = location.pathname + '|' + document.cookie.split('; ').sort().join(' ') + '|' + (localStorage.n = 1 + Number(localStorage.n || 0))"
+
+priv fn answer(status: str, set_cookies: [str], body: str, location: str = "") -> str {
+    let head = "HTTP/1.1 $status\r\nContent-Type: text/html\r\nCache-Control: max-age=3600\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n"
+    for cookie in set_cookies { head.push("Set-Cookie: $cookie\r\n") }
+    if !location.is_empty() { head.push("Location: $location\r\n") }
+    "$head\r\n$body"
+}
+
+priv fn page(set_cookies: [str] = [], before: str = "", status: str = "200 OK") -> str {
+    answer(status, set_cookies, "<link rel=icon href='data:,'><body>$before<script>$SHOW</script>")
+}
+
+priv fn page_for(path: str, seen: u64, away: str) -> str {
+    // Page n sets the cookie `c` and n in one of four ways.
+    if path.starts_with("/set/") {
+        let n = path[5..]
+        return match (std.num.parse_u64(n) ?? 0) % 4 {
+            0 => page(["c$n=1; Path=/; HttpOnly"])
+            1 => page([], "<script>document.cookie = 'c$n=1; path=/'</script>")
+            2 => page([], "<script src='/part/$n'></script>")
+            _ => answer("302 Found", ["c$n=1; Path=/"], "", "/moved")
+        }
+    }
+    // These leave out the cookie's path, so it is the folder of the page.
+    if path.contains("/folder") {
+        let parts = path.split("/")
+        let (name, domain) = match parts[parts.len() - 1] {
+            "wide-answer" => ("answer", "; Domain=shop.localhost")
+            "wide-script" => ("script", "; Domain=shop.localhost")
+            "wide-forget" => ("forget", "; Domain=shop.localhost")
+            other => (other.clone(), "")
+        }
+        return match name {
+            "answer" => page(["answer=1$domain"])
+            "script" => page([], "<script>document.cookie = 'script=1$domain'</script>")
+            "forget" => page(["answer=; Max-Age=0$domain"], "<script>document.cookie = 'script=; Max-Age=0$domain'</script>")
+            _ => page()
+        }
+    }
+    if path.starts_with("/part/") { return answer("200 OK", ["c${path[6..]}=1; Path=/"], "") }
+    if path.starts_with("/away/") { return answer("302 Found", ["trip=1"], "", "$away/landing") }
+    if path.starts_with("/refused/") && seen == 0 { return page(["mark=1; Path=/"], "", "${path[9..]} Refused") }
+    match path {
+        "/login" => answer("302 Found", ["user=ann; Path=/; HttpOnly"], "", "/home")
+        "/logout" => answer("302 Found", ["user=; Path=/; Max-Age=0"], "", "/home")
+        "/landing" => answer("302 Found", ["theirs=1; Path=/"], "", "$away/back")
+        "/js" => page([], "<script>document.cookie = 'js=1; path=/'</script>")
+        "/drop" => page([], "<script>document.cookie = 'js=; path=/; max-age=0'</script>")
+        "/asset" => page([], "<script src='/part/x'></script>")
+        "/kinds" => page(["deep=1; Path=/deep", "long=1; Path=/; Max-Age=3600", "strict=1; Path=/; SameSite=Strict; HttpOnly"])
+        "/to-private" => answer("302 Found", ["out=1; Path=/"], "", "/private")
+        "/waits" => page(["waits=1; Path=/"], "<img src='/never'>")
+        // The same cookie for the host, then for all of its domain instead, and back.
+        "/own" => page(["mark=1; Path=/"])
+        "/widen" => page(["mark=; Path=/; Max-Age=0", "mark=1; Path=/; Domain=shop.localhost"])
+        "/narrow" => page(["mark=; Path=/; Max-Age=0; Domain=shop.localhost", "mark=1; Path=/"])
+        // Refused, and its script leaves for another page before the load event.
+        "/jump" => page(["mark=1; Path=/"], "<script>location.replace('/private')</script><img src='/never'>", "403 Refused")
+        "/onward" => page(["mark=1; Path=/"], "<script>location.replace('/moved')</script><img src='/never'>", "403 Refused")
+        "/framed" => answer("200 OK", [], "<link rel=icon href='data:,'><body>framed<iframe src='/refused/401'></iframe>")
+        "/spins" => page(["spins=1; Path=/"], "<script>while (true) {}</script>")
+        "/robots.txt" => answer("200 OK", [], "User-agent: *\nDisallow: /private\n")
+        _ => page()
+    }
+}
+
+/// Answers one connection and records its path with the cookies, sorted. `/never` stays open until
+/// the server stops.
+priv fn answer_next(listener: std.os.Fd, away: str, mut hits: Vec<str>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut head)?
+    let request = head.to_str() ?? ""
+    let words = request.split(" ")
+    if words.len() < 2 || words[1] == "/favicon.ico" { return true }
+    let path = words[1].clone()
+    if path == "/never" {
+        while answer_next(listener, away, mut hits)? {}
+        return false
+    }
+    let seen: u64 = 0
+    for hit in hits { if hit.split(" ")[0] == path { seen += 1 } }
+    let _ = try std.sys.Net.send(peer, page_for(path, seen, away))
+    if path == "/stop" { return false }
+    let cookies: Vec<str> = []
+    for line in request.lines() {
+        if std.text.ascii_lower_str(line).starts_with("cookie: ") { cookies = line[8..].trim().split("; ") }
+    }
+    cookies.sort()
+    hits.push(if cookies.is_empty() { path } else { "$path ${std.text.join(cookies, " ")}" })
+    true
+}
+
+priv fn answer_all(listener: std.os.Fd, away: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    while answer_next(listener, away, mut hits)? {}
+    hits
+}
+
+priv fn save_shown(request: Request, text: str, mut context: Context) -> Result<(), RouteError> {
+    context.push_data(std.json.Value.Str(text.clone()))
+    let first = request.retry_count == 0
+    if request.url.ends_with("/fail") { return .Err(.HandlerFailed { message: "again" }) }
+    if request.url.ends_with("/session") && first { return .Err(.Session { message: "logged out" }) }
+    if request.url.ends_with("/skip") { return .Err(.Skipped { message: "unwanted" }) }
+    if request.url.ends_with("/critical") { return .Err(.Critical { message: "stop now" }) }
+    .Ok(())
+}
+
+priv fn save_reason(_request: Request, error: RouteError, mut context: Context) {
+    context.push_data(std.json.Value.Str("$error"))
+}
+
+priv struct SessionVisit {
+    port: u16
+    /// `None` if the run failed.
+    stats: Option<CrawlStats> = .None
+    /// Without the lookups of robots.txt, which `lookups` has.
+    hits: Vec<str> = []
+    lookups: Vec<str> = []
+    other_hits: Vec<str> = []
+    rows: Vec<str> = []
+}
+
+/// Crawls `paths` in a context that later calls can go on with. With `storage_dir` it saves after each page.
+/// `port` is for a crawl that goes on with the pages of an earlier one.
+priv fn visit_with(mut context: Context, paths: [str], pool: Option<SessionPoolOptions>, robots: bool, retries: u64 = 3, storage_dir: str = "", port: u16 = 0) -> SessionVisit
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    visit_by(save_shown, 60_000, mut context, paths, pool, robots, retries, storage_dir, port)?
+}
+
+/// The same with another handler, which may take `handler_timeout_ms`.
+priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError>, handler_timeout_ms: u64, mut context: Context, paths: [str], pool: Option<SessionPoolOptions>, robots: bool, retries: u64, storage_dir: str, port: u16) -> SessionVisit
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port: 0 }, std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move second)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(first)?}"
+    let other = "http://127.0.0.2:${std.sys.Net.local_port(second)?}"
+    let _ = context.add_requests([Request.new("$site$path") for path in paths])
+    let crawler = BrowserCrawler.new(handler, CrawlerOptions { max_request_retries: retries, request_handler_timeout_ms: handler_timeout_ms })
+    crawler.disable_chromium_sandbox = true
+    crawler.respect_robots_txt = robots
+    crawler.robots_client = ON_LOOPBACK
+    crawler.session_pool = pool
+    crawler.on_failed(save_reason)
+    let rows_before = context.dataset.items.len()
+    scope {
+        let server = fork { answer_all(first, other)? }
+        let other_server = fork { answer_all(second, site)? }
+        let run: Option<BrowserRun> = if storage_dir.is_empty() { try crawler.run(mut context) } else {
+            try crawler.run_with_checkpoints(mut context, CheckpointOptions { storage_dir: storage_dir.clone(), interval_ms: 0 })
+        }
+        let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+        let other_stop = try fetch("$other/stop", 2000, ON_LOOPBACK)
+        let hits = server.join()
+        let other_hits = other_server.join()?
+        let _ = stop?
+        let _ = other_stop?
+        let visit = SessionVisit { port: std.sys.Net.local_port(first)? }
+        if run is .Some(result) { visit.stats = .Some(result.stats.clone()) }
+        for hit in hits? { if hit.starts_with("/robots.txt") { visit.lookups.push(hit.clone()) } else { visit.hits.push(hit.clone()) } }
+        for hit in other_hits { if !hit.starts_with("/robots.txt") { visit.other_hits.push(hit.clone()) } }
+        for i in rows_before..context.dataset.items.len() { visit.rows.push((context.dataset.items[i].as_str() ?? "").replace(site, "")) }
+        visit
+    }
+}
+
+priv fn pool_with(max_pool_size: u64, max_usage_count: u64 = 50) -> Option<SessionPoolOptions> {
+    .Some(SessionPoolOptions { max_pool_size, max_usage_count })
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser sessions carry cookies from answers, redirects, scripts and subresources to the next page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let visit = visit_with(mut context, ["/login", "/js", "/asset", "/show", "/logout", "/drop", "/end"], pool_with(1), robots)?
+            assert visit.hits == [
+                "/login", "/home user=ann", "/js user=ann", "/asset js=1 user=ann", "/part/x js=1 user=ann"
+                "/show cx=1 js=1 user=ann", "/logout cx=1 js=1 user=ann", "/home cx=1 js=1", "/drop cx=1 js=1", "/end cx=1"
+            ]
+            // Scripts can't see the HttpOnly cookie, and each page starts with an empty storage.
+            assert visit.rows == ["/home||1", "/js|js=1|1", "/asset|cx=1 js=1|1", "/show|cx=1 js=1|1", "/home|cx=1 js=1|1", "/drop|cx=1|1", "/end|cx=1|1"]
+            assert visit.stats == .Some(CrawlStats { requests_finished: 7 })
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser sessions keep cookies with their host and path, and their attributes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let visit = visit_with(mut context, ["/away/1", "/away/2", "/kinds", "/show", "/deep/x"], pool_with(1), robots)?
+            // The first redirect sets its cookie for /away/ only.
+            assert visit.hits == ["/away/1", "/back", "/away/2 trip=1", "/back", "/kinds", "/show long=1 strict=1", "/deep/x deep=1 long=1 strict=1"]
+            assert visit.other_hits == ["/landing", "/landing theirs=1"]
+            let cookies = cookies_of(context.sessions.sessions[0])
+            assert [cookie.name.clone() for cookie in cookies] == ["trip", "theirs", "deep", "long", "strict"]
+            assert cookies[3].expires_at is .Some(_) && cookies[2].expires_at is .None
+            assert cookies[4].same_site == .Some(.Strict) && cookies[4].http_only && !cookies[3].http_only
+            assert cookies[1].domain == "127.0.0.2" && cookies[1].host_only && !cookies[1].secure
+        }
+    }
+}
+
+/// The pages `c1`, `c2` and so on that the cookies of a hit name.
+priv fn earlier_pages(hit: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let words = hit.split(" ")
+    for i in 1..words.len() { out.push(std.num.parse_u64(words[i].split("=")[0][1..]) ?? 999) }
+    out.sort()
+    out
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "browser sessions never mix, for any pool size, usage limit and order of pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for (size, uses, robots, reversed) in [
+            (1u64, 50u64, false, true), (1, 1, true, false), (1, 3, false, false), (2, 50, true, true), (2, 2, false, true), (20, 50, true, false)
+        ] {
+            let paths = ["/set/$n" for n in 0u64..9]
+            if reversed { paths.reverse() }
+            let context = Context.new()
+            let visit = visit_with(mut context, paths, pool_with(size, uses), robots)?
+            assert visit.stats == .Some(CrawlStats { requests_finished: 9 })
+            let hits = visit.hits.filter { hit => hit.starts_with("/set/") }
+            assert hits.len() == 9
+            // A page sees all cookies of one session: those of its last page, and the one that this page got.
+            let seen: Vec<Vec<u64>> = []
+            let order = [std.num.parse_u64(path[5..]) ?? 999 for path in paths]
+            let sessions: u64 = 0
+            for i in 0u64..9 {
+                let cookies = earlier_pages(hits[i])
+                let expected: Vec<u64> = []
+                for j in 0..i { if cookies.contains(order[j]) { expected = seen[j].clone(); expected.push(order[j]) } }
+                expected.sort()
+                assert cookies == expected
+                assert cookies.len() < uses
+                if cookies.is_empty() { sessions += 1 }
+                seen.push(cookies)
+            }
+            // A full pool makes a new session only for one that is used up.
+            if uses == 50 { assert sessions == std.num.min(size, 9) } else if size == 1 { assert sessions == (8 + uses) / uses }
+            for row in visit.rows { assert row.ends_with("|1") }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "without a pool the browser's tab shares everything, and the handler gets a refused page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let visit = visit_with(mut context, ["/js", "/refused/403", "/session"], .None, robots)?
+            // The second attempt at the last page comes from the cache.
+            assert visit.hits == ["/js", "/refused/403 js=1", "/session js=1 mark=1"]
+            assert visit.rows == ["/js|js=1|1", "/refused/403|js=1 mark=1|2", "/session|js=1 mark=1|4"]
+            assert visit.stats == .Some(CrawlStats { requests_finished: 3, retries: 1 })
+            assert context.sessions.sessions.is_empty() && context.sessions.source is .None
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a refused page retires its browser session, and the retry starts without the cookies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for (status, robots) in [(401u64, true), (403, false), (403, true), (429, false), (429, true)] {
+            let context = Context.new()
+            let visit = visit_with(mut context, ["/js", "/refused/$status", "/end"], pool_with(1), robots)?
+            // With robots.txt the retry comes after the last page.
+            visit.hits.sort()
+            assert visit.hits == ["/end", "/js", "/refused/$status", "/refused/$status js=1"]
+            assert visit.stats == .Some(CrawlStats { requests_finished: 3, retries: 1 })
+            if status == 401 || (status == 403) == robots { continue }
+            let last = Context.new()
+            let failed = visit_with(mut last, ["/refused/$status"], pool_with(1), robots, 0)?
+            assert failed.stats == .Some(CrawlStats { requests_failed: 1 })
+            assert failed.rows[0].contains("/refused/$status responded with status $status")
+            assert last.sessions.sessions.is_empty()
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "a refused page retires its browser session wherever its script goes next" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for (path, robots) in [("/jump", true), ("/onward", true), ("/onward", false)] {
+            let context = Context.new()
+            let visit = visit_with(mut context, [path.clone(), "/show"], pool_with(1), robots, 0)?
+            // The forbidden page isn't fetched, and the next one doesn't get the cookie.
+            let expected: Vec<str> = if path == "/jump" { ["/jump", "/show"] } else { ["/onward", "/moved mark=1", "/show"] }
+            assert visit.hits == expected
+            assert visit.stats == .Some(CrawlStats { requests_finished: 1, requests_failed: 1 })
+            assert visit.rows[0].contains("$path responded with status 403")
+            assert context.sessions.sessions.len() == 1 && context.sessions.sessions[0].usage_count() == 1
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "what the handler returns decides about its browser session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let failing = visit_with(mut context, ["/js", "/fail"], pool_with(1), robots)?
+            // Three failures block the session, so the fourth attempt has a new one. None comes from a cache.
+            assert failing.hits == ["/js", "/fail js=1", "/fail js=1", "/fail js=1", "/fail"]
+            assert context.sessions.sessions[0].error_score() == 1.0
+            let retired = visit_with(mut context, ["/js", "/session"], pool_with(1), robots)?
+            assert retired.hits == ["/js", "/session js=1", "/session"]
+            assert context.sessions.sessions[0].error_score() == 0.0
+            // The next two say nothing about the session, and it goes on in the next run.
+            let stopped = visit_with(mut context, ["/js", "/skip", "/critical", "/later"], pool_with(1), robots)?
+            assert stopped.hits == ["/js", "/skip js=1", "/critical js=1"]
+            assert stopped.stats == .Some(CrawlStats { requests_finished: 1, requests_skipped: 1, critical_error: .Some("stop now") })
+            assert context.sessions.sessions.len() == 1
+            assert context.sessions.sessions[0].usage_count() == 4 && context.sessions.sessions[0].error_score() == 0.0
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a page that robots.txt forbids takes no browser session, and lookups send no cookies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        // With two uses each, a use for a forbidden page would show.
+        let context = Context.new()
+        let visit = visit_with(mut context, ["/private/1", "/js", "/private/2", "/private/3", "/show", "/to-private", "/end"], pool_with(1, 2), true)?
+        assert visit.hits == ["/js", "/show js=1", "/to-private", "/end out=1"]
+        assert visit.stats == .Some(CrawlStats { requests_finished: 3, requests_skipped: 4 })
+        assert visit.lookups == ["/robots.txt"]
+        let again = Context.new()
+        let _ = visit_with(mut again, ["/js"], pool_with(1), true)?
+        let second = visit_with(mut again, ["/show"], pool_with(1), true)?
+        assert second.hits == ["/show js=1"] && second.lookups == ["/robots.txt"]
+    }
+}
+
+/// How many tabs and how many contexts besides the default one Chromium has.
+priv fn open_in(port: u16) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { CdpError, std.json.Bad }
+{
+    provide { http.LiteralLookup, tls.Unaudited } {
+        let (targets, version) = provide { http.ClientFetch(ON_LOOPBACK) } { (devtools_get(port, "/json/list")?, devtools_get(port, "/json/version")?) }
+        let socket = connect_devtools(browser_socket(port, version)?)?
+        defer socket.close(http.WsClose.normal(), 500)
+        let unchecked = BrowserPolicies {}
+        let contexts = cdp_call(mut socket, std.sys.Clock.now() + 5_000_000_000, 1, "Target.getBrowserContexts", "{}", mut unchecked)?
+        let list = std.json.Value.parse(targets)?
+        let tabs: u64 = 0
+        for i in 0..list.len() { if cdp_field(list.at(i) ?? std.json.Value.Null, "type").as_str() == .Some("page") { tabs += 1 } }
+        (tabs, cdp_field(contexts, "browserContextIds").len())
+    }
+}
+
+/// Attempts that end in different ways. Returns those with an unexpected result, other cookies than the
+/// page set, or a tab or context left behind.
+priv fn strays_of(port: u16, site: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { CdpError, std.json.Bad }
+{
+    let config = HttpCrawlerOptions { session_pool: pool_with(1) }
+    let wrong: Vec<str> = []
+    for (url, expected, cookie) in [
+        ("$site/show", "/show||1", ""), ("http://127.0.0.1:1/", "Navigation failed", ""), ("nonsense", "", "")
+        ("$site/refused/403", "responded with status 403", "mark=1"), ("$site/waits", "timed out", "waits=1")
+        ("$site/spins", "timed out", "spins=1"), ("$site/framed", "framed", "mark=1"), ("$site/js", "/js|js=1|1", "js=1")
+    ] {
+        let context = Context.new()
+        let used = take_session(mut context, config)
+        let policies = BrowserPolicies { config: config.clone() }
+        let result = try attempt_text(port, url, mut policies, mut used)
+        let shown = match result {
+            .Ok(text) => text.clone()
+            .Err(error) => "$error"
+        }
+        end_session(mut context, move used, .Ok(()))
+        let cookies = context.sessions.sessions[0].cookie_header("$site/") ?? ""
+        let left = open_in(port)?
+        if !shown.contains(expected) || cookies != cookie || left != (1, 0) { wrong.push("$url: $shown, $cookies, $left") }
+    }
+    let context = Context.new()
+    for _ in 0..30 {
+        let used = take_session(mut context, config)
+        let policies = BrowserPolicies { config: config.clone() }
+        let _ = try attempt_text(port, "$site/js", mut policies, mut used)
+        end_session(mut context, move used, .Ok(()))
+    }
+    let left = open_in(port)?
+    if left != (1, 0) { wrong.push("After 30 pages: $left") }
+    wrong
+}
+
+/// Starts Chromium once for `check`, which gets its port and the site. Also returns what the site was asked for.
+priv fn in_one_chromium(check: (u16, str) -> Option<Vec<str>>) -> (Option<Vec<str>>, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, CdpError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let profile = new_dir()?
+    defer { std.sys.Fs.remove_tree(profile) ?? () }
+    let child = spawn_chromium(profile, true)?
+    defer std.sys.IoChild.abort(move child)
+    let port = devtools_port(profile, mut child)?
+    scope {
+        let server = fork { answer_all(listener, site)? }
+        let found = check(port, site)
+        let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+        let hits = server.join()?
+        let _ = stop?
+        (found, hits)
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "each browser context ends with its attempt, also after a failure or a timeout, and its cookies count" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let (found, _) = in_one_chromium { port, site => try strays_of(port, site) }?
+        assert found == .Some([])
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a visit that changes no cookie gives all of them back as they were" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let context = Context.new()
+        let _ = visit_with(mut context, ["/show"], pool_with(1), false)?
+        let session = context.sessions.sessions[0].clone()
+        for (url, header) in [
+            ("https://www.shop.example/a/b", "wide=1; Domain=shop.example; Path=/a; Secure; HttpOnly"), ("https://www.shop.example/a/b", "here=x=y")
+            ("https://www.shop.example/", "__Host-id=2; Path=/; Secure; SameSite=None"), ("http://127.0.0.1/", "long=1; Max-Age=86400; SameSite=Lax")
+            ("http://[::1]/", "six=6"), ("http://localhost/", "local=\"quoted value\"; Path=/"), ("http://127.0.0.1/deep/x", "empty=; SameSite=Strict")
+            // Chromium keeps the first for the host co.uk only, and refuses the last.
+            ("https://a.co.uk/", "suffix=1; Domain=co.uk; Path=/"), ("https://www.shop.example/", "twice=1; Secure"), ("https://www.shop.example/deep/x", "twice=2")
+            ("http://127.0.0.1/", "accent=\u{e9}"), ("http://127.0.0.1/", "__Http-a=1")
+            // Chromium keeps cookies for 400 days at most.
+            ("http://127.0.0.1/", "years=1; Max-Age=94608000")
+        ] { assert session.set_cookie(url, header) }
+        let before = cookies_of(session)
+        assert before.len() == 13
+        context.sessions.sessions[0] = session
+        let visit = visit_with(mut context, ["/show"], pool_with(1), false)?
+        assert visit.hits == ["/show accent=\u{e9} long=1 years=1"]
+        assert cookies_of(context.sessions.sessions[0]) == before
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser crawl goes on with the sessions of an HTTP crawl, and the other way round" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let context = Context.new()
+        let proxies = ProxyConfiguration.new(["http://127.0.0.1:1"])?
+        let options = HttpCrawlerOptions { session_pool: pool_with(1), proxies: .Some(proxies) }
+        let used = take_session(mut context, options)
+        end_session(mut context, move used, .Ok(()))
+        let number = context.sessions.sessions[0].proxy_number
+        assert number is .Some(_) && context.sessions.sessions[0].set_cookie("http://127.0.0.1/", "http=1; HttpOnly")
+        let id = context.sessions.sessions[0].id()
+        // The browser doesn't use the session's proxy, and nothing listens there.
+        let visit = visit_with(mut context, ["/js", "/show"], pool_with(1), false)?
+        assert visit.hits == ["/js http=1", "/show http=1 js=1"]
+        assert context.sessions.sessions[0].id() == id && context.sessions.sessions[0].proxy_number == number
+        assert context.sessions.sessions[0].cookie_header("http://127.0.0.1/") == .Some("http=1; js=1")
+        // A session that began in the browser gets its proxy when it first needs one.
+        let fresh = Context.new()
+        let _ = visit_with(mut fresh, ["/js"], pool_with(1), false)?
+        assert fresh.sessions.sessions[0].proxy_number is .None
+        let .Some(next) = take_session(mut fresh, options) else { assert false; return }
+        assert next.session.proxy_number is .Some(_) && next.session.cookie_header("http://127.0.0.1/") == .Some("js=1")
+    }
+}
+
+/// Loads one page with the only session of the crawl.
+priv fn load_page(port: u16, mut context: Context, url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    let config = HttpCrawlerOptions { session_pool: pool_with(1) }
+    let used = take_session(mut context, config)
+    let policies = BrowserPolicies { config: config.clone() }
+    let _ = try attempt_text(port, url, mut policies, mut used)
+    end_session(mut context, move used, .Ok(()))
+}
+
+/// Visits folders with special names and sets cookies there without naming a path. Returns the sessions
+/// with a wrong cookie, and last what the site should have been asked for.
+priv fn check_folders(port: u16, site: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    let long = std.text.repeat("x", 1100)
+    let wrong: Vec<str> = []
+    let expected: Vec<str> = []
+    for folder in [
+        "/folder", "/folder;x", "/folder;Domain=shop.localhost", "/folder;Secure", "/folder;Path=/", "/folder;Max-Age=0"
+        // The page is in a folder without a name here, so the path ends with a slash.
+        "/folder;x/", "/folder/", "/folder$long", "/folder;$long"
+    ] {
+        // DevTools refuses a path with a semicolon or over 1,024 bytes, so the browser doesn't get these cookies again.
+        let is_sent = !folder.contains(";") && folder.len() <= 1024
+        for (host, prefix) in [("127.0.0.1", ""), ("a.shop.localhost", ""), ("a.shop.localhost", "wide-")] {
+            // Each page costs time, and the domain matters for these only.
+            if host != "127.0.0.1" && folder != "/folder" && folder != "/folder;Domain=shop.localhost" && folder != "/folder;x/" { continue }
+            let context = Context.new()
+            let own = site.replace("127.0.0.1", host)
+            for path in ["$folder/${prefix}answer", "$folder/${prefix}script", "$folder/next", "/folder/else", "/next"] { load_page(port, mut context, "$own$path") }
+            load_page(port, mut context, "${site.replace("127.0.0.1", "b.shop.localhost")}$folder/next")
+            let (one, both) = if is_sent { (" answer=1", " answer=1 script=1") } else { ("", "") }
+            expected.append_cloned([
+                "$folder/${prefix}answer", "$folder/${prefix}script$one", "$folder/next$both"
+                "/folder/else${if folder == "/folder" || folder == "/folder/" { both } else { "" }}"
+                "/next", "$folder/next${if prefix == "wide-" { both } else { "" }}"
+            ])
+            let domain = if prefix.is_empty() { host } else { "shop.localhost" }
+            let cookies = ["$name=1 $domain $folder ${prefix.is_empty()} false true" for name in ["answer", "script"]]
+            let session = context.sessions.sessions[0].clone()
+            let held = ["${cookie.name}=${cookie.value} ${cookie.domain} ${cookie.path} ${cookie.host_only} ${cookie.secure} ${cookie.expires_at is .None}" for cookie in cookies_of(session)]
+            if held != cookies { wrong.push("$host$folder $prefix: $held") }
+            // `HttpCrawler` sends all of them, and to the same pages only.
+            if session.cookie_header("http://$host$folder/next") != .Some("answer=1; script=1") || session.cookie_header("http://$host/next") is .Some(_) { wrong.push("$host$folder $prefix over HTTP") }
+            if !is_sent { continue }
+            load_page(port, mut context, "$own$folder/${prefix}forget")
+            expected.push("$folder/${prefix}forget$both")
+            if !cookies_of(context.sessions.sessions[0]).is_empty() { wrong.push("$host$folder ${prefix}forget") }
+        }
+    }
+    for text in wrong[0..std.num.min(wrong.len(), 8)] { let _ = dbg(text.replace(long, "<long>")) }
+    wrong.append_cloned(expected)
+    wrong
+}
+
+@tag("chromium")
+@timeout(ms: 180000)
+test "a cookie keeps the path and domain that it got in the browser, whatever the path contains" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let (found, hits) = in_one_chromium { port, site => .Some(check_folders(port, site)) }?
+        assert hits.len() == 100 && found == .Some(hits)
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a cookie that a page makes wider or narrower reaches the same hosts from then on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let (found, hits) = in_one_chromium { port, site =>
+            let context = Context.new()
+            for (host, path) in [("a", "/own"), ("a", "/show"), ("b", "/show"), ("a", "/widen"), ("b", "/show"), ("a", "/narrow"), ("b", "/show"), ("a", "/show")] {
+                load_page(port, mut context, "${site.replace("127.0.0.1", "$host.shop.localhost")}$path")
+            }
+            .Some(["${cookie.domain} ${cookie.host_only}" for cookie in cookies_of(context.sessions.sessions[0])])
+        }?
+        assert hits == ["/own", "/show mark=1", "/show", "/widen mark=1", "/show mark=1", "/narrow mark=1", "/show", "/show mark=1"]
+        assert found == .Some(["a.shop.localhost true"])
+    }
+}
+
+priv fn reported(items: str) -> Vec<SavedCookie> fails { std.json.Bad } {
+    chromium_cookies(std.json.Value.parse("{\"cookies\":[$items]}")?)
+}
+
+test "only what changed in Chromium comes back, and nothing from a partition" {
+    let own = r#"{"name":"a","value":"1","domain":"shop.example","path":"/","expires":-1,"httpOnly":false,"secure":true,"session":true}"#
+    let wide = own.replace("\"shop.example", "\".shop.example")
+    let host = reported(own)?
+    let all = reported(wide)?
+    assert host.len() == 1 && host[0].host_only && !all[0].host_only && host[0].domain == all[0].domain
+    assert cookie_changes(host, host).is_empty() && cookie_changes(all, all).is_empty()
+    assert cookie_changes(host, all) == all && cookie_changes(all, host) == host
+    assert cookie_changes([], host) == host
+    // Both at once: the new one takes the place.
+    let both = reported("$own,$wide")?
+    assert cookie_changes(host, both) == all && cookie_changes(all, both) == host
+    assert cookie_changes(host, []) == [SavedCookie { expires_at: .Some(0), ..host[0].clone() }]
+    let partitioned = own.replace("\"session\"", r#""partitionKey":{"topLevelSite":"https://other.example","hasCrossSiteAncestor":true},"session""#)
+    let opaque = own.replace("\"session\"", r#""partitionKeyOpaque":true,"session""#)
+    assert partitioned != own && opaque != own
+    assert reported("$partitioned,$opaque")?.is_empty()
+    assert reported(own.replace("\"session\"", r#""partitionKeyOpaque":false,"session""#))? == host
+}
+
+priv fn kept_pool(persist_enabled: bool) -> Option<SessionPoolOptions> {
+    .Some(SessionPoolOptions { max_pool_size: 1, persist_enabled })
+}
+
+priv fn new_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (owner, nonce) = std.sys.Fs.temp_seed("browser-sessions")
+    let dir = "/tmp/crawlee-sessions-$owner-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+/// Two sessions, each with a cookie.
+priv fn save_two_sessions(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, StorageError } {
+    crawl_with_cookies(2).save(dir)?
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "after a restart the browser goes on with direct sessions, and drops those that had a proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let proxies = ProxyConfiguration.new(["http://127.0.0.1:1"])?
+        for robots in [false, true] {
+            let dir = new_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let context = Context.new()
+            let limits = SessionPoolOptions { persist_enabled: true }
+            resume_sessions(mut context, .Some(limits), .None)
+            for (name, config) in [("direct", Option<ProxyConfiguration>.None), ("proxied", .Some(proxies.clone()))] {
+                let options = HttpCrawlerOptions { session_pool: .Some(limits), proxies: config.clone() }
+                let used = take_session(mut context, options)
+                end_session(mut context, move used, .Ok(()))
+                assert context.sessions.sessions[context.sessions.sessions.len() - 1].set_cookie("http://127.0.0.1/", "$name=1")
+            }
+            context.save(dir)?
+            let resumed = Context.load(dir)?
+            assert resumed.sessions.saved.len() == 2
+            let visit = visit_with(mut resumed, ["/show"], kept_pool(true), robots)?
+            assert visit.hits == ["/show direct=1"]
+            assert resumed.sessions.sessions.len() == 1
+            // In the same program both stay usable.
+            let same = visit_with(mut context, ["/show"], .Some(SessionPoolOptions { max_pool_size: 2, max_usage_count: 2 }), robots)?
+            assert same.hits == ["/show direct=1"] || same.hits == ["/show proxied=1"]
+        }
+    }
+}
+
+/// A session in memory, used once, with the cookie of `/js`.
+priv fn unsaved_session() -> Context needs { std.sys.Clock, std.sys.Random } {
+    let context = Context.new()
+    let used = take_session(mut context, HttpCrawlerOptions { session_pool: kept_pool(false) })
+    end_session(mut context, move used, .Ok(()))
+    let _ = context.sessions.sessions[0].set_cookie("http://127.0.0.1/", "js=1")
+    context
+}
+
+/// Two crawls in a row, each in a new program, which load one page and so use one of three sessions.
+priv fn check_unused_sessions(dir: str, robots: bool)
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup, std.test.Asserts }
+    fails { std.sys.IoError, StorageError, http.ClientError }
+{
+    let pool = SessionPoolOptions { max_pool_size: 3, persist_enabled: true }
+    crawl_with_many_cookies(3, HttpCrawlerOptions { session_pool: .Some(pool) }).save(dir)?
+    let before = Context.load(dir)?.sessions.saved.clone()
+    assert before.len() == 3
+    for _ in 0..2 {
+        let context = Context.load(dir)?
+        let visit = visit_with(mut context, ["/show"], .Some(pool), robots, 3, dir)?
+        assert visit.stats == .Some(CrawlStats { requests_finished: 1 })
+        let after = Context.load(dir)?.sessions.saved.clone()
+        assert after.len() == 3
+        let uses: u64 = 0
+        for old in before {
+            for new in after {
+                if new.id != old.id { continue }
+                // The page changes no cookie, so the browser gives all of them back.
+                assert new.cookies == old.cookies && old.cookies.len() == 8 && new.proxy is .None
+                // The clock runs here, and the age has whole milliseconds.
+                assert std.num.max(new.created_at_ms, old.created_at_ms) - std.num.min(new.created_at_ms, old.created_at_ms) < 50
+                if new.usage_count == old.usage_count { assert new.error_score == old.error_score }
+                uses += new.usage_count - old.usage_count
+            }
+        }
+        assert uses == 1
+        before = after
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "over two restarts an unused browser session stays as it was, and a used one keeps its cookies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let dir = new_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            check_unused_sessions(dir, robots)?
+        }
+    }
+}
+
+/// Browser sessions in checkpoints that fail.
+namespace crawlee.tests
+
+/// Kills a crawl after `stop_after` checkpoints and goes on with it. The first checkpoint comes before the
+/// first page, and one more after each page. Only the crawlers that want it keep their sessions.
+priv fn check_resumed_sessions(dir: str, stop_after: u64, robots: bool, was_kept: bool, is_kept: bool)
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError, http.ClientError }
+{
+    let context = crawlee.Context.new()
+    let killed = provide { StopAfter(stop_after) } {
+        crawlee.visit_with(mut context, ["/js", "/asset", "/show"], crawlee.kept_pool(was_kept), robots, 3, dir)?
+    }
+    assert killed.stats is .None
+    let pages: Vec<Vec<str>> = [["/js"], ["/asset", "/part/x"], ["/show"]]
+    let done = stop_after - 1
+    let resumed = crawlee.Context.load(dir)?
+    assert resumed.requests.handled_count() == done
+    let saved = [old.id.clone() for old in resumed.sessions.saved]
+    assert saved.len() == (if was_kept && done > 0 { 1u64 } else { 0u64 })
+    let visit = crawlee.visit_with(mut resumed, [], crawlee.kept_pool(is_kept), robots, 3, dir, killed.port)?
+    // What the cookies are after each page, from the first one of this session.
+    let goes_on = saved.len() == 1 && is_kept
+    let cookies: Vec<str> = []
+    let expected: Vec<str> = []
+    for i in (if goes_on { 0u64 } else { done })..3 {
+        for path in pages[i] { if i >= done { expected.push(if cookies.is_empty() { path.clone() } else { "$path ${std.text.join(cookies, " ")}" }) } }
+        if i == 0 { cookies.push("js=1") }
+        if i == 1 { cookies.push("cx=1"); cookies.sort() }
+    }
+    assert visit.hits == expected
+    assert visit.stats == .Some(crawlee.CrawlStats { requests_finished: 3 - done })
+    let session = resumed.sessions.sessions[0].clone()
+    if goes_on { assert session.id() == saved[0] }
+    assert session.usage_count() == (if goes_on { 3u64 } else { 3 - done })
+    // The last checkpoint has what the second crawler wants to keep.
+    let last = crawlee.Context.load(dir)?
+    assert last.requests.is_finished()
+    assert [old.id.clone() for old in last.sessions.saved] == (if is_kept { [session.id()] } else { [] })
+}
+
+@tag("chromium")
+@timeout(ms: 180000)
+test "a killed browser crawl goes on with its sessions and cookies if it keeps them, and starts anew if not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            for (stop_after, was_kept, is_kept) in [(2u64, true, true), (3, true, true), (2, true, false), (3, false, true)] {
+                let dir = crawlee.new_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                check_resumed_sessions(dir, stop_after, robots, was_kept, is_kept)?
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a browser crawl whose first save fails leaves the loaded sessions for another try" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            for is_kept in [true, false] {
+                let dir = crawlee.new_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                crawlee.save_two_sessions(dir)?
+                let context = crawlee.Context.load(dir)?
+                let before = [std.json.encode(session) for session in context.sessions.saved]
+                let visit = provide { CutFs(0) } { crawlee.visit_with(mut context, ["/show"], crawlee.kept_pool(is_kept), robots, 3, "$dir/other")? }
+                assert visit.stats is .None && visit.hits.is_empty()
+                assert before.len() == 2 && [std.json.encode(session) for session in context.sessions.saved] == before
+                assert context.sessions.is_persisted && context.sessions.sessions.is_empty()
+            }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "whether a browser pool keeps its sessions counts from the first checkpoint on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            for folder in ["", "/other"] {
+                let dir = crawlee.new_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                crawlee.save_two_sessions(dir)?
+                // Both programs are killed after their first checkpoint.
+                let context = crawlee.Context.load(dir)?
+                let opted_out = provide { StopAfter(1) } { crawlee.visit_with(mut context, ["/show"], crawlee.kept_pool(false), robots, 3, "$dir$folder")? }
+                assert opted_out.stats is .None && opted_out.hits == ["/show"]
+                assert crawlee.Context.load("$dir$folder")?.sessions.saved.is_empty()
+                // Without checkpoints this session is in memory only, until a crawler wants to keep it.
+                let unsaved = crawlee.unsaved_session()
+                let opted_in = provide { StopAfter(1) } { crawlee.visit_with(mut unsaved, ["/show"], crawlee.kept_pool(true), robots, 3, "$dir$folder")? }
+                assert opted_in.stats is .None && opted_in.hits == ["/show js=1"]
+                let saved = crawlee.Context.load("$dir$folder")?.sessions.saved.clone()
+                assert saved.len() == 1
+                assert saved.len() != 1 || saved[0].usage_count == 1
+            }
+        }
+    }
+}
+
+priv fn busy_session_page(request: crawlee.Request, _text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/late") && request.retry_count == 0 { stay_busy(mut context) }
+    .Ok(())
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser handler that succeeds too late raises the score of its session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rounds = rounds_for(1200)
+        for robots in [false, true] {
+            let context = crawlee.Context.new()
+            context.store.set("rounds", std.json.Value.from_u64(rounds))
+            let visit = crawlee.visit_by(busy_session_page, 300, mut context, ["/js", "/late"], crawlee.kept_pool(false), robots, 1, "", 0)?
+            assert visit.hits == ["/js", "/late js=1", "/late js=1"]
+            assert visit.stats == .Some(crawlee.CrawlStats { requests_finished: 2, retries: 1 })
+            // One up for the late attempt, half a point down for the next.
+            assert context.sessions.sessions[0].error_score() == 0.5
+        }
+    }
+}

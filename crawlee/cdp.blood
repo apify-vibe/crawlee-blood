@@ -24,19 +24,28 @@ priv fn page_socket(port: u16, text: str) -> str fails { CdpError } {
     fail CdpError { message: "No local DevTools page target" }
 }
 
-priv fn discover_page(port: u16) -> str
+/// The socket for the browser itself, which creates contexts and tabs.
+priv fn browser_socket(port: u16, text: str) -> str fails { CdpError } {
+    let version = std.json.Value.parse(text) catch {
+        _ => fail CdpError { message: "Invalid DevTools version" }
+    }
+    let socket = cdp_field(version, "webSocketDebuggerUrl").as_str() ?? ""
+    if !socket.starts_with("ws://127.0.0.1:$port/devtools/browser/") { fail CdpError { message: "No local DevTools browser target" } }
+    socket
+}
+
+priv fn devtools_get(port: u16, path: str) -> str
     needs { http.Client }
     fails { CdpError }
 {
-    let request = http.ClientRequest.get("http://127.0.0.1:$port/json/list").with_timeout(http.ClientTimeout { total_ms: 2000 })
+    let request = http.ClientRequest.get("http://127.0.0.1:$port$path").with_timeout(http.ClientTimeout { total_ms: 2000 })
     let response = http.Client.execute(request) catch {
         _ => fail CdpError { message: "Could not reach Chromium on port $port" }
     }
     if response.status != 200 { fail CdpError { message: "DevTools discovery returned HTTP ${response.status}" } }
-    let text = response.text() catch {
+    response.text() catch {
         _ => fail CdpError { message: "Invalid DevTools discovery response" }
     }
-    page_socket(port, text)?
 }
 
 priv fn cdp_command(id: i64, method: str, params: str) -> str fails { CdpError } {
@@ -74,6 +83,14 @@ priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut po
         if policies.config.respect_robots_txt && cdp_field(message, "method").as_str() == .Some("Fetch.requestPaused") {
             resume_document(mut socket, deadline, cdp_field(message, "params"), mut policies)?
             continue
+        }
+        if cdp_field(message, "method").as_str() == .Some("Network.responseReceived") {
+            let params = cdp_field(message, "params")
+            if cdp_field(params, "type").as_str() == .Some("Document") && cdp_field(params, "frameId").as_str() == .Some(policies.frame.clone()) {
+                // A refused page can go on to another one, which must not hide that.
+                let was_refused = policies.status is .Some(status) && is_refusal(status)
+                if !was_refused { policies.status = cdp_field(cdp_field(params, "response"), "status").as_u64() }
+            }
         }
         break message
     }
@@ -157,38 +174,56 @@ priv fn render_page(port: u16, url: str, mut policies: BrowserPolicies) -> str
 {
     provide { http.LiteralLookup, tls.Unaudited } {
         let endpoint = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-            discover_page(port)?
+            page_socket(port, devtools_get(port, "/json/list")?)?
         }
-        // Chromium can send an entire URL or rendered body in one frame.
-        // Bound both individual frames and reassembled CDP replies at 16 MiB.
-        let limit: u64 = 16 * 1024 * 1024
-        let config = http.WsDialConfig {
-            allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000,
-            client: http.WsClientConfig { max_frame_bytes: limit, max_message_bytes: limit },
-        }
-        let socket = http.WsConn.connect(endpoint, [], .None, config) catch {
-            err => fail CdpError { message: "DevTools connection failed: $err" }
-        }
-        defer socket.close(http.WsClose.normal(), 500)
-        let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
-        let _ = cdp_call(mut socket, deadline, 1, "Page.enable", "{}", mut policies)?
-        let _ = cdp_call(mut socket, deadline, 2, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, mut policies)?
-        if policies.config.respect_robots_txt {
-            let frame = cdp_call(mut socket, deadline, 5, "Page.getFrameTree", "{}", mut policies)?
-            let root = cdp_field(cdp_field(frame, "frameTree"), "frame")
-            policies.frame = cdp_field(root, "id").as_str() ?? ""
-            if policies.frame.is_empty() { fail CdpError { message: "Missing main frame" } }
-            let patterns = r#"{"patterns":[{"resourceType":"Document","requestStage":"Request"}]}"#
-            let _ = cdp_call(mut socket, deadline, 6, "Fetch.enable", patterns, mut policies)?
-            let agent = std.json.object()
-            agent.push("userAgent", std.json.Value.Str(ROBOTS_AGENT))
-            let _ = cdp_call(mut socket, deadline, 7, "Network.setUserAgentOverride", agent.finish().encode(), mut policies)?
-        }
-        let params = std.json.object()
-        params.push("url", std.json.Value.Str(url.clone()))
-        let _ = cdp_call(mut socket, deadline, 3, "Page.navigate", params.finish().encode(), mut policies)?
-        let evaluation = r#"{"expression":"document.body.innerText","returnByValue":true}"#
-        let reply = cdp_call(mut socket, deadline, 4, "Runtime.evaluate", evaluation, mut policies)?
-        evaluate_text(reply)?
+        render_at(endpoint, url, mut policies)?
     }
+}
+
+priv fn connect_devtools(endpoint: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { CdpError }
+{
+    // Chromium can send an entire URL or rendered body in one frame.
+    // Bound both individual frames and reassembled CDP replies at 16 MiB.
+    let limit: u64 = 16 * 1024 * 1024
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000,
+        client: http.WsClientConfig { max_frame_bytes: limit, max_message_bytes: limit },
+    }
+    http.WsConn.connect(endpoint, [], .None, config) catch {
+        err => fail CdpError { message: "DevTools connection failed: $err" }
+    }
+}
+
+priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { CdpError }
+{
+    let socket = connect_devtools(endpoint)?
+    defer socket.close(http.WsClose.normal(), 500)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
+    let _ = cdp_call(mut socket, deadline, 1, "Page.enable", "{}", mut policies)?
+    let _ = cdp_call(mut socket, deadline, 2, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, mut policies)?
+    let watches_status = policies.config.session_pool is .Some(_)
+    if policies.config.respect_robots_txt || watches_status {
+        let frame = cdp_call(mut socket, deadline, 5, "Page.getFrameTree", "{}", mut policies)?
+        let root = cdp_field(cdp_field(frame, "frameTree"), "frame")
+        policies.frame = cdp_field(root, "id").as_str() ?? ""
+        if policies.frame.is_empty() { fail CdpError { message: "Missing main frame" } }
+    }
+    if watches_status { let _ = cdp_call(mut socket, deadline, 8, "Network.enable", "{}", mut policies)? }
+    if policies.config.respect_robots_txt {
+        let patterns = r#"{"patterns":[{"resourceType":"Document","requestStage":"Request"}]}"#
+        let _ = cdp_call(mut socket, deadline, 6, "Fetch.enable", patterns, mut policies)?
+        let agent = std.json.object()
+        agent.push("userAgent", std.json.Value.Str(ROBOTS_AGENT))
+        let _ = cdp_call(mut socket, deadline, 7, "Network.setUserAgentOverride", agent.finish().encode(), mut policies)?
+    }
+    let params = std.json.object()
+    params.push("url", std.json.Value.Str(url.clone()))
+    let _ = cdp_call(mut socket, deadline, 3, "Page.navigate", params.finish().encode(), mut policies)?
+    let evaluation = r#"{"expression":"document.body.innerText","returnByValue":true}"#
+    let reply = cdp_call(mut socket, deadline, 4, "Runtime.evaluate", evaluation, mut policies)?
+    evaluate_text(reply)?
 }

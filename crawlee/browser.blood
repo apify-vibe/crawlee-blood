@@ -10,6 +10,10 @@ pub struct BrowserCrawler {
     pub respect_robots_txt: bool = false
     /// Permissions for fetching robots.txt. These do not sandbox Chromium.
     pub robots_client: http.ClientFetchConfig = http.ClientFetchConfig {}
+    /// Gives each attempt a session, as in `HttpCrawler`, and a browser context of its own with the
+    /// session's cookies. Status 401, 403 or 429 then fails the attempt and retires the session.
+    /// Without it all pages share the cookies, storage and cache of one tab.
+    pub session_pool: Option<SessionPoolOptions> = .None
     /// Only for trusted local fixtures in a locked-down, offline container.
     pub disable_chromium_sandbox: bool = false
 }
@@ -60,6 +64,23 @@ priv fn devtools_port(profile: str, mut child: std.sys.IoChild) -> u16
     fail CdpError { message: "Timed out waiting for Chromium DevTools" }
 }
 
+priv fn spawn_chromium(profile: str, disable_sandbox: bool) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("/usr/bin/chromium")
+    cmd.args = [
+        "--headless", "--no-first-run", "--disable-background-networking",
+        "--disable-dev-shm-usage", "--remote-debugging-port=0",
+        "--user-data-dir=$profile",
+    ]
+    if disable_sandbox { cmd.args.push("--no-sandbox") }
+    cmd.args.push("about:blank")
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+}
+
 pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> BrowserRun
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
@@ -68,12 +89,13 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
 }
 
 /// Checkpoint the queue, dataset and key-value store before launching Chromium,
-/// at each interval and after the crawl. A restart uses a fresh browser profile.
+/// at each interval and after the crawl. A restart uses a fresh browser profile
+/// and goes on with the saved sessions if the pool has `persist_enabled`.
 pub fn BrowserCrawler.run_with_checkpoints(crawler: BrowserCrawler, mut context: Context, options: CheckpointOptions) -> BrowserRun
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, StorageError, CdpError }
 {
-    let saver = open_saver(context, options)?
+    let saver = open_session_saver(mut context, crawler.session_pool, options)?
     let run = run_browser(crawler, mut context, { current, until => save_if_due(mut saver, current, until) })?
     raise_failure(saver)?
     run
@@ -88,44 +110,42 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (Contex
     let profile = "/tmp/crawlee-chromium-$owner-$nonce"
     std.sys.Fs.create_dir_mode(profile, 0o700)?
     defer { std.sys.Fs.remove_tree(profile) ?? () }
-    let cmd = std.sys.command("/usr/bin/chromium")
-    cmd.args = [
-        "--headless", "--no-first-run", "--disable-background-networking",
-        "--disable-dev-shm-usage", "--remote-debugging-port=0",
-        "--user-data-dir=$profile",
-    ]
-    if crawler.disable_chromium_sandbox { cmd.args.push("--no-sandbox") }
-    cmd.args.push("about:blank")
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
-    })?
+    let child = spawn_chromium(profile, crawler.disable_chromium_sandbox)?
     // Abort terminates the entire process group and reaps the leader, including on startup failure.
     defer std.sys.IoChild.abort(move child)
     let port = devtools_port(profile, mut child)?
+    let config = HttpCrawlerOptions {
+        respect_robots_txt: crawler.respect_robots_txt, client: crawler.robots_client, session_pool: crawler.session_pool
+    }
+    // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
+    resume_sessions(mut context, config.session_pool, .None)
     if crawler.respect_robots_txt {
-        let checked = crawl_browser(crawler, port, mut context, save)
+        let checked = crawl_browser(crawler, config, port, mut context, save)
         return BrowserRun { stats: checked, pid: child.pid() }
     }
     let handler = crawler.handler
     let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, save) { request, inner =>
-        match try rendered_text(port, request.url) {
+        let policies = BrowserPolicies { config: config.clone() }
+        let session = take_session(mut inner, config)
+        let outcome = match try attempt_text(port, request.url, mut policies, mut session) {
             .Ok(text) => {
                 let call = begin_handler(mut inner, std.sys.Clock.now())
                 let returned = handler(request, text, mut inner).clone()
                 end_handler(mut inner, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
             }
-            .Err(error) => .Err(.HandlerFailed { message: error.message.clone() })
+            .Err(error) => .Err(error.clone())
         }
+        end_session(mut inner, move session, outcome)
+        outcome
     }
     BrowserRun { stats, pid: child.pid() }
 }
 
-/// Only policy lookups can pause the host on a 429. Chromium doesn't report
-/// the page's HTTP status to the crawler.
-priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context, save: (Context, u64) -> bool) -> CrawlStats
+/// Only policy lookups can pause the host on a 429. With a session pool, a page's own 429 changes the
+/// session instead.
+priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port: u16, mut context: Context, save: (Context, u64) -> bool) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
 {
-    let config = HttpCrawlerOptions { respect_robots_txt: true, client: crawler.robots_client }
     let policies = BrowserPolicies { config: config.clone() }
     let pacer = new_pacer(0, config.max_rate_limit_ms)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
@@ -134,9 +154,19 @@ priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context, 
     begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(request) {
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let page = try checked_text(port, request.url, mut policies)
+        let session: Option<SessionUse> = .None
+        // Same-document navigations need not emit a network event.
+        let page: Result<Option<str>, RouteError> = match try document_allowed(request.url, mut policies) {
+            .Ok(true) => {
+                session = take_session(mut context, config)
+                try checked_text(port, request.url, mut policies, mut session)
+            }
+            .Ok(false) => .Ok(.None)
+            .Err(error) => .Err(error.clone())
+        }
         if page is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } {
+                end_session(mut context, move session, .Err(err.clone()))
                 let ended = std.sys.Clock.now()
                 let retry_count = request.retry_count
                 refuse(mut pacer, request.clone(), retry_after_ms)
@@ -164,6 +194,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context, 
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }
+        end_session(mut context, move session, outcome)
         finish_attempt(
             mut context, mut stats, mut pacer.limits, crawler.options.max_request_retries,
             crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(),

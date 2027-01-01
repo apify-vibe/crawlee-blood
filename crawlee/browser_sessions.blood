@@ -1,0 +1,152 @@
+/// Sessions for `BrowserCrawler`. Each attempt gets a new browser context with the session's cookies
+/// and a tab in it. A context has its own cookies, storage and cache, and ends with the attempt, so the
+/// session's cookies are all that one page can leave for another.
+namespace crawlee
+
+/// The rendered text for one attempt, with its session if it has one.
+priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut used: Option<SessionUse>) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    let .Some(attempt) = std.mem.replace(mut used, .None) else {
+        return render_page(port, url, mut policies) catch { error => fail RouteError.HandlerFailed { message: error.message.clone() } }
+    }
+    defer used = .Some(attempt)
+    policies.status = .None
+    let page = try render_in_context(port, url, mut policies, attempt.session, mut attempt.changed)
+    // Even if the page then didn't finish loading. The error retires the session.
+    if policies.status is .Some(status) && is_refusal(status) {
+        fail RouteError.Session { message: "$url responded with status $status" }
+    }
+    match move page {
+        .Ok(text) => text
+        .Err(error) => fail RouteError.HandlerFailed { message: error.message.clone() }
+    }
+}
+
+priv fn end_session(mut context: Context, move used: Option<SessionUse>, outcome: Result<(), RouteError>) needs { std.sys.Clock } {
+    let session = return_session(mut context, move used)
+    keep_session(mut context, move session, outcome)
+}
+
+priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, session: Session, mut changed: Vec<SavedCookie>) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { CdpError }
+{
+    provide { http.LiteralLookup, tls.Unaudited } {
+        let endpoint = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            browser_socket(port, devtools_get(port, "/json/version")?)?
+        }
+        let socket = connect_devtools(endpoint)?
+        defer socket.close(http.WsClose.normal(), 500)
+        let unchecked = BrowserPolicies {}
+        let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
+        // Chromium itself disposes of the context if this connection breaks.
+        let made = cdp_call(mut socket, deadline, 1, "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#, mut unchecked)?
+        let owner = std.json.object()
+        owner.push("browserContextId", cdp_field(made, "browserContextId"))
+        let in_context = owner.finish().encode()
+        defer {
+            let _ = try cdp_call(mut socket, http.read_deadline(std.sys.Clock.now(), 5000), 4, "Target.disposeBrowserContext", in_context, mut unchecked)
+        }
+        send_cookies(mut socket, deadline, in_context, session)
+        // Not what the jar holds: Chromium changes some, such as one for all of `co.uk`, which it keeps for that host only.
+        let before = chromium_cookies(cdp_call(mut socket, deadline, 5, "Storage.getCookies", in_context, mut unchecked)?)
+        let tab = "${in_context[0..in_context.len() - 1]},\"url\":\"about:blank\"}"
+        let target = cdp_call(mut socket, deadline, 2, "Target.createTarget", tab, mut unchecked)?
+        let id = cdp_field(target, "targetId").as_str() ?? ""
+        let page = try render_at("ws://127.0.0.1:$port/devtools/page/$id", url, mut policies)
+        // A page that failed can have set cookies before that.
+        let reply = try cdp_call(mut socket, http.read_deadline(std.sys.Clock.now(), 5000), 3, "Storage.getCookies", in_context, mut unchecked)
+        if reply is .Ok(held) { changed = cookie_changes(before, chromium_cookies(held)) }
+        let text = page?
+        let _ = reply?
+        text
+    }
+}
+
+/// Chromium refuses some cookies that the jar holds, such as `__Http-a` without `HttpOnly`, and one of
+/// those would fail a command with several.
+priv fn send_cookies(mut socket: http.WsConn, deadline: u64, in_context: str, session: Session)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+{
+    let unchecked = BrowserPolicies {}
+    let id: i64 = 100
+    for cookie in saved_cookies(session) {
+        let params = "${in_context[0..in_context.len() - 1]},\"cookies\":[${cookie_param(cookie)}]}"
+        id += 1
+        // A broken connection fails the next call too.
+        let _ = cdp_call(mut socket, deadline, id, "Storage.setCookies", params, mut unchecked) catch { CdpError { .. } => continue }
+    }
+}
+
+/// The cookie as a `CookieParam` of the DevTools protocol.
+priv fn cookie_param(cookie: SavedCookie) -> str {
+    let out = std.json.object()
+    out.push("name", std.json.Value.Str(cookie.name.clone()))
+    out.push("value", std.json.Value.Str(cookie.value.clone()))
+    if cookie.host_only {
+        let host = if cookie.domain.contains(":") { "[${cookie.domain}]" } else { cookie.domain.clone() }
+        out.push("url", std.json.Value.Str("${if cookie.secure { "https" } else { "http" }}://$host/"))
+    } else {
+        out.push("domain", std.json.Value.Str(".${cookie.domain}"))
+    }
+    // Without it the cookie would count for the whole host. Chromium refuses one with a semicolon or over
+    // 1,024 bytes, and the cookie then stays in the session only.
+    out.push("path", std.json.Value.Str(cookie.path.clone()))
+    out.push("secure", std.json.Value.Bool(cookie.secure))
+    out.push("httpOnly", std.json.Value.Bool(cookie.http_only))
+    if cookie.same_site is .Some(rule) { out.push("sameSite", std.json.Value.Str(rule.clone())) }
+    if cookie.expires_at is .Some(at) { out.push("expires", std.json.Value.from_i64(at)) }
+    out.finish().encode()
+}
+
+priv fn cookie_key(cookie: SavedCookie) -> str { "${cookie.name} ${cookie.domain} ${cookie.path}" }
+
+/// The cookies in an answer to `Storage.getCookies`, without partitioned ones, which the jar can't hold.
+priv fn chromium_cookies(reply: std.json.Value) -> Vec<SavedCookie> {
+    let list = cdp_field(reply, "cookies")
+    let cookies: Vec<SavedCookie> = []
+    for i in 0..list.len() {
+        let item = list.at(i) ?? std.json.Value.Null
+        // An opaque partition has no key to show.
+        if !cdp_field(item, "partitionKey").is_null() || cdp_field(item, "partitionKeyOpaque").as_bool() == .Some(true) { continue }
+        cookies.push(from_chromium(item))
+    }
+    cookies
+}
+
+/// What the session has to take over after a page: a deletion for each cookie that is gone, then every
+/// cookie that is new or different. The others stay as they are in the session.
+priv fn cookie_changes(before: [SavedCookie], after: [SavedCookie]) -> Vec<SavedCookie> {
+    let kept: Set<str> = Set.new()
+    for cookie in after { let _ = kept.insert(cookie_key(cookie)) }
+    let changes: Vec<SavedCookie> = []
+    for cookie in before {
+        if !kept.contains(cookie_key(cookie)) { changes.push(SavedCookie { expires_at: .Some(0), ..cookie.clone() }) }
+    }
+    // Chromium can hold a cookie for the host and one for its subdomains under the same name. The jar
+    // has one place for both, and the one that changed gets it.
+    for cookie in after {
+        if before.find_index({ old => old == cookie }) is .None && is_restorable(cookie) { changes.push(cookie.clone()) }
+    }
+    changes
+}
+
+priv fn from_chromium(item: std.json.Value) -> SavedCookie {
+    // A dot stands for the subdomains, and the jar has IPv6 addresses without brackets.
+    let domain = (cdp_field(item, "domain").as_str() ?? "").replace("[", "").replace("]", "")
+    let is_wide = domain.starts_with(".")
+    let is_session = cdp_field(item, "session").as_bool() == .Some(true)
+    SavedCookie {
+        name: cdp_field(item, "name").as_str() ?? ""
+        value: cdp_field(item, "value").as_str() ?? ""
+        domain: if is_wide { domain[1..].clone() } else { domain.clone() }
+        path: cdp_field(item, "path").as_str() ?? ""
+        host_only: !is_wide
+        secure: cdp_field(item, "secure").as_bool() == .Some(true)
+        http_only: cdp_field(item, "httpOnly").as_bool() == .Some(true)
+        same_site: cdp_field(item, "sameSite").as_str()
+        expires_at: if is_session { .None } else { .Some((cdp_field(item, "expires").as_f64() ?? 0.0).to_i64()) }
+    }
+}

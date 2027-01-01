@@ -9,7 +9,13 @@ priv struct BrowserPolicies {
     decision: Result<bool, RouteError> = .Ok(true)
     extra_ns: u64 = 0
     command: i64 = 10
+    /// The HTTP status of the main frame's latest document, or of the first one that was refused.
+    /// Only looked at with a session pool.
+    status: Option<u64> = .None
 }
+
+/// A site answers so if it doesn't want the session.
+priv fn is_refusal(status: u64) -> bool { status == 401 || status == 403 || status == 429 }
 
 priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
@@ -23,24 +29,22 @@ priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
     }
 }
 
-priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies) -> Option<str>
+/// Renders a page whose own URL is allowed already. `None` if it redirects to one that isn't.
+priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies, mut session: Option<SessionUse>) -> Option<str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
-    // Same-document navigations need not emit a network event.
-    if !document_allowed(address, mut policies)? { return .None }
     policies.decision = .Ok(true)
     policies.extra_ns = 0
-    let page = try render_page(port, address, mut policies)
+    let page = try attempt_text(port, address, mut policies, mut session)
+    // The site refused the session, wherever the page wanted to go after that.
+    if page is .Err(error) && error is .Session(_) { fail error.clone() }
     match policies.decision {
         .Err(error) => fail error.clone()
         .Ok(false) => return .None
         .Ok(true) => ()
     }
-    match move page {
-        .Ok(text) => .Some(text)
-        .Err(error) => fail RouteError.HandlerFailed { message: error.message.clone() }
-    }
+    .Some(page?)
 }
 
 /// Check the actual URL Chromium will fetch. A denied child frame doesn't

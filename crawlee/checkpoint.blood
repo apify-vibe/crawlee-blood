@@ -94,7 +94,7 @@ pub fn Context.save(context: Context, storage_dir: str)
 /// written, the crawl stops with that error, and the context can still be used or saved elsewhere.
 /// After a critical error the last checkpoint holds the interrupted requests, ready for another run.
 /// Limits such as `max_requests` and per-run `CrawlStats` start anew with each run, while
-/// `context.statistics` persists in the key-value store. The sessions of an `HttpCrawler` are saved
+/// `context.statistics` persists in the key-value store. The sessions of a crawler are saved
 /// if its pool has `persist_enabled`.
 pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Context, options: CheckpointOptions) -> CrawlStats
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }

@@ -302,8 +302,8 @@ external effects need their own safeguards against duplicates.
 All three crawlers accept these `RouteError` variants from a request handler.
 
 - `Session` uses the request's retry budget. With a [session pool](#keep-cookies-and-change-sessions)
-  `HttpCrawler` retires the session, so the next attempt gets another one.
-  Otherwise use `on_retry` to replace session information.
+  `HttpCrawler` and `BrowserCrawler` retire the session, so the next attempt gets
+  another one. Otherwise use `on_retry` to replace session information.
 - `Skipped` marks the request handled and increments `requests_skipped`.
 - `Critical` stops dispatch and sets `CrawlStats.critical_error` to the message.
   Interrupted requests stay queued unless the HTTP crawler already started a
@@ -369,6 +369,35 @@ session lasts for 50 uses or 50 minutes.
 - Checkpoints save the pool only with `persist_enabled: true`, see
   [Save the sessions too](#save-the-sessions-too). Otherwise a restarted crawl
   begins with new sessions and no cookies.
+
+`BrowserCrawler` has the same pool:
+
+```blood
+let crawler = crawlee.BrowserCrawler.new(handler)
+crawler.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 20 })
+```
+
+Each attempt then gets a browser context of its own with the session's cookies. The
+context ends with the attempt, and the session keeps the cookies, also those set by
+redirects, scripts and subresources. Nothing else stays: every page starts with an
+empty cache and `localStorage`, even in the same session.
+
+- Status 401, 403 or 429 fails the attempt with `RouteError.Session`, so the handler
+  doesn't see the page, also if the page then moves on to another one. The retry
+  gets another session, and 429 doesn't pause the host. Without a pool the handler
+  gets these pages like any other. It gets a 5xx page in both cases.
+- The handler can't read its session. It returns `RouteError.Session` to retire it.
+  Any other error except `Skipped` and `Critical` adds 1 to the score.
+- Cookies that change after the page's load event are lost, and so are partitioned ones.
+  A session keeps up to 50 cookies per domain, fewer than Chromium.
+- A cookie whose path has a semicolon or more than 1,024 bytes stays in the session,
+  but the browser doesn't get it for later pages and can't delete it.
+- Chromium knows the public suffixes, so a session's cookie for all of `co.uk` doesn't
+  reach other sites there.
+- **`BrowserCrawler` has no proxies.** In the same `Context` it goes on with the sessions
+  of an `HttpCrawler` and their cookies, but connects directly, so the site sees your own
+  address. After a restart it drops the saved sessions whose last page came
+  through a proxy.
 
 ### Use proxies
 
@@ -483,7 +512,8 @@ Use `run_with_checkpoints` on `BasicCrawler`, `HttpCrawler`, or `BrowserCrawler`
 For HTTP, pass a fixed concurrency as the last argument or use
 `run_autoscaled_with_checkpoints` to adjust it between batches. For browser
 crawls, checkpoints work with and without robots.txt checks. Each new run
-starts Chromium with a fresh profile. The browser starts with fresh cookies and checks robots.txt again if enabled.
+starts Chromium with a fresh profile and checks robots.txt again if enabled. After a
+restart there are no cookies unless you [save the sessions too](#save-the-sessions-too).
 
 #### Save the sessions too
 
@@ -492,7 +522,7 @@ session_pool: .Some(crawlee.SessionPoolOptions { persist_enabled: true })
 ```
 
 Checkpoints then hold the [session pool](#keep-cookies-and-change-sessions) of an
-`HttpCrawler`. The next program goes on with the same session ids, error scores,
+`HttpCrawler` or `BrowserCrawler`. The next program goes on with the same session ids, error scores,
 uses, ages and cookies.
 
 - **The cookies are in the storage directory as plain text**, in
@@ -890,7 +920,8 @@ revisions (`utf16le`, `utf16be`, `latin-1`, and `latin-2`). Missing or
 unsupported labels fall back to UTF-8 with replacement characters.
 
 `BrowserCrawler` reuses one
-Chromium tab and passes rendered body text to the handler. The DevTools
+Chromium tab, or opens one per attempt with a [session pool](#keep-cookies-and-change-sessions),
+and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
