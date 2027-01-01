@@ -1,0 +1,75 @@
+namespace crawlee
+
+/// A sitemap supplies seeds between runs. Its cursor and the seeds it handed
+/// off share one atomic snapshot, separate from the crawler's key-value store.
+pub struct SitemapTandem {
+    pub loader: SitemapRequestLoader
+    priv list: RequestList
+    pub context: Context
+}
+
+pub fn SitemapTandem.new(move loader: SitemapRequestLoader) -> SitemapTandem {
+    SitemapTandem { loader, list: RequestList.stream(), context: Context.new() }
+}
+
+/// Read at most limit source URLs, counting duplicates against the read budget.
+/// Leave a failed seed with the loader so a later save cannot skip it.
+pub fn SitemapTandem.read_chunk(mut job: SitemapTandem, limit: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { StorageError }
+{
+    if job.context.in_transaction() { return 0 }
+    let added: u64 = 0
+    for _ in 0..limit {
+        let .Some(request) = job.loader.fetch_next() else { break }
+        let accepted = job.list.add(request.clone()) catch {
+            err => {
+                let reclaimed = try job.loader.reclaim(move request)
+                assert reclaimed is .Ok(_)
+                fail err
+            }
+        }
+        let handled = try job.loader.mark_handled(request)
+        assert handled is .Ok(_)
+        if accepted { added += 1 }
+    }
+    added
+}
+
+pub fn SitemapTandem.pending_seeds(job: SitemapTandem) -> u64 { job.list.pending_count() }
+
+pub fn SitemapTandem.refill(mut job: SitemapTandem, capacity: u64) -> u64 {
+    refill_seeds(mut job.list, mut job.context, capacity)
+}
+
+pub fn SitemapTandem.is_finished(job: SitemapTandem) -> bool {
+    job.loader.is_finished() && job.list.pending_count() == 0 && job.context.requests.is_finished()
+}
+
+/// Context checkpoints may advance the queue but never the source cursor.
+pub fn SitemapTandem.save(job: SitemapTandem, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, StorageError }
+{
+    save_request_list(job.list, job.context, storage_dir, .Some(job.loader.to_json()))?
+}
+
+/// Pass the same options on restart. Discovery and fetching resume on read_chunk.
+pub fn SitemapTandem.load(storage_dir: str, options: SitemapLoaderOptions) -> SitemapTandem
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
+    let path = request_list_path(storage_dir)
+    let state = read_json<RequestListState>(path)?
+    if state.version != 2 || state.closed {
+        fail StorageError { path: path.clone(), reason: "expected a sitemap request list" }
+    }
+    let .Some(record) = std.mem.replace(mut state.sitemap, .None) else {
+        fail StorageError { path: path.clone(), reason: "missing sitemap progress" }
+    }
+    if optional_field(record, "sitemapParsingProgress") is .None || optional_field(record, "urlQueue") is .None {
+        fail StorageError { path: path.clone(), reason: "incomplete sitemap progress" }
+    }
+    let loader = SitemapRequestLoader.new(options)
+    loader.restore_json(record)?
+    let RequestManagerTandem { list, context } = restore_request_list(move state, storage_dir)?
+    SitemapTandem { loader, list, context }
+}

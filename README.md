@@ -427,9 +427,42 @@ for err in loader.errors() {
   under `CRAWLEE_SITEMAP_REQUEST_LOADER_STATE` in `KeyValueStore` in Crawlee's
   JSON format. Completed sitemaps are not fetched again after a restart,
   interrupted sitemaps resume without duplicating already-buffered pages, and
-  in-progress requests are re-queued first. When combining `RequestManagerTandem`
-  with `SitemapRequestLoader`, save the tandem first and the sitemap loader
-  after it so a crash between saves never drops handed-off requests.
+  in-progress requests are re-queued first.
+
+### Resume a crawl from sitemaps
+
+Use `SitemapTandem` to checkpoint the loader and the [request list](#resume-a-request-list)
+together. Start with a fresh store so discovery runs for the new job.
+
+```blood
+let loader = crawlee.SitemapRequestLoader.open(options, crawlee.KeyValueStore.new())?
+let job = crawlee.SitemapTandem.new(move loader)
+let _ = job.read_chunk(100)?
+let _ = job.refill(100)
+job.save("storage")?
+let stats = crawler.run(mut job.context)
+job.save("storage")?
+```
+
+Repeat from `read_chunk` between runs until `job.is_finished()`. Each call reads
+up to 100 URLs in this example and returns the number of new seed keys.
+A chunk of duplicates can return zero. Check `job.pending_seeds()` before
+reading more if the queue fills faster than the crawler drains it.
+
+Check `job.loader.errors()` even after completion. If only rate-limited maps
+remain, save and wait for `job.loader.next_retry_delay_ms()` before resuming.
+Call `job.loader.retry_failed()` to reopen failed maps.
+
+Restart with `crawlee.SitemapTandem.load("storage", options)?` using the same
+options. Each save writes the crawl first, then replaces `request_list.json`
+with the pending seeds and loader progress in one step. Use `job.save` for
+both. Saving the loader separately in `job.context.store` can advance it
+before the queue reaches disk.
+
+After an interrupted save, the loader may read a sitemap again. Keep the
+source stable for replay. If the first save left no `request_list.json`,
+recreate the job and set `job.context = crawlee.Context.load("storage")?`
+before reading the first chunk.
 
 ## Limits
 

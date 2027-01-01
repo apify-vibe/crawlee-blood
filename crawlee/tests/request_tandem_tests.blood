@@ -82,3 +82,23 @@ test "request list rejects inconsistent progress and preserves the last good sav
         assert broken is .None
     }
 }
+
+test "sitemap tandem refuses a plain list or incomplete loader progress" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let options = SitemapLoaderOptions {}
+        let manager = RequestManagerTandem.new(RequestList.stream())
+        manager.save("storage")?
+        let plain: Option<SitemapTandem> = try SitemapTandem.load("storage", options)
+        assert plain is .None
+        let path = request_list_path("storage")
+        let state = read_json<RequestListState>(path)?
+        state.version = 2
+        write_json(path, state)?
+        let missing: Option<SitemapTandem> = try SitemapTandem.load("storage", options)
+        assert missing is .None
+        state.sitemap = .Some(std.json.Value.parse(r#"{"urlQueue":[]}"#)?)
+        write_json(path, state)?
+        let partial: Option<SitemapTandem> = try SitemapTandem.load("storage", options)
+        assert partial is .None
+    }
+}

@@ -1,0 +1,202 @@
+namespace crawlee.tests
+
+test "sitemap tandem replays a chunk when the queue reaches disk before the source" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let options = crawlee.SitemapLoaderOptions {}
+        let loader = crawlee.SitemapRequestLoader.new(options)
+        loader.restore_json(json(r#"{"urlQueue":["https://a.test/1","https://a.test/1#again","https://a.test/2","https://a.test/3"]}"#)?)?
+        let job = crawlee.SitemapTandem.new(move loader)
+        assert job.read_chunk(0)? == 0
+        assert job.read_chunk(1)? == 1
+        job.save("storage")?
+        let plain: Option<crawlee.RequestManagerTandem> = try crawlee.RequestManagerTandem.load("storage")
+        assert plain is .None
+        assert job.read_chunk(2)? == 1
+        assert job.pending_seeds() == 2
+        assert job.refill(2) == 2
+        let crawler = crawler_with(note_list_seed)
+        assert crawler.run(mut job.context).requests_finished == 2
+        provide { StopAfter(1) } {
+            let saved: Option<()> = try job.save("storage")
+            assert saved is .None
+        }
+        let again = crawlee.SitemapTandem.load("storage", options)?
+        assert again.pending_seeds() == 1
+        assert again.loader.pending_count() == 3
+        assert again.context.requests.handled_count() == 2
+        assert again.read_chunk(3)? == 2
+        assert again.refill(1) == 1
+        assert crawler.run(mut again.context).requests_finished == 1
+        again.save("storage")?
+        let done = crawlee.SitemapTandem.load("storage", options)?
+        assert done.is_finished()
+        assert recorded(done.context) == ["https://a.test/1", "https://a.test/2", "https://a.test/3"]
+    }
+}
+
+test "sitemap tandem keeps a rejected request available after saving" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let options = crawlee.SitemapLoaderOptions {}
+        let loader = crawlee.SitemapRequestLoader.new(options)
+        loader.restore_json(json(r#"{"urlQueue":["https://a.test/bad","https://a.test/ok"]}"#)?)?
+        let assert .Some(bad) = loader.fetch_next()
+        bad.user_data = .Null
+        loader.reclaim(move bad)?
+        let job = crawlee.SitemapTandem.new(move loader)
+        let result: Option<u64> = try job.read_chunk(2)
+        assert result is .None
+        assert job.pending_seeds() == 1
+        job.save("storage")?
+        let again = crawlee.SitemapTandem.load("storage", options)?
+        assert again.pending_seeds() == 1
+        assert !again.is_finished()
+        let assert .Some(rejected) = again.loader.fetch_next()
+        assert rejected.url == "https://a.test/bad"
+        assert rejected.user_data == .Null
+    }
+}
+
+priv fn follow_sitemap_seed(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let _ = context.enqueue_links()
+    loader_record_page(request, mut context)
+}
+
+priv fn serve_sitemap_seeds(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        hits.push(path.clone())
+        match path {
+            "/index.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/one.xml", "$site/two.xml"]))?
+            "/one.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/a", "$site/b"]))?
+            "/two.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/b", "$site/c"]))?
+            "/a" => loader_send_reply(peer, method, "200 OK", "text/html", r#"<title>A</title><a href="/b">B</a>"#)?
+            "/b" => loader_send_reply(peer, method, "200 OK", "text/html", "<title>B</title>")?
+            "/c" => loader_send_reply(peer, method, "200 OK", "text/html", "<title>C</title>")?
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+@timeout(ms: 20000)
+test "sitemap tandem resumes nested maps and promotes a waiting link to a labeled seed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let options = crawlee.SitemapLoaderOptions {
+            sitemap_urls: ["$site/index.xml"]
+            max_buffer_size: 2
+            label: .Some("seed")
+            sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL }
+        }
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_handler("seed", follow_sitemap_seed)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_requests: 1
+        })
+        let job = crawlee.SitemapTandem.new(crawlee.SitemapRequestLoader.new(options))
+        scope {
+            let server = fork { serve_sitemap_seeds(listener, site)? }
+            for _ in 0..5 {
+                if job.is_finished() { break }
+                let read = try job.read_chunk(1)
+                assert read is .Ok(_)
+                let _ = job.refill(1)
+                let saved: Option<()> = try job.save("storage")
+                assert saved is .Some(_)
+                let stats: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut job.context, EVERY_REQUEST)
+                assert stats is .Some(_)
+                let loaded: Option<crawlee.SitemapTandem> = try crawlee.SitemapTandem.load("storage", options)
+                let assert .Some(next) = loaded
+                job = move next
+                if job.context.requests.handled_count() == 1 {
+                    assert job.context.requests.pending_count() == 1
+                }
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert job.is_finished()
+            assert job.loader.errors().is_empty()
+            assert recorded(job.context) == ["seed 200 A", "seed 200 B", "seed 200 C"]
+            assert hits == ["/index.xml", "/one.xml", "/a", "/b", "/two.xml", "/c"]
+        }
+    }
+}
+
+test "sitemap tandem recovers a crawl saved before its first source snapshot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let options = crawlee.SitemapLoaderOptions {}
+        let urls = json(r#"{"urlQueue":["https://a.test/1","https://a.test/2"]}"#)?
+        let job = crawlee.SitemapTandem.new(crawlee.SitemapRequestLoader.new(options))
+        job.loader.restore_json(urls)?
+        assert job.read_chunk(1)? == 1
+        assert job.refill(1) == 1
+        let crawler = crawler_with(note_list_seed)
+        assert crawler.run(mut job.context).requests_finished == 1
+        provide { StopAfter(1) } {
+            let saved: Option<()> = try job.save("storage")
+            assert saved is .None
+        }
+        let missing: Option<crawlee.SitemapTandem> = try crawlee.SitemapTandem.load("storage", options)
+        assert missing is .None
+        let replay = crawlee.SitemapTandem.new(crawlee.SitemapRequestLoader.new(options))
+        replay.loader.restore_json(urls)?
+        replay.context = crawlee.Context.load("storage")?
+        assert replay.read_chunk(2)? == 2
+        assert replay.refill(2) == 1
+        assert crawler.run(mut replay.context).requests_finished == 1
+        assert recorded(replay.context) == ["https://a.test/1", "https://a.test/2"]
+        assert replay.is_finished()
+    }
+}
+
+@timeout(ms: 20000)
+test "sitemap tandem resumes a partial map while a rate-limited map waits" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let options = crawlee.SitemapLoaderOptions {
+            sitemap_urls: ["$site/hour/first", "$site/a.xml"]
+            max_buffer_size: 1
+            sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL }
+        }
+        let job = crawlee.SitemapTandem.new(crawlee.SitemapRequestLoader.new(options))
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let first = try job.read_chunk(1)
+            let saved: Option<()> = try job.save("storage")
+            let resumed: Option<crawlee.SitemapTandem> = try crawlee.SitemapTandem.load("storage", options)
+            let counts: Vec<u64> = []
+            let delay: Option<u64> = .None
+            if resumed is .Some(next) {
+                for _ in 0..3 {
+                    if (try next.read_chunk(10)) is .Ok(n) { counts.push(n) }
+                }
+                std.sys.Clock.Test.advance(std.time.seconds(3599))
+                let _ = try next.read_chunk(10)
+                delay = next.loader.next_retry_delay_ms()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert first is .Ok(1)
+            assert saved is .Some(_)
+            assert counts == [1,0,0]
+            assert delay == .Some(1000)
+            assert loader_count_hits(hits, "/hour/first") == 1
+            assert loader_count_hits(hits, "/a.xml") == 2
+        }
+    }
+}
