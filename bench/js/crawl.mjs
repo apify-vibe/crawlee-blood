@@ -1,7 +1,5 @@
-import { mkdtempSync } from 'node:fs';
-
 import { CheerioCrawler } from '@crawlee/cheerio';
-import { Configuration, log, LogLevel } from '@crawlee/core';
+import { log, LogLevel, MemoryStorageBackend } from '@crawlee/core';
 
 const [, , startUrl, workers] = process.argv;
 const concurrency = Number(workers);
@@ -10,19 +8,15 @@ if (!startUrl || !Number.isSafeInteger(concurrency) || concurrency < 1) {
 }
 
 log.setLevel(LogLevel.OFF);
-const config = new Configuration({
-    persistStorage: false,
-    storageClientOptions: { localDataDirectory: mkdtempSync('/tmp/crawlee-js-') },
-});
 
 const crawler = new CheerioCrawler({
     minConcurrency: concurrency,
     maxConcurrency: concurrency,
-    autoscaledPoolOptions: { desiredConcurrency: concurrency },
+    initialConcurrency: concurrency,
     maxRequestRetries: 0,
-    // Pin 3.x because 4.x removed this switch. All clients run without session pools.
-    useSessionPool: false,
-    persistCookiesPerSession: false,
+    storageBackend: new MemoryStorageBackend(),
+    // Crawlee 4 always has a session pool. The other two clients run without one.
+    saveResponseCookies: false,
     retryOnBlocked: false,
     respectRobotsTxtFile: false,
     async requestHandler({ request, $, enqueueLinks }) {
@@ -31,7 +25,7 @@ const crawler = new CheerioCrawler({
         process.stdout.write(`${request.url}\t${name}\t${price}\n`);
         await enqueueLinks({ selector: 'a[href]', strategy: 'same-hostname' });
     },
-}, config);
+});
 
 const stats = await crawler.run([startUrl]);
 if (stats.requestsFailed) throw new Error(`${stats.requestsFailed} failed requests`);

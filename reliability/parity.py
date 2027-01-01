@@ -20,7 +20,7 @@ from faults import FaultSite, serve
 from scenarios import OTHER_HOST, main_site, separate_runs
 
 HERE = Path(__file__).parent
-VERSIONS = {"python": "1.11.9", "js": "3.18.4"}
+VERSIONS = {"python": "1.11.9", "js": "4.0.2"}
 CLIENTS = {
     "blood": ["/tmp/fault_probe"],
     "python": ["/venv/bin/python", str(HERE / "crawl.py")],

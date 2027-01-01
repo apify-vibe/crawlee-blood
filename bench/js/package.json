@@ -2,7 +2,8 @@
   "name": "crawlee-blood-bench",
   "private": true,
   "dependencies": {
-    "@crawlee/cheerio": "3.18.4",
-    "@crawlee/core": "3.18.4"
+    "@crawlee/cheerio": "4.0.2",
+    "@crawlee/core": "4.0.2",
+    "@crawlee/impit-client": "4.0.2"
   }
 }

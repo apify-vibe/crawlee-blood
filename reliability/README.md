@@ -40,7 +40,7 @@ Status 429 isn't part of the soak, because each one pauses the whole crawl. The 
 
 ## Parity
 
-The [scenarios](scenarios.py) run with BLOOD, Crawlee for Python 1.11.9 and Crawlee for JavaScript 3.18.4.
+The [scenarios](scenarios.py) run with BLOOD, Crawlee for Python 1.11.9 and Crawlee for JavaScript 4.0.2.
 [parity.json](parity.json) records what each of them does, so the test fails when any of them changes.
 [docs/parity.md](../docs/parity.md) lists the differences and is generated from it.
 

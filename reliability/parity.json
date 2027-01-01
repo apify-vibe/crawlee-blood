@@ -907,12 +907,13 @@
   },
   "js": {
    "result": [
-    "a 200 null end=None"
+    "a 200 \"T\"",
+    "b 200 \"B\""
    ],
-   "gets": "a"
+   "gets": "a, b"
   },
-  "verdict": "split",
-  "why": "Python parses every body as HTML. BLOOD and JavaScript don't parse JSON."
+  "verdict": "choice",
+  "why": "Both Crawlees parse every body as HTML here, so they find a title and a link in JSON. BLOOD gives the handler the body without a parsed document."
  },
  "content type text/plain": {
   "blood": {
@@ -1088,12 +1089,10 @@
   },
   "js": {
    "result": [
-    "a 200 \"Caf�\""
+    "a 200 \"Café\""
    ],
    "gets": "a"
-  },
-  "verdict": "split",
-  "why": "JavaScript doesn't read the encoding from the meta tag. BLOOD and Python do."
+  }
  },
  "invalid UTF-8": {
   "blood": {
@@ -1332,12 +1331,10 @@
   },
   "js": {
    "result": [
-    "a 200 null end=None"
+    "a 200 \"Café\""
    ],
    "gets": "a"
-  },
-  "verdict": "split",
-  "why": "JavaScript finds neither the title nor the end of the page. BLOOD and Python read it."
+  }
  },
  "charset: shift_jis in a meta tag": {
   "blood": {
@@ -1354,12 +1351,10 @@
   },
   "js": {
    "result": [
-    "a 200 \"���{��\""
+    "a 200 \"日本語\""
    ],
    "gets": "a"
-  },
-  "verdict": "split",
-  "why": "JavaScript doesn't read the encoding from the meta tag and saves unreadable text. BLOOD and Python do."
+  }
  },
  "charset: gbk in an http-equiv tag": {
   "blood": {
@@ -1376,12 +1371,10 @@
   },
   "js": {
    "result": [
-    "a 200 \"����\""
+    "a 200 \"中文\""
    ],
    "gets": "a"
-  },
-  "verdict": "split",
-  "why": "JavaScript doesn't read the encoding from the meta tag and saves unreadable text. BLOOD and Python do."
+  }
  },
  "charset: header and meta tag disagree": {
   "blood": {
@@ -1566,12 +1559,12 @@
   },
   "js": {
    "result": [
-    "a 200 \"T\""
+    "a 200 \"T</\" end=None"
    ],
    "gets": "a"
   },
   "verdict": "choice",
-  "why": "A gzip file can have several parts, and RFC 1952 makes them one text. Python stops after the first and saves half a page."
+  "why": "A gzip file can have several parts, and RFC 1952 makes them one text. Both Crawlees stop after the first and save half a page."
  },
  "x-gzip body": {
   "blood": {
@@ -1588,12 +1581,12 @@
   },
   "js": {
    "result": [
-    "a 200 \"T\""
+    "a 200 null end=None"
    ],
    "gets": "a"
   },
-  "verdict": "split",
-  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. Python doesn't know it and saves unreadable text."
+  "verdict": "choice",
+  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. Both Crawlees save unreadable text."
  },
  "deflate body": {
   "blood": {
@@ -1630,12 +1623,12 @@
   },
   "js": {
    "result": [
-    "a 200 \"T\""
+    "a failed"
    ],
-   "gets": "a"
+   "gets": "a x2"
   },
-  "verdict": "split",
-  "why": "Some servers send `deflate` without the zlib header that the standard asks for. BLOOD and JavaScript read both forms."
+  "verdict": "choice",
+  "why": "Some servers send `deflate` without the zlib header that the standard asks for. BLOOD reads both forms. Both Crawlees fail the page."
  },
  "deflate and gzip body": {
   "blood": {
@@ -1714,12 +1707,10 @@
   },
   "js": {
    "result": [
-    "a 200 \"T\" end=None"
+    "a failed"
    ],
-   "gets": "a"
-  },
-  "verdict": "split",
-  "why": "BLOOD and Python fail and retry a page whose end is missing. JavaScript saves the part that arrived."
+   "gets": "a x2"
+  }
  },
  "gzip body without its checksum": {
   "blood": {
@@ -1736,12 +1727,10 @@
   },
   "js": {
    "result": [
-    "a 200 \"T\""
+    "a failed"
    ],
-   "gets": "a"
-  },
-  "verdict": "split",
-  "why": "Only the last 8 bytes are missing here, so the text is whole. BLOOD and Python can't know that and retry."
+   "gets": "a x2"
+  }
  },
  "gzip body with a wrong checksum": {
   "blood": {
@@ -1778,12 +1767,12 @@
   },
   "js": {
    "result": [
-    "a failed"
+    "a 200 \"T\""
    ],
-   "gets": "a x2"
+   "gets": "a"
   },
-  "verdict": "split",
-  "why": "BLOOD and JavaScript treat bytes after the compressed page as damage. Python ignores them."
+  "verdict": "fix",
+  "why": "The page is complete, and other bytes follow it. Both Crawlees ignore them. BLOOD treats them as damage, tries again and loses the page."
  },
  "gzip header on a plain body": {
   "blood": {
@@ -1865,12 +1854,12 @@
   "js": {
    "result": [
     "a 200 \"A\"",
-    "b#1 200 \"B\""
+    "b#1 -> b 200 \"B\""
    ],
    "gets": "a, b"
   },
-  "verdict": "split",
-  "why": "Python removes the fragment from the loaded URL. The pages fetched are the same."
+  "verdict": "choice",
+  "why": "Both Crawlees remove the fragment from the loaded URL. The pages fetched are the same."
  },
  "link: only a fragment": {
   "blood": {
@@ -2514,12 +2503,12 @@
   },
   "js": {
    "result": [
-    "a#1 200 \"T\""
+    "a#1 -> a 200 \"T\""
    ],
    "gets": "a"
   },
-  "verdict": "split",
-  "why": "Python removes the fragment from the loaded URL. The pages fetched are the same."
+  "verdict": "choice",
+  "why": "Both Crawlees remove the fragment from the loaded URL. The pages fetched are the same."
  },
  "the same seed twice": {
   "blood": {
@@ -2797,13 +2786,10 @@
   "js": {
    "result": [
     "b 200 \"B\"",
-    "fail-last/a 200 \"T\"",
     "fail-last/a 200 \"T\""
    ],
    "gets": "b, fail-last/a x2"
-  },
-  "verdict": "split",
-  "why": "JavaScript keeps the rows that a handler saved before it failed, so the retry saves them again. BLOOD and Python drop them."
+  }
  },
  "at most 3 requests": {
   "blood": {
@@ -2892,8 +2878,10 @@
     "c4 200 \"C4\"",
     "c5 200 \"C5\""
    ],
-   "gets": "a c0 c1 c2 c3 c4 c5 c1"
-  }
+   "gets": "a c0 c1 c1 c2 c3 c4 c5"
+  },
+  "verdict": "split",
+  "why": "JavaScript tries `c1` again at once. BLOOD and Python fetch the other pages first."
  },
  "handler waits past its time limit": {
   "blood": {
@@ -2915,16 +2903,13 @@
   "js": {
    "result": [
     "b 200 \"B\"",
-    "slow-always/c 200 \"C\"",
-    "slow-always/c 200 \"C\"",
     "slow-always/c failed",
-    "slow-first/a 200 \"T\"",
     "slow-first/a 200 \"T\""
    ],
-   "gets": "slow-first/a slow-always/c slow-first/a b slow-always/c"
+   "gets": "slow-first/a slow-first/a slow-always/c slow-always/c b"
   },
   "verdict": "split",
-  "why": "The handler may take 1 second and takes 2.5. All three fail the attempt and retry it. JavaScript keeps the rows that a handler saved before its time was up, so each attempt saves them again. BLOOD and Python drop them."
+  "why": "JavaScript tries a request again at once. BLOOD and Python go on with the next one first. The rows are the same."
  },
  "handler blocks past its time limit": {
   "blood": {
@@ -2971,10 +2956,10 @@
     "a 200 \"T\"",
     "b 200 \"B\""
    ],
-   "gets": "a b a"
+   "gets": "a a b"
   },
-  "verdict": "choice",
-  "why": "A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session."
+  "verdict": "split",
+  "why": "BLOOD pauses the host, so `a` is asked again before `b` goes out. JavaScript tries `a` again at once with another session. Python goes on with `b` first."
  },
  "429 with Retry-After: 1": {
   "blood": {
@@ -2996,10 +2981,10 @@
     "a 200 \"T\"",
     "b 200 \"B\""
    ],
-   "gets": "a b a"
+   "gets": "a a b"
   },
-  "verdict": "choice",
-  "why": "A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session."
+  "verdict": "split",
+  "why": "BLOOD pauses the host for the second that the site asks for. JavaScript tries `a` again at once with another session. Python goes on with `b` first."
  },
  "429 with Retry-After: 3600": {
   "blood": {
@@ -3018,10 +3003,10 @@
     "a failed",
     "b 200 \"B\""
    ],
-   "gets": "a b a"
+   "gets": "a a b"
   },
   "verdict": "choice",
-  "why": "BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`."
+  "why": "BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. By default both Crawlees ignore the header and give up on `a`."
  },
  "robots.txt": {
   "blood": {
@@ -3116,15 +3101,8 @@
    "gets": "/robots.txt"
   },
   "js": {
-   "result": [
-    "a 200 \"A\"",
-    "hop -> no/b 200 \"B\"",
-    "no/b 200 \"B\"",
-    "no/but-this 200 \"C\""
-   ],
-   "gets": "/robots.txt a no/b no/but-this hop no/b"
-  },
-  "verdict": "split",
-  "why": "BLOOD and Python skip a site whose robots.txt fails with a server error, as RFC 9309 asks. JavaScript crawls it."
+   "result": [],
+   "gets": "/robots.txt"
+  }
  }
 }

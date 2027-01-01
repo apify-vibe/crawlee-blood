@@ -13,7 +13,7 @@ VERDICTS = {
 INTRO = """# Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In {same} of {total} scenarios all three did the same.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In {same} of {total} scenarios all three did the same.
 The other {different} are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
@@ -43,7 +43,7 @@ def render(recorded):
         if not rows:
             continue
         # No number in the heading, because gaps.md links to it.
-        parts.append(f"## {title}\n\n{text} {len(rows)} scenarios.\n")
+        parts.append(f"## {title}\n\n{text} {len(rows)} scenario{'s' if len(rows) > 1 else ''}.\n")
         parts.append("| Scenario | BLOOD | Python | JavaScript | Why |\n|---|---|---|---|---|")
         for name, seen in rows.items():
             parts.append(f"| {name} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |")
