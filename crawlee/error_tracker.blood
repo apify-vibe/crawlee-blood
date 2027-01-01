@@ -1,0 +1,368 @@
+/// Groups errors by optional code, error type, and message, merging dynamic tokens in similar
+/// messages into `_`. Follows `ErrorTracker` in Crawlee for JS and `apify/crawlee-rs`.
+namespace crawlee
+
+/// Controls which levels `ErrorTracker` groups errors by.
+@derive(Copy, Eq, Show)
+pub struct ErrorTrackerOptions {
+    /// Group by error type (e.g. `HandlerFailed`, `Permanent`, `RateLimited`, `NoHandler`).
+    pub show_error_type: bool = true
+    /// Group by error code when present (or `"missing error code"` when absent).
+    pub show_error_code: bool = false
+    /// Group by message, merging dynamic tokens of similar messages into `_`.
+    pub show_error_message: bool = true
+    /// Keep every line of the message instead of only its first line.
+    pub show_full_message: bool = false
+}
+
+/// Summary of one error group, used by `most_popular_errors`.
+@derive(Eq, Show)
+pub struct ErrorGroupSummary {
+    pub count: u64
+    pub path: Vec<str>
+}
+
+priv struct ErrorChild {
+    key: str
+    node: u64
+}
+
+priv struct ErrorNode {
+    count: Option<u64> = .None
+    children: Vec<ErrorChild> = []
+}
+
+/// Groups errors by type, optional code, and message with dynamic parts merged into `_`.
+/// Follows `ErrorTracker` in Crawlee for JS and `apify/crawlee-rs`.
+pub struct ErrorTracker {
+    priv options: ErrorTrackerOptions
+    priv nodes: Vec<ErrorNode>
+    priv total_count: u64 = 0
+}
+
+pub fn ErrorTracker.new(options: ErrorTrackerOptions = ErrorTrackerOptions {}) -> ErrorTracker {
+    ErrorTracker { options, nodes: [ErrorNode {}], total_count: 0 }
+}
+
+pub fn ErrorTracker.options(tracker: ErrorTracker) -> ErrorTrackerOptions {
+    tracker.options
+}
+
+pub fn ErrorTracker.add(mut tracker: ErrorTracker, error_type: str, message: str, code: Option<str> = .None) {
+    let node_id: u64 = 0
+    if tracker.options.show_error_code {
+        let key = match code {
+            .Some(value) => value
+            .None => "missing error code"
+        }
+        node_id = get_or_create_child(mut tracker, node_id, key)
+    }
+    if tracker.options.show_error_type {
+        let key = if error_type.is_empty() { "Error" } else { error_type }
+        node_id = get_or_create_child(mut tracker, node_id, key)
+    }
+    if tracker.options.show_error_message {
+        let msg = if tracker.options.show_full_message { message.clone() } else { first_line(message) }
+        add_message_leaf(mut tracker, node_id, msg)
+    } else {
+        increment_leaf(mut tracker, node_id, 1)
+    }
+    tracker.total_count += 1
+}
+
+pub fn ErrorTracker.add_route_error(mut tracker: ErrorTracker, error: RouteError) {
+    match error {
+        .NoHandler { label } => {
+            let msg = match label {
+                .Some(name) => "No handler for label $name"
+                .None => "No default handler"
+            }
+            tracker.add("NoHandler", msg)
+        }
+        .HandlerFailed { message } => tracker.add("HandlerFailed", message)
+        .Session { message } => tracker.add("Session", message)
+        .Skipped { message } => tracker.add("Skipped", message)
+        .Critical { message } => tracker.add("Critical", message)
+        .Permanent { message } => tracker.add("Permanent", message)
+        .RateLimited { message, .. } => tracker.add("RateLimited", message, .Some("429"))
+    }
+}
+
+pub fn ErrorTracker.total(tracker: ErrorTracker) -> u64 {
+    tracker.total_count
+}
+
+pub fn ErrorTracker.unique_error_count(tracker: ErrorTracker) -> u64 {
+    count_leaves(tracker, 0)
+}
+
+pub fn ErrorTracker.most_popular_errors(tracker: ErrorTracker, limit: u64) -> Vec<ErrorGroupSummary> {
+    if limit == 0 { return [] }
+    let out: Vec<ErrorGroupSummary> = []
+    let prefix: Vec<str> = []
+    collect_leaves(tracker, 0, mut prefix, mut out)
+    let paths: Vec<str> = [join_with(item.path, "\u{0000}") for item in out]
+    paths.sort()
+    let rank_by_path: Map<str, u64> = Map.new()
+    for i in 0..paths.len() {
+        rank_by_path.insert(paths[i].clone(), i)
+    }
+    out.sort_by_key { item => (u64.MAX - item.count, rank_by_path.get_cloned_str(join_with(item.path, "\u{0000}")) ?? u64.MAX) }
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+pub fn ErrorTracker.to_json(tracker: ErrorTracker) -> std.json.Value {
+    node_to_json(tracker, 0)
+}
+
+pub fn ErrorTracker.restore_json(mut tracker: ErrorTracker, value: std.json.Value) fails { StorageError } {
+    let nodes: Vec<ErrorNode> = []
+    let target_depth = expected_depth(tracker.options)
+    let (_, total) = restore_node(mut nodes, value, 0, target_depth)?
+    tracker.nodes = nodes
+    tracker.total_count = total
+}
+
+pub fn ErrorTracker.reset(mut tracker: ErrorTracker) {
+    tracker.nodes = [ErrorNode {}]
+    tracker.total_count = 0
+}
+
+/// Merge two space-separated error messages into a placeholder pattern using `_` for differing
+/// word runs. Returns `.None` if at least half of the resulting tokens are `_` (too general).
+pub fn merge_error_messages(a: str, b: str) -> Option<str> {
+    let words_a = a.split(" ")
+    let words_b = b.split(" ")
+    let output: Vec<str> = []
+    calculate_placeholder(words_a, 0, words_a.len(), words_b, 0, words_b.len(), mut output)
+    let placeholders: u64 = 0
+    for i in 0..output.len() {
+        if output[i] == "_" { placeholders += 1 }
+    }
+    if placeholders * 2 >= output.len() { return .None }
+    .Some(join_with(output, " "))
+}
+
+// --- tree helpers ---
+
+priv fn first_line(message: str) -> str {
+    let end = std.bytes.find_byte(message, 0, message.len(), '\n')
+    let bytes: [u8] = message
+    let line_end = if end > 0 && bytes[end - 1] == '\r' { end - 1 } else { end }
+    message[0..line_end].clone()
+}
+
+priv fn find_child_index(tracker: ErrorTracker, parent_id: u64, key: str) -> Option<u64> {
+    for i in 0..tracker.nodes[parent_id].children.len() {
+        if tracker.nodes[parent_id].children[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn get_or_create_child(mut tracker: ErrorTracker, parent_id: u64, key: str) -> u64 {
+    if find_child_index(tracker, parent_id, key) is .Some(index) {
+        return tracker.nodes[parent_id].children[index].node
+    }
+    let child_id = tracker.nodes.len()
+    tracker.nodes.push(ErrorNode {})
+    tracker.nodes[parent_id].children.push(ErrorChild { key: key.clone(), node: child_id })
+    child_id
+}
+
+priv fn increment_leaf(mut tracker: ErrorTracker, node_id: u64, delta: u64) {
+    let current = tracker.nodes[node_id].count ?? 0
+    tracker.nodes[node_id].count = .Some(current + delta)
+}
+
+priv fn add_message_leaf(mut tracker: ErrorTracker, parent_id: u64, msg: str) {
+    if find_child_index(tracker, parent_id, msg) is .Some(index) {
+        let child_node = tracker.nodes[parent_id].children[index].node
+        increment_leaf(mut tracker, child_node, 1)
+        return
+    }
+    let sibling_count = tracker.nodes[parent_id].children.len()
+    for i in 0..sibling_count {
+        let merged = merge_error_messages(msg, tracker.nodes[parent_id].children[i].key)
+        if merged is .Some(placeholder) {
+            let match_node = tracker.nodes[parent_id].children[i].node
+            if tracker.nodes[parent_id].children[i].key == placeholder {
+                increment_leaf(mut tracker, match_node, 1)
+                return
+            }
+            if find_child_index(tracker, parent_id, placeholder) is .Some(existing_index) {
+                let existing_node = tracker.nodes[parent_id].children[existing_index].node
+                let moved_count = tracker.nodes[match_node].count ?? 0
+                increment_leaf(mut tracker, existing_node, moved_count + 1)
+                let _ = tracker.nodes[parent_id].children.remove(i) ?? ErrorChild { key: "", node: 0 }
+                return
+            }
+            tracker.nodes[parent_id].children[i].key = placeholder.clone()
+            increment_leaf(mut tracker, match_node, 1)
+            return
+        }
+    }
+    let child_id = tracker.nodes.len()
+    tracker.nodes.push(ErrorNode { count: .Some(1), children: [] })
+    tracker.nodes[parent_id].children.push(ErrorChild { key: msg.clone(), node: child_id })
+}
+
+priv fn count_leaves(tracker: ErrorTracker, node_id: u64) -> u64 {
+    if tracker.nodes[node_id].count is .Some(_) { return 1 }
+    let total: u64 = 0
+    for i in 0..tracker.nodes[node_id].children.len() {
+        total += count_leaves(tracker, tracker.nodes[node_id].children[i].node)
+    }
+    total
+}
+
+priv fn collect_leaves(tracker: ErrorTracker, node_id: u64, mut prefix: Vec<str>, mut out: Vec<ErrorGroupSummary>) {
+    if tracker.nodes[node_id].count is .Some(count) {
+        out.push(ErrorGroupSummary { count, path: prefix.clone() })
+        return
+    }
+    for i in 0..tracker.nodes[node_id].children.len() {
+        let child_key = tracker.nodes[node_id].children[i].key
+        let child_node = tracker.nodes[node_id].children[i].node
+        prefix.push(child_key.clone())
+        collect_leaves(tracker, child_node, mut prefix, mut out)
+        prefix.truncate(prefix.len() - 1)
+    }
+}
+
+priv fn node_to_json(tracker: ErrorTracker, node_id: u64) -> std.json.Value {
+    let out = std.json.object()
+    if tracker.nodes[node_id].count is .Some(count) {
+        out.push("count", std.json.Value.from_u64(count))
+        return out.finish()
+    }
+    for i in 0..tracker.nodes[node_id].children.len() {
+        let child_key = tracker.nodes[node_id].children[i].key
+        let child_node = tracker.nodes[node_id].children[i].node
+        out.push(child_key, node_to_json(tracker, child_node))
+    }
+    out.finish()
+}
+
+priv fn expected_depth(options: ErrorTrackerOptions) -> u64 {
+    let depth: u64 = 0
+    if options.show_error_code { depth += 1 }
+    if options.show_error_type { depth += 1 }
+    if options.show_error_message { depth += 1 }
+    depth
+}
+
+priv fn restore_node(
+    mut nodes: Vec<ErrorNode>,
+    value: std.json.Value,
+    depth: u64,
+    target_depth: u64,
+) -> (u64, u64) fails { StorageError } {
+    let .Object { keys, values } = value else {
+        fail StorageError { path: "errorTracker", reason: "error tracker node must be a JSON object" }
+    }
+    let node_id = nodes.len()
+    nodes.push(ErrorNode {})
+    if depth == 0 && keys.len() == 0 {
+        return (node_id, 0)
+    }
+    if depth == target_depth {
+        if keys.len() != 1 || keys[0] != "count" {
+            fail StorageError {
+                path: "errorTracker"
+                reason: "error tracker leaf at depth $depth must have only a count field (expected depth $target_depth)"
+            }
+        }
+        let .Some(count) = values[0].as_u64() else {
+            fail StorageError { path: "errorTracker", reason: "error tracker count must be a non-negative integer" }
+        }
+        nodes[node_id].count = .Some(count)
+        return (node_id, count)
+    }
+    if keys.len() == 0 {
+        fail StorageError {
+            path: "errorTracker"
+            reason: "error tracker branch at depth $depth cannot be empty (expected leaf at depth $target_depth)"
+        }
+    }
+    if keys.len() == 1 && keys[0] == "count" && !(values[0] is .Object { .. }) {
+        fail StorageError {
+            path: "errorTracker"
+            reason: "error tracker leaf at depth $depth does not match options (expected depth $target_depth)"
+        }
+    }
+    let subtree_total: u64 = 0
+    for i in 0..keys.len() {
+        let (child_id, child_total) = restore_node(mut nodes, values[i], depth + 1, target_depth)?
+        nodes[node_id].children.push(ErrorChild { key: keys[i].clone(), node: child_id })
+        subtree_total += child_total
+    }
+    (node_id, subtree_total)
+}
+
+// --- message merging ---
+
+priv fn calculate_placeholder(
+    a: Vec<str>,
+    a_from: u64,
+    a_to: u64,
+    b: Vec<str>,
+    b_from: u64,
+    b_to: u64,
+    mut output: Vec<str>,
+) {
+    let (max_streak, a_start, b_start) = biggest_word_intersection(a, a_from, a_to, b, b_from, b_to)
+    if max_streak == 0 {
+        output.push("_")
+        return
+    }
+    if a_start > a_from || b_start > b_from {
+        calculate_placeholder(a, a_from, a_start, b, b_from, b_start, mut output)
+    }
+    for i in 0..max_streak {
+        output.push(a[a_start + i].clone())
+    }
+    let a_after = a_start + max_streak
+    let b_after = b_start + max_streak
+    if a_after < a_to || b_after < b_to {
+        calculate_placeholder(a, a_after, a_to, b, b_after, b_to, mut output)
+    }
+}
+
+priv fn biggest_word_intersection(
+    a: Vec<str>,
+    a_from: u64,
+    a_to: u64,
+    b: Vec<str>,
+    b_from: u64,
+    b_to: u64,
+) -> (u64, u64, u64) {
+    let max_streak: u64 = 0
+    let best_a = a_from
+    let best_b = b_from
+    for i in a_from..a_to {
+        for j in b_from..b_to {
+            if a[i] != b[j] { continue }
+            if i > a_from && j > b_from && a[i - 1] == b[j - 1] { continue }
+            let streak: u64 = 1
+            while i + streak < a_to && j + streak < b_to && a[i + streak] == b[j + streak] {
+                streak += 1
+            }
+            if streak > max_streak {
+                max_streak = streak
+                best_a = i
+                best_b = j
+            }
+        }
+    }
+    (max_streak, best_a, best_b)
+}
+
+priv fn join_with(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}

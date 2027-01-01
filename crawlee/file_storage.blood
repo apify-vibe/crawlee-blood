@@ -100,6 +100,15 @@ priv struct ItemFile {
 
 // --- dataset ---
 
+/// Validates that `dataset` can be saved to `storage_dir` without touching disk.
+pub fn Dataset.validate_save(dataset: Dataset, storage_dir: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StorageError }
+{
+    let _ = dataset
+    validate_metadata(dataset_folder(storage_dir))?
+}
+
 /// Makes `datasets/default` hold exactly these items, as `000000001.json` and so on. Items past the
 /// last one, from an earlier dataset, are removed.
 pub fn Dataset.save(dataset: Dataset, storage_dir: str)
@@ -151,6 +160,30 @@ priv fn item_files(folder: str) -> Vec<ItemFile> needs { std.sys.Fs } fails { st
 }
 
 // --- key-value store ---
+
+/// Validates that `store` can be saved to `storage_dir` without touching disk.
+pub fn KeyValueStore.validate_save(store: KeyValueStore, storage_dir: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StorageError }
+{
+    let folder = store_folder(storage_dir)
+    for key in store.values.keys_view() {
+        if is_reserved(key) {
+            fail StorageError { path: record_path(folder, key)?, reason: "the key is reserved for Crawlee's own files" }
+        }
+    }
+    validate_metadata(folder)?
+}
+
+priv fn validate_store_key(storage_dir: str, key: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StorageError }
+{
+    let folder = store_folder(storage_dir)
+    if is_reserved(key) {
+        fail StorageError { path: record_path(folder, key)?, reason: "the key is reserved for Crawlee's own files" }
+    }
+}
 
 /// Writes every record to `key_value_stores/default`. Records under other keys stay as they are,
 /// so an `INPUT` that was put there by hand survives. A reserved key fails before anything is written.
@@ -287,6 +320,43 @@ priv fn read_record(path: str, content_type: str) -> Option<std.json.Value>
 }
 
 // --- request queue ---
+
+/// Validates that every request in `queue` can be serialized and existing metadata is readable
+/// before writing anything to `storage_dir`.
+pub fn RequestQueue.validate_save(queue: RequestQueue, storage_dir: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StorageError }
+{
+    let folder = queue_folder(storage_dir)
+    for entry in queue.entries {
+        let path = request_path(folder, entry.request.unique_key)
+        let _ = stored_entry(entry, .None, path)?
+        if entry.state is .Handled && std.sys.Fs.exists(path)? {
+            let _ = read_json<StoredRequest>(path)?
+        }
+    }
+    validate_metadata(folder)?
+}
+
+/// Validates dataset, key-value store, and request queue before writing any checkpoint files.
+priv fn validate_context_save(context: Context, storage_dir: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StorageError }
+{
+    context.dataset.validate_save(storage_dir)?
+    context.store.validate_save(storage_dir)?
+    context.requests.validate_save(storage_dir)?
+}
+
+/// Writes dataset, key-value store, and request queue in Crawlee's safe crash-recovery order.
+priv fn save_context_files(context: Context, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    context.dataset.save(storage_dir)?
+    context.store.save(storage_dir)?
+    context.requests.save(storage_dir)?
+}
 
 /// Makes `request_queues/default` hold exactly these requests, one file each, and writes their order
 /// to the key-value store at the end. First every request that has no file yet gets one that says that
@@ -554,6 +624,17 @@ priv fn with_crawlee_data(user_data: std.json.Value, crawlee_data: std.json.Valu
 }
 
 // --- files ---
+
+/// Validates existing metadata JSON when present, without creating directories or writing files.
+priv fn validate_metadata(folder: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, StorageError }
+{
+    let path = std.path.join(folder, METADATA)
+    if std.sys.Fs.exists(path)? {
+        let _ = read_json<StorageMetadata>(path)?
+    }
+}
 
 /// Creates the folder if needed. The ID and the creation time of an existing storage stay.
 priv fn open_metadata(folder: str) -> StorageMetadata

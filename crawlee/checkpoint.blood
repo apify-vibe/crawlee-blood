@@ -7,7 +7,9 @@
 /// - Between two checkpoints: the directory holds the last one. All requests that were handled after
 ///   it, or were in progress, run again. Their rows weren't saved, so no row appears twice.
 /// - During a checkpoint: rows may already be saved while their requests still count as waiting. Those
-///   requests run again, and their rows appear twice. No request counts as handled without its rows,
+///   requests run again, and their rows appear twice. A crash between saving the key-value store and
+///   saving the request queue can also cause replayed requests to be counted again in persisted
+///   `Statistics` (counts include replayed attempts). No request counts as handled without its rows,
 ///   or without the requests that it added.
 ///
 /// In the second case a handler can find in the key-value store or the dataset what its first run
@@ -47,36 +49,56 @@ priv enum SaveFailure {
 }
 
 /// The crawl that was saved in this directory, or a new one if there is none. Requests that were in
-/// progress wait again. Adding the same start requests as before does nothing.
+/// progress wait again. Adding the same start requests as before does nothing. Restores default
+/// `Statistics` from the key-value store when present.
 pub fn Context.load(storage_dir: str) -> Context needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
-    Context {
-        requests: RequestQueue.load(storage_dir)?
-        dataset: Dataset.load(storage_dir)?
-        store: KeyValueStore.load(storage_dir)?
-    }
+    let requests = RequestQueue.load(storage_dir)?
+    let dataset = Dataset.load(storage_dir)?
+    let store = KeyValueStore.load(storage_dir)?
+    let statistics = Statistics.open(StatisticsOptions {}, store, 0)?
+    Context { requests, dataset, store, statistics }
 }
 
-/// Saves the queue, the dataset and the key-value store. The order matters, see above.
+/// Saves the dataset, the key-value store (including persisted `Statistics` when enabled), and the
+/// request queue. Refuses to run inside a handler transaction and validates every storage before
+/// writing any file. The order matters, see above.
 pub fn Context.save(context: Context, storage_dir: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
-    context.dataset.save(storage_dir)?
-    context.store.save(storage_dir)?
-    context.requests.save(storage_dir)?
+    if context.in_transaction() {
+        fail StorageError {
+            path: storage_dir.clone()
+            reason: "cannot save while a handler transaction is active"
+        }
+    }
+    validate_context_save(context, storage_dir)?
+    if context.statistics.is_persist_enabled() {
+        let state_key = context.statistics.persist_state_key()
+        validate_store_key(storage_dir, state_key)?
+        let store = context.store.clone()
+        let persisted_stats = context.statistics.clone()
+        persisted_stats.save(mut store, std.sys.Clock.now())
+        context.dataset.save(storage_dir)?
+        store.save(storage_dir)?
+        context.requests.save(storage_dir)?
+        return
+    }
+    save_context_files(context, storage_dir)?
 }
 
 /// Like `run`, with a checkpoint at the start, then at each interval and at the end. If one can't be
 /// written, the crawl stops with that error, and the context can still be used or saved elsewhere.
 /// After a critical error the last checkpoint holds the interrupted requests, ready for another run.
-/// Limits such as `max_requests`, and the statistics, start anew with each run. The sessions of an
-/// `HttpCrawler` and their cookies aren't saved.
+/// Limits such as `max_requests` and per-run `CrawlStats` start anew with each run, while
+/// `context.statistics` persists in the key-value store. The sessions of an `HttpCrawler` and their
+/// cookies aren't saved.
 pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Context, options: CheckpointOptions) -> CrawlStats
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
     let saver = open_saver(context, options)?
-    let stats = crawl(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, current, until) }) { request, inner =>
+    let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, current, until) }) { request, inner =>
         try crawler.router.dispatch(request, mut inner)
     }
     raise_failure(saver)?

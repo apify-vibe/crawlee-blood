@@ -13,7 +13,7 @@ Copyright 2023 Apify Technologies s.r.o.
 
 The feature comparison and Actor interface also draw on these Apify projects:
 
-Crawlee for Rust (feature comparison, rules for pauses after status 429)
+Crawlee for Rust (feature comparison, rules for pauses after status 429, statistics and error tracker design)
 https://github.com/apify/crawlee-rs
 
 Apify SDK for Rust (Actor lifecycle and default storage concepts only)

@@ -1,0 +1,941 @@
+/// End-to-end integration tests for crawler statistics, error tracking, periodic logs/checkpoints,
+/// restart persistence, and HTTP status-code/robots/rate-limit lifecycle reporting.
+namespace crawlee.tests
+
+priv fn stats_router_handler(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    if request.unique_key == "fail-once" && request.retry_count == 0 {
+        return .Err(.HandlerFailed { message: "Temporary failure 1" })
+    }
+    .Ok(())
+}
+
+test "BasicCrawler timed statistics track exact durations, retries, RPM, errors, and survive handler rollback" {
+    provide { std.sys.Clock.Test } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions {
+            id: "timed"
+            log_interval_ms: 0
+            persist_enabled: true
+        })
+        assert context.add_requests([keyed("req1"), keyed("req2"), keyed("req3"), keyed("req4")]) == 4
+
+        let stats = crawler.run_timed_with(mut context) { request, inner =>
+            inner.dataset.push_data(std.json.Value.Str("${request.unique_key}#${request.retry_count}"))
+            inner.store.set("last_try", std.json.Value.Str("${request.unique_key}#${request.retry_count}"))
+            match request.unique_key {
+                "req1" => {
+                    std.time.sleep(std.time.millis(100))
+                    .Ok(())
+                }
+                "req2" => if request.retry_count == 0 {
+                    std.time.sleep(std.time.millis(200))
+                    .Err(.HandlerFailed { message: "Timeout after 200 ms" })
+                } else {
+                    std.time.sleep(std.time.millis(300))
+                    .Ok(())
+                }
+                "req3" => if request.retry_count == 0 {
+                    std.time.sleep(std.time.millis(400))
+                    .Err(.HandlerFailed { message: "Timeout after 400 ms" })
+                } else {
+                    std.time.sleep(std.time.millis(300))
+                    .Err(.HandlerFailed { message: "Timeout after 500 ms" })
+                }
+                "req4" => {
+                    std.time.sleep(std.time.millis(200))
+                    .Err(.Permanent { message: "Bad input" })
+                }
+                _ => .Ok(())
+            }
+        }
+
+        assert stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 2, retries: 2 }
+
+        // Failed handler dataset and key-value writes were rolled back; statistics were NOT.
+        assert recorded(context) == ["req1#0", "req2#1"]
+        assert context.store.get("last_try") == .Some(std.json.Value.Str("req2#1"))
+
+        assert context.statistics.requests_succeeded() == 2
+        assert context.statistics.requests_failed() == 2
+        assert context.statistics.requests_handled() == 4
+        assert context.statistics.retry_histogram() == [2, 2]
+
+        let now = std.sys.Clock.now()
+        let snap = context.statistics.snapshot(now)
+        let calc = context.statistics.calculate(now)
+
+        assert snap.requests_succeeded == 2
+        assert snap.requests_failed == 2
+        assert snap.requests_retries == 2
+        assert snap.requests_total == 4
+        assert snap.request_retry_histogram == [2, 2]
+
+        assert snap.request_min_duration_ms == .Some(100)
+        assert snap.request_max_duration_ms == 300
+        assert snap.request_total_succeeded_duration_ms == 400
+        assert snap.request_avg_succeeded_duration_ms == .Some(200)
+        assert snap.request_total_failed_duration_ms == 500
+        assert snap.request_avg_failed_duration_ms == .Some(250)
+        assert snap.request_total_duration_ms == 900
+
+        // 100 + 200 + 400 + 200 + 300 + 300 = 1500 ms -> 2 ok = 80 rpm, 2 failed = 80 rpm, 4 total = 160 rpm.
+        assert calc.crawler_runtime_ms == 1500
+        assert calc.requests_succeeded_per_minute == 80
+        assert calc.requests_failed_per_minute == 80
+        assert calc.requests_per_minute == 160
+        assert snap.crawler_runtime_ms == 1500
+        assert snap.requests_per_minute == 160
+
+        assert context.statistics.error_tracker.total() == 2
+        assert context.statistics.error_tracker.unique_error_count() == 2
+        assert context.statistics.error_tracker.most_popular_errors(10) == [
+            crawlee.ErrorGroupSummary { count: 1, path: ["HandlerFailed", "Timeout after 500 ms"] }
+            crawlee.ErrorGroupSummary { count: 1, path: ["Permanent", "Bad input"] }
+        ]
+
+        assert context.statistics.error_tracker_retry.total() == 2
+        assert context.statistics.error_tracker_retry.unique_error_count() == 1
+        assert context.statistics.error_tracker_retry.most_popular_errors(10) == [
+            crawlee.ErrorGroupSummary { count: 2, path: ["HandlerFailed", "Timeout after _ ms"] }
+        ]
+        assert context.store.get("CRAWLEE_CRAWLER_STATISTICS_timed") is .Some(_)
+    }
+}
+
+test "periodic log lines and periodic checkpoints fire deterministically on the test clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 0 })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions {
+            id: "periodic"
+            log_interval_ms: 1000
+            checkpoint_interval_ms: 2000
+            log_message: "CrawlStats"
+            persist_enabled: true
+        })
+        assert context.add_requests([keyed("p1"), keyed("p2"), keyed("p3"), keyed("p4")]) == 4
+
+        let state_key = context.statistics.persist_state_key()
+        assert state_key == "CRAWLEE_CRAWLER_STATISTICS_periodic"
+        let saw_no_checkpoint_at_p2 = false
+        let saw_mid_crawl_checkpoint_at_p3 = false
+
+        let stats = crawler.run_timed_with(mut context) { request, inner =>
+            if request.unique_key == "p2" {
+                saw_no_checkpoint_at_p2 = inner.store.get(state_key) is .None
+            }
+            if request.unique_key == "p3" {
+                saw_mid_crawl_checkpoint_at_p3 = inner.store.get(state_key) is .Some(_)
+            }
+            std.time.sleep(std.time.millis(1000))
+            if request.unique_key == "p2" {
+                return .Err(.Permanent { message: "Bad payload" })
+            }
+            .Ok(())
+        }
+
+        assert stats == crawlee.CrawlStats { requests_finished: 3, requests_failed: 1 }
+        assert saw_no_checkpoint_at_p2
+        assert saw_mid_crawl_checkpoint_at_p3
+
+        assert context.statistics.log_lines.len() == 4
+        assert context.statistics.log_lines[0].starts_with("CrawlStats:")
+        assert context.statistics.log_lines[0].contains("requests=1 (ok=1, failed=0,")
+        assert context.statistics.log_lines[0].contains("rpm=60")
+        assert context.statistics.log_lines[0].contains("runtime_ms=1000")
+        assert context.statistics.log_lines[1].contains("requests=2 (ok=1, failed=1,")
+        assert context.statistics.log_lines[1].contains("errors=1 (unique=1)")
+        assert context.statistics.log_lines[3].contains("requests=4 (ok=3, failed=1,")
+        assert context.statistics.log_lines[3].contains("runtime_ms=4000")
+
+        assert context.store.get(state_key) is .Some(_)
+        context.checkpoint("storage")?
+        let reloaded = crawlee.Context.load_checkpoint("storage", crawlee.StatisticsOptions { id: "periodic" })?
+        assert reloaded.statistics.requests_succeeded() == 3
+        assert reloaded.statistics.requests_failed() == 1
+        assert reloaded.statistics.error_tracker.total() == 1
+    }
+}
+
+test "checkpoint persistence resumes cumulative statistics across restart while excluding downtime" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let stats_opts = crawlee.StatisticsOptions {
+            id: "resume"
+            log_interval_ms: 0
+            persist_enabled: true
+        }
+        let context = crawlee.Context.with_statistics(stats_opts)
+        assert context.add_requests([keyed("r1"), keyed("r2"), keyed("r3"), keyed("r4")]) == 4
+
+        let first_router = crawlee.Router.new<crawlee.Context>()
+        let first_crawler = crawlee.BasicCrawler.new(
+            move first_router,
+            crawlee.CrawlerOptions { max_requests: 2, max_request_retries: 1 },
+        )
+        let first_stats = first_crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, "${request.unique_key}#${request.retry_count}")
+            match request.unique_key {
+                "r1" => if request.retry_count == 0 {
+                    std.time.sleep(std.time.millis(200))
+                    .Err(.HandlerFailed { message: "Flaky error 1" })
+                } else {
+                    std.time.sleep(std.time.millis(300))
+                    .Ok(())
+                }
+                "r2" => {
+                    std.time.sleep(std.time.millis(100))
+                    .Ok(())
+                }
+                _ => .Ok(())
+            }
+        }
+        assert first_stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+        context.checkpoint("storage")?
+
+        // 60 seconds of process downtime between runs must not inflate active crawl runtime.
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+
+        let resumed = crawlee.Context.load_checkpoint("storage", stats_opts)?
+        assert resumed.statistics.requests_succeeded() == 2
+        assert resumed.statistics.retry_histogram() == [1, 1]
+        assert resumed.statistics.error_tracker_retry.total() == 1
+
+        let second_router = crawlee.Router.new<crawlee.Context>()
+        let second_crawler = crawlee.BasicCrawler.new(
+            move second_router,
+            crawlee.CrawlerOptions { max_requests: 10, max_request_retries: 1 },
+        )
+        let second_stats = second_crawler.run_timed_with(mut resumed) { request, inner =>
+            record(mut inner, "${request.unique_key}#${request.retry_count}")
+            match request.unique_key {
+                "r3" => {
+                    std.time.sleep(std.time.millis(200))
+                    .Err(.Permanent { message: "Fatal error" })
+                }
+                "r4" => {
+                    std.time.sleep(std.time.millis(200))
+                    .Ok(())
+                }
+                _ => .Ok(())
+            }
+        }
+        assert second_stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        assert recorded(resumed) == ["r2#0", "r1#1", "r4#0"]
+
+        let snap = resumed.statistics.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 3
+        assert snap.requests_failed == 1
+        assert snap.requests_total == 4
+        assert snap.requests_retries == 1
+        assert snap.request_retry_histogram == [3, 1]
+
+        // Active runtime: 600 ms (run 1) + 400 ms (run 2) = 1000 ms, excluding the 60_000 ms gap.
+        assert snap.crawler_runtime_ms == 1000
+        assert snap.request_min_duration_ms == .Some(100)
+        assert snap.request_max_duration_ms == 300
+        assert snap.request_total_succeeded_duration_ms == 600
+        assert snap.request_avg_succeeded_duration_ms == .Some(200)
+        assert snap.request_total_failed_duration_ms == 200
+        assert snap.request_avg_failed_duration_ms == .Some(200)
+        assert snap.request_total_duration_ms == 800
+
+        assert resumed.statistics.error_tracker_retry.total() == 1
+        assert resumed.statistics.error_tracker_retry.most_popular_errors(5) == [
+            crawlee.ErrorGroupSummary { count: 1, path: ["HandlerFailed", "Flaky error 1"] }
+        ]
+        assert resumed.statistics.error_tracker.total() == 1
+        assert resumed.statistics.error_tracker.most_popular_errors(5) == [
+            crawlee.ErrorGroupSummary { count: 1, path: ["Permanent", "Fatal error"] }
+        ]
+    }
+}
+
+test "BasicCrawler.run_timed records router-dispatched crawl statistics and persists on end" {
+    provide { std.sys.Clock.Test } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(stats_router_handler)
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "router-run" })
+        assert context.add_requests([keyed("ok"), keyed("fail-once")]) == 2
+
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let stats = crawler.run_timed(mut context)
+        assert stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+        assert context.statistics.requests_succeeded() == 2
+        assert context.statistics.retry_histogram() == [1, 1]
+        assert context.statistics.error_tracker_retry.total() == 1
+        assert context.store.get("CRAWLEE_CRAWLER_STATISTICS_router-run") is .Some(_)
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler records status codes, retries, errors, and KV checkpoint sequentially and concurrently" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let crawler = local_crawler(save_and_follow, 1)
+            crawler.on_failed(note_failure)
+            let crawl = crawl_site(crawler, ["/flaky", "/broken", "/blocked", "/missing"], concurrency)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 2, retries: 3 }
+
+            let snap = crawl.context.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 2
+            assert snap.requests_failed == 2
+            assert snap.requests_retries == 3
+            assert snap.request_retry_histogram == [1, 3]
+
+            let expected_codes: Map<u16, u64> = Map.new()
+            expected_codes.insert(200u16, 1)
+            expected_codes.insert(404u16, 1)
+            expected_codes.insert(503u16, 1)
+            expected_codes.insert(500u16, 2)
+            expected_codes.insert(403u16, 2)
+            assert snap.requests_with_status_code == expected_codes
+
+            assert crawl.context.statistics.error_tracker.total() == 2
+            assert crawl.context.statistics.error_tracker_retry.total() == 3
+            assert crawl.context.store.get(crawl.context.statistics.persist_state_key()) is .Some(_)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler statistics record robots.txt skipped requests" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let rules = "User-agent: CrawleeBlood\nDisallow: /data\nDisallow: /page/1\n"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_and_follow)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            respect_robots_txt: true, client: LOCAL, timeout_ms: 2000, max_request_retries: 0
+        })
+        for concurrency in [1u64, 4] {
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([
+                crawlee.Request.new("$site/data"),
+                crawlee.Request.new("$site/page/0"),
+                crawlee.Request.new("$site/missing"),
+            ])
+            scope {
+                let server = fork { serve_robots_site(listener, http_reply("200 OK", "text/plain", rules.clone()))? }
+                let stats = crawler.run_concurrent(mut context, concurrency)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let _ = server.join()?
+                let _ = stop?
+
+                assert stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 2 }
+                let snap = context.statistics.snapshot(std.sys.Clock.now())
+                assert snap.requests_succeeded == 2
+                assert snap.requests_failed == 0
+                assert snap.requests_skipped == 2
+                let expected_codes: Map<u16, u64> = Map.new()
+                expected_codes.insert(200u16, 1)
+                expected_codes.insert(404u16, 1)
+                assert snap.requests_with_status_code == expected_codes
+                assert context.store.get(context.statistics.persist_state_key()) is .Some(_)
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler statistics record 429 postponed requests and retry errors" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let paused = crawl_site(paced_crawler(0, 900_000), ["/data", "/closed", "/page/1"])?
+        assert paused.stats == crawlee.CrawlStats { requests_finished: 1, requests_postponed: 2 }
+        let snap = paused.context.statistics.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 1
+        assert snap.requests_postponed == 2
+        let expected_paused_codes: Map<u16, u64> = Map.new()
+        expected_paused_codes.insert(200u16, 1)
+        expected_paused_codes.insert(429u16, 1)
+        assert snap.requests_with_status_code == expected_paused_codes
+        assert paused.context.statistics.error_tracker_retry.total() == 1
+        assert paused.context.store.get(paused.context.statistics.persist_state_key()) is .Some(_)
+    }
+}
+
+test "Context.checkpoint refuses to run inside a handler transaction and prevents leaked rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 0 })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "tx-guard" })
+        assert context.add_requests([keyed("leak-attempt")]) == 1
+
+        let checkpoint_rejected = false
+        let stats = crawler.run_timed_with(mut context) { _request, inner =>
+            assert inner.in_transaction()
+            inner.push_data(std.json.Value.Str("must-not-leak"))
+            inner.store.set("ephemeral", std.json.Value.Str("dirty"))
+            let ran = inner.checkpoint("storage") catch {
+                crawlee.StorageError { reason, .. } => {
+                    assert reason.contains("transaction")
+                    checkpoint_rejected = true
+                }
+                _ => assert false
+            }
+            let _ = ran
+            .Err(.Permanent { message: "abort after refused checkpoint" })
+        }
+
+        assert checkpoint_rejected
+        assert !context.in_transaction()
+        assert stats == crawlee.CrawlStats { requests_failed: 1 }
+        assert recorded(context).is_empty()
+        assert context.store.get("ephemeral") is .None
+        assert context.statistics.requests_failed() == 1
+        assert context.statistics.error_tracker.total() == 1
+
+        // Nothing was written to disk during the refused checkpoint.
+        let from_disk = crawlee.Context.load_checkpoint("storage", crawlee.StatisticsOptions { id: "tx-guard" })?
+        assert recorded(from_disk).is_empty()
+        assert from_disk.store.get("ephemeral") is .None
+        assert from_disk.statistics.requests_failed() == 0
+    }
+}
+
+test "Context.checkpoint preflight fails before mutating store, statistics, or disk on invalid queue entry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let opts = crawlee.StatisticsOptions { id: "preflight", log_interval_ms: 0 }
+        let context = crawlee.Context.with_statistics(opts)
+        assert context.add_requests([keyed("a")]) == 1
+        context.checkpoint("storage")?
+
+        let state_key = context.statistics.persist_state_key()
+        let first_persisted_at = context.statistics.snapshot(std.sys.Clock.now()).stats_persisted_at_ms
+        assert first_persisted_at is .Some(_)
+
+        // Advance and complete A with persist_enabled=false? Keep persist_enabled=true and check
+        // that a failing second checkpoint leaves disk AND pre-checkpoint in-memory timestamp intact.
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let router = crawlee.Router.new<crawlee.Context>()
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 0 })
+        let run_stats = crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, request.unique_key)
+            std.time.sleep(std.time.millis(50))
+            .Ok(())
+        }
+        assert run_stats == crawlee.CrawlStats { requests_finished: 1 }
+
+        let persisted_before = context.statistics.snapshot(std.sys.Clock.now()).stats_persisted_at_ms
+        let store_before = context.store.get(state_key)
+
+        // Add B with invalid user_data = Null (RequestQueue.save refuses non-object user_data).
+        let bad_req = keyed("b")
+        bad_req.user_data = std.json.Value.Null
+        assert context.add_requests([bad_req]) == 1
+
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let preflight_failed = false
+        let _ = context.checkpoint("storage") catch {
+            crawlee.StorageError { reason, .. } => {
+                assert reason.contains("user_data")
+                preflight_failed = true
+            }
+            _ => assert false
+        }
+        assert preflight_failed
+
+        // Neither in-memory statistics persisted timestamp nor KV store was mutated by the failed checkpoint.
+        assert context.statistics.snapshot(std.sys.Clock.now()).stats_persisted_at_ms == persisted_before
+        assert context.store.get(state_key) == store_before
+
+        // Disk still holds the exact first checkpoint: A pending, 0 dataset rows, 0 succeeded in stats.
+        let reloaded = crawlee.Context.load_checkpoint("storage", opts)?
+        assert recorded(reloaded).is_empty()
+        assert reloaded.statistics.requests_succeeded() == 0
+        assert reloaded.statistics.requests_failed() == 0
+        let replay = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+        let replay_stats = replay.run_timed_with(mut reloaded) { request, inner =>
+            record(mut inner, request.unique_key)
+            .Ok(())
+        }
+        assert replay_stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert recorded(reloaded) == ["a"]
+    }
+}
+
+test "BasicCrawler statistics handle Session, Skipped, and Critical route errors" {
+    provide { std.sys.Clock.Test } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "route-errors" })
+        assert context.add_requests([keyed("sess"), keyed("skip"), keyed("crit"), keyed("after")]) == 4
+
+        let stats = crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, "${request.unique_key}#${request.retry_count}")
+            std.time.sleep(std.time.millis(100))
+            match request.unique_key {
+                "sess" => if request.retry_count == 0 {
+                    .Err(.Session { message: "session 1 rotated" })
+                } else {
+                    .Ok(())
+                }
+                "skip" => .Err(.Skipped { message: "filtered out" })
+                "crit" => .Err(.Critical { message: "fatal backend outage" })
+                _ => .Ok(())
+            }
+        }
+
+        assert stats == crawlee.CrawlStats {
+            critical_error: .Some("fatal backend outage")
+            requests_finished: 0
+            requests_failed: 0
+            requests_skipped: 1
+            retries: 1
+        }
+        // Skipped and Critical rolled back their dataset writes; sess failed first attempt too.
+        assert recorded(context).is_empty()
+
+        let snap = context.statistics.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 0
+        assert snap.requests_failed == 0
+        assert snap.requests_skipped == 1
+        assert snap.requests_retries == 1
+        assert snap.request_retry_histogram == [0, 1]
+        assert context.statistics.error_tracker_retry.most_popular_errors(5) == [
+            crawlee.ErrorGroupSummary { count: 1, path: ["Session", "session 1 rotated"] }
+        ]
+        assert context.statistics.error_tracker.most_popular_errors(5) == [
+            crawlee.ErrorGroupSummary { count: 1, path: ["Critical", "fatal backend outage"] }
+        ]
+
+        // Resuming finishes the deferred crit, after, and retried sess requests without double-counting sess's retry.
+        let resumed = crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, "${request.unique_key}#${request.retry_count}")
+            std.time.sleep(std.time.millis(50))
+            .Ok(())
+        }
+        assert resumed == crawlee.CrawlStats { requests_finished: 3 }
+        assert recorded(context) == ["crit#0", "after#0", "sess#1"]
+        let final_snap = context.statistics.snapshot(std.sys.Clock.now())
+        assert final_snap.requests_succeeded == 3
+        assert final_snap.requests_failed == 0
+        assert final_snap.requests_skipped == 1
+        assert final_snap.requests_retries == 1
+        assert final_snap.request_retry_histogram == [2, 1]
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler statistics record interrupted POST write failures and deferred GET siblings on Critical" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = stop_writes_crawler(false)
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "interrupted-write" })
+        let post = crawlee.Request.with_key("$site/page/1", "post-write")
+        post.method = "POST"
+        post.payload = .Some("payload")
+        assert context.add_requests([
+            crawlee.Request.new("$site/data"),
+            post,
+            crawlee.Request.new("$site/page/2"),
+        ]) == 3
+
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler.run_concurrent(mut context, 4)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert stats == crawlee.CrawlStats {
+                critical_error: .Some("stop now")
+                requests_failed: 1
+            }
+            assert recorded(context) == ["POST"]
+            let snap = context.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 0
+            assert snap.requests_failed == 1
+            assert snap.requests_skipped == 0
+            assert context.statistics.error_tracker.total() == 2
+            assert context.statistics.error_tracker.most_popular_errors(5) == [
+                crawlee.ErrorGroupSummary { count: 1, path: ["Critical", "stop now"] }
+                crawlee.ErrorGroupSummary {
+                    count: 1
+                    path: ["Permanent", "Interrupted POST may have reached the server. Check before resubmitting."]
+                }
+            ]
+            assert context.store.get("CRAWLEE_CRAWLER_STATISTICS_interrupted-write") is .Some(_)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler.run_autoscaled records statistics, status codes, errors, and KV checkpoint" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = local_crawler(save_and_follow, 1)
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
+            min_concurrency: 2, max_concurrency: 4, initial_concurrency: 2, sample_interval_ms: 10, scale_interval_ms: 50
+        })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "autoscaled" })
+        assert context.add_requests([
+            crawlee.Request.new("$site/flaky"),
+            crawlee.Request.new("$site/broken"),
+            crawlee.Request.new("$site/missing"),
+        ]) == 3
+
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler.run_autoscaled(mut context, mut pool)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 1, retries: 2 }
+            let snap = context.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 2
+            assert snap.requests_failed == 1
+            assert snap.requests_retries == 2
+            assert snap.request_retry_histogram == [1, 2]
+            let expected_codes: Map<u16, u64> = Map.new()
+            expected_codes.insert(200u16, 1)
+            expected_codes.insert(404u16, 1)
+            expected_codes.insert(500u16, 2)
+            expected_codes.insert(503u16, 1)
+            assert snap.requests_with_status_code == expected_codes
+            assert context.statistics.error_tracker.total() == 1
+            assert context.statistics.error_tracker_retry.total() == 2
+            assert context.store.get("CRAWLEE_CRAWLER_STATISTICS_autoscaled") is .Some(_)
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "BrowserCrawler with robots.txt records succeeded, skipped, and KV checkpoint statistics" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        if !std.sys.Fs.exists("/usr/bin/chromium")? { return }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let rules = "User-agent: CrawleeBlood\nDisallow: /seed\nDisallow: /visit/child\n"
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "browser-robots" })
+        assert context.add_requests([
+            crawlee.Request.new("$site/seed"),
+            crawlee.Request.new("$site/visit"),
+        ]) == 2
+        let crawler = crawlee.BrowserCrawler.new(save_browser_page)
+        crawler.disable_chromium_sandbox = true
+        crawler.respect_robots_txt = true
+        crawler.robots_client = LOCAL
+        scope {
+            let server = fork { browser_site(listener, http_reply("200 OK", "text/plain", rules), site)? }
+            let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+            let assert .Some(result) = run
+            assert result.stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 2 }
+            let snap = context.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 1
+            assert snap.requests_failed == 0
+            assert snap.requests_skipped == 2
+            assert snap.request_retry_histogram == [1]
+            assert context.statistics.error_tracker.total() == 0
+            assert context.store.get("CRAWLEE_CRAWLER_STATISTICS_browser-robots") is .Some(_)
+        }
+    }
+}
+
+test "keyed pending retries stay isolated across queue orders and checkpoint restore" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // Exact repro: A fails attempt 0 with HandlerFailed then returns Skipped on retry 1,
+        // while B starts already at retry_count = 1 and succeeds. Both [A, B] and [B, A] must match.
+        for b_first in [false, true] {
+            let router = crawlee.Router.new<crawlee.Context>()
+            let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
+            let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "order-$b_first" })
+            let req_a = keyed("A")
+            let req_b = keyed("B")
+            req_b.retry_count = 1
+            let seeds: Vec<crawlee.Request> = if b_first { [req_b, req_a] } else { [req_a, req_b] }
+            assert context.add_requests(move seeds) == 2
+
+            let stats = crawler.run_timed_with(mut context) { request, _inner =>
+                match request.unique_key {
+                    "A" => if request.retry_count == 0 {
+                        .Err(.HandlerFailed { message: "transient" })
+                    } else {
+                        .Err(.Skipped { message: "skip on retry" })
+                    }
+                    "B" => .Ok(())
+                    _ => .Ok(())
+                }
+            }
+
+            assert stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1, retries: 1 }
+            let snap = context.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 1
+            assert snap.requests_skipped == 1
+            assert snap.requests_retries == 2
+            assert snap.request_retry_histogram == [0, 2]
+        }
+
+        // Checkpoint/restore variant: A retries in run 1, interrupted by Critical on a sentinel,
+        // checkpointed and reloaded; then B (retry_count = 1) runs alongside resumed A in both orders.
+        for b_before_a in [false, true] {
+            let opts = crawlee.StatisticsOptions { id: "resume-keyed-$b_before_a", log_interval_ms: 0 }
+            let dir = "storage-keyed-$b_before_a"
+            let context = crawlee.Context.with_statistics(opts)
+            let req_a = keyed("A")
+            let req_b = keyed("B")
+            req_b.retry_count = 1
+            if b_before_a {
+                // Queue [A, pause, B]: A fails -> reclaims to back [pause, B, A(retry=1)],
+                // pause triggers Critical -> restores [pause, B, A(retry=1)].
+                assert context.add_requests([req_a, keyed("pause"), req_b]) == 3
+            } else {
+                // Queue [A, pause]: A fails -> [pause, A(retry=1)], pause triggers Critical -> [pause, A(retry=1)],
+                // then B is added after reload so A runs before B.
+                assert context.add_requests([req_a, keyed("pause")]) == 2
+            }
+
+            let first = crawlee.BasicCrawler.new(
+                crawlee.Router.new<crawlee.Context>(),
+                crawlee.CrawlerOptions { max_request_retries: 1 },
+            )
+            let stopped = first.run_timed_with(mut context) { request, _inner =>
+                match request.unique_key {
+                    "A" => .Err(.HandlerFailed { message: "transient" })
+                    "pause" => .Err(.Critical { message: "checkpoint now" })
+                    _ => .Ok(())
+                }
+            }
+            assert stopped == crawlee.CrawlStats { critical_error: .Some("checkpoint now"), retries: 1 }
+            context.checkpoint(dir)?
+
+            let reloaded = crawlee.Context.load_checkpoint(dir, opts)?
+            if !b_before_a {
+                let late_b = keyed("B")
+                late_b.retry_count = 1
+                assert reloaded.add_requests([late_b]) == 1
+            }
+
+            let second = crawlee.BasicCrawler.new(
+                crawlee.Router.new<crawlee.Context>(),
+                crawlee.CrawlerOptions { max_request_retries: 1 },
+            )
+            let resumed = second.run_timed_with(mut reloaded) { request, _inner =>
+                match request.unique_key {
+                    "pause" => .Ok(())
+                    "A" => .Err(.Skipped { message: "skip after restore" })
+                    "B" => .Ok(())
+                    _ => .Ok(())
+                }
+            }
+            assert resumed == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 1 }
+            let snap = reloaded.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 2
+            assert snap.requests_skipped == 1
+            assert snap.requests_retries == 2
+            assert snap.request_retry_histogram == [1, 2]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler counts shared robots.txt 429 status code once per HTTP response in a concurrent batch" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let rate_limited_policy = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 901\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_and_follow)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            respect_robots_txt: true
+            client: LOCAL
+            timeout_ms: 2000
+            max_rate_limit_ms: 900_000
+            max_request_retries: 0
+        })
+        let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "robots-429-batch" })
+        assert context.add_requests([
+            crawlee.Request.new("$site/a"),
+            crawlee.Request.new("$site/b"),
+            crawlee.Request.new("$site/c"),
+        ]) == 3
+
+        scope {
+            let server = fork { serve_robots_site(listener, rate_limited_policy)? }
+            let stats = crawler.run_concurrent(mut context, 4)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            // Only one GET /robots.txt went over the wire, so status 429 is counted once,
+            // while all three queued requests are postponed and record the retry error.
+            assert hits == ["/robots.txt"]
+            assert stats == crawlee.CrawlStats { requests_postponed: 3 }
+            let snap = context.statistics.snapshot(std.sys.Clock.now())
+            assert snap.requests_succeeded == 0
+            assert snap.requests_failed == 0
+            assert snap.requests_postponed == 3
+            let expected_codes: Map<u16, u64> = Map.new()
+            expected_codes.insert(429u16, 1)
+            assert snap.requests_with_status_code == expected_codes
+            assert context.statistics.error_tracker_retry.total() == 3
+        }
+    }
+}
+
+test "Context.save, Context.load, and run_with_checkpoints persist Statistics and preflight depth metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(stats_router_handler)
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
+        let context = crawlee.Context.new()
+        assert context.add_requests([keyed("ok"), keyed("fail-once")]) == 2
+
+        let options = crawlee.CheckpointOptions { storage_dir: "storage-t106", interval_ms: 0 }
+        let first = crawler.run_with_checkpoints(mut context, options)?
+        assert first == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+
+        let loaded = crawlee.Context.load("storage-t106")?
+        assert loaded.statistics.requests_succeeded() == 2
+        assert loaded.statistics.retry_histogram() == [1, 1]
+        assert loaded.statistics.error_tracker_retry.total() == 1
+
+        // Context.save refuses calls inside a handler transaction.
+        let save_rejected = false
+        let guard_crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+        assert loaded.add_requests([keyed("in-tx")]) == 1
+        let _ = guard_crawler.run_timed_with(mut loaded) { _req, inner =>
+            let _ = inner.save("storage-t106") catch {
+                crawlee.StorageError { reason, .. } => {
+                    assert reason.contains("transaction")
+                    save_rejected = true
+                }
+                _ => assert false
+            }
+            .Ok(())
+        }
+        assert save_rejected
+
+        // Preflight rejects reserved user_data.__crawlee.crawlDepth before writing any file.
+        let bad_depth = keyed("bad-depth")
+        bad_depth.user_data = std.json.Value.parse(r#"{"__crawlee":{"crawlDepth":3}}"#)?
+        assert loaded.add_requests([bad_depth]) == 1
+        let depth_rejected = false
+        let _ = loaded.save("storage-t106") catch {
+            crawlee.StorageError { reason, .. } => {
+                assert reason.contains("crawlDepth")
+                depth_rejected = true
+            }
+            _ => assert false
+        }
+        assert depth_rejected
+
+        // Disk still holds the earlier consistent checkpoint (2 succeeded, not 3).
+        let still_clean = crawlee.Context.load("storage-t106")?
+        assert still_clean.statistics.requests_succeeded() == 2
+        assert recorded(still_clean) == ["ok", "fail-once"]
+    }
+}
+
+/// Simulates a crash right after dataset and key-value store finish saving, on the first rename
+/// under `request_queues/default/`.
+layer CutOnQueueRename(): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe().contains("request_queues/default/") {
+            fail program_is_gone()
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "mid-checkpoint crash replay reconciles pending retry bin on replayed success and permanent failure" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        for fail_on_replay in [false, true] {
+            provide { std.sys.MemFs } {
+                let dir = "storage-replay-$fail_on_replay"
+                let context = crawlee.Context.new()
+                assert context.add_requests([keyed("A"), keyed("pause")]) == 2
+                context.save(dir)?
+
+                let first = crawlee.BasicCrawler.new(
+                    crawlee.Router.new<crawlee.Context>(),
+                    crawlee.CrawlerOptions { max_request_retries: 1 },
+                )
+                let stopped = first.run_timed_with(mut context) { request, _inner =>
+                    match request.unique_key {
+                        "A" => .Err(.HandlerFailed { message: "transient" })
+                        "pause" => .Err(.Critical { message: "cut now" })
+                        _ => .Ok(())
+                    }
+                }
+                assert stopped == crawlee.CrawlStats { critical_error: .Some("cut now"), retries: 1 }
+
+                // Fail Context.save at the first rename under request_queues/default/ so store
+                // advances (pendingRetriesByKey={"A":1}, histogram=[0,1]) while queue keeps A at retry_count=0.
+                let crashed: Option<()> = provide { CutOnQueueRename() } { try context.save(dir) }
+                assert crashed is .None
+
+                let reloaded = crawlee.Context.load(dir)?
+                assert reloaded.statistics.retry_histogram() == [0, 1]
+                assert reloaded.statistics.snapshot(std.sys.Clock.now()).requests_retries == 1
+
+                let second = crawlee.BasicCrawler.new(
+                    crawlee.Router.new<crawlee.Context>(),
+                    crawlee.CrawlerOptions { max_request_retries: 1 },
+                )
+                let resumed = second.run_timed_with(mut reloaded) { request, _inner =>
+                    if request.unique_key == "A" {
+                        assert request.retry_count == 0
+                        if fail_on_replay {
+                            return .Err(.Permanent { message: "permanent on replay" })
+                        }
+                    }
+                    .Ok(())
+                }
+                if fail_on_replay {
+                    assert resumed == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+                } else {
+                    assert resumed == crawlee.CrawlStats { requests_finished: 2 }
+                }
+
+                let snap = reloaded.statistics.snapshot(std.sys.Clock.now())
+                assert snap.requests_retries == 1
+                assert snap.request_retry_histogram == [1, 1]
+
+                // A second save/load round-trip preserves [1, 1] cleanly with no stale pendingRetriesByKey.
+                reloaded.save(dir)?
+                let after = crawlee.Context.load(dir)?
+                let after_snap = after.statistics.snapshot(std.sys.Clock.now())
+                assert after_snap.requests_retries == 1
+                assert after_snap.request_retry_histogram == [1, 1]
+                let assert .Some(record) = after.store.get(after.statistics.persist_state_key())
+                assert (try record.get("pendingRetriesByKey")) is .Err(_)
+            }
+        }
+    }
+}
+
+test "Context.save stamps statsPersistedAtMillis with current Clock.now after an earlier checkpoint" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let t0_ms = std.sys.Clock.now() / 1_000_000
+        context.checkpoint("storage-stamp")?
+        assert context.statistics.snapshot(std.sys.Clock.now()).stats_persisted_at_ms == .Some(t0_ms)
+
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        context.statistics.record_success_ms(5, 0)
+        context.save("storage-stamp")?
+
+        let loaded = crawlee.Context.load("storage-stamp")?
+        let snap = loaded.statistics.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 1
+        assert snap.stats_persisted_at_ms == .Some(t0_ms + 5_000)
+    }
+}

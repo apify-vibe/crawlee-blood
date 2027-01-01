@@ -1,0 +1,136 @@
+namespace crawlee
+
+/// Recorded when one attempt of a request begins. Future session/proxy hooks attach here.
+pub struct RequestAttempt {
+    pub unique_key: str
+    pub started_at_ns: u64
+}
+
+/// Outcome of one attempt, passed to the single result point.
+pub struct RequestOutcome {
+    pub request: Request
+    pub attempt: RequestAttempt
+    pub ended_at_ns: u64
+    pub status_code: Option<u16> = .None
+    pub skipped: bool = false
+    pub interrupted: bool = false
+    pub postponed: bool = false
+    pub will_retry: bool = false
+    pub retry_count: u64 = 0
+    pub error: Option<RouteError> = .None
+}
+
+priv fn checkpoint_statistics(mut context: Context, now_ns: u64) {
+    let store = std.mem.replace(mut context.store, KeyValueStore.new())
+    context.statistics.checkpoint(mut store, now_ns)
+    context.store = store
+}
+
+priv fn maybe_checkpoint_statistics(mut context: Context, now_ns: u64) -> bool {
+    let store = std.mem.replace(mut context.store, KeyValueStore.new())
+    let written = context.statistics.maybe_checkpoint(mut store, now_ns)
+    context.store = store
+    written
+}
+
+priv fn begin_crawl(mut context: Context, now_ns: u64) {
+    context.statistics.start(now_ns)
+}
+
+priv fn end_crawl(mut context: Context, now_ns: u64, postponed: u64 = 0) {
+    if postponed > 0 { context.statistics.record_postponed(postponed) }
+    context.statistics.finish(now_ns)
+    checkpoint_statistics(mut context, now_ns)
+}
+
+/// Single request start boundary for every crawler (`BasicCrawler`, `HttpCrawler`, `BrowserCrawler`).
+/// Future session and proxy assignment hooks attach here before the attempt runs.
+priv fn begin_request_attempt(mut context: Context, mut request: Request, now_ns: u64) -> RequestAttempt {
+    context.statistics.record_request_start(request.unique_key, now_ns)
+    RequestAttempt { unique_key: request.unique_key.clone(), started_at_ns: now_ns }
+}
+
+/// Single request result boundary for every crawler (`BasicCrawler`, `HttpCrawler`, `BrowserCrawler`).
+/// Future session and proxy error-scoring and retirement hooks attach here.
+priv fn complete_request_attempt(mut context: Context, outcome: RequestOutcome) {
+    if outcome.status_code is .Some(code) {
+        context.statistics.register_status_code(code)
+    }
+    if outcome.skipped {
+        context.statistics.record_request_skipped(outcome.attempt.unique_key, outcome.retry_count)
+    } else if outcome.interrupted {
+        context.statistics.discard_request_record(outcome.attempt.unique_key)
+        if outcome.error is .Some(err) {
+            context.statistics.error_tracker.add_route_error(err)
+        }
+    } else if outcome.postponed {
+        context.statistics.discard_request_record(outcome.attempt.unique_key)
+        if outcome.error is .Some(err) {
+            context.statistics.error_tracker_retry.add_route_error(err)
+        }
+    } else if outcome.will_retry {
+        context.statistics.discard_request_record(outcome.attempt.unique_key)
+        context.statistics.register_request_retry(outcome.attempt.unique_key, outcome.retry_count)
+        if outcome.error is .Some(err) {
+            context.statistics.error_tracker_retry.add_route_error(err)
+        }
+    } else if outcome.error is .Some(err) {
+        context.statistics.record_request_failure(outcome.attempt.unique_key, outcome.retry_count, outcome.ended_at_ns)
+        context.statistics.error_tracker.add_route_error(err)
+    } else {
+        context.statistics.record_request_success(outcome.attempt.unique_key, outcome.retry_count, outcome.ended_at_ns)
+    }
+    let _ = context.statistics.maybe_log(outcome.ended_at_ns)
+    let _ = maybe_checkpoint_statistics(mut context, outcome.ended_at_ns)
+}
+
+/// Creates a fresh crawl context with custom statistics options.
+pub fn Context.with_statistics(options: StatisticsOptions) -> Context {
+    Context {
+        requests: RequestQueue.new()
+        dataset: Dataset.new()
+        store: KeyValueStore.new()
+        statistics: Statistics.new(options)
+    }
+}
+
+/// Whether `context` is currently inside a handler or retry-callback transaction.
+pub fn Context.in_transaction(context: Context) -> bool {
+    context.store.recording
+}
+
+/// Persists statistics into the key-value store and saves dataset, store, and queue to `storage_dir`.
+/// Refuses to run inside a handler transaction and validates every storage before mutating state
+/// or writing any file.
+pub fn Context.checkpoint(mut context: Context, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    if context.in_transaction() {
+        fail StorageError {
+            path: storage_dir.clone()
+            reason: "cannot checkpoint while a handler transaction is active"
+        }
+    }
+    validate_context_save(context, storage_dir)?
+    if context.statistics.is_persist_enabled() {
+        validate_store_key(storage_dir, context.statistics.persist_state_key())?
+    }
+    checkpoint_statistics(mut context, std.sys.Clock.now())
+    save_context_files(context, storage_dir)?
+}
+
+/// Reloads dataset, key-value store, request queue, and persisted statistics from `storage_dir`.
+pub fn Context.load_checkpoint(
+    storage_dir: str,
+    stats_options: StatisticsOptions = StatisticsOptions {},
+) -> Context
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, StorageError }
+{
+    let dataset = Dataset.load(storage_dir)?
+    let store = KeyValueStore.load(storage_dir)?
+    let requests = RequestQueue.load(storage_dir)?
+    let statistics = Statistics.open(stats_options, store, std.sys.Clock.now())?
+    Context { requests, dataset, store, statistics }
+}

@@ -13,6 +13,7 @@ pub struct Context {
     priv sessions: SessionPool = SessionPool {}
     pub dataset: Dataset
     pub store: KeyValueStore
+    pub statistics: Statistics
 }
 
 @derive(Copy)
@@ -65,7 +66,12 @@ pub struct BasicCrawler {
 }
 
 pub fn Context.new() -> Context {
-    Context { requests: RequestQueue.new(), dataset: Dataset.new(), store: KeyValueStore.new() }
+    Context {
+        requests: RequestQueue.new()
+        dataset: Dataset.new()
+        store: KeyValueStore.new()
+        statistics: Statistics.new()
+    }
 }
 
 /// Queues requests and returns how many were new. Known keys are skipped, handled ones too.
@@ -101,34 +107,85 @@ pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request,
 
 /// Crawls queued requests and handler additions within this run's limits.
 pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
-    crawl(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
+    provide { std.sys.Clock.Fixed } {
+        crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
+            try crawler.router.dispatch(request, mut inner)
+        }
+    }
+}
+
+/// Crawls queued requests using `std.sys.Clock` for request durations, periodic logs, and checkpoints.
+pub fn BasicCrawler.run_timed(crawler: BasicCrawler, mut context: Context) -> CrawlStats
+    needs { std.sys.Clock }
+{
+    crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
         try crawler.router.dispatch(request, mut inner)
     }
 }
 
+/// Crawls queued requests with an inline handler closure that may use `std.sys.Clock`.
+@inline
+pub fn BasicCrawler.run_timed_with(
+    crawler: BasicCrawler,
+    mut context: Context,
+    handle: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Clock }
+{
+    // A handler may enqueue children, but must return before this same queue can be drained.
+    if context.store.recording { return CrawlStats {} }
+    let stats = CrawlStats {}
+    let limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
+    begin_crawl(mut context, std.sys.Clock.now())
+    while next_candidate(mut limits, mut context) is .Some(request) {
+        count_dispatch(mut limits, request)
+        prepare_children(mut context, request, crawler.options.max_depth)
+        let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
+        let start = begin_writes(mut context)
+        let outcome = handle(request, mut context)
+        end_writes(mut context, start, outcome)
+        finish_attempt(
+            mut context, mut stats, mut limits, crawler.options.max_request_retries, crawler.on_failure,
+            request, attempt, .None, outcome, std.sys.Clock.now(),
+        )
+        if stats.critical_error is .Some(_) { break }
+    }
+    restore_pending(mut limits, mut context)
+    end_crawl(mut context, std.sys.Clock.now())
+    stats
+}
+
 /// The sequential loop. `handle` is one attempt at one request, and `save` is `save_if_due`.
-priv fn crawl(
+priv fn crawl_timed(
     mut context: Context,
     options: CrawlerOptions,
     on_failure: FailureHandlers,
     save: (Context, u64) -> bool,
     handle: (Request, mut Context) -> Result<(), RouteError>,
-) -> CrawlStats {
+) -> CrawlStats
+    needs { std.sys.Clock }
+{
     // A handler may enqueue children, but must return before this same queue can be drained.
     if context.store.recording { return CrawlStats {} }
     let stats = CrawlStats {}
     let limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
+    begin_crawl(mut context, std.sys.Clock.now())
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, options.max_depth)
+        let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
         let start = begin_writes(mut context)
         let outcome = handle(request, mut context)
         end_writes(mut context, start, outcome)
-        finish_attempt(mut context, mut stats, mut limits, options.max_request_retries, on_failure, request, outcome)
+        finish_attempt(
+            mut context, mut stats, mut limits, options.max_request_retries, on_failure,
+            request, attempt, .None, outcome, std.sys.Clock.now(),
+        )
         if stats.critical_error is .Some(_) { break }
         if !save(context, 0) { break }
     }
     restore_pending(mut limits, mut context)
+    end_crawl(mut context, std.sys.Clock.now())
     let _ = save(context, u64.MAX)
     stats
 }
@@ -141,12 +198,22 @@ priv fn finish_attempt(
     max_request_retries: u64,
     on_failure: FailureHandlers,
     request: Request,
+    attempt: RequestAttempt,
+    status_code: Option<u16>,
     outcome: Result<(), RouteError>,
+    ended_at_ns: u64,
 ) {
     match outcome {
         .Ok(_) => {
             finish(mut context, request)
             stats.requests_finished += 1
+            complete_request_attempt(mut context, RequestOutcome {
+                request: request.clone()
+                attempt: attempt.clone()
+                ended_at_ns
+                status_code
+                retry_count: request.retry_count
+            })
         }
         .Err(error) => {
             let retry = if can_retry(error) && request.retry_count < max_request_retries {
@@ -160,14 +227,41 @@ priv fn finish_attempt(
                     assert reclaimed is .Ok(_)
                     if limits.remaining != u64.MAX { context.queued_retries += 1 }
                     stats.retries += 1
+                    complete_request_attempt(mut context, RequestOutcome {
+                        request: request.clone()
+                        attempt: attempt.clone()
+                        ended_at_ns
+                        status_code
+                        will_retry: true
+                        retry_count: next.retry_count
+                        error: .Some(error.clone())
+                    })
                 }
-                .Err(.Skipped(_)) => {
+                .Err(.Skipped(message)) => {
                     finish(mut context, request)
                     stats.requests_skipped += 1
+                    complete_request_attempt(mut context, RequestOutcome {
+                        request: request.clone()
+                        attempt: attempt.clone()
+                        ended_at_ns
+                        status_code
+                        skipped: true
+                        retry_count: request.retry_count
+                        error: .Some(.Skipped { message: message.clone() })
+                    })
                 }
                 .Err(.Critical(message)) => {
                     defer_interrupted(mut limits, mut context, request)
                     stats.critical_error = .Some(message.clone())
+                    complete_request_attempt(mut context, RequestOutcome {
+                        request: request.clone()
+                        attempt: attempt.clone()
+                        ended_at_ns
+                        status_code
+                        interrupted: true
+                        retry_count: request.retry_count
+                        error: .Some(.Critical { message: message.clone() })
+                    })
                 }
                 .Err(last_error) => {
                     if on_failure.failed is .Some(handler) {
@@ -179,6 +273,14 @@ priv fn finish_attempt(
                     }
                     finish(mut context, request)
                     stats.requests_failed += 1
+                    complete_request_attempt(mut context, RequestOutcome {
+                        request: request.clone()
+                        attempt: attempt.clone()
+                        ended_at_ns
+                        status_code
+                        retry_count: request.retry_count
+                        error: .Some(last_error.clone())
+                    })
                 }
             }
         }
