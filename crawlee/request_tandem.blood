@@ -29,21 +29,25 @@ priv fn reserve_seeds(list: RequestList, mut queue: RequestQueue) {
 /// Top up ready seeds between runs. Links and requests postponed by a 429 do
 /// not consume seed slots. Keep postponed work behind newly available seeds.
 pub fn RequestManagerTandem.refill(mut manager: RequestManagerTandem, capacity: u64) -> u64 {
-    if manager.context.store.recording || capacity == 0 { return 0 }
-    reserve_seeds(manager.list, mut manager.context.requests)
+    refill_seeds(mut manager.list, mut manager.context, capacity)
+}
+
+priv fn refill_seeds(mut list: RequestList, mut context: Context, capacity: u64) -> u64 {
+    if context.store.recording || capacity == 0 { return 0 }
+    reserve_seeds(list, mut context.requests)
     let ready: u64 = 0
     let later: Vec<u64> = []
-    for _ in 0..manager.context.requests.pending.len() {
-        let assert .Some(index) = manager.context.requests.pending.pop_front()
-        if manager.context.requests.entries[index].postponed {
+    for _ in 0..context.requests.pending.len() {
+        let assert .Some(index) = context.requests.pending.pop_front()
+        if context.requests.entries[index].postponed {
             later.push(index)
         } else {
-            if manager.context.requests.entries[index].depth == 0 { ready += 1 }
-            manager.context.requests.pending.push_back(index)
+            if context.requests.entries[index].depth == 0 { ready += 1 }
+            context.requests.pending.push_back(index)
         }
     }
-    let added = manager.list.enqueue_into(mut manager.context, capacity - std.num.min(ready, capacity))
-    for index in later { manager.context.requests.pending.push_back(index) }
+    let added = list.enqueue_into(mut context, capacity - std.num.min(ready, capacity))
+    for index in later { context.requests.pending.push_back(index) }
     added
 }
 
@@ -60,6 +64,7 @@ priv struct RequestListState {
     transferred: Vec<str>
     remaining: Vec<Request>
     postponed: Vec<str> = []
+    sitemap: Option<std.json.Value> = .None
 }
 
 priv fn request_list_path(storage_dir: str) -> str {
@@ -79,23 +84,30 @@ priv fn check_transfers(keys: [str], context: Context, path: str) fails { Storag
 pub fn RequestManagerTandem.save(manager: RequestManagerTandem, storage_dir: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, StorageError }
 {
+    save_request_list(manager.list, manager.context, storage_dir, .None)?
+}
+
+priv fn save_request_list(list: RequestList, context: Context, storage_dir: str, move sitemap: Option<std.json.Value>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, StorageError }
+{
     let path = request_list_path(storage_dir)
-    if manager.context.store.recording {
+    if context.store.recording {
         fail StorageError { path: path.clone(), reason: "cannot save a request list inside a handler" }
     }
-    check_transfers(manager.list.transferred, manager.context, path)?
+    check_transfers(list.transferred, context, path)?
     let remaining: Vec<Request> = []
-    for i in 0..manager.list.pending.len() {
-        let assert .Some(request) = manager.list.pending.get(i)
+    for i in 0..list.pending.len() {
+        let assert .Some(request) = list.pending.get(i)
         remaining.push(request.to_owned())
     }
-    let postponed = [entry.request.unique_key.clone() for entry in manager.context.requests.entries if entry.postponed]
-    manager.context.save(storage_dir)?
+    let postponed = [entry.request.unique_key.clone() for entry in context.requests.entries if entry.postponed]
+    context.save(storage_dir)?
     write_json(path, RequestListState {
-        version: 1
-        closed: manager.list.closed
-        cursor: manager.list.next_cursor.clone()
-        transferred: manager.list.transferred.clone()
+        version: if sitemap is .Some(_) { 2 } else { 1 }
+        sitemap
+        closed: list.closed
+        cursor: list.next_cursor.clone()
+        transferred: list.transferred.clone()
         remaining
         postponed
     })?
@@ -107,9 +119,16 @@ pub fn RequestManagerTandem.load(storage_dir: str) -> RequestManagerTandem
 {
     let path = request_list_path(storage_dir)
     let state = read_json<RequestListState>(path)?
-    if state.version != 1 {
+    if state.version != 1 || state.sitemap is .Some(_) {
         fail StorageError { path: path.clone(), reason: "unknown request list snapshot version" }
     }
+    restore_request_list(move state, storage_dir)?
+}
+
+priv fn restore_request_list(move state: RequestListState, storage_dir: str) -> RequestManagerTandem
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
+    let path = request_list_path(storage_dir)
     let context = Context.load(storage_dir)?
     check_transfers(state.transferred, context, path)?
     for key in state.postponed {

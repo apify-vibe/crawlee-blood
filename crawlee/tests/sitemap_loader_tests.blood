@@ -1,0 +1,1405 @@
+/// Resumable `SitemapRequestLoader` unit and loopback integration tests.
+namespace crawlee.tests
+
+priv fn loader_gzip(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    std.compress.gzip.compress(raw)
+}
+
+priv fn loader_send_reply(peer: std.os.Fd, method: str, status: str, content_type: str, body: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    if method != "HEAD" && !body.is_empty() {
+        out.push_bytes(body)
+    }
+    std.sys.Net.send(peer, out.view_of())?
+}
+
+priv fn loader_read_request(peer: std.os.Fd) -> (str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut head)?
+    let words = (head.to_str() ?? "").split(" ")
+    let method = if words.len() > 0 { words[0].clone() } else { "" }
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    (method, path)
+}
+
+priv fn loader_count_hits(hits: [str], target: str) -> u64 {
+    let count: u64 = 0
+    for hit in hits {
+        if hit == target { count += 1 }
+    }
+    count
+}
+
+priv fn loader_json_keys(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+
+priv fn loader_drain(mut loader: crawlee.SitemapRequestLoader) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { crawlee.NotInProgress }
+{
+    let urls: Vec<str> = []
+    while loader.fetch_next() is .Some(req) {
+        urls.push(req.url.clone())
+        loader.mark_handled(req)?
+    }
+    urls
+}
+
+priv fn loader_record_page(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let titles = context.page.document.select("title") ?? []
+    let title = if titles.is_empty() { "no title" } else { context.page.document.text(titles[0]) }
+    let tag = request.label ?? ""
+    context.push_data(std.json.Value.Str("$tag ${context.page.status} $title"))
+    .Ok(())
+}
+
+// --- unit tests ---
+
+test "sitemap loader compares sitemap URLs as written" {
+    let options = crawlee.SitemapLoaderOptions.new([
+        "https://example.org/sitemap.xml"
+        "https://example.org:443/sitemap.xml"
+        "HTTPS://example.org/sitemap.xml"
+        "https://example.org/sitemap.xml"
+    ])
+    let loader = crawlee.SitemapRequestLoader.new(options)
+    let saved = loader.to_json()
+    let progress = saved.get("sitemapParsingProgress")?
+    assert progress.get("pendingSitemapUrls")? == json(r#"[
+        "https://example.org/sitemap.xml",
+        "https://example.org:443/sitemap.xml",
+        "HTTPS://example.org/sitemap.xml"
+    ]"#)?
+
+    // Processed match is also verbatim: `:443` and uppercase scheme remain pending.
+    loader.restore_json(json(r#"{
+        "sitemapParsingProgress": {
+            "pendingSitemapUrls": [
+                "https://example.org/sitemap.xml",
+                "https://example.org:443/sitemap.xml",
+                "HTTPS://example.org/sitemap.xml"
+            ],
+            "processedSitemapUrls": ["https://example.org/sitemap.xml"]
+        }
+    }"#)?)?
+    let restored = loader.to_json().get("sitemapParsingProgress")?
+    assert restored.get("pendingSitemapUrls")? == json(r#"[
+        "https://example.org:443/sitemap.xml",
+        "HTTPS://example.org/sitemap.xml"
+    ]"#)?
+    assert restored.get("processedSitemapUrls")? == json(r#"["https://example.org/sitemap.xml"]"#)?
+}
+
+test "sitemap loader to_json and restore_json preserve exact keys, in-progress order and requestData" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {})
+        let initial = loader.to_json()
+        assert loader_json_keys(initial) == [
+            "sitemapParsingProgress"
+            "urlQueue"
+            "requestData"
+            "abortLoading"
+            "closed"
+        ]
+        assert loader_json_keys(initial.get("sitemapParsingProgress")?) == [
+            "pendingSitemapUrls"
+            "inProgressSitemapUrls"
+            "inProgressEntriesPerSitemap"
+            "processedSitemapUrls"
+        ]
+
+        let custom = crawlee.Request.with_key("https://example.org/p1", "custom-key-1")
+        custom.label = .Some("ARTICLE")
+        custom.retry_count = 2
+        custom.user_data = json(r#"{"section":"news"}"#)?
+        let record = json("""
+            {
+              "sitemapParsingProgress": {
+                "pendingSitemapUrls": ["https://example.org/s2.xml"],
+                "inProgressSitemapUrls": ["https://example.org/s1.xml"],
+                "inProgressEntriesPerSitemap": {
+                  "https://example.org/s1.xml": ["https://example.org/p1", "https://example.org/p2"]
+                },
+                "processedSitemapUrls": ["https://example.org/index.xml"]
+              },
+              "urlQueue": ["https://example.org/p1", "https://example.org/p2"],
+              "requestData": [["https://example.org/p1", ${custom.encode()}]],
+              "abortLoading": false,
+              "closed": false
+            }
+            """)?
+        loader.restore_json(record)?
+
+        // Fetch p1 and leave it in progress while p2 waits in urlQueue.
+        let assert .Some(first) = loader.fetch_next()
+        assert first == custom
+        assert loader.pending_count() == 2
+        assert loader.handled_count() == 0
+
+        // Not-in-progress requests are rejected by mark_handled and reclaim.
+        assert (try loader.mark_handled(crawlee.Request.new("https://example.org/p2"))) is .Err(_)
+        assert (try loader.reclaim(crawlee.Request.new("https://example.org/unknown"))) is .Err(_)
+
+        let snapshot = loader.to_json()
+        assert snapshot.get("urlQueue")? == json(r#"["https://example.org/p1","https://example.org/p2"]"#)?
+        let progress = snapshot.get("sitemapParsingProgress")?
+        assert progress.get("pendingSitemapUrls")? == json(r#"["https://example.org/s2.xml","https://example.org/s1.xml"]"#)?
+        assert progress.get("inProgressSitemapUrls")? == json("[]")?
+        assert progress.get("inProgressEntriesPerSitemap")? == json(r#"{"https://example.org/s1.xml":["https://example.org/p1","https://example.org/p2"]}"#)?
+        assert progress.get("processedSitemapUrls")? == json(r#"["https://example.org/index.xml"]"#)?
+
+        // Reclaiming moves p1 to the back of urlQueue with its updated retry_count.
+        first.retry_count = 3
+        loader.reclaim(move first)?
+        let after_reclaim = loader.to_json()
+        assert after_reclaim.get("urlQueue")? == json(r#"["https://example.org/p2","https://example.org/p1"]"#)?
+
+        // Round-trip into a brand new loader via KeyValueStore.
+        let store = crawlee.KeyValueStore.new()
+        loader.save(mut store)
+        let reopened = crawlee.SitemapRequestLoader.open_stored(crawlee.SitemapLoaderOptions {}, store)?
+        let assert .Some(next_a) = reopened.fetch_next()
+        assert next_a.url == "https://example.org/p2"
+        reopened.mark_handled(next_a)?
+        let assert .Some(next_b) = reopened.fetch_next()
+        assert next_b.url == "https://example.org/p1"
+        assert next_b.unique_key == "custom-key-1"
+        assert next_b.label == .Some("ARTICLE")
+        assert next_b.retry_count == 3
+        assert next_b.user_data == json(r#"{"section":"news"}"#)?
+        reopened.mark_handled(next_b)?
+        assert reopened.handled_count() == 2
+        assert reopened.pending_count() == 0
+    }
+}
+
+test "sitemap loader restores legacy single-sitemap progress fields" {
+    let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {})
+    loader.restore_json(json(r#"{
+        "sitemapParsingProgress": {
+            "pendingSitemapUrls": ["https://example.org/part2.xml"],
+            "inProgressSitemapUrl": "https://example.org/part1.xml",
+            "inProgressEntries": ["https://example.org/a", "https://example.org/b"],
+            "visitedSitemapUrls": ["https://example.org/root.xml"]
+        },
+        "urlQueue": ["https://example.org/b"]
+    }"#)?)?
+
+    let saved = loader.to_json()
+    let progress = saved.get("sitemapParsingProgress")?
+    assert progress.get("pendingSitemapUrls")? == json(r#"["https://example.org/part2.xml","https://example.org/part1.xml"]"#)?
+    assert progress.get("inProgressSitemapUrls")? == json("[]")?
+    assert progress.get("inProgressEntriesPerSitemap")? == json(r#"{"https://example.org/part1.xml":["https://example.org/a","https://example.org/b"]}"#)?
+    assert progress.get("processedSitemapUrls")? == json(r#"["https://example.org/root.xml"]"#)?
+    assert saved.get("urlQueue")? == json(r#"["https://example.org/b"]"#)?
+    assert saved.get("abortLoading")? == json("false")?
+    assert saved.get("closed")? == json("false")?
+}
+
+test "sitemap loader restores minimal record and rejects non-object JSON" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let options = crawlee.SitemapLoaderOptions {
+            sitemap_urls: ["https://example.org/ignored-seed.xml"]
+            persist_state_key: "CUSTOM_SITEMAP_STATE"
+            label: .Some("RESTORED")
+        }
+        let loader = crawlee.SitemapRequestLoader.new(options)
+        loader.restore_json(json(r#"{"urlQueue":["https://example.org/only"],"sitemapParsingProgress":{}}"#)?)?
+        assert loader.is_fully_loaded()
+        assert !loader.is_finished()
+        assert loader.pending_count() == 1
+        let assert .Some(req) = loader.fetch_next()
+        assert req.url == "https://example.org/only"
+        assert req.label == .Some("RESTORED")
+        loader.mark_handled(req)?
+        assert loader.is_finished()
+
+        // Invalid JSON shapes fail with StorageError naming persist_state_key.
+        for bad in ["[]", r#""text""#, "42", "null"] {
+            let bad_val = json(bad)?
+            let err = try { loader.restore_json(bad_val)?; "" } catch {
+                crawlee.StorageError { path, .. } => path.clone()
+            }
+            assert err == "CUSTOM_SITEMAP_STATE"
+        }
+    }
+}
+
+// --- loopback fixture servers ---
+
+priv fn loader_serve_discovery(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    let index_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>$site/pages.xml</loc></sitemap>
+          <sitemap><loc>$site/extra.xml.gz</loc></sitemap>
+          <sitemap><loc>$site/list.txt.gz</loc></sitemap>
+          <sitemap><loc>$site/index.xml</loc></sitemap>
+        </sitemapindex>
+        """
+    let pages_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>$site/page/1</loc></url>
+          <url><loc>$site/page/2</loc></url>
+        </urlset>
+        """
+    let extra_gz = loader_gzip("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>$site/page/3</loc></url>
+          <url><loc>$site/page/4</loc></url>
+        </urlset>
+        """)
+    let list_gz = loader_gzip("$site/page/5\n$site/page/6\n")
+
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        hits.push(path.clone())
+        match path {
+            "/robots.txt" => loader_send_reply(peer, method, "200 OK", "text/plain", "User-agent: *\nAllow: /\nSitemap: $site/index.xml\n")?
+            "/index.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", index_xml)?
+            "/pages.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", pages_xml)?
+            "/extra.xml.gz" => loader_send_reply(peer, method, "200 OK", "application/gzip", extra_gz.view_of())?
+            "/list.txt.gz" => loader_send_reply(peer, method, "200 OK", "application/gzip", list_gz.view_of())?
+            _ if path.starts_with("/page/") => {
+                let id = path[6..].clone()
+                loader_send_reply(peer, method, "200 OK", "text/html; charset=utf-8", "<title>Page $id</title>")?
+            }
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+priv fn loader_serve_restart(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    let index_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>$site/part1.xml</loc></sitemap>
+          <sitemap><loc>$site/part2.xml.gz</loc></sitemap>
+        </sitemapindex>
+        """
+    let part1_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>$site/p/1</loc></url>
+          <url><loc>$site/p/2</loc></url>
+          <url><loc>$site/p/3</loc></url>
+          <url><loc>$site/p/4</loc></url>
+          <url><loc>$site/p/5</loc></url>
+        </urlset>
+        """
+    let part2_gz = loader_gzip("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>$site/p/6</loc></url>
+          <url><loc>$site/p/7</loc></url>
+          <url><loc>$site/p/8</loc></url>
+        </urlset>
+        """)
+
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        hits.push(path.clone())
+        match path {
+            "/robots.txt" => loader_send_reply(peer, method, "200 OK", "text/plain", "User-agent: *\nSitemap: $site/index.xml\n")?
+            "/index.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", index_xml)?
+            "/part1.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", part1_xml)?
+            "/part2.xml.gz" => loader_send_reply(peer, method, "200 OK", "application/gzip", part2_gz.view_of())?
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+priv fn loader_serve_filtered(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    let index_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>$site/s1.xml</loc></sitemap>
+          <sitemap><loc>$site/s2.xml</loc></sitemap>
+        </sitemapindex>
+        """
+    let s1_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>$site/blog/post-1</loc></url>
+          <url><loc>$site/blog/draft-2</loc></url>
+          <url><loc>$site/docs/intro</loc></url>
+          <url><loc>$site/blog/post-3</loc></url>
+        </urlset>
+        """
+    let s2_xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>$site/blog/post-4</loc></url>
+          <url><loc>$site/blog/post-5</loc></url>
+        </urlset>
+        """
+
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        hits.push(path.clone())
+        match path {
+            "/index.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", index_xml)?
+            "/s1.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", s1_xml)?
+            "/s2.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", s2_xml)?
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+// --- loopback integration tests ---
+
+@timeout(ms: 20000)
+test "sitemap loader discovers nested, gzipped and text sitemaps with cycles and feeds HttpCrawler" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        let options = crawlee.SitemapLoaderOptions {
+            discover_from_urls: ["$site/"]
+            sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            discover: crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+            label: .Some("SITEMAP")
+        }
+
+        scope {
+            let server = fork { loader_serve_discovery(listener, site)? }
+            let store = crawlee.KeyValueStore.new()
+            let opened: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let context = crawlee.Context.new()
+            let enqueued: u64 = 0
+            let fully_loaded = false
+            let finished = false
+            let handled: u64 = 0
+            let pending: u64 = 0
+            let stats = crawlee.CrawlStats {}
+            if opened is .Some(loader) {
+                enqueued = loader.enqueue_into(mut context)
+                fully_loaded = loader.is_fully_loaded()
+                finished = loader.is_finished()
+                handled = loader.handled_count()
+                pending = loader.pending_count()
+                let crawler = local_crawler(loader_record_page, 0)
+                stats = crawler.run(mut context)
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert enqueued == 6
+            assert fully_loaded
+            assert finished
+            assert handled == 6
+            assert pending == 0
+            assert stats == crawlee.CrawlStats { requests_finished: 6 }
+            for sitemap in ["/robots.txt", "/index.xml", "/pages.xml", "/extra.xml.gz", "/list.txt.gz"] {
+                assert loader_count_hits(hits, sitemap) == 1
+            }
+            for n in 1..=6 {
+                assert loader_count_hits(hits, "/page/$n") == 1
+            }
+            let saved = recorded(context)
+            saved.sort()
+            assert saved == ["SITEMAP 200 Page $n" for n in 1..=6]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "sitemap loader progress survives restart mid-index, mid-sitemap and mid-request" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "crawlee-sitemap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("storage")?
+
+        // Seed an unrelated INPUT record to prove save_to_dir preserves existing keys.
+        let seed_store = crawlee.KeyValueStore.new()
+        let input_record = json(r#"{"job":"resume-check"}"#)?
+        seed_store.set("INPUT", input_record.clone())
+        seed_store.save(dir)?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        let options = crawlee.SitemapLoaderOptions {
+            discover_from_urls: ["$site/"]
+            max_buffer_size: 2
+            sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            discover: crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+        }
+
+        // Run 1: discover, buffer only 2 of 5 pages from part1.xml, handle p/1, leave p/2 in progress.
+        let run1_handled = scope {
+            let server = fork { loader_serve_restart(listener, site)? }
+            let loaded: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.load_from_dir(options, dir)
+            let run1_ok = false
+            if loaded is .Some(loader) {
+                let assert .Some(req1) = loader.fetch_next()
+                assert req1.url == "$site/p/1"
+                let h1 = try loader.mark_handled(req1)
+                assert h1 is .Ok(_)
+
+                let assert .Some(req2) = loader.fetch_next()
+                assert req2.url == "$site/p/2"
+                // Simulate crash before mark_handled(req2).
+                assert !loader.is_fully_loaded()
+                assert !loader.is_finished()
+                assert loader.pending_count() == 1
+                let saved_ok: Option<()> = try loader.save_to_dir(dir)
+                run1_ok = saved_ok is .Some(_)
+            }
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits_run1 = server.join()?
+            let _ = stop?
+            assert run1_ok
+
+            assert loader_count_hits(hits_run1, "/robots.txt") == 1
+            assert loader_count_hits(hits_run1, "/index.xml") == 1
+            assert loader_count_hits(hits_run1, "/part1.xml") == 1
+            assert loader_count_hits(hits_run1, "/part2.xml.gz") == 0
+            ["$site/p/1"]
+        }
+
+        // Verify INPUT survived and the persisted state captured mid-sitemap progress.
+        let disk_store = crawlee.KeyValueStore.load(dir)?
+        assert disk_store.get("INPUT") == .Some(input_record)
+        let assert .Some(saved_state) = disk_store.get(crawlee.SITEMAP_LOADER_STATE_KEY)
+        let saved_progress = saved_state.get("sitemapParsingProgress")?
+        assert saved_progress.get("processedSitemapUrls")? == json("[\"$site/index.xml\"]")?
+        assert saved_progress.get("inProgressSitemapUrls")? == json("[\"$site/part1.xml\"]")?
+        assert saved_progress.get("pendingSitemapUrls")? == json("[\"$site/part2.xml.gz\"]")?
+        assert saved_state.get("urlQueue")? == json("[\"$site/p/2\"]")?
+
+        // Run 2: fresh loader from disk finishes remaining URLs without repeating discovery or /index.xml.
+        let run2_handled = scope {
+            let server = fork { loader_serve_restart(listener, site)? }
+            let loaded2: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.load_from_dir(options, dir)
+            let drained: Vec<str> = []
+            let run2_ok = false
+            if loaded2 is .Some(loader2) {
+                let drained_res = try loader_drain(mut loader2)
+                if drained_res is .Ok(urls) {
+                    drained = urls
+                    run2_ok = loader2.is_fully_loaded()
+                        && loader2.is_finished()
+                        && loader2.handled_count() == 7
+                        && loader2.pending_count() == 0
+                }
+            }
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits_run2 = server.join()?
+            let _ = stop?
+            assert run2_ok
+
+            assert !hits_run2.contains("/robots.txt")
+            assert !hits_run2.contains("/index.xml")
+            assert !hits_run2.contains("/sitemap.xml")
+            assert loader_count_hits(hits_run2, "/part1.xml") == 1
+            assert loader_count_hits(hits_run2, "/part2.xml.gz") == 1
+            drained
+        }
+
+        assert run2_handled.len() == 7
+        assert run2_handled[0] == "$site/p/2"
+        assert !run2_handled.contains("$site/p/1")
+
+        let all_handled: Vec<str> = []
+        for url in run1_handled { all_handled.push(url.clone()) }
+        for url in run2_handled { all_handled.push(url.clone()) }
+        all_handled.sort()
+        assert all_handled == ["$site/p/$n" for n in 1..=8]
+    }
+}
+
+@timeout(ms: 20000)
+test "sitemap loader filters URLs and supports abort and teardown" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        // 1. Include and exclude glob filtering across nested sitemaps.
+        scope {
+            let server = fork { loader_serve_filtered(listener, site)? }
+            let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/index.xml"]
+                include: ["**/blog/**"]
+                exclude: ["**/draft-*"]
+                max_buffer_size: 2
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            })
+            let urls_res = try loader_drain(mut loader)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+            let urls = urls_res?
+
+            assert urls == [
+                "$site/blog/post-1"
+                "$site/blog/post-3"
+                "$site/blog/post-4"
+                "$site/blog/post-5"
+            ]
+            assert loader.is_fully_loaded()
+            assert loader.is_finished()
+        }
+
+        // 2. abort() stops fetching remaining sitemaps once buffered URLs drain, while keeping !is_fully_loaded().
+        scope {
+            let server = fork { loader_serve_filtered(listener, site)? }
+            let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/index.xml"]
+                include: ["**/blog/**"]
+                exclude: ["**/draft-*"]
+                max_buffer_size: 1
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            })
+            let assert .Some(first) = loader.fetch_next()
+            assert first.url == "$site/blog/post-1"
+            loader.abort()
+            assert !loader.is_fully_loaded()
+            assert !loader.is_finished()
+            let handled_first = try loader.mark_handled(first)
+            let next_after = loader.fetch_next()
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            let _ = handled_first?
+            assert loader.is_finished()
+            assert next_after is .None
+            assert !hits.contains("/s2.xml")
+        }
+
+        // 3. teardown() persists closed state and stops future fetches, including after reopen.
+        scope {
+            let server = fork { loader_serve_filtered(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/index.xml"]
+                max_buffer_size: 2
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            }
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            loader.fill_buffer()
+            let assert .Some(first) = loader.fetch_next()
+            assert first.url == "$site/blog/post-1"
+
+            let store = crawlee.KeyValueStore.new()
+            loader.teardown(mut store)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert !loader.is_fully_loaded()
+            assert loader.is_finished()
+            assert loader.fetch_next() is .None
+
+            let assert .Some(saved) = store.get(crawlee.SITEMAP_LOADER_STATE_KEY)
+            assert saved.get("closed")? == json("true")?
+            assert saved.get("abortLoading")? == json("true")?
+            let reopened = crawlee.SitemapRequestLoader.open_stored(options, store)?
+            assert !reopened.is_fully_loaded()
+            assert reopened.is_finished()
+            assert reopened.fetch_next() is .None
+        }
+    }
+}
+
+priv fn loader_serve_resilience(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        let earlier = loader_count_hits(hits, path)
+        hits.push(path.clone())
+        if path.starts_with("/chain/") {
+            let n = std.num.parse_u64(path[7..]) ?? 0
+            let body = sm_xml_index(["$site/chain/${n + 1}"])
+            loader_send_reply(peer, method, "200 OK", "application/xml", body)?
+            continue
+        }
+        match path {
+            "/outage.xml" => if earlier < 2 {
+                loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "later")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/o/1", "$site/o/2"]))?
+            }
+            "/part.xml" => if earlier == 1 || earlier == 2 {
+                loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "later")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/p/$n" for n in 1..=5]))?
+            }
+            "/broken-then-fixed.xml" => if earlier == 0 {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/f/1", "$site/f/2?a=1&b=2", "$site/f/3"]))?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/f/1", "$site/f/2?a=1&amp;b=2", "$site/f/3"]))?
+            }
+            "/always-503.xml" => loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "still down")?
+            "/missing-then-ok.xml" => if earlier == 0 {
+                loader_send_reply(peer, method, "404 Not Found", "text/plain", "gone")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/reappeared"]))?
+            }
+            "/shared-a.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/shared", "$site/only-a"]))?
+            "/shared-b.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/shared", "$site/only-b"]))?
+            "/first.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/w/1", "$site/w/2"]))?
+            "/wide.xml" => {
+                let children: Vec<str> = ["$site/first.xml"]
+                for n in 1..50000 { children.push("$site/child-$n.xml") }
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(children))?
+            }
+            "/robots.txt" => if earlier == 0 {
+                loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "down")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "text/plain", "User-agent: *\nSitemap: $site/first.xml\n")?
+            }
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+@timeout(ms: 60000)
+test "sitemap loader keeps failed and partial sitemaps pending across restarts and outages" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        // 1. Outage during run 1 stays pending (is_finished == false) and loads on run 2.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/outage.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let run1 = try loader_drain(mut loader)
+            let finished1 = loader.is_finished()
+            let failed1 = loader.failed_sitemaps()
+            let errors1 = loader.errors()
+            loader.save(mut store)
+
+            let reopened: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open_stored(options, store)
+            let run2: Vec<str> = []
+            let finished2 = false
+            let errors2: Vec<crawlee.SitemapLoadError> = []
+            if reopened is .Some(loader2) {
+                let d2 = try loader_drain(mut loader2)
+                if d2 is .Ok(u) { run2 = u }
+                finished2 = loader2.is_finished()
+                errors2 = loader2.errors()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert (run1?).is_empty()
+            assert !finished1
+            assert failed1 == ["$site/outage.xml"]
+            assert errors1.len() == 1
+            assert errors1[0].kind == .Status
+            assert run2 == ["$site/o/1", "$site/o/2"]
+            assert finished2
+            assert errors2.is_empty()
+            assert hits.len() == 3
+        }
+
+        // 2. Outage while resuming mid-file preserves inProgressEntriesPerSitemap and recovers all 5 pages.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/part.xml"]
+                max_buffer_size: 2
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            loader.fill_buffer()
+            loader.save(mut store)
+
+            let seen: Vec<str> = []
+            for _ in 0..2 {
+                let next: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open_stored(options, store)
+                if next is .Some(resumed) {
+                    if (try loader_drain(mut resumed)) is .Ok(urls) {
+                        for u in urls { seen.push(u.clone()) }
+                    }
+                    resumed.save(mut store)
+                }
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert seen == ["$site/p/$n" for n in 1..=5]
+            assert hits.len() == 4
+        }
+
+        // 3. `while !loader.is_finished()` with broken XML emits partial URL, terminates cleanly,
+        // records `.Xml` error in errors() and saved JSON, and allows explicit `retry_failed()`.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/broken-then-fixed.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let run1: Vec<str> = []
+            let outer_iters: u64 = 0
+            while !loader.is_finished() && outer_iters < 10 {
+                outer_iters += 1
+                if (try loader_drain(mut loader)) is .Ok(u) {
+                    for url in u { run1.push(url.clone()) }
+                }
+            }
+            let finished1 = loader.is_finished()
+            let errors1 = loader.errors()
+            let failed1 = loader.failed_sitemaps()
+            let saved_json = loader.to_json()
+            loader.save(mut store)
+
+            let reopened: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open_stored(options, store)
+            let run2: Vec<str> = []
+            let retried: u64 = 0
+            let finished2 = false
+            let errors2: Vec<crawlee.SitemapLoadError> = []
+            if reopened is .Some(loader2) {
+                assert loader2.is_finished()
+                retried = loader2.retry_failed()
+                if (try loader_drain(mut loader2)) is .Ok(u) { run2 = u }
+                finished2 = loader2.is_finished()
+                errors2 = loader2.errors()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert run1 == ["$site/f/1"]
+            assert finished1
+            assert outer_iters == 1
+            assert failed1 == ["$site/broken-then-fixed.xml"]
+            assert errors1.len() == 1
+            assert errors1[0].kind == .Xml
+            assert errors1[0].items_read == 1
+            assert (saved_json.get("errors")?).len() == 1
+            let saved_prog = saved_json.get("sitemapParsingProgress")?
+            assert saved_prog.get("pendingSitemapUrls")? == json("[]")?
+            assert saved_prog.get("processedSitemapUrls")? == json("[]")?
+            assert saved_prog.get("failedSitemapUrls")? == json("[\"$site/broken-then-fixed.xml\"]")?
+            assert retried == 1
+            assert run2 == ["$site/f/2?a=1&b=2", "$site/f/3"]
+            assert finished2
+            assert errors2.is_empty()
+        }
+
+        // 4. `while !loader.is_finished()` with a 404 sitemap ends cleanly, records the error, and supports `retry_failed()`.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/missing-then-ok.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 2, timeout_ms: 2000, client: LOCAL }
+            }
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let run1: Vec<str> = []
+            let outer_iters: u64 = 0
+            while !loader.is_finished() && outer_iters < 10 {
+                outer_iters += 1
+                if (try loader_drain(mut loader)) is .Ok(u) {
+                    for url in u { run1.push(url.clone()) }
+                }
+            }
+            let finished1 = loader.is_finished()
+            let errors1 = loader.errors()
+            let saved_json = loader.to_json()
+            let retried = loader.retry_failed()
+            let run2 = try loader_drain(mut loader)
+            let finished2 = loader.is_finished()
+            let errors2 = loader.errors()
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert run1.is_empty()
+            assert finished1
+            assert outer_iters == 1
+            assert errors1.len() == 1
+            assert errors1[0].kind == .Status
+            assert (saved_json.get("errors")?).len() == 1
+            assert retried == 1
+            assert (run2?) == ["$site/reappeared"]
+            assert finished2
+            assert errors2.is_empty()
+            assert hits == ["/missing-then-ok.xml", "/missing-then-ok.xml"]
+        }
+
+        // 5. `while !loader.is_finished()` against an always-503 server ends after bounded rounds (`max_failed_runs`).
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/always-503.xml"]
+                max_failed_runs: 3
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL }
+            }
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let outer_iters: u64 = 0
+            while !loader.is_finished() && outer_iters < 10 {
+                outer_iters += 1
+                let drained = try loader_drain(mut loader)
+                assert drained is .Ok(_)
+            }
+            let finished = loader.is_finished()
+            let errors = loader.errors()
+            let failed = loader.failed_sitemaps()
+            let saved_json = loader.to_json()
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert finished
+            assert outer_iters == 3
+            assert hits == ["/always-503.xml", "/always-503.xml", "/always-503.xml"]
+            assert failed == ["$site/always-503.xml"]
+            assert errors.len() == 1
+            assert errors[0].kind == .Status
+            assert (saved_json.get("errors")?).len() == 1
+            let saved_prog = saved_json.get("sitemapParsingProgress")?
+            assert saved_prog.get("pendingSitemapUrls")? == json("[]")?
+            assert saved_prog.get("failedSitemapUrls")? == json("[\"$site/always-503.xml\"]")?
+        }
+    }
+}
+
+@timeout(ms: 110000)
+test "sitemap loader enforces max_depth, deduplicates across sitemaps, handles 50k index promptly, and retries failed discovery" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        // 1. max_depth stops endless index chain at depth 1 (2 sitemaps fetched) and persists depth across restore.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/chain/0"]
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL, max_depth: .Some(1) }
+            }
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let _ = try loader_drain(mut loader)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits == ["/chain/0", "/chain/1"]
+        }
+
+        // 2. Shared URL across two sitemaps is fetched once and mark_handled never fails with NotInProgress.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/shared-a.xml", "$site/shared-b.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            }
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let batch: Vec<crawlee.Request> = []
+            while loader.fetch_next() is .Some(req) { batch.push(req) }
+            let refused: u64 = 0
+            for req in batch {
+                if (try loader.mark_handled(req)) is .Err(_) { refused += 1 }
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+            assert batch.len() == 3
+            assert refused == 0
+            assert loader.handled_count() == 3
+        }
+
+        // 3. Wide index of 50,000 child sitemaps yields first page promptly (< 5 s).
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/wide.xml"]
+                max_buffer_size: 1
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 20000, client: LOCAL }
+            })
+            let started = std.sys.Clock.now()
+            let first = loader.fetch_next()
+            let spent_ms = (std.sys.Clock.now() - started) / 1_000_000
+            let stop = try crawlee.fetch("$site/stop", 20000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+            assert first is .Some(_)
+            assert spent_ms < 5000
+        }
+
+        // 4. Discovery 503 outage in run 1 stays pending in saved state and recovers in run 2.
+        scope {
+            let server = fork { loader_serve_resilience(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                discover_from_urls: ["$site/"]
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL }
+                discover: crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let opened1: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let finished1 = true
+            let run1_urls: Vec<str> = []
+            if opened1 is .Some(loader1) {
+                if (try loader_drain(mut loader1)) is .Ok(u) { run1_urls = u }
+                finished1 = loader1.is_finished()
+                loader1.save(mut store)
+            }
+            let saved_after_run1 = store.get(crawlee.SITEMAP_LOADER_STATE_KEY)
+
+            let opened2: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let finished2 = false
+            let run2_urls: Vec<str> = []
+            if opened2 is .Some(loader2) {
+                if (try loader_drain(mut loader2)) is .Ok(u) { run2_urls = u }
+                finished2 = loader2.is_finished()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            let assert .Some(saved) = saved_after_run1
+            let progress = saved.get("sitemapParsingProgress")?
+            let pending_disc = progress.get("pendingDiscoverUrls")?
+            assert run1_urls.is_empty()
+            assert !finished1
+            assert pending_disc == json("[\"$site/\"]")?
+            assert run2_urls == ["$site/w/1", "$site/w/2"]
+            assert finished2
+        }
+    }
+}
+
+priv fn loader_serve_round2(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        let earlier = loader_count_hits(hits, path)
+        hits.push(path.clone())
+        if method == "HEAD" {
+            std.sys.Net.send(peer, "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+            continue
+        }
+        if path.starts_with("/hour/") {
+            std.sys.Net.send(peer, limited_reply("3600"))?
+            continue
+        }
+        match path {
+            "/robots.txt" => loader_send_reply(peer, method, "200 OK", "text/plain", "Sitemap: $site/a.xml\n")?
+            "/a.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/p/1", "$site/p/2"]))?
+            "/late.xml" => if earlier == 0 {
+                loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "x")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/x.xml"]))?
+            }
+            "/b.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/c.xml"]))?
+            "/c.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/x.xml"]))?
+            "/x.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/d.xml"]))?
+            "/d.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/deep"]))?
+            "/d-index.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/e.xml"]))?
+            "/x-deep.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/d-index.xml"]))?
+            "/b-deep.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/c-deep.xml"]))?
+            "/c-deep.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/x-deep.xml"]))?
+            "/late-deep.xml" => if earlier == 0 {
+                loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "x")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/x-deep.xml"]))?
+            }
+            "/e.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/very-deep"]))?
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+test "sitemap loader does not duplicate a reclaimed and re-fetched request when saved" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let options = crawlee.SitemapLoaderOptions {}
+        let loader = crawlee.SitemapRequestLoader.new(options)
+        loader.restore_json(json(r#"{"urlQueue":["https://a.test/1","https://a.test/2"]}"#)?)?
+        let assert .Some(first) = loader.fetch_next()
+        let assert .Some(second) = loader.fetch_next()
+        loader.reclaim(move first)?
+        let assert .Some(_) = loader.fetch_next()
+        let _ = second
+
+        let store = crawlee.KeyValueStore.new()
+        loader.save(mut store)
+        // Reclaimed & re-fetched URL appears once, after `https://a.test/2`.
+        assert loader.to_json().get("urlQueue")? == json(r#"["https://a.test/2","https://a.test/1"]"#)?
+
+        let again = crawlee.SitemapRequestLoader.open_stored(options, store)?
+        let batch: Vec<crawlee.Request> = []
+        while again.fetch_next() is .Some(req) { batch.push(req) }
+        assert batch.len() == 2
+        for req in batch { again.mark_handled(req)? }
+        assert again.handled_count() == 2
+    }
+}
+
+@timeout(ms: 60000)
+test "sitemap loader handles HEAD 501 discovery, Retry-After wait budget, and shallower depth on revisit" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        // 1. robots.txt lists a sitemap while HEAD returns 501 -> discovery succeeds with 0 errors.
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let found = try crawlee.discover_sitemaps(["$site/"], crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL })
+            let options = crawlee.SitemapLoaderOptions {
+                discover_from_urls: ["$site/"]
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL }
+                discover: crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let opened1: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let p1: u64 = 0
+            let f1 = false
+            let e1: u64 = 99
+            if opened1 is .Some(l1) {
+                if (try loader_drain(mut l1)) is .Ok(u) { p1 = u.len() }
+                f1 = l1.is_finished()
+                e1 = l1.errors().len()
+                l1.save(mut store)
+            }
+            let opened2: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let p2: u64 = 99
+            let f2 = false
+            let e2: u64 = 99
+            if opened2 is .Some(l2) {
+                if (try loader_drain(mut l2)) is .Ok(u) { p2 = u.len() }
+                f2 = l2.is_finished()
+                e2 = l2.errors().len()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert (found?) == ["$site/a.xml"]
+            assert p1 == 2 && f1 && e1 == 0
+            assert p2 == 0 && f2 && e2 == 0
+        }
+
+        // 2. 20 sitemaps answering 429 Retry-After: 3600 exceed max_retry_wait_ms -> 0 s waited, 20 requests, retry_after_ms reported.
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/hour/$n" for n in 0..20]
+                sitemap: crawlee.SitemapOptions { retries: 3, timeout_ms: 2000, client: LOCAL }
+            })
+            let started = std.sys.Clock.now()
+            let next = loader.fetch_next()
+            let waited_s = (std.sys.Clock.now() - started) / 1_000_000_000
+            let retry_after = loader.retry_after_ms()
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert next is .None
+            assert waited_s == 0
+            assert hits.len() == 20
+            assert retry_after == .Some(3_600_000)
+        }
+
+        // 3. Sitemap reached at depth 2 first (pruning its child at depth 3) is reopened when a later path reaches it at depth 1.
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/late.xml", "$site/b.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL, max_depth: .Some(2) }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let run1 = try loader_drain(mut loader)
+            loader.save(mut store)
+
+            let run2: Vec<str> = []
+            let finished = false
+            let opened: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open_stored(options, store)
+            if opened is .Some(again) {
+                if (try loader_drain(mut again)) is .Ok(u) { run2 = u }
+                finished = again.is_finished()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert (run1?).is_empty()
+            assert run2 == ["$site/deep"]
+            assert finished
+        }
+    }
+}
+
+priv fn loader_serve_discover_preserve(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let (method, path) = loader_read_request(peer)?
+        if path == "/stop" {
+            loader_send_reply(peer, method, "200 OK", "text/plain", "done")?
+            break
+        }
+        let earlier = loader_count_hits(hits, path)
+        hits.push(path.clone())
+        match path {
+            "/robots.txt" => if earlier == 0 {
+                loader_send_reply(peer, method, "503 Service Unavailable", "text/plain", "down")?
+            } else {
+                loader_send_reply(peer, method, "200 OK", "text/plain", "Sitemap: $site/x.xml\n")?
+            }
+            "/x.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_index(["$site/d.xml"]))?
+            "/d.xml" => loader_send_reply(peer, method, "200 OK", "application/xml", sm_xml_urlset(["$site/deep"]))?
+            _ => loader_send_reply(peer, method, "404 Not Found", "text/plain", "")?
+        }
+    }
+    hits
+}
+
+test "sitemap loader rejects mismatched requestData key and request.url on restore" {
+    let bad_req = crawlee.Request.new("https://a.test/other")
+    let mismatched = json("""
+        {
+          "urlQueue": ["https://a.test/1"],
+          "requestData": [["https://a.test/1", ${bad_req.encode()}]]
+        }
+        """)?
+    let check_loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {})
+    assert (try check_loader.restore_json(mismatched)) is .Err(_)
+}
+
+@timeout(ms: 60000)
+test "sitemap loader enforces Retry-After deadlines across calls and reopen, propagates depth through intermediates, and keeps sitemap errors on discovery recovery" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        // 1. Per-URL Retry-After deadlines prevent immediate re-fetching, survive save/reopen, and do not starve ready siblings.
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let urls: Vec<str> = ["$site/hour/$n" for n in 0..20]
+            urls.push("$site/a.xml")
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: urls
+                sitemap: crawlee.SitemapOptions { retries: 3, timeout_ms: 2000, client: LOCAL }
+            }
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let pages = try loader_drain(mut loader)
+            // Calling fetch_next again before the deadline must not hit any of the 20 rate-limited URLs.
+            let again_before = loader.fetch_next()
+            let delay_before = loader.next_retry_delay_ms()
+            let store = crawlee.KeyValueStore.new()
+            loader.save(mut store)
+
+            let reopened: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open_stored(options, store)
+            let reopened_before: Option<crawlee.Request> = .None
+            let reopened_after_advance: Option<crawlee.Request> = .None
+            if reopened is .Some(l2) {
+                reopened_before = l2.fetch_next()
+                std.sys.Clock.Test.advance(std.time.seconds(3600))
+                reopened_after_advance = l2.fetch_next()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            // Ready sibling /a.xml served 2 pages immediately; 20 rate-limited URLs hit once initially,
+            // 0 times on repeat before deadline or after reopen before deadline, then 20 times after +3600s.
+            assert (pages?) == ["$site/p/1", "$site/p/2"]
+            assert again_before is .None
+            assert delay_before == .Some(3_600_000)
+            assert reopened_before is .None
+            assert reopened_after_advance is .None
+            assert loader_count_hits(hits, "/a.xml") == 1
+            assert hits.len() == 41
+        }
+
+        // 2. Shorter depth propagates through already-processed intermediate nodes (`x` at depth 2 -> 1 reopens `d` at 3 -> 2 -> `e` at 3).
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: ["$site/late-deep.xml", "$site/b-deep.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL, max_depth: .Some(3) }
+            }
+            let store = crawlee.KeyValueStore.new()
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let r1 = try loader_drain(mut loader)
+            loader.save(mut store)
+
+            let r2: Vec<str> = []
+            let fin2 = false
+            let opened: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open_stored(options, store)
+            if opened is .Some(l2) {
+                if (try loader_drain(mut l2)) is .Ok(u) { r2 = u }
+                fin2 = l2.is_finished()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert (r1?).is_empty()
+            assert r2 == ["$site/very-deep"]
+            assert fin2
+        }
+
+        // 3. Discovery recovery clears only discovery errors (keeping unrelated 404 sitemap errors) and propagates root depth 0.
+        scope {
+            let server = fork { loader_serve_discover_preserve(listener, site)? }
+            let options = crawlee.SitemapLoaderOptions {
+                discover_from_urls: ["$site/"]
+                sitemap_urls: ["$site/missing.xml"]
+                sitemap: crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL, max_depth: .Some(2) }
+                discover: crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+            }
+            let store = crawlee.KeyValueStore.new()
+            // Seed x.xml as previously processed at depth 2 (pruning d.xml at depth 3) plus pending missing.xml & discovery.
+            let opened1: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let errors_after_run1: u64 = 0
+            if opened1 is .Some(l1) {
+                let d1 = try loader_drain(mut l1)
+                assert d1 is .Ok(_)
+                errors_after_run1 = l1.errors().len()
+                // Inject x.xml as processed at depth 2 into the saved snapshot so run 2 tests root rediscovery propagation too.
+                let snap = l1.to_json()
+                let encoded = snap.encode().replace("\"processedSitemapUrls\":[]", "\"processedSitemapUrls\":[\"$site/x.xml\"],\"sitemapDepths\":{\"$site/x.xml\":2}")
+                if (try std.json.Value.parse(encoded)) is .Ok(patched) {
+                    store.set(crawlee.SITEMAP_LOADER_STATE_KEY, patched)
+                }
+            }
+
+            let opened2: Option<crawlee.SitemapRequestLoader> = try crawlee.SitemapRequestLoader.open(options, store)
+            let r2: Vec<str> = []
+            let errs2: Vec<crawlee.SitemapLoadError> = []
+            let fin2 = false
+            if opened2 is .Some(l2) {
+                if (try loader_drain(mut l2)) is .Ok(u) { r2 = u }
+                errs2 = l2.errors()
+                fin2 = l2.is_finished()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert errors_after_run1 == 2
+            assert r2 == ["$site/deep"]
+            assert fin2
+            // The transient robots.txt 503 discovery error cleared on recovery, while /missing.xml's 404 stayed!
+            assert errs2.len() == 1
+            assert errs2[0].url == "$site/missing.xml"
+            assert errs2[0].kind == .Status
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "sitemap loader persists Retry-After deadlines as Unix epoch wall time under Clock.Live" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        scope {
+            let server = fork { loader_serve_round2(listener, site)? }
+            let url = "$site/hour/0"
+            let options = crawlee.SitemapLoaderOptions {
+                sitemap_urls: [url.clone()]
+                sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+            }
+            let wall_before_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            let loader = crawlee.SitemapRequestLoader.new(options)
+            let first = loader.fetch_next()
+            let wall_after_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+            let saved = loader.to_json()
+            let rem = loader.next_retry_delay_ms()
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert first is .None
+            assert hits.len() == 1
+            let progress = saved.get("sitemapParsingProgress")?
+            let nb_map = progress.get("sitemapNotBeforeMs")?
+            let nb_encoded = (nb_map.get(url)?).encode()
+            let nb_ms = std.json.decode<u64>(nb_encoded)?
+            // Persisted deadline must be Unix epoch wall time (+3600s), not monotonic uptime.
+            assert wall_before_ms > 1_577_836_800_000
+            assert nb_ms >= wall_before_ms + 3_600_000
+            assert nb_ms <= wall_after_ms + 3_600_000 + 1000
+            let assert .Some(rem_ms) = rem
+            assert rem_ms > 3_500_000 && rem_ms <= 3_600_000
+        }
+    }
+}

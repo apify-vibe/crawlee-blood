@@ -1,0 +1,27 @@
+/// Internal tests verifying `SitemapRequestLoader.enqueue_into` transaction and depth guards.
+namespace crawlee
+
+test "sitemap loader keeps its place during a transaction or at the depth limit" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let context = Context.new()
+        let loader = SitemapRequestLoader.new(SitemapLoaderOptions {})
+        let record = std.json.Value.parse(r#"{"urlQueue":["https://a.test/kept"]}"#) ?? std.json.Value.Null
+        loader.restore_json(record)?
+
+        let start = begin_writes(mut context)
+        assert loader.enqueue_into(mut context) == 0
+        assert loader.pending_count() == 1
+        end_writes(mut context, start, .Err(.Critical { message: "stop" }))
+
+        context.child_depth = .None
+        assert loader.enqueue_into(mut context) == 0
+        assert loader.pending_count() == 1
+        assert context.requests.total_count() == 0
+
+        context.child_depth = .Some(0)
+        assert loader.enqueue_into(mut context) == 1
+        assert loader.pending_count() == 0
+        assert loader.is_finished()
+        assert context.requests.total_count() == 1
+    }
+}

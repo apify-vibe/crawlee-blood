@@ -1,0 +1,1008 @@
+/// Sitemap discovery, URL filtering, and recursive HTTP sitemap loading.
+namespace crawlee
+
+priv const MAX_429_BACKOFF_NS: u64 = 60_000_000_000
+priv const FIRST_429_BACKOFF_NS: u64 = 1_000_000_000
+priv const FIRST_TRANSIENT_BACKOFF_NS: u64 = 200_000_000
+priv const MAX_TRANSIENT_BACKOFF_NS: u64 = 30_000_000_000
+priv const DEFAULT_MAX_RETRY_WAIT_MS: u64 = 60_000
+
+/// Which URLs discovered in a sitemap are kept relative to the sitemap's own URL.
+@derive(Copy, Eq, Show)
+pub enum EnqueueStrategy {
+    SameOrigin
+    SameHostname
+    SameDomain
+    All
+}
+
+/// Classification of an error recorded while fetching, discovering, or parsing a sitemap.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SitemapErrorKind {
+    Fetch
+    Status
+    UnsupportedContentType
+    Xml
+    Gzip
+    Filtered
+}
+
+/// Structured error recorded for a sitemap fetch, discovery, parse, or filtering failure.
+@derive(Eq, Show, std.Json)
+pub struct SitemapLoadError {
+    pub url: str
+    pub kind: SitemapErrorKind
+    pub message: str
+    pub items_read: u64 = 0
+    pub retry_after_ms: Option<u64> = .None
+}
+
+/// Error returned by `discover_sitemaps` on invalid input URLs or network/server failures.
+@derive(Eq, Show)
+pub enum SitemapDiscoverError {
+    InvalidUrl { url: str, message: str }
+    Network { url: str, message: str }
+}
+
+/// Detailed result from `discover_sitemaps_detailed`, distinguishing empty results from failures.
+@derive(Eq, Show)
+pub struct SitemapDiscovery {
+    pub urls: Vec<str> = []
+    pub failed_urls: Vec<str> = []
+    pub errors: Vec<SitemapLoadError> = []
+}
+
+/// One URL entry extracted from a sitemap, together with the sitemap URL it came from.
+@derive(Eq, Show)
+pub struct SitemapEntry {
+    pub url: SitemapUrl
+    pub origin_sitemap_url: str
+}
+
+/// Options for fetching and traversing sitemaps with `Sitemap.load` and `Sitemap.load_entries`.
+pub struct SitemapOptions {
+    pub retries: u64 = 3
+    pub timeout_ms: u64 = 30_000
+    /// Total retry-sleep budget for one `Sitemap.load` or `SitemapRequestLoader.fill_buffer` call.
+    /// If a server's `Retry-After` or backoff exceeds the remaining budget, the call stops retrying
+    /// immediately rather than sleeping past the budget or retrying earlier than `Retry-After`.
+    pub max_retry_wait_ms: u64 = DEFAULT_MAX_RETRY_WAIT_MS
+    pub max_redirects: u32 = 10
+    pub enqueue_strategy: EnqueueStrategy = .SameHostname
+    pub max_depth: Option<u64> = .None
+    pub max_decompressed_bytes: u64 = DEFAULT_MAX_SITEMAP_BYTES
+    pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
+    pub nested_sitemap_filter: Option<fn(str) -> bool> = .None
+}
+
+/// Options for discovering sitemap URLs via `robots.txt` and common path probing.
+@derive(Copy)
+pub struct SitemapDiscoverOptions {
+    pub request_timeout_ms: u64 = 20_000
+    pub max_redirects: u32 = 10
+    pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
+}
+
+/// Loaded sitemap page URLs and any fetch, gzip, or XML errors encountered while loading.
+@derive(Eq, Show)
+pub struct Sitemap {
+    pub urls: Vec<str> = []
+    pub errors: Vec<SitemapLoadError> = []
+}
+
+/// Whether `candidate` is an HTTP(S) URL allowed by `strategy` relative to `parent`.
+pub fn url_matches_strategy(candidate: str, parent: str, strategy: EnqueueStrategy) -> bool {
+    let .Ok(a) = try std.url.parse(candidate) else { return false }
+    if a.scheme != "http" && a.scheme != "https" { return false }
+    if strategy == .All { return true }
+    let .Ok(b) = try std.url.parse(parent) else { return false }
+    parsed_url_matches_strategy(a, b, strategy)
+}
+
+priv fn parsed_url_matches_strategy(a: std.url.Url, b: std.url.Url, strategy: EnqueueStrategy) -> bool {
+    match strategy {
+        .All => true
+        .SameOrigin => a.scheme == b.scheme && a.host == b.host && effective_port(a) == effective_port(b)
+        .SameHostname => a.host == b.host
+        .SameDomain => same_domain(a.host, b.host)
+    }
+}
+
+priv fn effective_port(url: std.url.Url) -> Option<u16> {
+    match url.port {
+        .Some(port) => .Some(port)
+        .None => if url.scheme == "http" {
+            .Some(80)
+        } else if url.scheme == "https" {
+            .Some(443)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn is_ip_host(host: str) -> bool {
+    if host.is_empty() { return true }
+    if host.starts_with("[") || host.contains(":") { return true }
+    let bytes: [u8] = host
+    let has_digit = false
+    for b in bytes {
+        if b >= '0' && b <= '9' {
+            has_digit = true
+        } else if b != '.' {
+            return false
+        }
+    }
+    has_digit
+}
+
+/// Common two-part ICANN ccTLD public suffixes (e.g. `co.uk`, `com.au`, `co.jp`).
+priv fn is_two_part_public_suffix(sld: str, tld: str) -> bool {
+    match tld {
+        "uk" => match sld {
+            "co" | "org" | "ac" | "gov" | "me" | "net" | "ltd" | "plc" | "sch" | "nhs" | "police" | "mod" => true
+            _ => false
+        }
+        "au" => match sld {
+            "com" | "net" | "org" | "edu" | "gov" | "asn" | "id" => true
+            _ => false
+        }
+        "nz" => match sld {
+            "co" | "net" | "org" | "govt" | "ac" | "geek" | "gen" | "maori" | "school" | "iwi" | "mil" => true
+            _ => false
+        }
+        "jp" => match sld {
+            "co" | "ne" | "or" | "ac" | "ad" | "ed" | "go" | "gr" | "lg" => true
+            _ => false
+        }
+        "br" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "mil" | "art" | "ind" | "inf" | "jus" | "leg" | "mp" | "tur" => true
+            _ => false
+        }
+        "cn" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "ac" | "mil" => true
+            _ => false
+        }
+        "hk" => match sld {
+            "com" | "edu" | "gov" | "idv" | "net" | "org" => true
+            _ => false
+        }
+        "tw" => match sld {
+            "com" | "edu" | "gov" | "idv" | "net" | "org" | "mil" => true
+            _ => false
+        }
+        "sg" => match sld {
+            "com" | "edu" | "gov" | "net" | "org" | "per" => true
+            _ => false
+        }
+        "kr" => match sld {
+            "co" | "ne" | "or" | "re" | "pe" | "go" | "mil" | "ac" | "hs" | "ms" | "es" | "sc" | "kg" => true
+            _ => false
+        }
+        "in" => match sld {
+            "co" | "net" | "org" | "gen" | "firm" | "ind" | "ac" | "edu" | "res" | "ernet" | "gov" | "nic" | "mil" => true
+            _ => false
+        }
+        "za" => match sld {
+            "co" | "org" | "net" | "gov" | "ac" | "edu" | "mil" | "nom" | "web" | "law" => true
+            _ => false
+        }
+        "mx" => match sld {
+            "com" | "org" | "gob" | "edu" | "net" => true
+            _ => false
+        }
+        "ar" => match sld {
+            "com" | "net" | "org" | "gob" | "gov" | "edu" | "mil" | "int" | "tur" => true
+            _ => false
+        }
+        "il" => match sld {
+            "co" | "org" | "net" | "ac" | "gov" | "muni" | "idf" | "k12" => true
+            _ => false
+        }
+        "id" => match sld {
+            "co" | "or" | "ac" | "go" | "net" | "web" | "sch" | "mil" | "my" | "biz" => true
+            _ => false
+        }
+        "th" => match sld {
+            "co" | "or" | "ac" | "go" | "in" | "mi" | "net" => true
+            _ => false
+        }
+        "my" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "mil" | "name" => true
+            _ => false
+        }
+        "ph" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "mil" | "ngo" => true
+            _ => false
+        }
+        "vn" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "biz" | "info" | "name" | "pro" | "health" | "int" | "ac" => true
+            _ => false
+        }
+        "tr" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "gen" | "biz" | "info" | "web" | "k12" | "mil" | "bel" | "pol" | "av" | "dr" | "bbs" | "name" | "tel" | "tv" => true
+            _ => false
+        }
+        "pl" => match sld {
+            "com" | "net" | "org" | "info" | "biz" | "edu" | "gov" | "waw" | "krakow" | "wroc" | "poznan" | "gda" | "gdansk" => true
+            _ => false
+        }
+        "ua" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "in" | "kiev" | "kyiv" => true
+            _ => false
+        }
+        "ru" => match sld {
+            "com" | "net" | "org" | "pp" | "spb" | "msk" => true
+            _ => false
+        }
+        "es" => match sld {
+            "com" | "nom" | "org" | "gob" | "edu" => true
+            _ => false
+        }
+        "pt" => match sld {
+            "com" | "edu" | "gov" | "int" | "net" | "nome" | "org" | "publ" => true
+            _ => false
+        }
+        "gr" => match sld {
+            "com" | "edu" | "net" | "org" | "gov" => true
+            _ => false
+        }
+        "ro" => match sld {
+            "com" | "org" | "tm" | "nt" | "nom" | "info" | "rec" | "arts" | "firm" | "store" | "www" => true
+            _ => false
+        }
+        "co" => match sld {
+            "com" | "net" | "org" | "edu" | "gov" | "mil" | "nom" => true
+            _ => false
+        }
+        "pe" => match sld {
+            "com" | "net" | "org" | "gob" | "edu" | "mil" | "nom" => true
+            _ => false
+        }
+        "ve" => match sld {
+            "com" | "net" | "org" | "gob" | "edu" | "mil" | "info" | "web" | "co" => true
+            _ => false
+        }
+        "ec" => match sld {
+            "com" | "net" | "org" | "gob" | "edu" | "gov" | "mil" | "fin" | "info" | "med" | "pro" => true
+            _ => false
+        }
+        "uy" => match sld {
+            "com" | "net" | "org" | "gub" | "edu" | "mil" => true
+            _ => false
+        }
+        "eg" => match sld {
+            "com" | "edu" | "eun" | "gov" | "mil" | "name" | "net" | "org" | "sci" => true
+            _ => false
+        }
+        "ng" => match sld {
+            "com" | "org" | "gov" | "edu" | "net" | "sch" | "name" | "mobi" | "mil" => true
+            _ => false
+        }
+        "ke" => match sld {
+            "co" | "or" | "ne" | "go" | "ac" | "sc" | "me" | "mobi" | "info" => true
+            _ => false
+        }
+        "pk" => match sld {
+            "com" | "net" | "edu" | "org" | "fam" | "biz" | "web" | "gov" | "gob" | "gok" | "gon" | "gop" | "gos" => true
+            _ => false
+        }
+        "bd" => match sld {
+            "com" | "edu" | "ac" | "net" | "gov" | "org" | "mil" | "info" => true
+            _ => false
+        }
+        "sa" => match sld {
+            "com" | "net" | "org" | "gov" | "med" | "pub" | "edu" | "sch" => true
+            _ => false
+        }
+        "ae" => match sld {
+            "co" | "net" | "org" | "sch" | "ac" | "gov" | "mil" => true
+            _ => false
+        }
+        "qa" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "mil" | "name" | "sch" => true
+            _ => false
+        }
+        "kw" => match sld {
+            "com" | "edu" | "emb" | "gov" | "ind" | "net" | "org" => true
+            _ => false
+        }
+        "om" => match sld {
+            "co" | "com" | "edu" | "gov" | "med" | "museum" | "net" | "org" | "pro" => true
+            _ => false
+        }
+        "bh" => match sld {
+            "com" | "edu" | "net" | "org" | "gov" => true
+            _ => false
+        }
+        "jo" => match sld {
+            "com" | "org" | "net" | "edu" | "sch" | "gov" | "mil" | "name" => true
+            _ => false
+        }
+        "lb" => match sld {
+            "com" | "edu" | "gov" | "net" | "org" => true
+            _ => false
+        }
+        "mt" => match sld {
+            "com" | "edu" | "net" | "org" => true
+            _ => false
+        }
+        "cy" => match sld {
+            "com" | "net" | "org" | "gov" | "ac" | "biz" | "ekloges" | "ltd" | "name" | "parliament" | "press" | "pro" | "tm" => true
+            _ => false
+        }
+        "ee" => match sld {
+            "com" | "pri" | "fie" | "med" | "edu" | "lib" | "org" | "aip" | "riik" => true
+            _ => false
+        }
+        "lv" => match sld {
+            "com" | "edu" | "gov" | "org" | "mil" | "id" | "net" | "asn" | "conf" => true
+            _ => false
+        }
+        "hr" => match sld {
+            "com" | "from" | "iz" | "name" => true
+            _ => false
+        }
+        "rs" => match sld {
+            "co" | "org" | "edu" | "ac" | "gov" | "in" => true
+            _ => false
+        }
+        "mk" => match sld {
+            "com" | "org" | "net" | "inf" | "gov" | "edu" | "name" => true
+            _ => false
+        }
+        "al" => match sld {
+            "com" | "edu" | "gov" | "mil" | "net" | "org" => true
+            _ => false
+        }
+        "by" => match sld {
+            "gov" | "mil" | "com" | "of" => true
+            _ => false
+        }
+        "kz" => match sld {
+            "org" | "edu" | "net" | "gov" | "mil" | "com" => true
+            _ => false
+        }
+        "ir" => match sld {
+            "ac" | "co" | "gov" | "id" | "net" | "org" | "sch" => true
+            _ => false
+        }
+        "cr" => match sld {
+            "ac" | "co" | "ed" | "fi" | "go" | "or" | "sa" => true
+            _ => false
+        }
+        "pa" => match sld {
+            "ac" | "gob" | "com" | "org" | "sld" | "edu" | "net" | "ing" | "abo" | "med" | "nom" => true
+            _ => false
+        }
+        "do" => match sld {
+            "art" | "com" | "edu" | "gob" | "gov" | "mil" | "net" | "org" | "sld" | "web" => true
+            _ => false
+        }
+        "gt" => match sld {
+            "com" | "edu" | "gob" | "ind" | "mil" | "net" | "org" => true
+            _ => false
+        }
+        "py" => match sld {
+            "com" | "coop" | "edu" | "gov" | "mil" | "net" | "org" => true
+            _ => false
+        }
+        "bo" => match sld {
+            "com" | "edu" | "gob" | "gov" | "int" | "mil" | "net" | "org" | "tv" | "web" => true
+            _ => false
+        }
+        "sv" => match sld {
+            "com" | "edu" | "gob" | "org" | "red" => true
+            _ => false
+        }
+        "hn" => match sld {
+            "com" | "edu" | "org" | "net" | "mil" | "gob" => true
+            _ => false
+        }
+        "ni" => match sld {
+            "gob" | "co" | "com" | "ac" | "edu" | "org" | "nom" | "net" | "mil" | "int" | "biz" | "info" | "web" => true
+            _ => false
+        }
+        "pr" => match sld {
+            "com" | "net" | "org" | "gov" | "edu" | "isla" | "pro" | "biz" | "info" | "name" | "est" | "prof" | "ac" => true
+            _ => false
+        }
+        "jm" => match sld {
+            "com" | "edu" | "gov" | "mil" | "net" | "org" => true
+            _ => false
+        }
+        "tt" => match sld {
+            "co" | "com" | "org" | "net" | "biz" | "info" | "pro" | "int" | "coop" | "gov" | "edu" | "name" => true
+            _ => false
+        }
+        "tz" => match sld {
+            "ac" | "co" | "go" | "hotel" | "info" | "me" | "mil" | "mobi" | "ne" | "or" | "sc" | "tv" => true
+            _ => false
+        }
+        "ug" => match sld {
+            "co" | "or" | "ac" | "sc" | "go" | "ne" | "com" | "org" => true
+            _ => false
+        }
+        "gh" => match sld {
+            "com" | "edu" | "gov" | "org" | "mil" => true
+            _ => false
+        }
+        "ma" => match sld {
+            "co" | "net" | "gov" | "org" | "ac" | "press" => true
+            _ => false
+        }
+        "tn" => match sld {
+            "com" | "ens" | "fin" | "gov" | "ind" | "intl" | "mincom" | "nat" | "net" | "org" | "info" | "perso" | "tourism" => true
+            _ => false
+        }
+        "dz" => match sld {
+            "com" | "org" | "net" | "gov" | "edu" | "asso" | "pol" | "art" | "soc" | "tm" => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn registrable_suffix(host: str) -> Option<str> {
+    let trimmed = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    if is_ip_host(trimmed) { return .None }
+    let parts = trimmed.split(".")
+    if parts.len() < 2 { return .None }
+    for part in parts {
+        if part.is_empty() { return .None }
+    }
+    let sld = parts[parts.len() - 2]
+    let tld = parts[parts.len() - 1]
+    if is_two_part_public_suffix(sld, tld) {
+        if parts.len() < 3 { return .None }
+        let label = parts[parts.len() - 3]
+        return .Some("$label.$sld.$tld")
+    }
+    .Some("$sld.$tld")
+}
+
+priv fn same_domain(host_a: str, host_b: str) -> bool {
+    let a = std.text.ascii_lower_str(host_a)
+    let b = std.text.ascii_lower_str(host_b)
+    if a == b { return true }
+    match (registrable_suffix(a), registrable_suffix(b)) {
+        (.Some(da), .Some(db)) => da == db
+        _ => false
+    }
+}
+
+/// Whole-string glob match where `*` matches zero or more bytes.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let end = pattern.len()
+    let at = std.bytes.find_byte(pattern, 0, end, '*')
+    if !text.starts_with(pattern[0..at]) { return false }
+    if at == end { return at == text.len() }
+    let cursor = at
+    while at < end {
+        let start = at + 1
+        at = std.bytes.find_byte(pattern, start, end, '*')
+        let part = pattern[start..at]
+        if part.is_empty() { continue }
+        if at == end { return text[cursor..].ends_with(part) }
+        let found = std.bytes.find(text, cursor, text.len(), part)
+        if found == text.len() { return false }
+        cursor = found + part.len()
+    }
+    true
+}
+
+/// Whether `url` satisfies `include` (at least one match if non-empty) and `exclude` (no match).
+pub fn url_matches_filters(url: str, include: [str], exclude: [str]) -> bool {
+    if !include.is_empty() {
+        let matched = for pattern in include {
+            if glob_match(pattern, url) { break true }
+        } else { false }
+        if !matched { return false }
+    }
+    for pattern in exclude {
+        if glob_match(pattern, url) { return false }
+    }
+    true
+}
+
+priv struct OriginGroup {
+    origin: str
+    seed_url: str
+    explicit_sitemap: Option<str> = .None
+}
+
+priv fn is_sitemap_path(path: str) -> bool {
+    let name_start = match std.bytes.rfind_byte(path, '/') {
+        .Some(i) => i + 1
+        .None => 0
+    }
+    let name = std.text.ascii_lower_str(path[name_start..].clone())
+    let stem = if name.ends_with(".gz") {
+        name[0..name.len() - 3].clone()
+    } else {
+        name
+    }
+    stem == "sitemap.xml" || stem == "sitemap_index.xml" || stem == "sitemap.txt"
+}
+
+priv fn canonical_url(url: str) -> str {
+    match try std.url.parse(url) {
+        .Ok(parsed) => parsed.href()
+        .Err(_) => url.clone()
+    }
+}
+
+priv fn is_retryable_sitemap_status(status: u16) -> bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+priv fn identified_head(url: str, timeout_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.head(url).with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        .with_header("User-Agent", ROBOTS_AGENT)?
+}
+
+priv fn sitemap_get(url: str, options: SitemapOptions) -> http.ClientRequest fails { http.InvalidHeader } {
+    let max_bytes = std.num.max(SITEMAP_PROTOCOL_MAX_BYTES, options.max_decompressed_bytes)
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: options.timeout_ms })
+        .with_header("Accept", "*/*")?
+        .with_header("User-Agent", ROBOTS_AGENT)?
+    req.max_response_bytes = max_bytes
+    req
+}
+
+/// Returns `(wait_ns, retry_after_ms)` without ever clamping an explicit `Retry-After` downward.
+priv fn sitemap_retry_delay_ns(attempt: u64, status: Option<u16>, headers: Option<http.ClientHeaders>) -> (u64, Option<u64>)
+    needs { std.sys.Clock }
+{
+    if headers is .Some(h) && (status == .Some(429) || status == .Some(503)) {
+        if h.get("retry-after") is .Some(raw) {
+            if http.parse_retry_after_ns(raw) is .Some(wait_ns) {
+                return (wait_ns, .Some(wait_ns / 1_000_000))
+            }
+        }
+    }
+    if status == .Some(429) {
+        let shift = std.num.min(attempt, 6).to_u32()
+        let wait_ns = std.num.min(FIRST_429_BACKOFF_NS << shift, MAX_429_BACKOFF_NS)
+        return (wait_ns, .Some(wait_ns / 1_000_000))
+    }
+    let shift = std.num.min(attempt, 8).to_u32()
+    (std.num.min(FIRST_TRANSIENT_BACKOFF_NS << shift, MAX_TRANSIENT_BACKOFF_NS), .None)
+}
+
+/// Discover sitemap URLs for each distinct origin in `urls`, returning both found URLs and any
+/// failed origins/errors so callers can distinguish a site without sitemaps from a network outage.
+pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions = SitemapDiscoverOptions {}) -> SitemapDiscovery
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.Malformed }
+{
+    let groups: Vec<OriginGroup> = []
+    let origin_index: Map<str, u64> = Map.new()
+    for url in urls {
+        let parsed = std.url.parse(url)?
+        let origin = parsed.origin()
+        let idx = match origin_index.get_cloned_str(origin) {
+            .Some(i) => i
+            .None => {
+                let i = groups.len()
+                groups.push(OriginGroup { origin: origin.clone(), seed_url: url.clone() })
+                origin_index.insert(origin, i)
+                i
+            }
+        }
+        if groups[idx].explicit_sitemap is .None && is_sitemap_path(parsed.path) {
+            groups[idx].explicit_sitemap = .Some(url.clone())
+        }
+    }
+
+    let discovered: Vec<str> = []
+    let failed_urls: Vec<str> = []
+    let errors: Vec<SitemapLoadError> = []
+    let seen: Set<str> = Set.new()
+    let given_canonical: Set<str> = Set.new()
+
+    for group in move groups {
+        let origin_failed = false
+        let found_for_origin = false
+        let robots_url = "${group.origin}/robots.txt"
+        if (try identified_get(robots_url, options.request_timeout_ms)) is .Ok(req) {
+            let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
+                try http.execute_with_redirects(req, http.RedirectConfig { max_redirects: options.max_redirects })
+            }
+            match move resp_res {
+                .Ok(resp) => {
+                    if resp.is_ok() {
+                        let sitemaps = sitemaps_from_robots(std.text.from_utf8_lossy(resp.body))
+                        for sm in move sitemaps {
+                            found_for_origin = true
+                            if seen.insert(sm.clone()) {
+                                let _ = given_canonical.insert(canonical_url(sm))
+                                discovered.push(sm)
+                            }
+                        }
+                    } else if is_retryable_sitemap_status(resp.status) {
+                        origin_failed = true
+                        let (_, wait_ms): (u64, Option<u64>) = sitemap_retry_delay_ns(0, .Some(resp.status), .Some(resp.headers.clone()))
+                        errors.push(SitemapLoadError {
+                            url: robots_url.clone()
+                            kind: .Status
+                            message: "$robots_url responded with status ${resp.status}"
+                            retry_after_ms: wait_ms
+                        })
+                    }
+                }
+                .Err(err) => {
+                    if err.is_retryable() { origin_failed = true }
+                    errors.push(SitemapLoadError {
+                        url: robots_url.clone()
+                        kind: .Fetch
+                        message: "$err"
+                    })
+                }
+            }
+        }
+
+        if group.explicit_sitemap is .Some(explicit) {
+            found_for_origin = true
+            if seen.insert(explicit.clone()) {
+                let _ = given_canonical.insert(canonical_url(explicit))
+                discovered.push(explicit.clone())
+            }
+        } else {
+            let candidates = [
+                "${group.origin}/sitemap.xml",
+                "${group.origin}/sitemap.txt",
+                "${group.origin}/sitemap_index.xml",
+            ]
+            for candidate in move candidates {
+                let canon = canonical_url(candidate)
+                if given_canonical.contains_str(canon) { continue }
+                let .Ok(req) = try identified_head(candidate, options.request_timeout_ms) else { continue }
+                let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
+                    try http.execute_with_redirects(req, http.RedirectConfig { max_redirects: options.max_redirects })
+                }
+                match move resp_res {
+                    .Ok(resp) => {
+                        if resp.status >= 200 && resp.status < 400 {
+                            found_for_origin = true
+                            if seen.insert(candidate.clone()) {
+                                let _ = given_canonical.insert(canon)
+                                discovered.push(candidate.clone())
+                            }
+                        } else if resp.status == 405 || resp.status == 501 {
+                            // Server does not implement HEAD; stop probing this origin without failing discovery.
+                            break
+                        } else if is_retryable_sitemap_status(resp.status) {
+                            // A fallback HEAD probe failure must not invalidate sitemaps already found in robots.txt.
+                            if !found_for_origin {
+                                origin_failed = true
+                                let (_, wait_ms): (u64, Option<u64>) = sitemap_retry_delay_ns(0, .Some(resp.status), .Some(resp.headers.clone()))
+                                errors.push(SitemapLoadError {
+                                    url: candidate.clone()
+                                    kind: .Status
+                                    message: "$candidate responded with status ${resp.status}"
+                                    retry_after_ms: wait_ms
+                                })
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        if !found_for_origin {
+                            if err.is_retryable() { origin_failed = true }
+                            errors.push(SitemapLoadError {
+                                url: candidate.clone()
+                                kind: .Fetch
+                                message: "$err"
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        if origin_failed && !found_for_origin {
+            let retry_url = match group.explicit_sitemap {
+                .Some(ex) => ex.clone()
+                .None => group.seed_url.clone()
+            }
+            failed_urls.push(retry_url)
+        }
+    }
+
+    SitemapDiscovery { urls: discovered, failed_urls, errors }
+}
+
+/// Discover sitemap URLs for each distinct origin in `urls`, checking `robots.txt` first
+/// and then using either an explicit sitemap input URL or probing common sitemap paths via HEAD.
+/// Fails on invalid input URLs or network/5xx/429 errors during discovery.
+pub fn discover_sitemaps(urls: [str], options: SitemapDiscoverOptions = SitemapDiscoverOptions {}) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { SitemapDiscoverError }
+{
+    for url in urls {
+        if (try std.url.parse(url)) is .Err(err) {
+            fail SitemapDiscoverError.InvalidUrl { url: url.clone(), message: "$err" }
+        }
+    }
+    let result = discover_sitemaps_detailed(urls, options) catch {
+        err => fail SitemapDiscoverError.InvalidUrl { url: "", message: "$err" }
+    }
+    if !result.failed_urls.is_empty() {
+        let failed = result.failed_urls[0].clone()
+        let message = if !result.errors.is_empty() {
+            result.errors[0].message.clone()
+        } else {
+            "sitemap discovery failed"
+        }
+        fail SitemapDiscoverError.Network { url: failed, message }
+    }
+    result.urls
+}
+
+priv fn filter_sitemap_items(move items: Vec<SitemapItem>, requested_url: str, options: SitemapOptions) -> Vec<SitemapItem> {
+    let parent_parsed: Option<std.url.Url> = if options.enqueue_strategy == .All {
+        .None
+    } else {
+        match try std.url.parse(requested_url) {
+            .Ok(parsed) => .Some(parsed)
+            .Err(_) => return []
+        }
+    }
+    let out: Vec<SitemapItem> = []
+    for item in move items {
+        match move item {
+            .Sitemap(nested) => {
+                let allowed = match options.nested_sitemap_filter {
+                    .Some(filter) => filter(nested)
+                    .None => true
+                }
+                if allowed && matches_parsed_parent(nested, parent_parsed, options.enqueue_strategy) {
+                    out.push(.Sitemap(nested))
+                }
+            }
+            .Url(page) => {
+                if matches_parsed_parent(page.loc, parent_parsed, options.enqueue_strategy) {
+                    out.push(.Url(page))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn matches_parsed_parent(candidate: str, parent: Option<std.url.Url>, strategy: EnqueueStrategy) -> bool {
+    let .Ok(a) = try std.url.parse(candidate) else { return false }
+    if a.scheme != "http" && a.scheme != "https" { return false }
+    if strategy == .All { return true }
+    let .Some(b) = parent else { return false }
+    parsed_url_matches_strategy(a, b, strategy)
+}
+
+priv struct SingleSitemapOutcome {
+    items: Vec<SitemapItem> = []
+    error: Option<SitemapLoadError> = .None
+    transient: bool = false
+}
+
+priv fn fetch_single_sitemap_detailed(url: str, options: SitemapOptions, mut wait_budget_ns: u64) -> SingleSitemapOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let attempt: u64 = 0
+    let last_error: Option<SitemapLoadError> = .None
+    let last_transient = false
+    loop {
+        let request = match try sitemap_get(url, options) {
+            .Ok(req) => req
+            .Err(err) => {
+                return SingleSitemapOutcome {
+                    error: .Some(SitemapLoadError { url: url.clone(), kind: .Fetch, message: "$err" })
+                }
+            }
+        }
+        let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
+            try http.execute_with_redirects(request, http.RedirectConfig { max_redirects: options.max_redirects })
+        }
+        let retry_status: Option<u16> = .None
+        let retry_headers: Option<http.ClientHeaders> = .None
+        let retryable = false
+        last_transient = false
+
+        match move resp_res {
+            .Ok(response) => {
+                if response.is_ok() {
+                    let final_url = response.url.clone()
+                    let decoded = try decode_sitemap(response.bytes(), response.header("content-type"), response.url, options.max_decompressed_bytes)
+                    match move decoded {
+                        .Ok(items) => {
+                            let raw_count = items.len()
+                            let filtered = filter_sitemap_items(move items, url, options)
+                            if raw_count > 0 && filtered.is_empty() {
+                                let detail = if final_url != url {
+                                    "$url (redirected to $final_url) had $raw_count item(s), all filtered out by ${options.enqueue_strategy}"
+                                } else {
+                                    "$url had $raw_count item(s), all filtered out by ${options.enqueue_strategy}"
+                                }
+                                return SingleSitemapOutcome {
+                                    items: []
+                                    error: .Some(SitemapLoadError {
+                                        url: url.clone()
+                                        kind: .Filtered
+                                        message: detail
+                                    })
+                                    transient: false
+                                }
+                            }
+                            return SingleSitemapOutcome { items: filtered }
+                        }
+                        .Err(.UnsupportedContentType { content_type, .. }) => {
+                            last_error = .Some(SitemapLoadError {
+                                url: url.clone()
+                                kind: .UnsupportedContentType
+                                message: "unsupported sitemap content-type '$content_type'"
+                            })
+                            retryable = true
+                            // Once per-fetch retries are exhausted, unsupported content-type is permanent.
+                            last_transient = false
+                        }
+                        .Err(.Xml { message, items_read }) => {
+                            let filtered = filter_sitemap_items(move items_read, url, options)
+                            let count = filtered.len()
+                            return SingleSitemapOutcome {
+                                items: filtered
+                                error: .Some(SitemapLoadError {
+                                    url: url.clone()
+                                    kind: .Xml
+                                    message
+                                    items_read: count
+                                })
+                                transient: false
+                            }
+                        }
+                        .Err(.Gzip { message, items_read }) => {
+                            let filtered = filter_sitemap_items(move items_read, url, options)
+                            let count = filtered.len()
+                            return SingleSitemapOutcome {
+                                items: filtered
+                                error: .Some(SitemapLoadError {
+                                    url: url.clone()
+                                    kind: .Gzip
+                                    message
+                                    items_read: count
+                                })
+                                transient: false
+                            }
+                        }
+                    }
+                } else {
+                    let status = response.status
+                    let hdrs = response.headers.clone()
+                    let (_, explicit_wait_ms): (u64, Option<u64>) = if is_retryable_sitemap_status(status) {
+                        sitemap_retry_delay_ns(attempt, .Some(status), .Some(hdrs.clone()))
+                    } else {
+                        (0u64, .None)
+                    }
+                    last_error = .Some(SitemapLoadError {
+                        url: url.clone()
+                        kind: .Status
+                        message: "$url responded with status $status"
+                        retry_after_ms: explicit_wait_ms
+                    })
+                    if is_retryable_sitemap_status(status) {
+                        retryable = true
+                        last_transient = true
+                        retry_status = .Some(status)
+                        retry_headers = .Some(hdrs)
+                    }
+                }
+            }
+            .Err(err) => {
+                last_error = .Some(SitemapLoadError {
+                    url: url.clone()
+                    kind: .Fetch
+                    message: "$err"
+                })
+                retryable = err.is_retryable()
+                last_transient = retryable
+            }
+        }
+
+        if !retryable || attempt >= options.retries { break }
+        let (wait_ns, retry_ms) = sitemap_retry_delay_ns(attempt, retry_status, retry_headers)
+        if retry_ms is .Some(_) {
+            if last_error is .Some(err) {
+                last_error = .Some(SitemapLoadError { retry_after_ms: retry_ms, ..err.clone() })
+            }
+        }
+        // Respect both the server's Retry-After and the caller's aggregate wait budget:
+        // never retry early and never sleep past the remaining budget.
+        if wait_ns > wait_budget_ns { break }
+        wait_budget_ns -= wait_ns
+        if wait_ns > 0 {
+            std.time.sleep(std.time.nanos(wait_ns))
+        }
+        attempt += 1
+    }
+    SingleSitemapOutcome { error: last_error, transient: last_transient }
+}
+
+priv fn load_entries_internal(urls: [str], options: SitemapOptions) -> (Vec<SitemapEntry>, Vec<SitemapLoadError>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let queue: std.VecDeque<(str, u64)> = std.VecDeque.new()
+    let visited_depth: Map<str, u64> = Map.new()
+    for url in urls {
+        if !visited_depth.contains_str(url) {
+            visited_depth.insert(url.clone(), 0u64)
+            queue.push_back((url.clone(), 0u64))
+        }
+    }
+    let wait_budget_ns = to_ns(options.max_retry_wait_ms)
+    let entries: Vec<SitemapEntry> = []
+    let seen_pages: Set<str> = Set.new()
+    let errors: Vec<SitemapLoadError> = []
+    while queue.pop_front() is .Some(current) {
+        let (url, depth) = current
+        if options.max_depth is .Some(max) && depth > max { continue }
+        let outcome = fetch_single_sitemap_detailed(url, options, mut wait_budget_ns)
+        if outcome.error is .Some(err) {
+            errors.push(err)
+        }
+        for item in move outcome.items {
+            match move item {
+                .Sitemap(nested) => {
+                    let next_depth = depth + 1
+                    if options.max_depth is .Some(max) && next_depth > max { continue }
+                    match visited_depth.get_cloned_str(nested) {
+                        .None => {
+                            visited_depth.insert(nested.clone(), next_depth)
+                            queue.push_back((nested, next_depth))
+                        }
+                        .Some(prev_depth) => {
+                            if options.max_depth is .Some(_) && next_depth < prev_depth {
+                                visited_depth.insert(nested.clone(), next_depth)
+                                queue.push_back((nested, next_depth))
+                            }
+                        }
+                    }
+                }
+                .Url(page) => {
+                    if seen_pages.insert(page.loc.clone()) {
+                        entries.push(SitemapEntry { url: page, origin_sitemap_url: url.clone() })
+                    }
+                }
+            }
+        }
+    }
+    (entries, errors)
+}
+
+/// Traverse `urls` breadth-first, returning every discovered `SitemapEntry` with its origin sitemap URL.
+pub fn Sitemap.load_entries(urls: [str], options: SitemapOptions = SitemapOptions {}) -> Vec<SitemapEntry>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let (entries, _) = load_entries_internal(urls, options)
+    entries
+}
+
+/// Traverse `urls` breadth-first and collect all discovered page URLs plus any load/parse errors.
+pub fn Sitemap.load(urls: [str], options: SitemapOptions = SitemapOptions {}) -> Sitemap
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let (entries, errors) = load_entries_internal(urls, options)
+    let out: Vec<str> = []
+    for entry in move entries {
+        out.push(entry.url.loc)
+    }
+    Sitemap { urls: out, errors }
+}
+
+/// Try loading `<origin>/sitemap.xml` and `<origin>/sitemap.txt` for `url`.
+pub fn Sitemap.try_common_names(url: str, options: SitemapOptions = SitemapOptions {}) -> Sitemap
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let .Ok(parsed) = try std.url.parse(url) else { return Sitemap {} }
+    if parsed.scheme != "http" && parsed.scheme != "https" { return Sitemap {} }
+    let origin = parsed.origin()
+    Sitemap.load(["$origin/sitemap.xml", "$origin/sitemap.txt"], options)
+}

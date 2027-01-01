@@ -362,6 +362,111 @@ or error tracking.
   every storage (including request depth metadata) before mutating state or
   writing files.
 
+### Load sitemaps
+
+Use `discover_sitemaps`, `discover_sitemaps_detailed`, `Sitemap.load`, or
+`SitemapRequestLoader` to discover and stream URLs from XML `urlset` /
+`sitemapindex` documents, plain-text lists, and single- or multi-member
+gzipped `.gz` sitemaps.
+
+```blood
+let loader = crawlee.SitemapRequestLoader.open(options, store)?
+while !loader.is_finished() {
+    if loader.fetch_next() is .Some(request) {
+        // ... handle or enqueue request ...
+        loader.mark_handled(request)?
+    } else if loader.next_retry_delay_ms() is .Some(wait_ms) {
+        // remaining sitemaps are rate-limited until their Retry-After deadline:
+        // either save state and exit for a later run, or sleep `wait_ms` before retrying
+        loader.save(mut store)
+        break
+    }
+}
+for err in loader.errors() {
+    // inspect any permanently failed or retry-exhausted sitemaps
+}
+```
+
+- `sitemaps_from_robots` and `discover_sitemaps` read global `Sitemap:` lines
+  from `robots.txt` per origin and fall back to explicit sitemap inputs or
+  `HEAD` probes of `/sitemap.xml`, `/sitemap.txt`, and `/sitemap_index.xml`.
+  Servers that answer `405` or `501` to `HEAD` are treated as unsupported
+  rather than broken, and fallback `HEAD` failures never discard sitemaps
+  already declared in `robots.txt`. Network failures and 5xx/429 responses on
+  origins without discovered sitemaps fail discovery; `SitemapRequestLoader.open`
+  keeps failed discovery origins in `pendingDiscoverUrls` up to
+  `max_failed_runs` rounds so a subsequent run retries them without hanging
+  `while !loader.is_finished()`.
+- Sitemap responses allow up to `max(50 MiB, max_decompressed_bytes)` bytes,
+  honor `Retry-After` on 429/503 within a per-call `max_retry_wait_ms` budget
+  (default `60_000` ms — never retrying earlier than `Retry-After` and never
+  sleeping past the remaining budget; inspect `loader.retry_after_ms()` to see
+  when to return), and filter discovered links against the requested sitemap
+  URL (including after redirects). When a non-empty sitemap has every item
+  dropped by `enqueue_strategy`, a `SitemapErrorKind.Filtered` error is
+  recorded. `SameDomain` separates sites under common two-part ICANN public
+  suffixes (such as `.co.uk`, `.com.au`, `.co.jp`).
+- `SitemapRequestLoader` follows nested sitemap indexes up to `max_depth`
+  (reopening a previously pruned sitemap if a shallower path discovers it
+  later) without repeating visited sitemaps (including cycles), deduplicates
+  page URLs across sitemaps, buffers up to `max_buffer_size` pages at a time,
+  filters with `EnqueueStrategy` and `*` glob `include`/`exclude` patterns,
+  and feeds `HttpCrawler` via `fetch_next`/`mark_handled` or `enqueue_into`.
+- Permanent failures (HTTP 404/410/non-retryable 4xx, non-retryable transport
+  errors, malformed XML, corrupt/over-limit gzip, unsupported content-type,
+  all-filtered-out sitemaps) keep any partial `items_read`, record structured
+  `SitemapLoadError` entries on `Sitemap.errors` / `SitemapRequestLoader.errors()`
+  (deduplicated per URL and cleared on later recovery) and in saved state,
+  and count as done for `is_finished()` so `while !loader.is_finished()`
+  terminates cleanly. Always inspect `loader.errors()` and
+  `loader.failed_sitemaps()` after draining; call `loader.retry_failed()` to
+  explicitly re-queue failed sitemaps, or `loader.abort()` to stop early.
+- Transient failures (retryable transport errors, HTTP 408/429/5xx) stay open
+  across runs (`is_finished() == false` and saved back to `pendingSitemapUrls`
+  with partial `inProgressEntriesPerSitemap` preserved) up to `max_failed_runs`
+  rounds (default `3`), after which they become terminal so even an always-503
+  server terminates cleanly.
+- Call `save` / `save_to_dir` and `open` / `load_from_dir` to persist progress
+  under `CRAWLEE_SITEMAP_REQUEST_LOADER_STATE` in `KeyValueStore` in Crawlee's
+  JSON format. Completed sitemaps are not fetched again after a restart,
+  interrupted sitemaps resume without duplicating already-buffered pages, and
+  in-progress requests are re-queued first.
+
+### Resume a crawl from sitemaps
+
+Use `SitemapTandem` to checkpoint the loader and the [request list](#resume-a-request-list)
+together. Start with a fresh store so discovery runs for the new job.
+
+```blood
+let loader = crawlee.SitemapRequestLoader.open(options, crawlee.KeyValueStore.new())?
+let job = crawlee.SitemapTandem.new(move loader)
+let _ = job.read_chunk(100)?
+let _ = job.refill(100)
+job.save("storage")?
+let stats = crawler.run(mut job.context)
+job.save("storage")?
+```
+
+Repeat from `read_chunk` between runs until `job.is_finished()`. Each call reads
+up to 100 URLs in this example and returns the number of new seed keys.
+A chunk of duplicates can return zero. Check `job.pending_seeds()` before
+reading more if the queue fills faster than the crawler drains it.
+
+Check `job.loader.errors()` even after completion. If only rate-limited maps
+remain, save and wait for `job.loader.next_retry_delay_ms()` before resuming.
+Call `job.loader.retry_failed()` to reopen failed maps.
+
+Restart with `crawlee.SitemapTandem.load("storage", options)?` using the same
+options. Each save writes the crawl first, then replaces `request_list.json`
+with the pending seeds and loader progress in one step. Use `job.save` for
+both. Saving the loader separately in `job.context.store` can advance it
+before the queue reaches disk.
+
+After an interrupted save, the loader may read a sitemap again. Keep the
+source stable for replay. If the first save left no `request_list.json`,
+recreate the job and set `job.context = crawlee.Context.load("storage")?`
+before reading the first chunk.
+
 ## Limits
 
 The HTML parser follows the WHATWG tree construction rules, with scripting off.
@@ -389,7 +494,7 @@ Chromium tab and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
-This port lacks proxies, sitemaps, and adaptive crawling.
+This port lacks proxies and adaptive crawling.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
 ## Local crawl benchmarks
