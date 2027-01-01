@@ -204,9 +204,13 @@ priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
     let returned: u64 = 0
     for i in 0..pacer.hosts.len() {
         while pacer.hosts[i].waiting.pop_front() is .Some(request) {
+            if pacer.hosts[i].given_up {
+                let assert .Some(index) = context.requests.entry_by_key.get_cloned_str(request.unique_key)
+                context.requests.entries[index].postponed = true
+                returned += 1
+            }
             let reclaimed = try context.requests.reclaim(request)
             assert reclaimed is .Ok(_)
-            if pacer.hosts[i].given_up { returned += 1 }
         }
     }
     returned

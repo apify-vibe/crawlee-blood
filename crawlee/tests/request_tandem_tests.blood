@@ -1,0 +1,84 @@
+namespace crawlee
+
+test "request list restores interrupted work, reclaimed FIFO, depth and all request fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let a = Request.new("https://a.test/first")
+        let b = Request.new("https://a.test/second")
+        let c = Request.with_key("https://a.test/detail", "detail:3")
+        c.retry_count = 2
+        c.method = "POST"
+        c.payload = .Some("body")
+        c.label = .Some("DETAIL")
+        c.headers.insert("X-Test", "ok")
+        c.user_data = std.json.Value.parse(r#"{"meta":[1,null,true]}"#)?
+        let manager = RequestManagerTandem.new(RequestList.new([a.clone(), b.clone(), c.clone()])?)
+        assert manager.refill(2) == 2
+        assert manager.refill(2) == 0
+        let child = Request.new("https://a.test/child")
+        assert add_at_depth(mut manager.context.requests, child.clone(), 3)
+        let assert .Some(first) = manager.context.requests.fetch_next()
+        manager.context.requests.reclaim(first)?
+        assert manager.context.requests.fetch_next() == .Some(b.clone())
+        manager.context.push_data(.Str("row"))
+        manager.context.store.set("state", .Str("value"))
+        manager.save("storage")?
+        let restored = RequestManagerTandem.load("storage")?
+        assert restored.context.dataset.get_data() == [std.json.Value.Str("row")]
+        assert restored.context.store.get("state") == .Some(std.json.Value.Str("value"))
+        assert restored.list.handled_count() == 2
+        assert restored.refill(4) == 1
+        assert restored.list.is_finished()
+        assert !restored.is_finished()
+        for request in [b, child, a, c] {
+            let assert .Some(next) = restored.context.requests.fetch_next()
+            assert next == request
+            let index = entry_in_progress(restored.context.requests, next.unique_key)?
+            assert restored.context.requests.entries[index].depth == (if next.url.ends_with("/child") { 3u64 } else { 0u64 })
+            restored.context.requests.mark_handled(next)?
+        }
+        assert restored.is_finished()
+        restored.save("storage")?
+        let done = RequestManagerTandem.load("storage")?
+        assert done.is_finished()
+        assert done.refill(10) == 0
+        assert done.context.requests.handled_count() == 4
+    }
+}
+
+test "request list rejects inconsistent progress and preserves the last good save" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let manager = RequestManagerTandem.new(RequestList.stream())
+        assert manager.list.add(Request.new("https://a.test/a"))?
+        manager.save("storage")?
+        assert manager.refill(1) == 1
+        let start = begin_writes(mut manager.context)
+        let during: Option<()> = try manager.save("storage")
+        assert during is .None
+        end_writes(mut manager.context, start, .Ok(()))
+        manager.context = Context.new()
+        let mismatch: Option<()> = try manager.save("storage")
+        assert mismatch is .None
+        let good = RequestManagerTandem.load("storage")?
+        assert good.list.pending_count() == 1
+        assert !good.list.is_closed()
+        let path = request_list_path("storage")
+        let saved = read_json<RequestListState>(path)?
+        saved.transferred.push("unknown")
+        write_json(path, saved)?
+        let missing: Option<RequestManagerTandem> = try RequestManagerTandem.load("storage")
+        assert missing is .None
+        saved.transferred.clear()
+        saved.remaining.push(Request.new("https://a.test/a"))
+        write_json(path, saved)?
+        let duplicate: Option<RequestManagerTandem> = try RequestManagerTandem.load("storage")
+        assert duplicate is .None
+        saved.remaining.clear()
+        saved.version = 2
+        write_json(path, saved)?
+        let unknown: Option<RequestManagerTandem> = try RequestManagerTandem.load("storage")
+        assert unknown is .None
+        std.sys.write_text(path, "{")?
+        let broken: Option<RequestManagerTandem> = try RequestManagerTandem.load("storage")
+        assert broken is .None
+    }
+}

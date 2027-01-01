@@ -1,0 +1,284 @@
+namespace crawlee.tests
+
+priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn assert_restore_fails(mut tracker: crawlee.ErrorTracker, value: std.json.Value) needs { std.test.Asserts } {
+    match try tracker.restore_json(value) {
+        .Err(err) => assert err.path == "errorTracker"
+        .Ok(_) => assert false
+    }
+}
+
+test "merge_error_messages merges dynamic tokens and rejects overly general patterns" {
+    assert crawlee.merge_error_messages("a b c d", "a x y z") is .None
+    assert crawlee.merge_error_messages("a b", "a c") is .None
+    assert crawlee.merge_error_messages("foo bar", "baz qux") is .None
+    assert crawlee.merge_error_messages("_", "_") is .None
+    assert crawlee.merge_error_messages("a b c", "a d c") == .Some("a _ c")
+    assert crawlee.merge_error_messages("x a b c", "a b c y") == .Some("_ a b c _")
+    assert crawlee.merge_error_messages("Timeout after 1200 ms", "Timeout after 800 ms") == .Some("Timeout after _ ms")
+    assert crawlee.merge_error_messages("Timeout after 500 ms", "Timeout after _ ms") == .Some("Timeout after _ ms")
+    assert crawlee.merge_error_messages("same message", "same message") == .Some("same message")
+}
+
+test "similar messages merge into placeholders and accumulate counts" {
+    let tracker = crawlee.ErrorTracker.new()
+    tracker.add("HandlerFailed", "Timeout after 1200 ms")
+    tracker.add("HandlerFailed", "Timeout after 800 ms")
+    tracker.add("HandlerFailed", "Timeout after 500 ms")
+    tracker.add("HandlerFailed", "Connection refused on port 80")
+    tracker.add("HandlerFailed", "Connection refused on port 443")
+    tracker.add("Permanent", "Page not found")
+
+    assert tracker.total() == 6
+    assert tracker.unique_error_count() == 3
+    assert tracker.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 3, path: ["HandlerFailed", "Timeout after _ ms"] }
+        crawlee.ErrorGroupSummary { count: 2, path: ["HandlerFailed", "Connection refused on port _"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Permanent", "Page not found"] }
+    ]
+    assert tracker.most_popular_errors(2).len() == 2
+    assert tracker.most_popular_errors(0).is_empty()
+}
+
+test "most_popular_errors breaks count ties alphabetically by path" {
+    let tracker = crawlee.ErrorTracker.new()
+    tracker.add("Permanent", "Zebra failed")
+    tracker.add("HandlerFailed", "Beta failed")
+    tracker.add("HandlerFailed", "Alpha failed")
+
+    assert tracker.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 1, path: ["HandlerFailed", "Alpha failed"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["HandlerFailed", "Beta failed"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Permanent", "Zebra failed"] }
+    ]
+}
+
+test "merging combines counts with an existing placeholder sibling without duplicating it" {
+    let tracker = crawlee.ErrorTracker.new()
+    tracker.add("HandlerFailed", "Timeout after 1200 ms")
+    tracker.add("HandlerFailed", "Unrelated error")
+    tracker.add("HandlerFailed", "Timeout after _ ms")
+    tracker.add("HandlerFailed", "Timeout after _ ms")
+    tracker.add("HandlerFailed", "Timeout after 800 ms")
+
+    assert tracker.total() == 5
+    assert tracker.unique_error_count() == 2
+    assert tracker.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 4, path: ["HandlerFailed", "Timeout after _ ms"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["HandlerFailed", "Unrelated error"] }
+    ]
+}
+
+test "add_route_error groups all seven RouteError variants distinctly" {
+    let tracker = crawlee.ErrorTracker.new()
+    tracker.add_route_error(.NoHandler { label: .None })
+    tracker.add_route_error(.NoHandler { label: .Some("DETAIL") })
+    tracker.add_route_error(.NoHandler { label: .Some("LIST") })
+    tracker.add_route_error(.HandlerFailed { message: "boom" })
+    tracker.add_route_error(.Permanent { message: "forbidden" })
+    tracker.add_route_error(.RateLimited { message: "slow down", retry_after_ms: .Some(5000) })
+    tracker.add_route_error(.Session { message: "session expired" })
+    tracker.add_route_error(.Skipped { message: "disallowed" })
+    tracker.add_route_error(.Critical { message: "disk full" })
+
+    assert tracker.total() == 9
+    assert tracker.unique_error_count() == 8
+    assert tracker.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 2, path: ["NoHandler", "No handler for label _"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Critical", "disk full"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["HandlerFailed", "boom"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["NoHandler", "No default handler"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Permanent", "forbidden"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["RateLimited", "slow down"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Session", "session expired"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Skipped", "disallowed"] }
+    ]
+
+    let with_code = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_error_code: true })
+    with_code.add_route_error(.RateLimited { message: "slow down", retry_after_ms: .None })
+    with_code.add_route_error(.Session { message: "session expired" })
+    assert with_code.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 1, path: ["429", "RateLimited", "slow down"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["missing error code", "Session", "session expired"] }
+    ]
+}
+
+test "options control first-line vs full message, error code, empty type, and omitted levels" {
+    let first_only = crawlee.ErrorTracker.new()
+    first_only.add("HandlerFailed", "Failed to load\r\nstack line 1")
+    first_only.add("HandlerFailed", "Failed to load\nstack line 2")
+    first_only.add("", "Anonymous error")
+    assert first_only.total() == 3
+    assert first_only.unique_error_count() == 2
+    assert first_only.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 2, path: ["HandlerFailed", "Failed to load"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Error", "Anonymous error"] }
+    ]
+
+    let full = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_full_message: true })
+    assert full.options() == crawlee.ErrorTrackerOptions { show_full_message: true }
+    full.add("HandlerFailed", "Failed\nline alpha")
+    full.add("HandlerFailed", "Failed\nline beta")
+    assert full.unique_error_count() == 2
+
+    let with_code = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_error_code: true })
+    with_code.add("HandlerFailed", "Socket closed", .Some("ECONNRESET"))
+    with_code.add("HandlerFailed", "Socket closed", .None)
+    assert with_code.unique_error_count() == 2
+    assert with_code.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 1, path: ["ECONNRESET", "HandlerFailed", "Socket closed"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["missing error code", "HandlerFailed", "Socket closed"] }
+    ]
+
+    let by_type = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_error_message: false })
+    by_type.add("HandlerFailed", "First unrelated failure")
+    by_type.add("HandlerFailed", "Second completely different problem")
+    by_type.add("Permanent", "Gone")
+    assert by_type.total() == 3
+    assert by_type.unique_error_count() == 2
+    assert by_type.most_popular_errors(10) == [
+        crawlee.ErrorGroupSummary { count: 2, path: ["HandlerFailed"] }
+        crawlee.ErrorGroupSummary { count: 1, path: ["Permanent"] }
+    ]
+
+    let root_only = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions {
+        show_error_type: false
+        show_error_code: false
+        show_error_message: false
+    })
+    assert root_only.total() == 0
+    assert root_only.unique_error_count() == 0
+    root_only.add("HandlerFailed", "one")
+    root_only.add("Permanent", "two")
+    assert root_only.total() == 2
+    assert root_only.unique_error_count() == 1
+    assert root_only.most_popular_errors(10) == [crawlee.ErrorGroupSummary { count: 2, path: [] }]
+    assert root_only.to_json() == parse_json(r#"{"count":2}"#)?
+}
+
+test "to_json and restore_json round-trip state and reject invalid JSON" {
+    let tracker = crawlee.ErrorTracker.new()
+    tracker.add("HandlerFailed", "Timeout after 1200 ms")
+    tracker.add("HandlerFailed", "Timeout after 800 ms")
+    tracker.add("Permanent", "count")
+
+    let encoded = tracker.to_json()
+    assert encoded == parse_json(r#"{
+        "HandlerFailed": { "Timeout after _ ms": { "count": 2 } },
+        "Permanent": { "count": { "count": 1 } }
+    }"#)?
+
+    let restored = crawlee.ErrorTracker.new()
+    restored.restore_json(encoded)?
+    assert restored.to_json() == encoded
+    assert restored.total() == 3
+    assert restored.unique_error_count() == 2
+    assert restored.most_popular_errors(10) == tracker.most_popular_errors(10)
+
+    // Adding after restore continues merging into restored placeholder groups.
+    restored.add("HandlerFailed", "Timeout after 400 ms")
+    assert restored.total() == 4
+    assert restored.unique_error_count() == 2
+
+    // Root-level leaf round-trip.
+    let root_only = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions {
+        show_error_type: false
+        show_error_code: false
+        show_error_message: false
+    })
+    root_only.restore_json(parse_json(r#"{"count":5}"#)?)?
+    assert root_only.total() == 5
+    assert root_only.unique_error_count() == 1
+    assert root_only.to_json() == parse_json(r#"{"count":5}"#)?
+
+    // Invalid inputs fail with StorageError and leave existing state intact.
+    assert_restore_fails(mut restored, std.json.Value.Null)
+    assert_restore_fails(mut restored, parse_json("42")?)
+    assert_restore_fails(mut restored, parse_json(r#""text""#)?)
+    assert_restore_fails(mut restored, parse_json("[1, 2]")?)
+    assert_restore_fails(mut restored, parse_json("true")?)
+    assert_restore_fails(mut restored, parse_json(r#"{"count":"three"}"#)?)
+    assert_restore_fails(mut restored, parse_json(r#"{"count":-1}"#)?)
+    assert_restore_fails(mut restored, parse_json(r#"{"count":1.5}"#)?)
+    assert_restore_fails(mut restored, parse_json(r#"{"HandlerFailed":"bad"}"#)?)
+    assert_restore_fails(mut restored, parse_json(r#"{"HandlerFailed":{"msg":{"count":null}}}"#)?)
+    assert restored.total() == 4
+    assert restored.unique_error_count() == 2
+}
+
+test "reset clears all counts and groups while preserving options" {
+    let opts = crawlee.ErrorTrackerOptions { show_error_code: true }
+    let tracker = crawlee.ErrorTracker.new(opts)
+    tracker.add("HandlerFailed", "Timeout after 100 ms", .Some("ETIMEDOUT"))
+    tracker.add("Permanent", "Not found")
+    assert tracker.total() == 2
+    assert tracker.unique_error_count() == 2
+
+    tracker.reset()
+    assert tracker.options() == opts
+    assert tracker.total() == 0
+    assert tracker.unique_error_count() == 0
+    assert tracker.most_popular_errors(10).is_empty()
+    assert tracker.to_json() == parse_json("{}")?
+
+    tracker.add("HandlerFailed", "Fresh error", .Some("EPIPE"))
+    assert tracker.total() == 1
+    assert tracker.unique_error_count() == 1
+}
+
+test "restore_json rejects incompatible grouping depths and hybrid nodes, while allowing empty trees" {
+    let by_type = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_error_message: false })
+    by_type.add_route_error(.Permanent { message: "Gone" })
+    let depth1_json = by_type.to_json()
+
+    let default_tracker = crawlee.ErrorTracker.new()
+    default_tracker.add_route_error(.Permanent { message: "Gone" })
+    let depth2_json = default_tracker.to_json()
+
+    let with_code = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_error_code: true })
+    with_code.add_route_error(.Permanent { message: "Gone" })
+    let depth3_json = with_code.to_json()
+
+    let root_only = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions {
+        show_error_type: false
+        show_error_code: false
+        show_error_message: false
+    })
+    root_only.add_route_error(.Permanent { message: "Gone" })
+    let depth0_json = root_only.to_json()
+
+    // Mismatched depths are rejected instead of producing hybrid trees that lose counts later.
+    let reopen_default = crawlee.ErrorTracker.new()
+    assert_restore_fails(mut reopen_default, depth1_json)
+    assert_restore_fails(mut reopen_default, depth3_json)
+    assert_restore_fails(mut reopen_default, depth0_json)
+
+    let reopen_depth1 = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions { show_error_message: false })
+    assert_restore_fails(mut reopen_depth1, depth2_json)
+    assert_restore_fails(mut reopen_depth1, depth0_json)
+
+    let reopen_depth0 = crawlee.ErrorTracker.new(crawlee.ErrorTrackerOptions {
+        show_error_type: false
+        show_error_code: false
+        show_error_message: false
+    })
+    assert_restore_fails(mut reopen_depth0, depth1_json)
+    assert_restore_fails(mut reopen_depth0, depth2_json)
+
+    // Hybrid nodes and empty interior branches are rejected.
+    assert_restore_fails(mut reopen_default, parse_json(r#"{"Permanent":{"count":1,"Gone":{"count":2}}}"#)?)
+    assert_restore_fails(mut reopen_default, parse_json(r#"{"Permanent":{"Gone":{"count":1,"extra":2}}}"#)?)
+    assert_restore_fails(mut reopen_default, parse_json(r#"{"Permanent":{}}"#)?)
+
+    // Empty {} is valid for every options combination.
+    let empty = parse_json("{}")?
+    reopen_default.restore_json(empty)?
+    reopen_depth1.restore_json(empty)?
+    reopen_depth0.restore_json(empty)?
+    assert reopen_default.total() == 0
+    assert reopen_depth1.total() == 0
+    assert reopen_depth0.total() == 0
+}

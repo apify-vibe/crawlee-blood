@@ -117,8 +117,11 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
     let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
+    begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(request) {
-        note_start(mut pacer, request.url, std.sys.Clock.now())
+        let started = std.sys.Clock.now()
+        note_start(mut pacer, request.url, started)
+        let attempt = begin_request_attempt(mut context, mut request, started)
         let session: Option<SessionUse> = .None
         let loaded: Result<Page, RouteError> = match try wire_request(request, crawler.options) {
             .Ok(wire) => {
@@ -127,17 +130,33 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
             }
             .Err(error) => .Err(error.clone())
         }
+        let status_code = loaded_status_code(loaded)
         prepare_children(mut context, request, crawler.options.max_depth)
         let outcome = dispatch_page(crawler, request, mut context, move loaded, move session)
-        if replayable(request) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
-            refuse(mut pacer, request, retry_after_ms)
-        } else {
-            settle(mut pacer, mut context, mut stats, crawler, request, outcome)
-            if stats.critical_error is .Some(_) { break }
+        let ended = std.sys.Clock.now()
+        if replayable(request) && outcome is .Err(err) {
+            if err is .RateLimited { retry_after_ms, .. } {
+                let retry_count = request.retry_count
+                refuse(mut pacer, request.clone(), retry_after_ms)
+                complete_request_attempt(mut context, RequestOutcome {
+                    request
+                    attempt
+                    ended_at_ns: ended
+                    status_code
+                    postponed: true
+                    retry_count
+                    error: .Some(err.clone())
+                })
+                if !save(context, 0) { break }
+                continue
+            }
         }
+        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended)
+        if stats.critical_error is .Some(_) { break }
         if !save(context, 0) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
     let _ = save(context, u64.MAX)
     stats
 }
@@ -159,7 +178,10 @@ priv fn settle(
     mut stats: CrawlStats,
     crawler: HttpCrawler,
     request: Request,
+    attempt: RequestAttempt,
+    status_code: Option<u16>,
     outcome: Result<(), RouteError>,
+    ended_at_ns: u64,
 ) needs { std.sys.Clock } {
     if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
         let host = host_index(mut pacer, request.url)
@@ -169,12 +191,19 @@ priv fn settle(
     }
     if !replayable(request) && outcome is .Err(.Critical(message)) {
         stats.critical_error = .Some(message.clone())
-        finish_attempt(mut context, mut stats, mut pacer.limits, 0, crawler.on_failure, request, interrupted_write(request))
+        context.statistics.error_tracker.add_route_error(.Critical { message: message.clone() })
+        finish_attempt(
+            mut context, mut stats, mut pacer.limits, 0, crawler.on_failure,
+            request, attempt, status_code, interrupted_write(request), ended_at_ns,
+        )
         return
     }
     // A redirect or a failed handler can follow a successful write.
     let retries = if replayable(request) { crawler.options.max_request_retries } else { 0u64 }
-    finish_attempt(mut context, mut stats, mut pacer.limits, retries, crawler.on_failure, request, outcome)
+    finish_attempt(
+        mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
+        request, attempt, status_code, outcome, ended_at_ns,
+    )
 }
 
 /// Fetches and parses in batches of up to `concurrency` pages (clamped to 1 through 64).
@@ -212,11 +241,17 @@ priv fn drive_batches(
     let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     let stats = CrawlStats {}
+    begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(first) {
         let batch: Vec<Request> = [first]
         while batch.len() < limit {
             let .Go(request) = take_turn(mut pacer, mut context) else { break }
             batch.push(move request)
+        }
+        let batch_started = std.sys.Clock.now()
+        let req_attempts: Vec<RequestAttempt> = []
+        for idx in 0..batch.len() {
+            req_attempts.push(begin_request_attempt(mut context, mut batch[idx], batch_started))
         }
         let attempts = if config.respect_robots_txt {
             checked_pages(mut context, batch, config, mut policies)
@@ -228,16 +263,37 @@ priv fn drive_batches(
         let dispatch_start = if measure { std.sys.Clock.now() } else { 0u64 }
         let refused: Vec<(u64, Option<u64>)> = []
         for attempt in move attempts {
-            let Attempt { started, session, loaded } = move attempt
+            let Attempt { started, session, loaded, reused_robots_error } = move attempt
+            let req_attempt = req_attempts[i].clone()
             if stats.critical_error is .Some(_) {
                 // The handler doesn't run, so nobody judges the page, but its cookies count.
                 let interrupted = return_session(mut context, move session)
                 keep_session(mut context, move interrupted, .Err(.Critical { message: "interrupted" }))
+                let status_code: Option<u16> = if reused_robots_error {
+                    .None
+                } else {
+                    match loaded {
+                        .Some(page) => loaded_status_code(page)
+                        .None => .None
+                    }
+                }
+                let ended = std.sys.Clock.now()
                 if started is .Some(_) && !replayable(batch[i]) {
                     prepare_children(mut context, batch[i], config.max_depth)
-                    finish_attempt(mut context, mut stats, mut pacer.limits, 0, crawler.on_failure, batch[i], interrupted_write(batch[i]))
+                    finish_attempt(
+                        mut context, mut stats, mut pacer.limits, 0, crawler.on_failure,
+                        batch[i], req_attempt, status_code, interrupted_write(batch[i]), ended,
+                    )
                 } else {
                     defer_interrupted(mut pacer.limits, mut context, batch[i])
+                    complete_request_attempt(mut context, RequestOutcome {
+                        request: batch[i].clone()
+                        attempt: req_attempt
+                        ended_at_ns: ended
+                        status_code
+                        interrupted: true
+                        retry_count: batch[i].retry_count
+                    })
                 }
                 i += 1
                 continue
@@ -251,20 +307,45 @@ priv fn drive_batches(
                             activity.errors += 1
                         }
                     }
+                    let status_code: Option<u16> = if reused_robots_error { .None } else { loaded_status_code(page) }
                     prepare_children(mut context, batch[i], config.max_depth)
                     let outcome = dispatch_page(crawler, batch[i], mut context, move page, move session)
-                    if replayable(batch[i]) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
-                        refused.push((i, retry_after_ms))
-                    } else {
-                        settle(mut pacer, mut context, mut stats, crawler, batch[i], outcome)
+                    let ended = std.sys.Clock.now()
+                    if replayable(batch[i]) && outcome is .Err(err) {
+                        if err is .RateLimited { retry_after_ms, .. } {
+                            refused.push((i, retry_after_ms))
+                            complete_request_attempt(mut context, RequestOutcome {
+                                request: batch[i].clone()
+                                attempt: req_attempt
+                                ended_at_ns: ended
+                                status_code
+                                postponed: true
+                                retry_count: batch[i].retry_count
+                                error: .Some(err.clone())
+                            })
+                            i += 1
+                            continue
+                        }
                     }
+                    settle(
+                        mut pacer, mut context, mut stats, crawler,
+                        batch[i], req_attempt, status_code, outcome, ended,
+                    )
                 }
                 .None => {
                     // Only a redirect to a forbidden page gets here with a session.
                     let skipped = return_session(mut context, move session)
                     keep_session(mut context, move skipped, .Err(.Skipped { message: "robots.txt" }))
+                    let ended = std.sys.Clock.now()
                     finish(mut context, batch[i])
                     stats.requests_skipped += 1
+                    complete_request_attempt(mut context, RequestOutcome {
+                        request: batch[i].clone()
+                        attempt: req_attempt
+                        ended_at_ns: ended
+                        skipped: true
+                        retry_count: batch[i].retry_count
+                    })
                 }
             }
             i += 1
@@ -280,6 +361,7 @@ priv fn drive_batches(
         if !save(context, 0) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
     let _ = save(context, u64.MAX)
     stats
 }
@@ -311,6 +393,8 @@ priv struct Attempt {
     session: Option<SessionUse> = .None
     /// `None` if robots.txt forbids the page.
     loaded: Option<Result<Page, RouteError>> = .None
+    /// True when `loaded` reuses an earlier robots.txt lookup error in the same batch.
+    reused_robots_error: bool = false
 }
 
 priv fn dispatch_page(
@@ -338,6 +422,33 @@ priv fn dispatch_page(
             keep_session(mut context, move marked, outcome)
             outcome
         }
+    }
+}
+
+/// Extracts the HTTP status code observed on a page fetch, including 429/5xx/401/403 errors.
+priv fn loaded_status_code(loaded: Result<Page, RouteError>) -> Option<u16> {
+    match loaded {
+        .Ok(page) => .Some(page.status)
+        .Err(error) => error_status_code(error)
+    }
+}
+
+priv fn error_status_code(error: RouteError) -> Option<u16> {
+    let message = match error {
+        .HandlerFailed { message }
+        | .Session { message }
+        | .Skipped { message }
+        | .Critical { message }
+        | .Permanent { message }
+        | .RateLimited { message, .. } => message
+        .NoHandler { .. } => return .None
+    }
+    let parts = message.split(" responded with status ")
+    if parts.len() < 2 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+    match parsed {
+        .Some(code) if code >= 100 && code <= 599 => .Some(code.to_u16())
+        _ => .None
     }
 }
 

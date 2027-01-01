@@ -88,7 +88,7 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
         return BrowserRun { stats: checked, pid: child.pid() }
     }
     let handler = crawler.handler
-    let stats = crawl(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
+    let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
         match try rendered_text(port, request.url) {
             .Ok(text) => handler(request, text, mut inner).clone()
             .Err(error) => .Err(.HandlerFailed { message: error.message.clone() })
@@ -108,11 +108,26 @@ priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context) 
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
     let handler = crawler.handler
+    begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, { _, _ => true }) is .Some(request) {
+        let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
         let page = try checked_text(port, request.url, mut policies)
-        if page is .Err(.RateLimited { retry_after_ms, .. }) {
-            refuse(mut pacer, request, retry_after_ms)
-            continue
+        if page is .Err(err) {
+            if err is .RateLimited { retry_after_ms, .. } {
+                let ended = std.sys.Clock.now()
+                let retry_count = request.retry_count
+                refuse(mut pacer, request.clone(), retry_after_ms)
+                complete_request_attempt(mut context, RequestOutcome {
+                    request
+                    attempt
+                    ended_at_ns: ended
+                    status_code: error_status_code(err)
+                    postponed: true
+                    retry_count
+                    error: .Some(err.clone())
+                })
+                continue
+            }
         }
         accept(mut pacer, request.url)
         prepare_children(mut context, request, crawler.options.max_depth)
@@ -126,9 +141,13 @@ priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context) 
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }
-        finish_attempt(mut context, mut stats, mut pacer.limits, crawler.options.max_request_retries, crawler.on_failure, request, outcome)
+        finish_attempt(
+            mut context, mut stats, mut pacer.limits, crawler.options.max_request_retries,
+            crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(),
+        )
         if stats.critical_error is .Some(_) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
     stats
 }

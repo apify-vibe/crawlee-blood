@@ -1,0 +1,552 @@
+/// Deterministic fake-clock tests for `Statistics`, periodic logging, and checkpoint persistence.
+namespace crawlee.tests
+
+priv fn check_periodic_sink(line: str) {
+    assert line.starts_with("CrawlStats: requests=3 (ok=2, failed=1, skipped=1, retries=1), ")
+    assert line.contains("avg_ms=150, ")
+    assert line.contains("retry_histogram=[2,1], errors=1 (unique=1)")
+}
+
+priv fn fail_if_sink_called(_line: str) {
+    assert false
+}
+
+test "statistics defaults, state key, and empty snapshot" {
+    provide { std.sys.Clock.Test } {
+        let stats = crawlee.Statistics.new()
+        assert stats.id() == "0"
+        assert stats.persist_state_key() == "CRAWLEE_CRAWLER_STATISTICS_0"
+        assert stats.is_persist_enabled()
+        assert stats.requests_succeeded() == 0
+        assert stats.requests_failed() == 0
+        assert stats.requests_handled() == 0
+        assert stats.retry_histogram().is_empty()
+        assert stats.log_lines.is_empty()
+        assert crawlee.DEFAULT_LOG_INTERVAL_MS == 60_000
+        assert crawlee.STATISTICS_STATE_KEY_PREFIX == "CRAWLEE_CRAWLER_STATISTICS_"
+
+        let now = std.sys.Clock.now()
+        assert stats.calculate(now) == crawlee.CalculatedStatistics {}
+        assert stats.snapshot(now) == crawlee.StatisticsSnapshot {}
+        assert stats.format_log_line(now) == "Statistics: requests=0 (ok=0, failed=0, skipped=0, retries=0), rpm=0 (ok=0, failed=0), avg_ms=n/a, runtime_ms=0, retry_histogram=[], errors=0 (unique=0)"
+
+        let custom = crawlee.Statistics.new(crawlee.StatisticsOptions { id: "worker-7", persist_enabled: false })
+        assert custom.id() == "worker-7"
+        assert custom.persist_state_key() == "CRAWLEE_CRAWLER_STATISTICS_worker-7"
+        assert !custom.is_persist_enabled()
+    }
+}
+
+test "request durations track min, max, averages, discard, skipped, postponed, and status codes" {
+    provide { std.sys.Clock.Test } {
+        let stats = crawlee.Statistics.new()
+        stats.start(std.sys.Clock.now())
+
+        stats.record_request_start("a", std.sys.Clock.now())
+        std.time.sleep(std.time.millis(100))
+        stats.record_request_success("a", 0, std.sys.Clock.now())
+
+        stats.record_request_start("b", std.sys.Clock.now())
+        std.time.sleep(std.time.millis(250))
+        stats.record_request_success("b", 0, std.sys.Clock.now())
+
+        stats.record_request_start("c", std.sys.Clock.now())
+        std.time.sleep(std.time.millis(50))
+        stats.record_request_success("c", 0, std.sys.Clock.now())
+
+        // Failures must not pollute succeeded min or max durations.
+        stats.record_request_start("f1", std.sys.Clock.now())
+        std.time.sleep(std.time.millis(10))
+        stats.record_request_failure("f1", 0, std.sys.Clock.now())
+
+        stats.record_request_start("f2", std.sys.Clock.now())
+        std.time.sleep(std.time.millis(900))
+        stats.record_request_failure("f2", 0, std.sys.Clock.now())
+
+        // Discarded start records contribute 0ms if later completed without a fresh start.
+        stats.record_request_start("dropped", std.sys.Clock.now())
+        std.time.sleep(std.time.millis(500))
+        stats.discard_request_record("dropped")
+        stats.record_request_failure("dropped", 0, std.sys.Clock.now())
+
+        stats.record_skipped()
+        stats.record_skipped()
+        stats.record_postponed()
+        stats.record_postponed(3)
+        stats.register_status_code(200)
+        stats.register_status_code(500)
+        stats.register_status_code(200)
+        stats.register_status_code(404)
+        stats.register_status_code(500)
+        stats.register_status_code(500)
+
+        let snap = stats.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 3
+        assert snap.requests_failed == 3
+        assert snap.requests_total == 6
+        assert stats.requests_handled() == 6
+        assert snap.requests_skipped == 2
+        assert snap.requests_postponed == 4
+        assert snap.request_min_duration_ms == .Some(50)
+        assert snap.request_max_duration_ms == 250
+        assert snap.request_total_succeeded_duration_ms == 400
+        assert snap.request_total_failed_duration_ms == 910
+        assert snap.request_total_duration_ms == 1310
+        // 400 / 3 = 133.33 -> 133; 910 / 3 = 303.33 -> 303.
+        assert snap.request_avg_succeeded_duration_ms == .Some(133)
+        assert snap.request_avg_failed_duration_ms == .Some(303)
+
+        let expected_codes: Map<u16, u64> = Map.new()
+        expected_codes.insert(200u16, 2)
+        expected_codes.insert(404u16, 1)
+        expected_codes.insert(500u16, 3)
+        assert snap.requests_with_status_code == expected_codes
+
+        // Half-up rounding check: (100 + 101) / 2 = 100.5 -> 101.
+        let half = crawlee.Statistics.new()
+        half.record_success_ms(100, 0)
+        half.record_success_ms(101, 0)
+        assert half.calculate(0).request_avg_succeeded_duration_ms == .Some(101)
+    }
+}
+
+test "retry histogram moves entries across retries and counts restored mid-retry requests" {
+    let stats = crawlee.Statistics.new()
+
+    // Request A retries twice before succeeding.
+    stats.register_retry(1)
+    assert stats.retry_histogram() == [0, 1]
+    assert stats.snapshot(0).requests_retries == 1
+
+    stats.register_retry(2)
+    assert stats.retry_histogram() == [0, 0, 1]
+    assert stats.snapshot(0).requests_retries == 1
+
+    stats.record_success_ms(120, 2)
+    assert stats.retry_histogram() == [0, 0, 1]
+    assert stats.snapshot(0).requests_retries == 1
+
+    // Request B succeeds on first attempt.
+    stats.record_success_ms(50, 0)
+    assert stats.retry_histogram() == [1, 0, 1]
+
+    // Request C retries once and fails.
+    stats.register_retry(1)
+    assert stats.retry_histogram() == [1, 1, 1]
+    assert stats.snapshot(0).requests_retries == 2
+    stats.record_failure_ms(80, 1)
+    assert stats.retry_histogram() == [1, 1, 1]
+    assert stats.snapshot(0).requests_retries == 2
+
+    // Request D restored from a queue mid-retry without a prior register_retry in this process.
+    stats.record_success_ms(60, 3)
+    assert stats.retry_histogram() == [1, 1, 1, 1]
+    assert stats.snapshot(0).requests_retries == 3
+}
+
+test "retry histogram separates completed vs pending retries and bounds huge retry counts" {
+    // Repro A: two completed requests at the same retry bin without prior register_retry.
+    let repro_a = crawlee.Statistics.new()
+    repro_a.record_success_ms(60, 3)
+    repro_a.record_failure_ms(80, 3)
+    assert repro_a.retry_histogram() == [0, 0, 0, 2]
+    assert repro_a.snapshot(0).requests_retries == 2
+
+    // Repro B: a later register_retry(2) must never erase a completed request in bin 1.
+    let repro_b = crawlee.Statistics.new()
+    repro_b.record_success_ms(60, 1)
+    repro_b.register_retry(2)
+    repro_b.record_failure_ms(80, 2)
+    assert repro_b.retry_histogram() == [0, 1, 1]
+    assert repro_b.snapshot(0).requests_retries == 2
+
+    // Two concurrent requests both at retry 1: A completes at 1, B retries to 2 and fails at 2.
+    let concurrent = crawlee.Statistics.new()
+    concurrent.register_retry(1)
+    concurrent.register_retry(1)
+    assert concurrent.retry_histogram() == [0, 2]
+    assert concurrent.snapshot(0).requests_retries == 2
+    concurrent.record_success_ms(50, 1)
+    assert concurrent.retry_histogram() == [0, 2]
+    concurrent.register_retry(2)
+    assert concurrent.retry_histogram() == [0, 1, 1]
+    assert concurrent.snapshot(0).requests_retries == 2
+    concurrent.record_failure_ms(70, 2)
+    assert concurrent.retry_histogram() == [0, 1, 1]
+    assert concurrent.snapshot(0).requests_retries == 2
+
+    // Persist/restore mid-retry preserves pending retry slot without double counting on resume.
+    let mid = crawlee.Statistics.new(crawlee.StatisticsOptions { id: "mid-retry" })
+    mid.record_success_ms(40, 0)
+    mid.register_retry(1)
+    let store = crawlee.KeyValueStore.new()
+    mid.save(mut store, 1_000_000_000)
+    let resumed = crawlee.Statistics.open(crawlee.StatisticsOptions { id: "mid-retry" }, store, 2_000_000_000)?
+    assert resumed.retry_histogram() == [1, 1]
+    assert resumed.snapshot(2_000_000_000).requests_retries == 1
+    resumed.record_success_ms(90, 1)
+    assert resumed.retry_histogram() == [1, 1]
+    assert resumed.snapshot(2_000_000_000).requests_retries == 1
+
+    // Repro C: u64.MAX and huge retry counts saturate safely at MAX_RETRY_HISTOGRAM_INDEX without overflow or OOM.
+    let bounded = crawlee.Statistics.new()
+    bounded.register_retry(0)
+    assert bounded.retry_histogram().is_empty()
+    bounded.register_retry(u64.MAX)
+    bounded.record_success_ms(10, u64.MAX)
+    bounded.record_failure_ms(20, 10_000_000)
+    let hist = bounded.retry_histogram()
+    assert hist.len() == crawlee.MAX_RETRY_HISTOGRAM_INDEX + 1
+    assert hist[crawlee.MAX_RETRY_HISTOGRAM_INDEX] == 2
+    assert bounded.snapshot(0).requests_retries == 2
+
+    // Oversized or inconsistent pendingRetryHistogram / pendingRetriesByKey JSON is rejected.
+    let bad_pending = std.json.Value.parse(
+        r#"{"requestsSucceeded":0,"requestsFailed":0,"requestsRetries":1,"crawlerRuntimeMillis":0,"requestRetryHistogram":[0,1],"pendingRetryHistogram":[0,2],"errors":{},"retryErrors":{}}"#,
+    )?
+    assert (try bounded.restore_json(bad_pending, 0)) is .Err(_)
+
+    let bad_keyed_zero = std.json.Value.parse(
+        r#"{"requestsSucceeded":0,"requestsFailed":0,"requestsRetries":1,"crawlerRuntimeMillis":0,"requestRetryHistogram":[1,1],"pendingRetriesByKey":{"a":0},"errors":{},"retryErrors":{}}"#,
+    )?
+    assert (try bounded.restore_json(bad_keyed_zero, 0)) is .Err(_)
+
+    let bad_keyed_overflow = std.json.Value.parse(
+        r#"{"requestsSucceeded":0,"requestsFailed":0,"requestsRetries":1,"crawlerRuntimeMillis":0,"requestRetryHistogram":[0,1],"pendingRetriesByKey":{"a":2000},"errors":{},"retryErrors":{}}"#,
+    )?
+    assert (try bounded.restore_json(bad_keyed_overflow, 0)) is .Err(_)
+
+    let bad_keyed_exceeds = std.json.Value.parse(
+        r#"{"requestsSucceeded":0,"requestsFailed":0,"requestsRetries":2,"crawlerRuntimeMillis":0,"requestRetryHistogram":[0,1],"pendingRetriesByKey":{"a":1,"b":1},"errors":{},"retryErrors":{}}"#,
+    )?
+    assert (try bounded.restore_json(bad_keyed_exceeds, 0)) is .Err(_)
+
+    // Keyed pending retries persist sorted keys and isolate keys from each other across restore.
+    let keyed_stats = crawlee.Statistics.new(crawlee.StatisticsOptions { id: "keyed-retry" })
+    keyed_stats.register_request_retry("req-b", 1)
+    keyed_stats.register_request_retry("req-a", 1)
+    keyed_stats.register_request_retry("req-a", 2)
+    let encoded_keyed = keyed_stats.to_json(0)
+    assert encoded_keyed.get("pendingRetriesByKey")?.encode() == r#"{"req-a":2,"req-b":1}"#
+    let restored_keyed = crawlee.Statistics.new(crawlee.StatisticsOptions { id: "keyed-retry" })
+    restored_keyed.restore_json(encoded_keyed, 0)?
+    assert restored_keyed.retry_histogram() == [0, 1, 1]
+    assert restored_keyed.snapshot(0).requests_retries == 2
+    // Completing an unrelated key at retry 1 must not steal req-b's pending slot.
+    restored_keyed.record_request_success("req-c", 1, 0)
+    assert restored_keyed.retry_histogram() == [0, 2, 1]
+    assert restored_keyed.snapshot(0).requests_retries == 3
+    // Skipping req-b moves req-b's own pending slot to completed without changing totals.
+    restored_keyed.record_request_skipped("req-b", 1)
+    assert restored_keyed.retry_histogram() == [0, 2, 1]
+    assert restored_keyed.snapshot(0).requests_retries == 3
+    assert restored_keyed.snapshot(0).requests_skipped == 1
+    // Completing req-a consumes its own pending bin 2 without double-counting.
+    restored_keyed.record_request_failure("req-a", 2, 0)
+    assert restored_keyed.retry_histogram() == [0, 2, 1]
+    assert restored_keyed.snapshot(0).requests_retries == 3
+}
+
+test "per-minute rates and multi-run runtime exclude downtime between runs" {
+    provide { std.sys.Clock.Test } {
+        let stats = crawlee.Statistics.new()
+        stats.start(std.sys.Clock.now())
+
+        // 40 seconds elapsed: 5 succeeded, 3 failed (8 total).
+        // succeeded_per_min: 5 * 60_000 / 40_000 = 7.5 -> rounded to 8.
+        // failed_per_min: 3 * 60_000 / 40_000 = 4.5 -> floored to 4.
+        // total_per_min: 8 * 60_000 / 40_000 = 12 -> 12.
+        std.time.sleep(std.time.seconds(40))
+        for _ in 0..5 { stats.record_success_ms(100, 0) }
+        for _ in 0..3 { stats.record_failure_ms(50, 0) }
+
+        let mid = stats.calculate(std.sys.Clock.now())
+        assert mid.crawler_runtime_ms == 40_000
+        assert mid.requests_succeeded_per_minute == 8
+        assert mid.requests_failed_per_minute == 4
+        assert mid.requests_per_minute == 12
+
+        stats.finish(std.sys.Clock.now())
+        let finished_at = std.sys.Clock.now() / 1_000_000
+
+        // 60 seconds of downtime while stopped must not increase runtime.
+        std.time.sleep(std.time.seconds(60))
+        assert stats.runtime_ms(std.sys.Clock.now()) == 40_000
+        assert stats.snapshot(std.sys.Clock.now()).crawler_finished_at_ms == .Some(finished_at)
+
+        // Second run adds 20 seconds -> 60 seconds total active runtime.
+        stats.start(std.sys.Clock.now())
+        assert stats.snapshot(std.sys.Clock.now()).crawler_started_at_ms == .Some(0)
+        assert stats.snapshot(std.sys.Clock.now()).crawler_finished_at_ms is .None
+        std.time.sleep(std.time.seconds(20))
+        let second = stats.calculate(std.sys.Clock.now())
+        assert second.crawler_runtime_ms == 60_000
+        assert second.requests_succeeded_per_minute == 5
+        assert second.requests_failed_per_minute == 3
+        assert second.requests_per_minute == 8
+    }
+}
+
+test "periodic logging fires on interval, formats exact line, and invokes sink" {
+    provide { std.sys.Clock.Test } {
+        let stats = crawlee.Statistics.new(crawlee.StatisticsOptions {
+            log_interval_ms: 10_000
+            log_message: "CrawlStats"
+        })
+        stats.start(std.sys.Clock.now())
+        stats.record_success_ms(100, 0)
+        stats.record_success_ms(200, 0)
+        stats.register_retry(1)
+        stats.record_failure_ms(50, 1)
+        stats.record_skipped()
+        stats.error_tracker.add("NetworkError", "connection reset", .Some("ECONNRESET"))
+
+        let sink_calls: u64 = 0
+        // 5s < 10s: no log emitted yet.
+        std.time.sleep(std.time.seconds(5))
+        assert stats.maybe_log_with(std.sys.Clock.now()) { line =>
+            check_periodic_sink(line)
+            sink_calls += 1
+        } is .None
+        assert sink_calls == 0
+        assert stats.log_lines.is_empty()
+
+        // +5s = 10s: first periodic log line fires and invokes sink.
+        std.time.sleep(std.time.seconds(5))
+        let expected_10s = "CrawlStats: requests=3 (ok=2, failed=1, skipped=1, retries=1), rpm=18 (ok=12, failed=6), avg_ms=150, runtime_ms=10000, retry_histogram=[2,1], errors=1 (unique=1)"
+        assert stats.maybe_log_with(std.sys.Clock.now()) { line =>
+            check_periodic_sink(line)
+            sink_calls += 1
+        } == .Some(expected_10s.clone())
+        assert sink_calls == 1
+        assert stats.log_lines == [expected_10s.clone()]
+
+        // +9s = 19s: still before the next 10s window.
+        std.time.sleep(std.time.seconds(9))
+        assert stats.maybe_log(std.sys.Clock.now()) is .None
+
+        // +1s = 20s: second periodic log line fires.
+        std.time.sleep(std.time.seconds(1))
+        let expected_20s = "CrawlStats: requests=3 (ok=2, failed=1, skipped=1, retries=1), rpm=9 (ok=6, failed=3), avg_ms=150, runtime_ms=20000, retry_histogram=[2,1], errors=1 (unique=1)"
+        assert stats.maybe_log_with(std.sys.Clock.now()) { line =>
+            check_periodic_sink(line)
+            sink_calls += 1
+        } == .Some(expected_20s.clone())
+        assert sink_calls == 2
+        assert stats.log_lines == [expected_10s, expected_20s]
+
+        // log_interval_ms == 0 disables periodic logging and never invokes sink.
+        let disabled = crawlee.Statistics.new(crawlee.StatisticsOptions {
+            log_interval_ms: 0
+        })
+        disabled.start(std.sys.Clock.now())
+        std.time.sleep(std.time.seconds(120))
+        assert disabled.maybe_log_with(std.sys.Clock.now()) { line => fail_if_sink_called(line) } is .None
+        assert disabled.log_lines.is_empty()
+    }
+}
+
+test "checkpoints, maybe_checkpoint, and JSON restore preserve state and reject malformed JSON" {
+    provide { std.sys.Clock.Test } {
+        // persist_enabled: false skips checkpoint writes.
+        let no_persist = crawlee.Statistics.new(crawlee.StatisticsOptions {
+            id: "off"
+            checkpoint_interval_ms: 5_000
+            persist_enabled: false
+        })
+        let empty_store = crawlee.KeyValueStore.new()
+        no_persist.start(std.sys.Clock.now())
+        std.time.sleep(std.time.seconds(10))
+        no_persist.checkpoint(mut empty_store, std.sys.Clock.now())
+        assert !no_persist.maybe_checkpoint(mut empty_store, std.sys.Clock.now())
+        assert empty_store.get(no_persist.persist_state_key()) is .None
+
+        // Periodic checkpoint and explicit checkpoint into KeyValueStore.
+        let options = crawlee.StatisticsOptions {
+            id: "custom"
+            checkpoint_interval_ms: 10_000
+            persist_enabled: true
+        }
+        let stats = crawlee.Statistics.new(options)
+        let store = crawlee.KeyValueStore.new()
+        stats.start(std.sys.Clock.now())
+        stats.record_success_ms(120, 0)
+        stats.record_success_ms(280, 0)
+        stats.register_retry(1)
+        stats.record_failure_ms(75, 1)
+        stats.record_skipped()
+        stats.record_postponed(2)
+        stats.register_status_code(503)
+        stats.register_status_code(200)
+        stats.register_status_code(200)
+        stats.error_tracker.add("RouteError", "permanent failure", .Some("E_PERM"))
+        stats.error_tracker_retry.add_route_error(.HandlerFailed { message: "temporary timeout" })
+
+        std.time.sleep(std.time.seconds(5))
+        assert !stats.maybe_checkpoint(mut store, std.sys.Clock.now())
+        assert store.get(stats.persist_state_key()) is .None
+
+        std.time.sleep(std.time.seconds(5))
+        assert stats.maybe_checkpoint(mut store, std.sys.Clock.now())
+        let assert .Some(record) = store.get("CRAWLEE_CRAWLER_STATISTICS_custom")
+        assert record.get("statsId")?.as_str() == .Some("custom")
+        assert record.get("requestsSucceeded")?.as_u64() == .Some(2)
+        assert record.get("requestsFailed")?.as_u64() == .Some(1)
+        assert record.get("requestsSkipped")?.as_u64() == .Some(1)
+        assert record.get("requestsPostponed")?.as_u64() == .Some(2)
+        assert record.get("requestsRetries")?.as_u64() == .Some(1)
+        assert record.get("crawlerRuntimeMillis")?.as_u64() == .Some(10_000)
+        assert record.get("statsPersistedAtMillis")?.as_u64() == .Some(20_000)
+        // Keys in requestsWithStatusCode are sorted numerically.
+        assert record.get("requestsWithStatusCode")?.encode() == r#"{"200":2,"503":1}"#
+
+        let reopened = crawlee.Statistics.open(crawlee.StatisticsOptions { id: "custom" }, store, std.sys.Clock.now())?
+        let snap = reopened.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 2
+        assert snap.requests_failed == 1
+        assert snap.requests_skipped == 1
+        assert snap.requests_postponed == 2
+        assert snap.requests_retries == 1
+        assert snap.request_min_duration_ms == .Some(120)
+        assert snap.request_max_duration_ms == 280
+        assert snap.request_total_succeeded_duration_ms == 400
+        assert snap.request_total_failed_duration_ms == 75
+        assert snap.crawler_runtime_ms == 10_000
+        assert snap.stats_persisted_at_ms == .Some(20_000)
+        assert snap.request_retry_histogram == [2, 1]
+        assert reopened.error_tracker.total() == 1
+        assert reopened.error_tracker.unique_error_count() == 1
+        assert reopened.error_tracker_retry.total() == 1
+
+        // Malformed records fail with StorageError and leave existing statistics untouched.
+        let bad_payloads = [
+            "42",
+            r#"{"requestsFailed":0,"requestsRetries":0,"crawlerRuntimeMillis":0,"requestRetryHistogram":[],"errors":{},"retryErrors":{}}"#,
+            r#"{"requestsSucceeded":1,"requestsFailed":0,"requestsRetries":0,"crawlerRuntimeMillis":0,"requestRetryHistogram":"bad","errors":{},"retryErrors":{}}"#,
+            r#"{"requestsSucceeded":1,"requestsFailed":0,"requestsRetries":0,"crawlerRuntimeMillis":0,"requestRetryHistogram":[],"requestsWithStatusCode":{"abc":1},"errors":{},"retryErrors":{}}"#,
+            r#"{"requestsSucceeded":1,"requestsFailed":0,"requestsRetries":0,"crawlerRuntimeMillis":0,"requestRetryHistogram":[],"errors":123,"retryErrors":{}}"#,
+        ]
+        for bad in bad_payloads {
+            let parsed = std.json.Value.parse(bad)?
+            assert (try reopened.restore_json(parsed, std.sys.Clock.now())) is .Err(_)
+        }
+        assert reopened.requests_succeeded() == 2
+        assert reopened.error_tracker.total() == 1
+    }
+}
+
+test "save_to_dir and load_from_dir preserve INPUT, errors, and continue runtime after restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let initial_store = crawlee.KeyValueStore.new()
+        let input = std.json.Value.parse(r#"{"startUrls":["https://example.org"]}"#)?
+        initial_store.set("INPUT", input.clone())
+        initial_store.save("storage")?
+
+        let stats = crawlee.Statistics.new(crawlee.StatisticsOptions { id: "run-1" })
+        stats.start(std.sys.Clock.now())
+        std.time.sleep(std.time.seconds(15))
+        stats.record_success_ms(200, 0)
+        stats.register_retry(1)
+        stats.record_failure_ms(90, 1)
+        stats.register_status_code(200)
+        stats.register_status_code(502)
+        stats.error_tracker.add("HttpError", "bad gateway", .Some("502"))
+        stats.error_tracker_retry.add("HttpError", "retrying gateway", .Some("502"))
+        stats.finish(std.sys.Clock.now())
+        stats.save_to_dir("storage", std.sys.Clock.now())?
+
+        // INPUT in the same KeyValueStore directory survives statistics persistence.
+        assert crawlee.KeyValueStore.load("storage")?.get("INPUT") == .Some(input)
+
+        // Simulate a fresh process whose monotonic test clock starts back at 0.
+        provide { std.sys.Clock.Test } {
+            let loaded = crawlee.Statistics.load_from_dir(
+                crawlee.StatisticsOptions { id: "run-1" },
+                "storage",
+                std.sys.Clock.now(),
+            )?
+            assert loaded.requests_succeeded() == 1
+            assert loaded.requests_failed() == 1
+            assert loaded.retry_histogram() == [1, 1]
+            assert loaded.runtime_ms(std.sys.Clock.now()) == 15_000
+            assert loaded.error_tracker.total() == 1
+            assert loaded.error_tracker_retry.total() == 1
+
+            loaded.start(std.sys.Clock.now())
+            std.time.sleep(std.time.seconds(5))
+            assert loaded.runtime_ms(std.sys.Clock.now()) == 20_000
+            let expected_codes: Map<u16, u64> = Map.new()
+            expected_codes.insert(200u16, 1)
+            expected_codes.insert(502u16, 1)
+            assert loaded.snapshot(std.sys.Clock.now()).requests_with_status_code == expected_codes
+
+            loaded.reset()
+            assert loaded.id() == "run-1"
+            assert loaded.persist_state_key() == "CRAWLEE_CRAWLER_STATISTICS_run-1"
+            assert loaded.snapshot(std.sys.Clock.now()) == crawlee.StatisticsSnapshot {}
+            assert loaded.error_tracker.total() == 0
+            assert loaded.error_tracker_retry.total() == 0
+            assert loaded.log_lines.is_empty()
+        }
+    }
+}
+
+test "reopening statistics with incompatible ErrorTrackerOptions fails with StorageError" {
+    provide { std.sys.Clock.Test } {
+        // Repro: save Permanent error with show_error_message=false, reopen with defaults -> must fail.
+        let store = crawlee.KeyValueStore.new()
+        let saved = crawlee.Statistics.new(crawlee.StatisticsOptions {
+            id: "opts-mismatch"
+            error_tracker: crawlee.ErrorTrackerOptions { show_error_message: false }
+        })
+        saved.error_tracker.add_route_error(.Permanent { message: "Gone" })
+        saved.save(mut store, std.sys.Clock.now())
+
+        assert (try crawlee.Statistics.open(
+            crawlee.StatisticsOptions { id: "opts-mismatch" },
+            store,
+            std.sys.Clock.now(),
+        )) is .Err(_)
+
+        // Same-depth mismatch (swapping show_error_type for show_error_code, or toggling show_full_message)
+        // is also rejected via persisted errorTrackerOptions.
+        let swapped = crawlee.StatisticsOptions {
+            id: "opts-mismatch"
+            error_tracker: crawlee.ErrorTrackerOptions {
+                show_error_type: false
+                show_error_code: true
+                show_error_message: false
+            }
+        }
+        assert (try crawlee.Statistics.open(swapped, store, std.sys.Clock.now())) is .Err(_)
+
+        let full_msg = crawlee.StatisticsOptions {
+            id: "opts-mismatch"
+            error_tracker: crawlee.ErrorTrackerOptions {
+                show_error_message: false
+                show_full_message: true
+            }
+        }
+        assert (try crawlee.Statistics.open(full_msg, store, std.sys.Clock.now())) is .Err(_)
+
+        // Same check on error_tracker_retry, including hand-crafted JSON without errorTrackerOptions.
+        let retry_only_store = crawlee.KeyValueStore.new()
+        let retry_saved = crawlee.Statistics.new(crawlee.StatisticsOptions {
+            id: "retry-mismatch"
+            error_tracker: crawlee.ErrorTrackerOptions { show_error_message: false }
+        })
+        retry_saved.error_tracker_retry.add_route_error(.HandlerFailed { message: "Timeout" })
+        retry_saved.save(mut retry_only_store, std.sys.Clock.now())
+        assert (try crawlee.Statistics.open(
+            crawlee.StatisticsOptions { id: "retry-mismatch" },
+            retry_only_store,
+            std.sys.Clock.now(),
+        )) is .Err(_)
+
+        let legacy_retry_mismatch = std.json.Value.parse(
+            r#"{"requestsSucceeded":0,"requestsFailed":0,"requestsRetries":1,"crawlerRuntimeMillis":0,"requestRetryHistogram":[0,1],"errors":{},"retryErrors":{"HandlerFailed":{"count":1}}}"#,
+        )?
+        let target = crawlee.Statistics.new()
+        assert (try target.restore_json(legacy_retry_mismatch, std.sys.Clock.now())) is .Err(_)
+    }
+}

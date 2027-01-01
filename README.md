@@ -190,8 +190,11 @@ It goes on from the last checkpoint and ignores start URLs that it already knows
   queued, and that page is lost. Add every link each time. The queue ignores
   the ones it knows.
 - Each checkpoint rewrites all files. Choose a longer interval for large crawls.
-- `max_requests`, the statistics and the pauses of hosts start anew with each run.
-  Sessions and their cookies aren't saved either.
+- `max_requests`, per-run `CrawlStats`, and the pauses of hosts start anew with
+  each run, while `context.statistics` persists in the key-value store. A crash
+  between saving the key-value store and saving the request queue can cause
+  replayed requests to be counted again in persisted statistics. Sessions and
+  their cookies aren't saved either.
 
 `BasicCrawler` and `HttpCrawler` have `run_with_checkpoints`. For `HttpCrawler` it
 takes the concurrency as its last argument, and `run_autoscaled_with_checkpoints`
@@ -212,6 +215,60 @@ visits up to 50 distinct request keys across the seeds and their direct links.
 - Seeds start at depth zero. Each request a handler adds, including through
   `enqueue_links`, is one level deeper. At the limit the handler still runs,
   but additions return zero. Set `max_depth: 0` to visit only seeds.
+
+### Resume a request list
+
+Use `RequestList.new` for a fixed set of seeds. For input that arrives in
+chunks, call `RequestList.stream()`, `add(request)?` for each seed, then
+`close()` after the last chunk. An empty stream stays open until you close it.
+For a paged source, call `job.list.add_chunk(requests, next_cursor)?` and
+save the job before acknowledging the chunk. After a restart, continue
+from `job.list.cursor()`.
+
+```blood
+let seeds = crawlee.RequestList.new([crawlee.Request.new(url) for url in urls])?
+let job = crawlee.RequestManagerTandem.new(move seeds)
+let _ = job.refill(100)
+job.save("storage")?
+let stats = crawler.run(mut job.context)
+job.save("storage")?
+```
+
+Call `refill(100)` before each run to top up to 100 waiting seeds. Links
+and requests postponed after HTTP 429 do not use these slots. The queue
+tries fresh seeds before postponed work. If a link matches a seed already
+in the list, the queue uses the seed's data, label, and depth zero. A later
+chunk can still replace a waiting link. Handled keys stay handled, and
+retries keep their own data. Supply all seeds up front when labels or
+depth limits must apply from the first run.
+
+Repeat until `job.is_finished()`. Stop on critical errors. If a run makes
+no progress, check for a depth limit, postponed requests, or an empty open
+stream before trying again. `max_requests` limits each run. Set a separate
+budget in your loop to limit the entire job.
+
+Save before the first run. Use the same directory for `run_with_checkpoints`
+and `job.save`. Restart with `let job = crawlee.RequestManagerTandem.load("storage")?`.
+If the first save stopped before creating `request_list.json`, rebuild
+the list from the original source. If the crawler already wrote checkpoints,
+set `job.context = crawlee.Context.load("storage")?` before refilling or saving.
+
+Save between runs to a directory dedicated to this job. The tandem saves
+the crawl through `Context.save`, then atomically replaces `request_list.json`
+with the cursor, transferred keys, pending seeds, and stream status.
+After a crash following a checkpoint, an older list can offer a seed again.
+The queue ignores any key it already knows. Loading fails if a transferred
+key is missing from the queue.
+
+Use a JSON object for `user_data`. Set labels through `Request.label` and
+leave `user_data.__crawlee.crawlDepth` to the queue. An invalid seed raises
+`StorageError` before the list accepts the chunk or advances its cursor.
+
+Each save rewrites all request files and transferred keys. With 100,000
+seeds in batches of 100, saving before and after each run means 2,000 saves.
+Keep credentials out of requests. The job holds known keys and queued
+records in memory. The [checkpoint limits](#continue-after-a-crash) on
+repeating requests, dataset writes, and external effects also apply here.
 
 ### Adjust HTTP concurrency to load
 
@@ -270,6 +327,40 @@ With checks enabled, `BrowserCrawler` accepts HTTP and HTTPS documents.
 HTTPS. Chromium handles page requests separately. The check covers document
 navigation while DevTools is attached. It doesn't filter images, scripts,
 or later background traffic. Use trusted URLs and an isolated browser.
+
+### Track statistics and errors
+
+Every `Context` carries a `Statistics` instance (`context.statistics`), updated
+through one request start point and one result point across `BasicCrawler`,
+`HttpCrawler` (sequential, concurrent, and autoscaled), and `BrowserCrawler`
+(including `robots.txt` checks). Failed handler rollbacks never undo statistics
+or error tracking.
+
+- `Statistics` records request counts (`succeeded`, `failed`, `skipped`,
+  `postponed`, `retries`), request durations (min and max cover **succeeded**
+  requests only; average and total are tracked separately for succeeded and
+  failed requests), the `request_retry_histogram`, HTTP status code counts
+  (`requests_with_status_code` records HTTP page responses including 401/403/429/5xx
+  and `robots.txt` `429`s once per HTTP response, omitting normal `robots.txt`
+  200/4xx lookups, intermediate redirect hops, and Chromium page statuses), and
+  per-minute rates. `BasicCrawler.run` uses a fixed clock (`0`); use
+  `BasicCrawler.run_timed`, `run_timed_with`, or `run_with_checkpoints` for
+  request durations and throughput timings.
+- `error_tracker` (final failures and critical stops) and `error_tracker_retry`
+  (retried attempts and 429 postponements) group errors by type, optional code,
+  and message, merging differing tokens in similar messages into `_`.
+- Periodic log lines are emitted on `log_interval_ms` into `statistics.log_lines`
+  (or via `maybe_log_with`). Checkpoints (`Context.save` / `Context.load`,
+  `Context.checkpoint` / `Context.load_checkpoint`, `run_with_checkpoints`,
+  periodic `checkpoint_interval_ms`, and crawl end) persist statistics, error
+  groups, and `errorTrackerOptions` under `CRAWLEE_CRAWLER_STATISTICS_<id>` in
+  the key-value store, continuing active runtime across restarts without
+  counting downtime. A crash between saving the key-value store and saving the
+  request queue can cause replayed requests to be counted again in persisted
+  statistics (counts include replayed attempts). Both `Context.save` and
+  `Context.checkpoint` refuse to run inside a handler transaction and validate
+  every storage (including request depth metadata) before mutating state or
+  writing files.
 
 ## Limits
 

@@ -142,6 +142,27 @@ test "route errors: critical stops never replay a started POST or PATCH" {
                     assert recorded(context) == (if concurrency == 1 { ["POST"] } else { ["POST", "PATCH"] })
                     assert hits.count { path => path == "/data" } == 1
                     assert hits.count { path => path == "/page/1" } == 1
+                    assert context.statistics.requests_failed() == failures
+                    assert context.statistics.requests_succeeded() == 3 - failures
+                    if concurrency == 1 {
+                        assert context.statistics.error_tracker.total() == 2
+                        assert context.statistics.error_tracker.most_popular_errors(10) == [
+                            crawlee.ErrorGroupSummary { count: 1, path: ["Critical", "stop now"] }
+                            crawlee.ErrorGroupSummary {
+                                count: 1
+                                path: ["Permanent", "Interrupted POST may have reached the server. Check before resubmitting."]
+                            }
+                        ]
+                    } else {
+                        assert context.statistics.error_tracker.total() == 3
+                        assert context.statistics.error_tracker.most_popular_errors(10) == [
+                            crawlee.ErrorGroupSummary {
+                                count: 2
+                                path: ["Permanent", "Interrupted _ may have reached the server. Check before resubmitting."]
+                            }
+                            crawlee.ErrorGroupSummary { count: 1, path: ["Critical", "stop now"] }
+                        ]
+                    }
                 }
             }
         }
