@@ -3,6 +3,7 @@
 #
 #   scripts/test.sh                  check, lint, test, examples, Actor and benchmark smoke
 #   scripts/test.sh actor            offline Actor and API integration tests only
+#   scripts/test.sh reliability      soak crawls with injected faults, see reliability/README.md
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page
 #   scripts/test.sh test -k NAME     any single blood command instead
@@ -44,7 +45,7 @@ run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
 suite=(-e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash scripts/in-container.sh)
 
-if [[ ${1:-test} == test || ${1:-} == actor ]]; then
+if [[ ${1:-test} == test || ${1:-} == actor || ${1:-} == reliability ]]; then
     fixture=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
 fi
 
@@ -60,6 +61,21 @@ if [[ $# == 0 || ${1:-} == actor ]]; then
         tar -C /tmp -xf -
         exec python /test_actor.py
     '
+    if [[ $# != 0 ]]; then exit 0; fi
+fi
+
+if [[ $# == 0 || ${1:-} == reliability ]]; then
+    echo "== Reliability on loopback"
+    "${run[@]}" -e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash -ec '
+        export HOME=/tmp/home
+        install -d -m 700 "$HOME" "$HOME/.cache" "$HOME/.cache/blood"
+        blood build --release --offline examples.fault_probe.main -o /tmp/fault_probe >&2
+        tar -C /tmp -cf - fault_probe
+    ' | "${run[@]}" -i -v "$PWD/reliability:/reliability:ro" \
+        -v "$PWD/docs/parity.md:/parity.md:ro" --entrypoint sh "$fixture" -ec '
+        tar -C /tmp -xf -
+        exec python /reliability/run.py "$@"
+    ' reliability "${@:2}"
     if [[ $# != 0 ]]; then exit 0; fi
 fi
 

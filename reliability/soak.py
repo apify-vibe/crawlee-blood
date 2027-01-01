@@ -1,0 +1,169 @@
+"""Crawl random broken sites with BLOOD and check that no request is lost, doubled or stuck.
+
+  soak.py [--seconds 20] [--seed N] [--pages 250]
+
+Every round has its own seed, which decides the site, the faults and the crawler options. A failure
+prints the seed. To repeat that one round, run `scripts/test.sh reliability soak --seed N --seconds 0`.
+"""
+import argparse
+import json
+import random
+import subprocess
+import sys
+import time
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+from faults import FaultSite, Page, STALLS, random_site, serve
+
+PROBE = "/tmp/fault_probe"
+TIMEOUT_MS = 1000
+MAX_FAULTS = 3
+# Two more than the worst page needs, so that a busy machine doesn't fail the round.
+MAX_RETRIES = MAX_FAULTS + 2
+DEADLINE_S = 120
+
+
+def options_for(seed):
+    """The same seed always gives the same crawl."""
+    rng = random.Random(f"options {seed}")
+    job = {"concurrency": rng.choice((1, 2, 4, 16, 64)), "maxRetries": MAX_RETRIES, "timeoutMs": TIMEOUT_MS}
+    if rng.random() < 0.3:
+        job["respectRobots"] = True
+    if rng.random() < 0.4:
+        job["maxRequests"] = rng.randint(5, 60)
+    return job
+
+
+def crawl(job, deadline=DEADLINE_S):
+    """Run the probe and return its rows. A crawl that doesn't end counts as stuck."""
+    try:
+        done = subprocess.run([PROBE, json.dumps(job)], capture_output=True, text=True, timeout=deadline)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"stuck: the crawl didn't end within {deadline} s") from None
+    if done.returncode:
+        raise AssertionError(f"the crawler exited with {done.returncode}: {done.stderr[-2000:]}")
+    return [json.loads(line) for line in done.stdout.splitlines()]
+
+
+def problems(rows, site, origin, alive, failed, job):
+    """Everything that differs from a correct crawl, in words."""
+    found = []
+    # A request keeps the URL of the first link to it, fragment included.
+    rows = [{**row, "url": row["url"].split("#")[0]} if "url" in row else row for row in rows]
+    saved = Counter(row["url"] for row in rows if row["event"] == "page")
+    given_up = Counter(row["url"] for row in rows if row["event"] == "failed")
+    url = {i: f"{origin}/p/{i}" for i in alive | failed}
+    expect_saved = Counter(url[i] for i in alive)
+    expect_failed = Counter(url[i] for i in failed)
+    for name, have, want in (("saved", saved, expect_saved), ("failed", given_up, expect_failed)):
+        if lost := want - have:
+            found.append(f"{name}: missing {dict(lost)}")
+        if extra := have - want:
+            found.append(f"{name}: not expected {dict(extra)}")
+
+    for row in rows:
+        if row["event"] != "page" or not row["url"].startswith(f"{origin}/p/"):
+            continue
+        number = row["url"].rsplit("/", 1)[1]
+        if (row["status"], row["title"], row["end"]) != (200, f"Page {number}", f"END {number}"):
+            found.append(f"wrong content: {row}")
+
+    stats = [row for row in rows if row["event"] == "stats"]
+    for name, want in (("finished", len(alive)), ("failed", len(failed)), ("skipped", 0), ("postponed", 0)):
+        have = sum(run[name] for run in stats)
+        if have != want:
+            found.append(f"stats: {name} is {have}, expected {want}")
+    if "maxRequests" in job:
+        for run in stats:
+            if run["finished"] + run["failed"] > job["maxRequests"]:
+                found.append(f"stats: more than {job['maxRequests']} requests in {run}")
+
+    hits = site.by_path()
+    for path in set(hits) - {f"/p/{i}" for i in alive | failed} - {"/robots.txt"}:
+        found.append(f"server: {path} was asked for, which no page links to")
+    for i in alive:
+        good = [hit for hit in hits[f"/p/{i}"] if hit.complete]
+        # An answer that took half the timeout may have come too late for the client.
+        on_time = [hit for hit in good if hit.ended - hit.started < TIMEOUT_MS / 2000]
+        if len(on_time) > 1:
+            found.append(f"server: /p/{i} was fetched {len(on_time)} times after it worked")
+    for i in failed:
+        if len(hits[f"/p/{i}"]) < MAX_RETRIES + 1:
+            found.append(f"server: /p/{i} was given up after {len(hits[f'/p/{i}'])} tries, expected {MAX_RETRIES + 1}")
+    for path, asked in hits.items():
+        for hit in asked:
+            if hit.fault in STALLS and hit.ended - hit.started > TIMEOUT_MS / 1000 + 3:
+                found.append(f"server: {path} was held for {hit.ended - hit.started:.1f} s, past the timeout")
+    return found
+
+
+def play(seed, pages):
+    job = options_for(seed)
+    site_pages, alive, failed = random_site(seed, pages, MAX_FAULTS)
+    if job.get("respectRobots"):
+        rules = Page(b"User-agent: *\nDisallow: /trap\n", headers={"Content-Type": "text/plain"})
+        rules.faults = (random.Random(f"robots {seed}").choice(("reset", "stall", "short_body")),)
+        site_pages["/robots.txt"] = rules
+    site = FaultSite(site_pages, stall_s=TIMEOUT_MS / 1000 + 5)
+    started = time.monotonic()
+    with serve(site) as origin:
+        rows = crawl({**job, "urls": [f"{origin}/p/0"]})
+        found = problems(rows, site, origin, alive, failed, job)
+    return job, found, {
+        "pages": len(alive) + len(failed), "failed": len(failed), "requests": len(site.hits),
+        "faults": Counter(hit.fault for hit in site.hits if hit.fault), "seconds": time.monotonic() - started,
+    }
+
+
+def attempt(seed, pages):
+    """One round: its seed, options, problems and numbers."""
+    try:
+        return seed, *play(seed, pages)
+    except AssertionError as error:
+        return seed, options_for(seed), [str(error)], None
+
+
+def main(arguments):
+    parser = argparse.ArgumentParser(prog="soak")
+    parser.add_argument("--seconds", type=float, default=20, help="start new rounds for this long")
+    parser.add_argument("--seed", type=int, default=1, help="of the first round")
+    parser.add_argument("--pages", type=int, default=250)
+    parser.add_argument("--parallel", type=int, default=6, help="rounds at the same time, they mostly wait")
+    options = parser.parse_args(arguments)
+    end = time.monotonic() + options.seconds
+    seed, rounds, broken, faults = options.seed, 0, [], Counter()
+    pages = requests = 0
+    with ThreadPoolExecutor(options.parallel) as pool:
+        running = set()
+        while True:
+            while len(running) < options.parallel and (seed == options.seed or time.monotonic() < end):
+                running.add(pool.submit(attempt, seed, options.pages))
+                seed += 1
+            if not running:
+                break
+            done, running = wait(running, return_when=FIRST_COMPLETED)
+            for played, job, found, seen in sorted((future.result() for future in done), key=lambda r: r[0]):
+                rounds += 1
+                line = "no result"
+                if seen:
+                    pages += seen["pages"]
+                    requests += seen["requests"]
+                    faults += seen["faults"]
+                    line = (f"{seen['pages']} pages, {seen['failed']} dead, {seen['requests']} requests, "
+                            f"{seen['seconds']:.1f} s")
+                print(f"seed {played}: {line}, {json.dumps(job)}", flush=True)
+                for problem in found[:10]:
+                    print(f"  PROBLEM {problem[:600]}", flush=True)
+                if found:
+                    broken.append(played)
+    print(f"faults: {dict(faults.most_common())}")
+    if broken:
+        print(f"FAILED soak: seeds {sorted(broken)} of {rounds} rounds")
+        return 1
+    print(f"OK soak: {rounds} rounds, {pages} pages, {requests} requests, none lost, doubled or stuck")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

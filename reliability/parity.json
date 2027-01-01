@@ -1,0 +1,2359 @@
+{
+ "status 200": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "status 400": {
+  "blood": {
+   "result": [
+    "a 400 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 400 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+ },
+ "status 401": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x10"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "split",
+  "why": "Python changes the session up to 10 times and doesn't count that as a retry. BLOOD and JavaScript use the normal retries."
+ },
+ "status 403": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x10"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "split",
+  "why": "Python changes the session up to 10 times and doesn't count that as a retry. BLOOD and JavaScript use the normal retries."
+ },
+ "status 404": {
+  "blood": {
+   "result": [
+    "a 404 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 404 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+ },
+ "status 410": {
+  "blood": {
+   "result": [
+    "a 410 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 410 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+ },
+ "status 418": {
+  "blood": {
+   "result": [
+    "a 418 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 418 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+ },
+ "status 500": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "status 503": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "status 204": {
+  "blood": {
+   "result": [
+    "a 204 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 204 null end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 204 null end=None"
+   ],
+   "gets": "a"
+  }
+ },
+ "status 404 with a link": {
+  "blood": {
+   "result": [
+    "a 404 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 404 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "split",
+  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+ },
+ "empty 200": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  }
+ },
+ "redirect 301": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "redirect 302": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "redirect 303": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "redirect 307": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "redirect 308": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "redirect to a known page": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b x2"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b x2"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b x2"
+  }
+ },
+ "redirect to itself": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x11"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x42"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x22"
+  },
+  "verdict": "choice",
+  "why": "All three give up. BLOOD and JavaScript stop after 10 redirects, Python after 20. BLOOD doesn't retry, because the next try would end the same way."
+ },
+ "10 redirects": {
+  "blood": {
+   "result": [
+    "0 -> 10 200 \"Goal\""
+   ],
+   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "python": {
+   "result": [
+    "0 -> 10 200 \"Goal\""
+   ],
+   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "js": {
+   "result": [
+    "0 -> 10 200 \"Goal\""
+   ],
+   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+  }
+ },
+ "11 redirects": {
+  "blood": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "python": {
+   "result": [
+    "0 -> 11 200 \"Goal\""
+   ],
+   "gets": "0, 1, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "js": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
+  },
+  "verdict": "choice",
+  "why": "BLOOD and JavaScript stop after 10 redirects, Python after 20. In BLOOD `max_redirects` changes that. BLOOD doesn't retry it."
+ },
+ "20 redirects": {
+  "blood": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "python": {
+   "result": [
+    "0 -> 20 200 \"Goal\""
+   ],
+   "gets": "0, 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 2, 20, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "js": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
+  },
+  "verdict": "choice",
+  "why": "BLOOD and JavaScript stop after 10 redirects, Python after 20. In BLOOD `max_redirects` changes that. BLOOD doesn't retry it."
+ },
+ "21 redirects": {
+  "blood": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+  },
+  "python": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0 x2, 1 x2, 10 x2, 11 x2, 12 x2, 13 x2, 14 x2, 15 x2, 16 x2, 17 x2, 18 x2, 19 x2, 2 x2, 20 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
+  },
+  "js": {
+   "result": [
+    "0 failed"
+   ],
+   "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
+  },
+  "verdict": "choice",
+  "why": "All three give up. BLOOD and JavaScript stop after 10 redirects, Python after 20. BLOOD doesn't retry, because the next try would end the same way."
+ },
+ "redirect without a location": {
+  "blood": {
+   "result": [
+    "a 302 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 302 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 302 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "redirect to another host": {
+  "blood": {
+   "result": [
+    "a -> other:b 200 \"B\"",
+    "other:c 200 \"C\""
+   ],
+   "gets": "a, b, c"
+  },
+  "python": {
+   "result": [
+    "a -> other:b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a -> other:b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "fix",
+  "why": "`enqueue_links` compares links with the host of the loaded page, so a redirect takes the crawl to another site and it stays there. Both Crawlees compare with the host of the request."
+ },
+ "relative links after a redirect": {
+  "blood": {
+   "result": [
+    "a -> deep/b 200 \"B\"",
+    "deep/c 200 \"C\""
+   ],
+   "gets": "a, deep/b, deep/c"
+  },
+  "python": {
+   "result": [
+    "a -> deep/b 200 \"B\"",
+    "deep/c 200 \"C\""
+   ],
+   "gets": "a, deep/b, deep/c"
+  },
+  "js": {
+   "result": [
+    "a -> deep/b 200 \"B\"",
+    "deep/c 200 \"C\""
+   ],
+   "gets": "a, deep/b, deep/c"
+  }
+ },
+ "stall once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "stall_body once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "close once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "reset once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "reset_body once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "short_body once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "short_chunked once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "garbage once": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "fix",
+  "why": "The HTTP package calls an unreadable answer permanent, so there is no retry. The page would have worked the second time."
+ },
+ "500 once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "403 once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "stall always": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "close always": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x4"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "choice",
+  "why": "The HTTP package repeats a GET once by itself if the connection closes without an answer. So each try can cost two requests."
+ },
+ "short_body always": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "garbage always": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "fix",
+  "why": "Same cause as `garbage once`: no retry after an unreadable answer."
+ },
+ "body slower than the timeout": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "chunked body": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "body until close": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "content type application/json": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Python parses every body as HTML. BLOOD and JavaScript don't parse JSON."
+ },
+ "content type text/plain": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "verdict": "choice",
+  "why": "JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document."
+ },
+ "content type application/xml": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "content type application/xhtml+xml": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "content type image/png": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "verdict": "choice",
+  "why": "JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document."
+ },
+ "content type application/octet-stream": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "verdict": "choice",
+  "why": "JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document."
+ },
+ "content type None": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "JavaScript refuses a page without a content type. BLOOD and Python read it as HTML."
+ },
+ "charset in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"Caf�\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "missing",
+  "why": "BLOOD reads every body as UTF-8."
+ },
+ "charset in a meta tag": {
+  "blood": {
+   "result": [
+    "a 200 \"Caf�\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Caf�\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "missing",
+  "why": "BLOOD reads every body as UTF-8. JavaScript misses the meta tag too."
+ },
+ "invalid UTF-8": {
+  "blood": {
+   "result": [
+    "a 200 \"Caf�\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Caf�\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Caf�\""
+   ],
+   "gets": "a"
+  }
+ },
+ "gzip body": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "missing",
+  "why": "BLOOD doesn't decompress. It also doesn't notice: the page counts as finished, with unreadable text and no links. It doesn't ask for compression, so only servers that compress anyway are affected."
+ },
+ "link: same page, two fragments": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b#1 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b#1 -> b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b#1 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "split",
+  "why": "Python removes the fragment from the loaded URL. The pages fetched are the same."
+ },
+ "link: only a fragment": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: empty": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: query in another order": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b?x=1&y=2 200 \"B\"",
+    "b?y=2&x=1 200 \"B\""
+   ],
+   "gets": "a, b?x=1&y=2, b?y=2&x=1"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b?x=1&y=2 200 \"B\""
+   ],
+   "gets": "a, b?x=1&y=2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b?x=1&y=2 200 \"B\""
+   ],
+   "gets": "a, b?x=1&y=2"
+  },
+  "verdict": "missing",
+  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+ },
+ "link: utm parameters": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\"",
+    "b?utm_source=x 200 \"B\""
+   ],
+   "gets": "a, b, b?utm_source=x"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "missing",
+  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+ },
+ "link: empty query": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\"",
+    "b? 200 \"B\""
+   ],
+   "gets": "a, b, b?"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "missing",
+  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+ },
+ "link: trailing slash": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\"",
+    "b/ 200 \"B\""
+   ],
+   "gets": "a, b, b/"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "missing",
+  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+ },
+ "link: upper and lower case": {
+  "blood": {
+   "result": [
+    "B 200 \"B\"",
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "B, a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "B 200 \"B\"",
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "B, a, b"
+  },
+  "verdict": "split",
+  "why": "Python ignores upper and lower case in the whole URL and loses the second page. BLOOD and JavaScript fetch both."
+ },
+ "link: dot segments": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: spaces around": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: space inside": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b%20c 200 \"B\""
+   ],
+   "gets": "a, b%20c"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b%20c 200 \"B\""
+   ],
+   "gets": "a, b%20c"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b%20c 200 \"B\""
+   ],
+   "gets": "a, b%20c"
+  }
+ },
+ "link: not ASCII": {
+  "blood": {
+   "result": [
+    "%C3%A9 200 \"B\"",
+    "a 200 \"A\""
+   ],
+   "gets": "%C3%A9, a"
+  },
+  "python": {
+   "result": [
+    "%C3%A9 200 \"B\"",
+    "a 200 \"A\""
+   ],
+   "gets": "%C3%A9, a"
+  },
+  "js": {
+   "result": [
+    "%C3%A9 200 \"B\"",
+    "a 200 \"A\""
+   ],
+   "gets": "%C3%A9, a"
+  }
+ },
+ "link: escaped letter": {
+  "blood": {
+   "result": [
+    "%62 200 \"B\"",
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "%62, a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "%62 200 \"B\"",
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "%62, a, b"
+  },
+  "verdict": "split",
+  "why": "Python treats `%62` and `b` as one URL. BLOOD and JavaScript fetch both."
+ },
+ "link: backslash": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "x%5C..%5Cb failed"
+   ],
+   "gets": "a, x%5C..%5Cb"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "split",
+  "why": "Python escapes the backslash. BLOOD and JavaScript read it as a slash, as browsers do."
+ },
+ "link: other schemes": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: upper-case scheme": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: without a scheme": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: another host": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: invalid URL": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: base element": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "deep/b 200 \"B\""
+   ],
+   "gets": "a, deep/b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "deep/b 200 \"B\""
+   ],
+   "gets": "a, deep/b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "deep/b 200 \"B\""
+   ],
+   "gets": "a, deep/b"
+  }
+ },
+ "link: nofollow": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: area": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: link element": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: frame": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: SVG": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: in a comment": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: in a script": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  }
+ },
+ "link: in noscript": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "link: in a template": {
+  "blood": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "verdict": "split",
+  "why": "JavaScript follows links inside a `template`. BLOOD and Python don't, and a browser doesn't show them."
+ },
+ "seeds with two fragments": {
+  "blood": {
+   "result": [
+    "a#1 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a#1 -> a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a#1 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Python removes the fragment from the loaded URL. The pages fetched are the same."
+ },
+ "the same seed twice": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "broken markup 1": {
+  "blood": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "broken markup 2": {
+  "blood": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "broken markup 3": {
+  "blood": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "broken markup 4": {
+  "blood": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "broken markup 5": {
+  "blood": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "broken markup 6": {
+  "blood": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Page 1\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b"
+  }
+ },
+ "title with spaces": {
+  "blood": {
+   "result": [
+    "a 200 \"  A \\n  B \""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"  A \\n  B \""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"  A \\n  B \""
+   ],
+   "gets": "a"
+  }
+ },
+ "title with references": {
+  "blood": {
+   "result": [
+    "a 200 \"A & B © é\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A & B © é\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A & B © é\""
+   ],
+   "gets": "a"
+  }
+ },
+ "two titles": {
+  "blood": {
+   "result": [
+    "a 200 \"First\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"First\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"First\""
+   ],
+   "gets": "a"
+  }
+ },
+ "title in an SVG only": {
+  "blood": {
+   "result": [
+    "a 200 \"Icon\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Icon\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Icon\""
+   ],
+   "gets": "a"
+  }
+ },
+ "handler fails first": {
+  "blood": {
+   "result": [
+    "fail-first/a 200 \"T\""
+   ],
+   "gets": "fail-first/a x2"
+  },
+  "python": {
+   "result": [
+    "fail-first/a 200 \"T\""
+   ],
+   "gets": "fail-first/a x2"
+  },
+  "js": {
+   "result": [
+    "fail-first/a 200 \"T\""
+   ],
+   "gets": "fail-first/a x2"
+  }
+ },
+ "handler fails after saving": {
+  "blood": {
+   "result": [
+    "b 200 \"B\"",
+    "fail-last/a 200 \"T\"",
+    "fail-last/a 200 \"T\""
+   ],
+   "gets": "b, fail-last/a x2"
+  },
+  "python": {
+   "result": [
+    "b 200 \"B\"",
+    "fail-last/a 200 \"T\""
+   ],
+   "gets": "b, fail-last/a x2"
+  },
+  "js": {
+   "result": [
+    "b 200 \"B\"",
+    "fail-last/a 200 \"T\"",
+    "fail-last/a 200 \"T\""
+   ],
+   "gets": "b, fail-last/a x2"
+  },
+  "verdict": "fix",
+  "why": "Rows that a handler saved before it failed stay, so the retry saves them again. Python drops them. JavaScript has the same problem as BLOOD."
+ },
+ "at most 3 requests": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "c0 200 \"C0\"",
+    "c1 200 \"C1\""
+   ],
+   "gets": "a c0 c1"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "c0 200 \"C0\"",
+    "c1 200 \"C1\""
+   ],
+   "gets": "a c0 c1"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "c0 200 \"C0\"",
+    "c1 200 \"C1\""
+   ],
+   "gets": "a c0 c1"
+  }
+ },
+ "depth 2": {
+  "blood": {
+   "result": [
+    "0 200 \"D0\"",
+    "1 200 \"D1\"",
+    "2 200 \"D2\""
+   ],
+   "gets": "0 1 2"
+  },
+  "python": {
+   "result": [
+    "0 200 \"D0\"",
+    "1 200 \"D1\"",
+    "2 200 \"D2\""
+   ],
+   "gets": "0 1 2"
+  },
+  "js": {
+   "result": [
+    "0 200 \"D0\"",
+    "1 200 \"D1\"",
+    "2 200 \"D2\""
+   ],
+   "gets": "0 1 2"
+  }
+ },
+ "order with one retry": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "c0 200 \"C0\"",
+    "c1 200 \"C1\"",
+    "c2 200 \"C2\"",
+    "c3 200 \"C3\"",
+    "c4 200 \"C4\"",
+    "c5 200 \"C5\""
+   ],
+   "gets": "a c0 c1 c2 c3 c4 c5 c1"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "c0 200 \"C0\"",
+    "c1 200 \"C1\"",
+    "c2 200 \"C2\"",
+    "c3 200 \"C3\"",
+    "c4 200 \"C4\"",
+    "c5 200 \"C5\""
+   ],
+   "gets": "a c0 c1 c2 c3 c4 c5 c1"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "c0 200 \"C0\"",
+    "c1 200 \"C1\"",
+    "c2 200 \"C2\"",
+    "c3 200 \"C3\"",
+    "c4 200 \"C4\"",
+    "c5 200 \"C5\""
+   ],
+   "gets": "a c0 c1 c2 c3 c4 c5 c1"
+  }
+ },
+ "429 once": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a a b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a b a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a b a"
+  },
+  "verdict": "choice",
+  "why": "A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session."
+ },
+ "429 with Retry-After: 1": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a a b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a b a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a b a"
+  },
+  "verdict": "choice",
+  "why": "A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session."
+ },
+ "429 with Retry-After: 3600": {
+  "blood": {
+   "result": [],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed",
+    "b 200 \"B\""
+   ],
+   "gets": "a b a a a a a a a a a"
+  },
+  "js": {
+   "result": [
+    "a failed",
+    "b 200 \"B\""
+   ],
+   "gets": "a b a"
+  },
+  "verdict": "choice",
+  "why": "BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`."
+ },
+ "robots.txt": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop no/b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop no/b"
+  },
+  "verdict": "choice",
+  "why": "BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page."
+ },
+ "robots.txt is missing": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/b no/but-this hop no/b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/b no/but-this hop no/b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/b no/but-this hop no/b"
+  }
+ },
+ "robots.txt fails with 500": {
+  "blood": {
+   "result": [],
+   "gets": "/robots.txt"
+  },
+  "python": {
+   "result": [],
+   "gets": "/robots.txt"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/b no/but-this hop no/b"
+  },
+  "verdict": "split",
+  "why": "BLOOD and Python skip a site whose robots.txt fails with a server error, as RFC 9309 asks. JavaScript crawls it."
+ }
+}

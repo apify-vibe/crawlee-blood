@@ -19,6 +19,11 @@ The [queue test](scripts/python_queue.py) uses crawlee-python 1.11.9 in the
 benchmark image to write a fresh queue for BLOOD to load. The public HTTPS
 test stays off.
 
+The suite also runs the [reliability tests](reliability/README.md): soak crawls
+against a server that times out, resets connections and cuts pages off, and a
+[comparison with both Crawlees](docs/parity.md) on 106 scenarios.
+`scripts/test.sh reliability` runs only these.
+
 To run either example on its own, use
 
 ```sh

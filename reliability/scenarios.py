@@ -1,0 +1,137 @@
+"""What the three crawlers are compared on. Each scenario has its own folder on one site."""
+import gzip
+
+from faults import BROKEN_MARKUP, CUTS, Page, page_body
+
+OTHER_HOST = "127.0.0.2"
+
+
+def html(title="T", links=(), rest=""):
+    anchors = "".join(f'<a href="{link}">x</a>' for link in links)
+    return f"<title>{title}</title>{anchors}{rest}<p id=end>END</p>".encode()
+
+
+def moved(to, status=302):
+    return Page(b"", status, {"Location": to})
+
+
+def main_site(port):
+    """Scenario name -> (pages by relative path, start paths). Crawled together, one retry."""
+    found = {}
+
+    def add(name, pages, starts=("a",)):
+        found[name] = ({path: page if isinstance(page, Page) else Page(page) for path, page in pages.items()}, starts)
+
+    for status in (200, 400, 401, 403, 404, 410, 418, 500, 503):
+        add(f"status {status}", {"a": Page(html(), status)})
+    add("status 204", {"a": Page(b"", 204)})
+    add("status 404 with a link", {"a": Page(html(links=["b"]), 404), "b": html("B")})
+    add("empty 200", {"a": b""})
+
+    for status in (301, 302, 303, 307, 308):
+        add(f"redirect {status}", {"a": moved("b", status), "b": html("B")})
+    add("redirect to a known page", {"a": moved("b"), "b": html("B")}, ("a", "b"))
+    add("redirect to itself", {"a": moved("a")})
+    for hops in (10, 11, 20, 21):
+        chain = {f"{i}": moved(f"{i + 1}") for i in range(hops)}
+        add(f"{hops} redirects", {**chain, f"{hops}": html("Goal")}, ("0",))
+    add("redirect without a location", {"a": Page(html(), 302)})
+    add("redirect to another host", {"a": moved(f"http://{OTHER_HOST}:{port}/s/redirect-to-another-host/b"),
+                                     "b": html("B", ["c"]), "c": html("C")})
+    add("relative links after a redirect", {"a": moved("deep/b"), "deep/b": html("B", ["c"]), "deep/c": html("C")})
+
+    for fault in ("stall", "stall_body", *CUTS, "garbage", "500", "403"):
+        add(f"{fault} once", {"a": Page(html(rest="x" * 900), faults=(fault,))})
+    for fault in ("stall", "close", "short_body", "garbage"):
+        add(f"{fault} always", {"a": Page(html(rest="x" * 900), always=fault)})
+    add("body slower than the timeout", {"a": Page(html(rest="x" * 900), delivery="drip")})
+    add("chunked body", {"a": Page(html(rest="x" * 900), delivery="chunked")})
+    add("body until close", {"a": Page(html(rest="x" * 900), delivery="until_close")})
+
+    for kind in ("application/json", "text/plain", "application/xml", "application/xhtml+xml", "image/png",
+                 "application/octet-stream", None):
+        add(f"content type {kind}", {"a": Page(html(links=["b"]), headers={"Content-Type": kind}), "b": html("B")})
+    latin = "<title>Café</title><p id=end>END</p>".encode("latin-1")
+    add("charset in the header", {"a": Page(latin, headers={"Content-Type": "text/html; charset=iso-8859-1"})})
+    add("charset in a meta tag", {"a": Page(b"<meta charset=iso-8859-1>" + latin, headers={"Content-Type": "text/html"})})
+    add("invalid UTF-8", {"a": Page(latin)})
+    add("gzip body", {"a": Page(gzip.compress(html()), headers={"Content-Encoding": "gzip"})})
+
+    def links(name, *hrefs, targets=("b",), before="", rest=""):
+        pages = {"a": Page(before.encode() + html("A", hrefs, rest))}
+        add(f"link: {name}", {**pages, **{target: html("B") for target in targets}})
+
+    links("same page, two fragments", "b#1", "b#2")
+    links("only a fragment", "#part")
+    links("empty", "")
+    links("query in another order", "b?x=1&amp;y=2", "b?y=2&amp;x=1", targets=("b?x=1&y=2", "b?y=2&x=1"))
+    links("utm parameters", "b", "b?utm_source=x", targets=("b", "b?utm_source=x"))
+    links("empty query", "b", "b?", targets=("b", "b?"))
+    links("trailing slash", "b", "b/", targets=("b", "b/"))
+    links("upper and lower case", "b", "B", targets=("b", "B"))
+    links("dot segments", "x/../b", "./b")
+    links("spaces around", "  b  ", "\n b")
+    links("space inside", "b c", targets=("b%20c",))
+    links("not ASCII", "é", targets=("%C3%A9",))
+    links("escaped letter", "%62", "b", targets=("b", "%62"))
+    links("backslash", "x\\..\\b")
+    links("other schemes", "mailto:a@b.c", "javascript:void(0)", "tel:1", "data:,x", "ftp://127.0.0.1/b")
+    links("upper-case scheme", f"HTTP://127.0.0.1:{port}/s/link--upper-case-scheme/b")
+    links("without a scheme", f"//127.0.0.1:{port}/s/link--without-a-scheme/b")
+    links("another host", f"http://{OTHER_HOST}:{port}/s/link--another-host/b")
+    links("invalid URL", "http://[bad", "b")
+    links("base element", "b", before='<base href="deep/">', targets=("deep/b", "b"))
+    links("nofollow", rest='<a rel=nofollow href="b">x</a>')
+    links("area", rest='<map><area href="b"></map>')
+    links("link element", rest='<link rel=next href="b">')
+    links("frame", rest='<iframe src="b"></iframe>')
+    links("SVG", rest='<svg><a href="b"><text>x</text></a></svg>')
+    links("in a comment", rest='<!-- <a href="b">x</a> -->')
+    links("in a script", rest="<script>'<a href=\"b\">x</a>'</script>")
+    links("in noscript", rest='<noscript><a href="b">x</a></noscript>')
+    links("in a template", rest='<template><a href="b">x</a></template>')
+    add("seeds with two fragments", {"a": html()}, ("a#1", "a#2"))
+    add("the same seed twice", {"a": html()}, ("a", "a"))
+
+    for i in range(len(BROKEN_MARKUP)):
+        add(f"broken markup {i + 1}", {"a": page_body(1, ["b"], i), "b": html("B")})
+    add("title with spaces", {"a": html("  A \n  B ")})
+    add("title with references", {"a": html("A &amp; B &copy &eacute;")})
+    add("two titles", {"a": html("First", rest="<title>Second</title>")})
+    add("title in an SVG only", {"a": b"<svg><title>Icon</title></svg><p id=end>END</p>"})
+
+    add("handler fails first", {"fail-first/a": html()}, ("fail-first/a",))
+    add("handler fails after saving", {"fail-last/a": html(links=["../b"]), "b": html("B")}, ("fail-last/a",))
+    return found
+
+
+def separate_runs(port):
+    """Scenarios that affect the whole crawl: name -> (pages, start paths, job)."""
+    wide = {"a": html("A", [f"c{i}" for i in range(6)]), **{f"c{i}": html(f"C{i}") for i in range(6)}}
+    deep = {f"{i}": html(f"D{i}", [f"{i + 1}"]) for i in range(5)}
+    robots = b"User-agent: *\nDisallow: /s/no/\nAllow: /s/no/but-this\n"
+    checked = {"/s/a": html("A", ["/s/no/b", "/s/no/but-this", "/s/hop"]), "/s/no/b": html("B"),
+               "/s/no/but-this": html("C"), "/s/hop": moved("/s/no/b")}
+    plain = {"Content-Type": "text/plain"}
+    one = {"concurrency": 1}
+
+    def at_root(pages):
+        return {path: page if isinstance(page, Page) else Page(page) for path, page in pages.items()}
+
+    return {
+        "at most 3 requests": (at_root({f"/s/{k}": v for k, v in wide.items()}), ["/s/a"], {**one, "maxRequests": 3}),
+        "depth 2": (at_root({f"/s/{k}": v for k, v in deep.items()}), ["/s/0"], {**one, "maxDepth": 2}),
+        "order with one retry": (
+            at_root({**{f"/s/{k}": v for k, v in wide.items()}, "/s/c1": Page(html("C1"), faults=("500",))}),
+            ["/s/a"], one),
+        "429 once": (at_root({"/s/a": Page(html(), faults=("429",)), "/s/b": html("B")}), ["/s/a", "/s/b"], one),
+        "429 with Retry-After: 1": (
+            at_root({"/s/a": Page(html(), faults=("429:1",)), "/s/b": html("B")}), ["/s/a", "/s/b"], one),
+        "429 with Retry-After: 3600": (
+            at_root({"/s/a": Page(html(), always="429:3600"), "/s/b": html("B")}), ["/s/a", "/s/b"], one),
+        "robots.txt": (at_root({"/robots.txt": Page(robots, headers=plain), **checked}),
+                       ["/s/a", "/s/no/b"], {**one, "respectRobots": True}),
+        "robots.txt is missing": (at_root(checked), ["/s/a"], {**one, "respectRobots": True}),
+        "robots.txt fails with 500": (at_root({"/robots.txt": Page(b"", 500), **checked}),
+                                      ["/s/a"], {**one, "respectRobots": True}),
+    }

@@ -1,0 +1,45 @@
+# Reliability and parity tests
+
+Both tests run offline in the benchmark image, against a [loopback site](faults.py) that fails on purpose.
+The full suite runs short versions of both. Run them alone with
+
+```sh
+scripts/test.sh reliability                                  # all of it, as in the full suite
+scripts/test.sh reliability checks                           # only the tests of the soak's own checks
+scripts/test.sh reliability soak --seconds 600 --seed 1000   # a long soak
+scripts/test.sh reliability soak --seconds 0 --seed 1003     # repeat one round
+scripts/test.sh reliability parity                           # only the comparison
+```
+
+## Soak
+
+Each round builds a random site of 250 pages from its seed, and crawls it with [a BLOOD program](../examples/fault_probe.blood).
+The seed also picks the concurrency (1 to 64), robots.txt checks and a request limit that splits the crawl into many runs.
+Pages form a tree, so a lost page also loses everything behind it.
+
+About a third of the pages fail one to three times before they work, and 4% never work. The server
+
+- answers with 401, 403, 500, 502, 503 or 504
+- doesn't answer, stops in the middle of the headers, or stops in the middle of the body, until the client gives up
+- closes or resets the connection, before the answer or in the middle of the body
+- ends a body before its `Content-Length`, or a chunked one without the last chunk
+- sends markup that browsers have to repair, slow bodies, chunked bodies and bodies that end with the connection
+
+A round passes if
+
+- every page that works was saved once, with its title and the marker at its end
+- every page that never works reached `on_failed` once, after all its retries
+- the statistics add up to the same numbers
+- no page was fetched again after it had worked, and nothing was fetched that no page links to
+- no connection stayed open past the timeout, and the crawl ended within two minutes
+
+Status 429 isn't part of the soak, because each one pauses the whole crawl. The parity test has it.
+
+## Parity
+
+The [scenarios](scenarios.py) run with BLOOD, Crawlee for Python 1.11.9 and Crawlee for JavaScript 3.18.4.
+[parity.json](parity.json) records what each of them does, so the test fails when any of them changes.
+[docs/parity.md](../docs/parity.md) lists the differences and is generated from it.
+
+After a wanted change, run `scripts/test.sh reliability parity --record`, update `parity.json` from its output,
+explain new differences there, and run `python3 reliability/parity_doc.py > docs/parity.md`.

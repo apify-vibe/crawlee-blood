@@ -1,0 +1,53 @@
+"""Renders parity.json as docs/parity.md: python3 reliability/parity_doc.py > docs/parity.md"""
+import json
+import sys
+from pathlib import Path
+
+# In the order of the document.
+VERDICTS = {
+    "fix": ("BLOOD should change", "This can hurt a crawl, and at least one Crawlee does better."),
+    "missing": ("Not built yet", "BLOOD lacks the feature."),
+    "choice": ("Different on purpose", "BLOOD differs from at least one Crawlee, and there is a reason for it."),
+    "split": ("The two Crawlees disagree", "BLOOD does the same as one of them."),
+}
+INTRO = """# Where BLOOD differs from Crawlee
+
+The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In {same} of {total} scenarios all three did the same.
+The other {different} are below.
+
+Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
+four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
+The request handler saves the title and calls `enqueue_links` for the same hostname.
+
+Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and a row with the title T was saved.
+`GET` lists what the server was asked for. `x2` means twice. Without `x`, in the crawls that run alone, it is in order.
+
+This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
+[scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
+It covers HTTP crawls only, not `BrowserCrawler`.
+"""
+
+
+def cell(seen):
+    done = "<br>".join(f"`{line}`" for line in seen["result"]) or "no row, no failure"
+    return f"{done}<br>GET `{seen['gets']}`".replace("|", "\\|")
+
+
+def render(recorded):
+    different = {name: seen for name, seen in recorded.items() if "why" in seen}
+    parts = [INTRO.format(total=len(recorded), different=len(different), same=len(recorded) - len(different))]
+    for verdict, (title, text) in VERDICTS.items():
+        rows = {name: seen for name, seen in different.items() if seen["verdict"] == verdict}
+        if not rows:
+            continue
+        parts.append(f"## {title} ({len(rows)})\n\n{text}\n")
+        parts.append("| Scenario | BLOOD | Python | JavaScript | Why |\n|---|---|---|---|---|")
+        for name, seen in rows.items():
+            parts.append(f"| {name} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |")
+        parts.append("")
+    return "\n".join(parts)
+
+
+if __name__ == "__main__":
+    sys.stdout.write(render(json.loads(Path(__file__).with_name("parity.json").read_text())))

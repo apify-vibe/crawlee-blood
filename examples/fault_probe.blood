@@ -1,0 +1,105 @@
+/// Crawls the loopback site in reliability/ and prints one JSON line for each page that a handler
+/// saw, for each request that was given up, and for the statistics of each run.
+namespace examples.fault_probe
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Job {
+    urls: Vec<str>
+    concurrency: u64 = 1
+    max_retries: u64 = 3
+    timeout_ms: u64 = 1000
+    /// Requests per run. The probe starts runs until one finds nothing to do.
+    max_requests: Option<u64> = .None
+    max_depth: Option<u64> = .None
+    delay_ms: u64 = 0
+    respect_robots: bool = false
+    /// 0 repeats until a run does nothing.
+    runs: u64 = 0
+}
+
+priv fn first_text(page: crawlee.Page, selector: str) -> std.json.Value {
+    let found = page.document.select(selector) ?? []
+    if found.is_empty() { .Null } else { .Str(page.document.text(found[0])) }
+}
+
+priv fn page_row(request: crawlee.Request, page: crawlee.Page) -> std.json.Value {
+    let row = std.json.object()
+    row.push("event", .Str("page"))
+    row.push("url", .Str(request.url.clone()))
+    row.push("loadedUrl", .Str(page.url.clone()))
+    row.push("status", std.json.Value.from_u64(page.status.to_u64()))
+    row.push("title", first_text(page, "title"))
+    row.push("end", first_text(page, "#end"))
+    row.push("retries", std.json.Value.from_u64(request.retry_count))
+    row.finish()
+}
+
+/// The fixture picks the failure by path: before or after the row was saved, on the first attempt.
+priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.contains("/fail-first/") && request.retry_count == 0 {
+        return .Err(.HandlerFailed { message: "first attempt" })
+    }
+    context.push_data(page_row(request, context.page))
+    let _ = context.enqueue_links()
+    if request.url.contains("/fail-last/") && request.retry_count == 0 {
+        return .Err(.HandlerFailed { message: "first attempt, after saving" })
+    }
+    .Ok(())
+}
+
+priv fn note_failed(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    let row = std.json.object()
+    row.push("event", .Str("failed"))
+    row.push("url", .Str(request.url.clone()))
+    row.push("retries", std.json.Value.from_u64(request.retry_count))
+    row.push("error", .Str("$error"))
+    context.push_data(row.finish())
+}
+
+priv fn stats_row(stats: crawlee.CrawlStats) -> std.json.Value {
+    let row = std.json.object()
+    row.push("event", .Str("stats"))
+    row.push("finished", std.json.Value.from_u64(stats.requests_finished))
+    row.push("failed", std.json.Value.from_u64(stats.requests_failed))
+    row.push("skipped", std.json.Value.from_u64(stats.requests_skipped))
+    row.push("postponed", std.json.Value.from_u64(stats.requests_postponed))
+    row.push("retries", std.json.Value.from_u64(stats.retries))
+    row.finish()
+}
+
+/// Accepts only URLs on a literal loopback address, because it turns off the address guard.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let .Ok(job) = try std.json.decode<Job>(args[0]) else { return 2 }
+        let context = crawlee.Context.new()
+        for address in job.urls {
+            if !address.starts_with("http://127.0.0.1:") { return 2 }
+            let _ = context.add_requests([crawlee.Request.new(address)])
+        }
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            max_request_retries: job.max_retries
+            max_requests: job.max_requests ?? u64.MAX
+            max_depth: job.max_depth ?? u64.MAX
+            timeout_ms: job.timeout_ms
+            respect_robots_txt: job.respect_robots
+            same_domain_delay_ms: job.delay_ms
+            client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        })
+        crawler.on_failed(note_failed)
+        let run: u64 = 0
+        loop {
+            let stats = crawler.run_concurrent(mut context, job.concurrency)
+            context.push_data(stats_row(stats))
+            run += 1
+            let done = stats.requests_finished + stats.requests_failed + stats.requests_skipped
+            if run == job.runs || done == 0 { break }
+        }
+        for item in context.dataset.get_data() { std.sys.Stdio.write_out("${item.encode()}\n")? }
+        0
+    }
+}
