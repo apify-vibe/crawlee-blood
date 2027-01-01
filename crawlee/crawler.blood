@@ -26,6 +26,18 @@ pub struct CrawlStats {
     pub requests_postponed: u64 = 0
 }
 
+/// What runs when an attempt fails: before the next one, or after the last one.
+@derive(Copy)
+priv struct FailureHandlers {
+    retry: Option<RetryHandler> = .None
+    failed: Option<FailedHandler> = .None
+}
+
+@derive(Copy)
+priv struct RetryHandler {
+    run: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>
+}
+
 @derive(Copy)
 priv struct FailedHandler {
     run: fn(Request, RouteError, mut Context) -> ()
@@ -35,7 +47,7 @@ priv struct FailedHandler {
 pub struct BasicCrawler {
     priv router: Router<Context>
     priv options: CrawlerOptions
-    priv failed_handler: Option<FailedHandler> = .None
+    priv on_failure: FailureHandlers = FailureHandlers {}
 }
 
 pub fn Context.new() -> Context {
@@ -61,12 +73,19 @@ pub fn BasicCrawler.new(move router: Router<Context>, options: CrawlerOptions = 
 
 /// Sets what runs once for a request that is given up on, with its last error.
 pub fn BasicCrawler.on_failed(mut crawler: BasicCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
-    crawler.failed_handler = .Some(FailedHandler { run: handler })
+    crawler.on_failure.failed = .Some(FailedHandler { run: handler })
+}
+
+/// Sets what runs before each retry, with the error of the last attempt. It can change the request,
+/// such as its URL or label, but not its `unique_key` and `retry_count`. An error that it returns
+/// ends the request: there is no retry, and `on_failed` gets that error.
+pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
+    crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
 /// Crawls until the queue in `context` is finished, including the requests that handlers add.
 pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
-    crawl(mut context, crawler.options, crawler.failed_handler) { request, inner =>
+    crawl(mut context, crawler.options, crawler.on_failure) { request, inner =>
         try crawler.router.dispatch(request, mut inner)
     }
 }
@@ -75,13 +94,13 @@ pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlSta
 priv fn crawl(
     mut context: Context,
     options: CrawlerOptions,
-    failed_handler: Option<FailedHandler>,
+    on_failure: FailureHandlers,
     handle: (Request, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats {
     let stats = CrawlStats {}
     while context.requests.fetch_next() is .Some(request) {
         let outcome = handle(request, mut context)
-        finish_attempt(mut context, mut stats, options, failed_handler, request, outcome)
+        finish_attempt(mut context, mut stats, options, on_failure, request, outcome)
     }
     stats
 }
@@ -91,7 +110,7 @@ priv fn finish_attempt(
     mut context: Context,
     mut stats: CrawlStats,
     options: CrawlerOptions,
-    failed_handler: Option<FailedHandler>,
+    on_failure: FailureHandlers,
     request: Request,
     outcome: Result<(), RouteError>,
 ) {
@@ -101,21 +120,46 @@ priv fn finish_attempt(
             stats.requests_finished += 1
         }
         .Err(error) => {
-            if can_retry(error) && request.retry_count < options.max_request_retries {
-                let retry_count = request.retry_count + 1
-                let reclaimed = try context.requests.reclaim(Request { retry_count, ..request.clone() })
-                assert reclaimed is .Ok(_)
-                stats.retries += 1
+            let retry = if can_retry(error) && request.retry_count < options.max_request_retries {
+                prepare_retry(mut context, on_failure, request, error)
             } else {
-                if failed_handler is .Some(handler) {
-                    let run = handler.run
-                    run(request, error, mut context)
+                Result<Request, RouteError>.Err(error.clone())
+            }
+            match retry {
+                .Ok(next) => {
+                    let reclaimed = try context.requests.reclaim(next.clone())
+                    assert reclaimed is .Ok(_)
+                    stats.retries += 1
                 }
-                finish(mut context, request)
-                stats.requests_failed += 1
+                .Err(last_error) => {
+                    if on_failure.failed is .Some(handler) {
+                        let run = handler.run
+                        run(request, last_error, mut context)
+                    }
+                    finish(mut context, request)
+                    stats.requests_failed += 1
+                }
             }
         }
     }
+}
+
+/// The request for the next attempt, or the error if the retry handler wants none.
+priv fn prepare_retry(
+    mut context: Context,
+    on_failure: FailureHandlers,
+    request: Request,
+    error: RouteError,
+) -> Result<Request, RouteError> {
+    let next = request.clone()
+    if on_failure.retry is .Some(handler) {
+        let run = handler.run
+        if run(mut next, error, mut context) is .Err(last_error) { return .Err(last_error.clone()) }
+    }
+    // The queue finds the request by its key.
+    next.unique_key = request.unique_key.clone()
+    next.retry_count = request.retry_count + 1
+    .Ok(next)
 }
 
 /// Handlers can't reach the queue, so a fetched request is always still in progress here.
@@ -124,10 +168,10 @@ priv fn finish(mut context: Context, request: Request) {
     assert handled is .Ok(_)
 }
 
-/// A request that no handler matches would fail the same way every time.
+/// Whether another attempt can work. No handler will match an unknown label the next time either.
 priv fn can_retry(error: RouteError) -> bool {
     match error {
         .HandlerFailed(_) | .RateLimited { .. } => true
-        .NoHandler(_) => false
+        .NoHandler(_) | .Permanent(_) => false
     }
 }

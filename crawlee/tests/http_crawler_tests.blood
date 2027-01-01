@@ -159,7 +159,7 @@ test "the page has the URL after redirects, and other content types keep their b
 }
 
 @timeout(ms: 20000)
-test "a request that can't be fetched fails after its retries" {
+test "an address that the crawler may not ask fails without retries" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         // Plain HTTP is off by default, so nothing leaves the machine.
         let router = crawlee.Router.new<crawlee.HttpContext>()
@@ -168,7 +168,7 @@ test "a request that can't be fetched fails after its retries" {
         crawler.on_failed(note_failure)
         let context = crawlee.Context.new()
         let _ = context.add_requests([crawlee.Request.new("http://127.0.0.1/")])
-        assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 3 }
+        assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1 }
         assert recorded(context).len() == 1
     }
 }
@@ -226,5 +226,62 @@ test "the delay separates requests to one host" {
         assert std.sys.Clock.now() - start >= 300_000_000
         assert crawl.hits == ["/page/1", "/page/2", "/page/3"]
         assert crawl.stats == crawlee.CrawlStats { requests_finished: 3 }
+    }
+}
+
+/// Sends the next attempt to a page that works.
+priv fn retry_elsewhere(mut request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    note_failure(request, error, mut context)
+    request.url = request.url.replace("/broken", "/page/5")
+    .Ok(())
+}
+
+priv fn gone_for_good(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if context.page.status == 404 { return .Err(.Permanent { message: "gone" }) }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "the retry handler can send a failed request to another URL" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = local_crawler(save_url_and_status)
+        crawler.on_retry(retry_elsewhere)
+        let crawl = crawl_site(crawler, ["/broken"])?
+        assert crawl.hits == ["/broken", "/page/5"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+        let saved = recorded(crawl.context)
+        assert saved.len() == 2
+        assert saved[0].ends_with("/broken responded with status 500")
+        assert saved[1] == "200"
+    }
+}
+
+@timeout(ms: 20000)
+test "a page that a handler calls permanently failed is fetched once, and a pause isn't a retry" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = local_crawler(gone_for_good)
+        crawler.on_failed(note_failure)
+        crawler.on_retry(retry_elsewhere)
+        let crawl = crawl_site(crawler, ["/missing", "/limited"])?
+        assert crawl.hits == ["/missing", "/limited", "/limited"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        assert recorded(crawl.context).len() == 1
+    }
+}
+
+/// A port where nothing listens anymore.
+priv fn unused_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+@timeout(ms: 20000)
+test "a refused connection is retried" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let port = unused_port()?
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://127.0.0.1:$port/")])
+        assert local_crawler(save_url_and_status, 2).run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 2 }
     }
 }

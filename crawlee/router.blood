@@ -4,7 +4,10 @@ namespace crawlee
 @derive(Eq, Show)
 pub enum RouteError {
     NoHandler { label: Option<str> }
+    /// Another attempt may work, so the request is retried.
     HandlerFailed { message: str }
+    /// Every other attempt would fail too, so the request fails at once.
+    Permanent { message: str }
     /// The site asks for fewer requests. `HttpCrawler` then pauses all requests to the host, for
     /// `retry_after_ms` if the site named a time, and tries again without counting it as a retry.
     /// It makes this error from status 429, and handlers can return it too. Other crawlers treat it

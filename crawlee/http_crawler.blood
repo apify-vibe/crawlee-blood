@@ -42,7 +42,7 @@ pub struct HttpCrawlerOptions {
 pub struct HttpCrawler {
     priv router: Router<HttpContext>
     priv options: HttpCrawlerOptions
-    priv failed_handler: Option<FailedHandler> = .None
+    priv on_failure: FailureHandlers = FailureHandlers {}
 }
 
 pub fn HttpContext.add_requests(mut context: HttpContext, move requests: Vec<Request>) -> u64 {
@@ -73,11 +73,18 @@ pub fn HttpCrawler.new(move router: Router<HttpContext>, options: HttpCrawlerOpt
 
 /// Sets what runs once for a request that is given up on, with its last error.
 pub fn HttpCrawler.on_failed(mut crawler: HttpCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
-    crawler.failed_handler = .Some(FailedHandler { run: handler })
+    crawler.on_failure.failed = .Some(FailedHandler { run: handler })
 }
 
-/// Crawls until the queue in `context` is finished. A network error, a server error (5xx) and a
-/// status that means blocked (401 or 403) are retried. Status 429 pauses all requests to the host,
+/// Sets what runs before each retry, see `BasicCrawler.on_retry`. It doesn't run for a pause after
+/// status 429, because that isn't a retry.
+pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
+    crawler.on_failure.retry = .Some(RetryHandler { run: handler })
+}
+
+/// Crawls until the queue in `context` is finished. Timeouts, lost connections, server errors (5xx)
+/// and a status that means blocked (401 or 403) are retried. Errors that stay, such as an invalid
+/// URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
 /// see `RouteError.RateLimited`. Handlers see every other status, 404 too.
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -112,7 +119,7 @@ priv fn settle(
 ) {
     accept(mut pacer, request.url)
     let options = CrawlerOptions { max_request_retries: crawler.options.max_request_retries }
-    finish_attempt(mut context, mut stats, options, crawler.failed_handler, request, outcome)
+    finish_attempt(mut context, mut stats, options, crawler.on_failure, request, outcome)
 }
 
 /// Fetches and parses in batches of up to `concurrency` pages (clamped to 1 through 64).
@@ -207,9 +214,14 @@ priv fn load_page(url: str, options: HttpCrawlerOptions) -> Page
     fails { RouteError }
 {
     let response = fetch(url, options.timeout_ms, options.client, options.max_redirects) catch {
-        error => fail RouteError.HandlerFailed { message: "$error" }
+        error => fail fetch_error(error, "$error")
     }
     page_from_response(url, response)?
+}
+
+/// Timeouts and lost connections can pass. An invalid URL, a refused address or a bad certificate stays.
+priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
+    if error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
 priv fn page_from_response(url: str, response: http.ClientResponse) -> Page needs { std.sys.Clock } fails { RouteError } {

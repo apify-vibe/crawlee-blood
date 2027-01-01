@@ -2,11 +2,10 @@ namespace crawlee
 
 /// One headless Chromium process and tab per run. Each successful navigation
 /// passes the page's rendered body text to the handler.
-@derive(Copy)
 pub struct BrowserCrawler {
     priv handler: fn(Request, str, mut Context) -> Result<(), RouteError>
     priv options: CrawlerOptions
-    priv failed_handler: Option<FailedHandler> = .None
+    priv on_failure: FailureHandlers = FailureHandlers {}
     /// Only for trusted local fixtures in a locked-down, offline container.
     pub disable_chromium_sandbox: bool = false
 }
@@ -27,7 +26,12 @@ pub fn BrowserCrawler.new(
 
 /// Called once when a navigation or page handler exhausts its retries.
 pub fn BrowserCrawler.on_failed(mut crawler: BrowserCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
-    crawler.failed_handler = .Some(FailedHandler { run: handler })
+    crawler.on_failure.failed = .Some(FailedHandler { run: handler })
+}
+
+/// Sets what runs before each retry, see `BasicCrawler.on_retry`.
+pub fn BrowserCrawler.on_retry(mut crawler: BrowserCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
+    crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
 priv fn devtools_port(profile: str, mut child: std.sys.IoChild) -> u16
@@ -75,7 +79,7 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
     defer std.sys.IoChild.abort(move child)
     let port = devtools_port(profile, mut child)?
     let handler = crawler.handler
-    let stats = crawl(mut context, crawler.options, crawler.failed_handler) { request, inner =>
+    let stats = crawl(mut context, crawler.options, crawler.on_failure) { request, inner =>
         match try rendered_text(port, request.url) {
             .Ok(text) => handler(request, text, mut inner).clone()
             .Err(error) => .Err(.HandlerFailed { message: error.message.clone() })

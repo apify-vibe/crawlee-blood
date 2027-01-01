@@ -51,6 +51,9 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
 - `HttpCrawler` supports GET, redirects, and same-host link discovery. It runs
   sequentially by default. `run_concurrent` fetches and parses in batches of
   up to 64 pages, then runs handlers in queue order.
+- Handlers return `RouteError.Permanent` for a failure that no retry can fix.
+  `on_retry` runs before each retry and can change the request or stop it.
+  `HttpCrawler` doesn't retry an invalid URL, a refused address or a bad certificate.
 - `HttpCrawler` can keep a delay between requests to one host. Status 429 pauses
   the host for the time in `Retry-After`, or for 2 seconds, doubling up to 60. It
   doesn't count as a retry. After 15 minutes of nothing but 429, the host's
@@ -69,9 +72,9 @@ matching path rule wins, with `Allow` breaking ties. The cache lasts for
 one run, up to 24 hours per origin (scheme, host and port).
 
 If the robots file returns 404 or another 4xx except 429, the crawl proceeds.
-On 429 or 5xx, the crawler skips that origin. A network failure during the
-lookup uses the page's normal retries and failure callback. Skipped
-requests count toward `requests_skipped` and trigger no handlers or retries.
+On 5xx, the crawler skips that origin. A 429 pauses the host, as for a page.
+A network failure during the lookup uses the page's normal retries and failure
+callback. Skipped requests count toward `requests_skipped` and trigger no handlers or retries.
 The option defaults to off and applies only to `HttpCrawler`.
 
 ## Limits
