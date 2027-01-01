@@ -164,7 +164,7 @@ compressed.
 
 ### Compressed pages
 
-`HttpCrawler` asks for `gzip`, `deflate` and `br` and [unpacks](crawlee/decompress.blood)
+`HttpCrawler` asks for `gzip`, `deflate`, `br` and `zstd` and [unpacks](crawlee/decompress.blood)
 pages and `robots.txt` before decoding the text, with and without a proxy.
 Handlers see the headers without `Content-Encoding` and `Content-Length`,
 which describe the compressed bytes. An answer without a body keeps both. An
@@ -176,9 +176,12 @@ which describe the compressed bytes. An answer without a body keeps both. An
 | Cut off or damaged | The attempt fails and is retried |
 | Other bytes after a complete `gzip` page | They are ignored, unless they look like another, damaged part of the page |
 | Larger than `max_decoded_bytes` after unpacking | The request fails at once. Unpacking stops at the limit |
-| Another coding, such as `zstd`, more than five at once, or a malformed `Content-Encoding` | The request fails at once |
+| Another coding, such as `compress`, more than five at once, or a malformed `Content-Encoding` | The request fails at once |
 
 The statistics count the status of these answers too.
+
+Sitemap requests ask for the same codings. `max_decompressed_bytes` is their limit, and a
+sitemap with an unknown or malformed coding is read as it came.
 
 `max_decoded_bytes` is 8 MiB by default, which is also the limit for an answer
 on the wire. A `deflate` answer without the zlib header works too. Like `br`, it has

@@ -11,6 +11,11 @@ priv const BROTLI: str = "GyYCAKwK7Na24Y05PCJPvYi0PSuflpJ0OlQWIenhJZNm7bLU1ihfwu
 priv const BROTLI_300_PAGES: str = "W7OFAsCqwG5tG96YwyPy1ItI27PyaSlJp0NlEZIeXjJp1i5LbY3yJQyufch63LbIUFGZJnJ6IwY97h7o1A+Dh9SWYJIm0qLmmWUfXL6eLD2k/yNhBDvS7G7dVjXR8kRw3ofVHBJja+aTve8tw+c5Bhi3GkAzHSMrBbCdeilXukW7U5LxpHWsN73mfKX0Fb/9JOJ/tCdQKg=="
 /// 158 bytes that unpack to 100 million zeros, also by Node.
 priv const BROTLI_BOMB: str = "y///P/gnAOKxQCD3/o///3/wTwDEYRGA7v0f////4J8AiMMCAN37P/7//8E/ARCHBQC693/8//+DfwIgDgsAdO//+P//B/8EQBwWAOje//H//w/+CYA4LADQvf/j//8f/BMAcVgAoHv/x///P/gnAOKwAED3/o///3/wTwDEYQGA7v0f////4J8AiMMCAN37v/wHr8M/ARCHBQC62HU="
+/// The page as zstd 1.6.0 compresses it from a pipe (level 19, with a checksum and without the size), as Python
+/// 3.15 does (with the size and without a checksum), and by Python in two frames.
+priv const ZSTD: str = "KLUv/QRoDQUAUkgdHaC7Af//699sn/3/JJHYnnPpNZuQbH93t5/UpurUVrc/FMTiKRcYcghrJSqlVc75HkFIKiWNMToHYZzvTeicbi9gWeKDW9uiGLe3/eDZuYsNhtaCosnV4/et/vbZudpxtqxcaYkybI42tN9G0n4862szFAY+HqgQsNyPPQ7QcwMQEAHRQs2jPA/sWXsZP4IsvwbSF4xzZpRMYF8vSQG3BhER"
+priv const ZSTD_SIZED: str = "KLUv/WAnAQ0FAFJIHR2guwH//+vfbJ/9/ySR2J5z6TWbkGx/d7ef1Kbq1Fa3PxTE4ikXGHIIayUqpVXO+R5BSColjTE6B2Gc703onG4vYFnig1vbohi3t/3g2bmLDYbWgqLJ1eP3rf722bnacbasXGmJMmyONrTfRtJ+POtrMxQGPh6oELDcjz0O0HMDEBAB0ULNozwP7Fl7GT+CLL8G0heMc2aUTGBfL0kB"
+priv const TWO_FRAMES: str = "KLUv/SDIhQMAooUVHrAnBwxDpppKorkns0bU0pUOCIyC+NPa3sWyVidXAQKVkgog1JgAxaJw5/y9rdPFPMfHGtQcRDM48ILcpnZi8rF9jN15aaURlJNHfGqiPHLciV+NGRkJAMAjMAxkgqqAIDLgCqdKh2f412E+ASi1L/1gXwANBACEBWY9Ii9wYWdlLzMiPlBhZ2UgMzwvYT4gY29zdHMgMTEgS8SNLjwvcD48cD48YSBocmU0NDQ4NTU4NTY2MjI3NzU5ODg5Njk5MzMgaWQ9ZW5kPkVORDwvcD4TAMAgMAxkAgQEkQFXgIAgMuAKEBBEBlwBAoLIgCtAQBAZcCKopqA="
 /// First gzip, then brotli.
 priv const GZIP_IN_BROTLI: str = "i2GAH4sIAAAAAAAC/33RQQ6CMBAF0KuMHMBSaKFNSjfqysR4BUKrkIA00I2H8FYeTImzmIXpapL//1uN2bm5i8/goY/TaE0c4ujtYZ7C4tfVOwjt3Rv2i02wpoV+8bcmY1vB8sxevxdyw1oL3bzGFXI4v197w8KfPcc9J/uyToACQUFALRKgRFASwHkCCASCAKESQCKQBCiZABWCioCiSIAaQU2A1AmgECgCdJUAGoGmfygJgME1/uHs6XLcgg8SlWG1JwIAAAM="
 /// First zlib, then gzip.
@@ -70,6 +75,9 @@ test "decompression reads each coding as a reference compressor writes it" {
     assert decodes_to_page(["deflate"], unpacked(ZLIB))
     assert decodes_to_page(["deflate"], unpacked(RAW))
     assert decodes_to_page(["br"], unpacked(BROTLI))
+    assert decodes_to_page(["zstd"], unpacked(ZSTD))
+    assert decodes_to_page([" ZStd"], unpacked(ZSTD_SIZED))
+    assert decodes_to_page(["zstd"], unpacked(TWO_FRAMES))
     let long = decode_lines(["br"], unpacked(BROTLI_300_PAGES))
     let pages = ""
     for _ in 0..300 { pages.push(packed_page()) }
@@ -82,6 +90,7 @@ test "decompression undoes several codings from last to first, in one header or 
     assert decodes_to_page(["deflate", "gzip"], body)
     assert decodes_to_page(["gzip, BR"], unpacked(GZIP_IN_BROTLI))
     assert decode_lines(["gzip, deflate"], body) is .Err(.HandlerFailed(_))
+    assert decodes_to_page(["gzip, zstd"], std.compress.zstd.compress(unpacked(GZIP)))
     let deep = unpacked(GZIP)
     for _ in 1..MAX_CODINGS { deep = std.compress.gzip.compress(deep) }
     assert decodes_to_page(["gzip, gzip, gzip", "gzip, gzip"], deep)
@@ -98,7 +107,7 @@ test "decompression leaves answers alone that have no coding or no body" {
 }
 
 test "decompression refuses an unknown coding without trying the others" {
-    for lines in [["zstd"], ["gzip, compress"], ["utf-8"], ["gzip gzip"]] {
+    for lines in [["compress"], ["gzip, compress"], ["utf-8"], ["gzip gzip"]] {
         assert decode_lines(lines, unpacked(GZIP)) is .Err(.Permanent(_))
     }
 }
@@ -138,7 +147,7 @@ test "a raw deflate stream that begins almost like zlib is read, and one that be
 
 test "decompression takes a page of exactly the limit and refuses one more byte for good" {
     let size = packed_page().len()
-    for (coding, text) in [("gzip", GZIP), ("gzip", TWO_MEMBERS), ("deflate", ZLIB), ("deflate", RAW), ("br", BROTLI)] {
+    for (coding, text) in [("gzip", GZIP), ("gzip", TWO_MEMBERS), ("deflate", ZLIB), ("deflate", RAW), ("br", BROTLI), ("zstd", ZSTD), ("zstd", ZSTD_SIZED), ("zstd", TWO_FRAMES)] {
         let body = unpacked(text)
         assert decode_one(coding, body, size) is .Ok(_)
         for limit in [size - 1, 301, 300, 1, 0] {
@@ -163,6 +172,7 @@ test "decompression stops at the limit and doesn't look at the rest of a bomb" {
         ("gzip", std.compress.gzip.compress(Vec.zeroed_u8(1_048_576)))
         ("deflate", std.compress.deflate.deflate_zlib(Vec.zeroed_u8(1_048_576)))
         ("deflate", std.compress.deflate.deflate(Vec.zeroed_u8(1_048_576)))
+        ("zstd", std.compress.zstd.compress(Vec.zeroed_u8(1_048_576)))
     ] {
         let cut = packed[0..packed.len() / 4 * 3]
         assert decode_one(coding, cut, 100_000) is .Err(.Permanent(_))
@@ -171,7 +181,7 @@ test "decompression stops at the limit and doesn't look at the rest of a bomb" {
 }
 
 test "decompression of a cut-off page always fails, and never for good" {
-    for (coding, text) in [("gzip", GZIP), ("deflate", ZLIB), ("deflate", RAW), ("br", BROTLI), ("deflate, gzip", ZLIB_IN_GZIP)] {
+    for (coding, text) in [("gzip", GZIP), ("deflate", ZLIB), ("deflate", RAW), ("br", BROTLI), ("zstd", ZSTD), ("zstd", ZSTD_SIZED), ("deflate, gzip", ZLIB_IN_GZIP)] {
         let body = unpacked(text)
         for end in 1..body.len() {
             assert decode_one(coding, body[0..end]) is .Err(.HandlerFailed(_))
@@ -180,8 +190,8 @@ test "decompression of a cut-off page always fails, and never for good" {
 }
 
 test "decompression never gives a page with wrong text for one damaged byte" {
-    // Raw deflate and brotli have no checksum, so they can't promise this.
-    for (coding, text) in [("gzip", GZIP), ("gzip", TWO_MEMBERS), ("deflate", ZLIB)] {
+    // Raw deflate and brotli have no checksum, so they can't promise this. In zstd it is optional.
+    for (coding, text) in [("gzip", GZIP), ("gzip", TWO_MEMBERS), ("deflate", ZLIB), ("zstd", ZSTD)] {
         let body = unpacked(text)
         for at in 0..body.len() {
             let damaged = body.clone()

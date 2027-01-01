@@ -548,7 +548,67 @@ priv fn sitemap_get(url: str, options: SitemapOptions) -> http.ClientRequest fai
         .with_header("Accept", "*/*")?
         .with_header("User-Agent", ROBOTS_AGENT)?
     req.max_response_bytes = max_bytes
+    accept_compressed(mut req)
     req
+}
+
+/// The limit for an unpacked robots.txt, as for one on the wire.
+priv const MAX_ROBOTS_BYTES: u64 = 8_388_608
+
+priv fn route_error_text(error: RouteError) -> str {
+    match error {
+        .HandlerFailed { message } | .Permanent { message } => message.clone()
+        _ => "$error"
+    }
+}
+
+/// The bytes behind a compressed answer, or `.None` if it should be read as it came. That holds for a header
+/// with an unknown or malformed coding, and for `gzip` on a body that isn't, because such files are readable.
+priv fn undo_codings(response: http.ClientResponse, max_bytes: u64) -> Option<Vec<u8>> fails { RouteError } {
+    let named: Option<Vec<str>> = try content_codings(response.url, response.headers)
+    let codings = named ?? []
+    if codings.is_empty() || codings.len() > MAX_CODINGS { return .None }
+    for coding in codings { if !is_known_coding(coding) { return .None } }
+    if codings[codings.len() - 1] == "gzip" && !is_gzip(response.body) { return .None }
+    .Some(decoded(response.clone(), max_bytes)?.body)
+}
+
+priv fn is_gzip(body: [u8]) -> bool {
+    body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b
+}
+
+priv fn looks_like_html(body: [u8]) -> bool {
+    let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(body[0..std.num.min(body.len(), 256)])).trim()
+    text.starts_with("<!doctype html") || text.starts_with("<html")
+}
+
+/// A sitemap without the compression of the transport, and what names its type.
+priv struct SitemapFile {
+    body: Vec<u8>
+    url: str
+    content_type: Option<str>
+}
+
+/// Many servers mark a stored `.gz` file as `Content-Encoding: gzip`. Once that is undone, `.gz` no longer
+/// describes the bytes. If nothing else names the type, the file counts as XML, as a gzip file always does in
+/// `sitemap_format`. An HTML page, such as an error page with status 200, doesn't.
+priv fn unpack_sitemap(response: http.ClientResponse, max_bytes: u64) -> SitemapFile fails { RouteError } {
+    let as_it_came = SitemapFile { body: response.body.clone(), url: response.url.clone(), content_type: response.header("content-type") }
+    let unpacked = undo_codings(response, max_bytes) catch {
+        error => {
+            // `decode_sitemap` keeps the entries in front of the damage in a gzip file.
+            let codings = content_codings(response.url, response.headers)?
+            if codings.len() == 1 && codings[0] == "gzip" { return as_it_came }
+            fail error
+        }
+    }
+    let .Some(body) = unpacked else { return as_it_came }
+    if is_gzip(body) { return SitemapFile { body, ..as_it_came } }
+    let (url, _) = url_path_and_strip_gz(response.url, true)
+    let start = body[0..std.num.min(body.len(), SITEMAP_SNIFF_LEN)]
+    let is_named = (try sitemap_format(start, as_it_came.content_type, url)) is .Ok(_)
+    let content_type: Option<str> = if is_named || looks_like_html(body) { as_it_came.content_type.clone() } else { .Some("application/xml") }
+    SitemapFile { body, url, content_type }
 }
 
 /// Returns `(wait_ns, retry_after_ms)` without ever clamping an explicit `Retry-After` downward.
@@ -607,13 +667,25 @@ pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions =
         let found_for_origin = false
         let robots_url = "${group.origin}/robots.txt"
         if (try identified_get(robots_url, options.request_timeout_ms)) is .Ok(req) {
+            accept_compressed(mut req)
             let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
                 try http.execute_with_redirects(req, http.RedirectConfig { max_redirects: options.max_redirects })
             }
             match move resp_res {
                 .Ok(resp) => {
                     if resp.is_ok() {
-                        let sitemaps = sitemaps_from_robots(std.text.from_utf8_lossy(resp.body))
+                        let unpacked = try undo_codings(resp, MAX_ROBOTS_BYTES)
+                        if unpacked is .Err(error) {
+                            // A damaged file may arrive whole the next time.
+                            if error is .HandlerFailed(_) { origin_failed = true }
+                            errors.push(SitemapLoadError { url: robots_url.clone(), kind: .Fetch, message: route_error_text(error) })
+                        }
+                        let rules = match unpacked {
+                            .Ok(.Some(body)) => std.text.from_utf8_lossy(body)
+                            .Ok(.None) => std.text.from_utf8_lossy(resp.body)
+                            .Err(_) => ""
+                        }
+                        let sitemaps = sitemaps_from_robots(rules)
                         for sm in move sitemaps {
                             found_for_origin = true
                             if seen.insert(sm.clone()) {
@@ -810,10 +882,20 @@ priv fn fetch_single_sitemap_detailed(url: str, options: SitemapOptions, mut wai
 
         match move resp_res {
             .Ok(response) => {
-                if response.is_ok() {
+                let unpacked: Result<SitemapFile, RouteError> = if response.is_ok() {
+                    try unpack_sitemap(response, options.max_decompressed_bytes)
+                } else {
+                    .Ok(SitemapFile { body: [], url: "", content_type: .None })
+                }
+                if unpacked is .Err(error) {
+                    // A damaged body may arrive whole the next time. One that is too large won't get smaller.
+                    retryable = error is .HandlerFailed(_)
+                    last_transient = retryable
+                    last_error = .Some(SitemapLoadError { url: url.clone(), kind: .Fetch, message: route_error_text(error) })
+                } else if unpacked is .Ok(file) && response.is_ok() {
                     let final_url = response.url.clone()
-                    let decoded = try decode_sitemap(response.bytes(), response.header("content-type"), response.url, options.max_decompressed_bytes)
-                    match move decoded {
+                    let parsed = try decode_sitemap(file.body, file.content_type, file.url, options.max_decompressed_bytes)
+                    match move parsed {
                         .Ok(items) => {
                             let raw_count = items.len()
                             let filtered = filter_sitemap_items(move items, url, options)

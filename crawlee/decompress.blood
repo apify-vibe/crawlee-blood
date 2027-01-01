@@ -3,7 +3,7 @@
 namespace crawlee
 
 /// Only what `decode_coding` can read.
-priv const ACCEPTED_CODINGS: str = "gzip, deflate, br"
+priv const ACCEPTED_CODINGS: str = "gzip, deflate, br, zstd"
 /// How many codings one answer may stack. curl has the same limit.
 priv const MAX_CODINGS: u64 = 5
 
@@ -34,7 +34,7 @@ priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.Clie
         fail RouteError.Permanent { message: "$url has ${codings.len()} content codings, the limit is $MAX_CODINGS" }
     }
     for coding in codings {
-        if coding != "gzip" && coding != "deflate" && coding != "br" {
+        if !is_known_coding(coding) {
             fail RouteError.Permanent { message: "$url has the unsupported content coding $coding" }
         }
     }
@@ -49,6 +49,10 @@ priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.Clie
     headers.remove("Content-Encoding")
     headers.remove("Content-Length")
     http.ClientResponse { status, headers, body, method, url }
+}
+
+priv fn is_known_coding(coding: str) -> bool {
+    coding == "gzip" || coding == "deflate" || coding == "br" || coding == "zstd"
 }
 
 /// The codings of all `Content-Encoding` lines in lower case, without `identity`. `get_all` would leave out
@@ -81,6 +85,10 @@ priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails 
         }
         "br" => brotli.decompress(body, max_bytes) catch {
             brotli.Error.OutputTooLarge => fail CodingError.TooLarge
+            error => fail CodingError.Broken("$error")
+        }
+        "zstd" => std.compress.zstd.decompress(body, max_bytes) catch {
+            std.compress.zstd.Error.OutputTooLarge => fail CodingError.TooLarge
             error => fail CodingError.Broken("$error")
         }
         _ => inflate_body(body, max_bytes) catch {

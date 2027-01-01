@@ -1,0 +1,155 @@
+namespace crawlee
+
+priv fn urlset(count: u64) -> str {
+    let text = "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+    for i in 0..count { text.push("<url><loc>http://127.0.0.1/page-$i</loc></url>") }
+    text.push("</urlset>")
+    text
+}
+
+/// Unlike `packed_answer`, this names no type of its own.
+priv fn sitemap_answer(headers: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// What one sitemap gives: how many URLs, then each error. `answers` are the bodies in the order of the requests.
+priv fn load_packed(path: str, headers: str, answers: [Vec<u8>], retries: u64 = 0) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}$path"
+    let options = SitemapOptions {
+        retries, timeout_ms: 2000, max_decompressed_bytes: 100_000
+        client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    }
+    scope {
+        let server = fork {
+            let asked = true
+            for body in answers {
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let head = std.bytes.Bytes.new()
+                while !(head.to_str() ?? "").contains("\r\n\r\n") { if std.sys.Net.recv(peer, mut head)? == 0 { break } }
+                if !(head.to_str() ?? "").contains("\r\nAccept-Encoding: $ACCEPTED_CODINGS\r\n") { asked = false }
+                let _ = std.sys.Net.send(peer, sitemap_answer(headers, body).view_of())?
+            }
+            asked
+        }
+        let found = Sitemap.load([url], options)
+        let asked = server.join()?
+        let summary = "${found.urls.len()}"
+        for error in found.errors { summary.push(" ${"${error.kind}".replace("SitemapErrorKind.", "")}") }
+        if asked { summary } else { "$summary, without Accept-Encoding" }
+    }
+}
+
+@timeout(ms: 30000)
+test "sitemaps are asked for compressed and read in every coding" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let xml = bytes_of(urlset(3))
+        let gzip = std.compress.gzip.compress(xml)
+        let bare = bytes_of("<urlset><url><loc>http://127.0.0.1/a</loc></url></urlset>")
+        let text = bytes_of("http://127.0.0.1/a\nhttp://127.0.0.1/b\n")
+        for (path, headers, body, expected) in [
+            ("/sitemap.xml", "", xml.clone(), "3")
+            ("/sitemap.xml", "Content-Encoding: gzip\r\n", gzip.clone(), "3")
+            ("/sitemap.xml", "Content-Encoding: deflate\r\n", std.compress.deflate.deflate_zlib(xml), "3")
+            ("/sitemap.xml", "Content-Encoding: zstd\r\n", std.compress.zstd.compress(xml), "3")
+            // A stored .gz file: without the header, with it, and compressed once more on the way.
+            ("/sitemap.xml.gz", "Content-Type: application/gzip\r\n", gzip.clone(), "3")
+            ("/sitemap.xml.gz", "Content-Type: application/gzip\r\nContent-Encoding: gzip\r\n", gzip.clone(), "3")
+            ("/sitemap.xml.gz", "Content-Type: application/gzip\r\nContent-Encoding: gzip\r\n", std.compress.gzip.compress(gzip), "3")
+            ("/sitemap.txt.gz", "Content-Type: application/gzip\r\nContent-Encoding: gzip\r\n", std.compress.gzip.compress(text), "2")
+            ("/sitemap.txt.gz", "Content-Type: application/gzip\r\nContent-Encoding: zstd\r\n", std.compress.zstd.compress(std.compress.gzip.compress(text)), "2")
+            // Nothing but the compression says that it is a sitemap. An HTML page in it isn't one.
+            ("/feed", "Content-Type: text/html\r\nContent-Encoding: gzip\r\n", std.compress.gzip.compress(bare), "1")
+            ("/feed", "Content-Type: application/octet-stream\r\nContent-Encoding: gzip\r\n", std.compress.gzip.compress(bare), "1")
+            ("/feed", "Content-Encoding: zstd\r\n", std.compress.zstd.compress(bare), "1")
+            ("/feed", "Content-Type: text/plain\r\nContent-Encoding: gzip\r\n", std.compress.gzip.compress(text), "2")
+            ("/feed", "Content-Type: text/html\r\nContent-Encoding: gzip\r\n", std.compress.gzip.compress(" <!DOCTYPE HTML><p>Not found"), "0 UnsupportedContentType")
+            ("/feed", "Content-Type: text/html\r\n", bytes_of("<!DOCTYPE HTML><p>Not found"), "0 UnsupportedContentType")
+            // Headers that are wrong don't make a readable sitemap unreadable.
+            ("/sitemap.xml", "Content-Encoding: gzip\r\n", xml.clone(), "3")
+            ("/sitemap.xml", "Content-Encoding: utf-8\r\n", xml.clone(), "3")
+            ("/sitemap.xml", "Content-Encoding: gzip x\r\n", gzip.clone(), "3")
+        ] {
+            assert load_packed(path, headers, [body.clone()])? == expected
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a damaged compressed sitemap is tried again, one that is too large isn't" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let packed = std.compress.zstd.compress(bytes_of(urlset(3)))
+        let cut = packed[0..packed.len() / 2].to_vec()
+        let zstd = "Content-Encoding: zstd\r\n"
+        assert load_packed("/sitemap.xml", zstd, [cut.clone()])? == "0 Fetch"
+        assert load_packed("/sitemap.xml", zstd, [cut.clone(), packed.clone()], 1)? == "3"
+        // With a retry left, a second request would have no answer.
+        assert load_packed("/sitemap.xml", zstd, [std.compress.zstd.compress(Vec.zeroed_u8(200_000))], 1)? == "0 Fetch"
+        // A gzip sitemap keeps the URLs in front of the cut, with and without the header.
+        let gzip = std.compress.gzip.compress(bytes_of(urlset(1000)))
+        let half = gzip[0..gzip.len() / 2].to_vec()
+        let bare = load_packed("/sitemap.xml.gz", "", [half.clone()])?
+        assert bare.ends_with(" Gzip") && !bare.starts_with("0 ")
+        assert load_packed("/sitemap.xml.gz", "Content-Encoding: gzip\r\n", [half])? == bare
+    }
+}
+
+/// The sitemaps that discovery finds with this robots.txt, then its errors. Every other path is missing.
+priv fn discover_packed(headers: str, body: [u8]) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let options = SitemapDiscoverOptions { request_timeout_ms: 2000, client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true } }
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    scope {
+        let server = fork {
+            let asked = false
+            // robots.txt, then the three usual paths.
+            for _ in 0..4 {
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let head = std.bytes.Bytes.new()
+                while !(head.to_str() ?? "").contains("\r\n\r\n") { if std.sys.Net.recv(peer, mut head)? == 0 { break } }
+                let request = head.to_str() ?? ""
+                if request.starts_with("GET /robots.txt ") {
+                    asked = request.contains("\r\nAccept-Encoding: $ACCEPTED_CODINGS\r\n")
+                    let _ = std.sys.Net.send(peer, sitemap_answer(headers, body).view_of())?
+                } else {
+                    let _ = std.sys.Net.send(peer, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                }
+            }
+            asked
+        }
+        let found = try discover_sitemaps_detailed(["$site/"], options)
+        let asked = server.join()?
+        let discovery = found?
+        "${std.text.join(discovery.urls, " ")} ${discovery.errors.len()} ${discovery.failed_urls.len()} $asked"
+    }
+}
+
+@timeout(ms: 30000)
+test "sitemaps are found in a compressed robots.txt, and a damaged one counts as a failure" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let robots = bytes_of("User-agent: *\nSitemap: http://127.0.0.1/maps/all-pages\n")
+        let found = "http://127.0.0.1/maps/all-pages 0 0 true"
+        let zstd = std.compress.zstd.compress(robots)
+        assert discover_packed("", robots)? == found
+        assert discover_packed("Content-Encoding: zstd\r\n", zstd)? == found
+        assert discover_packed("Content-Encoding: gzip\r\n", std.compress.gzip.compress(robots))? == found
+        // Readable as they came.
+        assert discover_packed("Content-Encoding: gzip\r\n", robots)? == found
+        assert discover_packed("Content-Encoding: utf-8\r\n", robots)? == found
+        assert discover_packed("Content-Encoding: zstd\r\n", zstd[0..zstd.len() / 2])? == " 1 1 true"
+        assert discover_packed("Content-Encoding: zstd\r\n", std.compress.zstd.compress(Vec.zeroed_u8(9_000_000)))? == " 1 0 true"
+    }
+}

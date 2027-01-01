@@ -27,6 +27,8 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
         "/zlib" => packed_answer("200 OK", "Content-Encoding: deflate\r\n", unpacked(ZLIB))
         "/raw" => packed_answer("200 OK", "content-encoding: Deflate\r\n", unpacked(RAW))
         "/brotli" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI))
+        "/zstd" => packed_answer("200 OK", "Content-Encoding: zstd\r\n", unpacked(ZSTD))
+        "/zstd-bomb" => packed_answer("200 OK", "Content-Encoding: zstd\r\n", std.compress.zstd.compress(Vec.zeroed_u8(20_000_000)))
         "/stacked" => packed_answer("200 OK", "Content-Encoding: deflate\r\nContent-Encoding: gzip\r\n", unpacked(ZLIB_IN_GZIP))
         "/trailing" => packed_answer("200 OK", gzip_line, joined(gzip, "<!-- served by x -->"))
         "/missing" => packed_answer("404 Not Found", gzip_line, gzip)
@@ -158,11 +160,11 @@ priv fn crawl_packed(
 @timeout(ms: 30000)
 test "compressed pages reach the handler as text, one at a time, in parallel and with robots.txt" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        let paths = ["/gzip", "/brotli", "/zlib", "/raw", "/stacked", "/trailing", "/missing", "/moved", "/plain"]
+        let paths = ["/gzip", "/brotli", "/zlib", "/raw", "/stacked", "/trailing", "/missing", "/moved", "/plain", "/zstd"]
         for robots in [false, true] {
             for concurrency in [1u64, 4] {
                 let crawl = crawl_packed([Request.new(path) for path in paths], concurrency, robots)?
-                assert crawl.stats == CrawlStats { requests_finished: 9 }
+                assert crawl.stats == CrawlStats { requests_finished: 10 }
                 assert crawl.rows == [
                     "brotli 200 Compressed page, 10 links, decoded"
                     "gzip 200 Compressed page, 10 links, decoded"
@@ -173,9 +175,10 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
                     "stacked 200 Compressed page, 10 links, decoded"
                     "trailing 200 Compressed page, 10 links, decoded"
                     "zlib 200 Compressed page, 10 links, decoded"
+                    "zstd 200 Compressed page, 10 links, decoded"
                 ]
                 // Every hop asks, robots.txt too.
-                assert crawl.hits.len() == if robots { 11u64 } else { 10u64 }
+                assert crawl.hits.len() == if robots { 12u64 } else { 11u64 }
                 for hit in crawl.hits { assert hit.ends_with(": $ACCEPTED_CODINGS") }
             }
         }
@@ -186,9 +189,9 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
 test "a cut-off or damaged compressed page is tried again, a bomb or an unknown coding isn't" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for concurrency in [1u64, 4] {
-            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/unknown", "/malformed", "/missing-cut"]
+            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/unknown", "/malformed", "/missing-cut", "/zstd-bomb"]
             let crawl = crawl_packed([Request.new(path) for path in paths], concurrency)?
-            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 6, retries: 4 }
+            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 7, retries: 4 }
             assert crawl.rows == [
                 "always-cut broken after 1 retries"
                 "bomb refused after 0 retries"
@@ -198,9 +201,10 @@ test "a cut-off or damaged compressed page is tried again, a bomb or an unknown 
                 "malformed refused after 0 retries"
                 "missing-cut broken after 1 retries"
                 "unknown refused after 0 retries"
+                "zstd-bomb refused after 0 retries"
             ]
             // Every answer counts, whether its body could be unpacked or not.
-            assert crawl.statuses == counted(10, 2)
+            assert crawl.statuses == counted(11, 2)
         }
     }
 }
