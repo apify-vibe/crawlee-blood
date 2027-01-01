@@ -227,12 +227,36 @@ request.headers.insert("Accept-Language", "cs")
 let _ = context.add_requests([request])
 ```
 
-The six profiles use fixed sample versions. Assigning the map replaces
-any existing headers. Use the same profile on each request that needs it.
-A redirect to another origin, even from HTTP to HTTPS on the same host,
-drops all three headers. With robots enabled, the crawler still sends
-`User-Agent: CrawleeBlood`.
-These headers leave the TLS handshake, HTTP transport and Chromium unchanged.
+Assigning the map replaces existing headers. To fill only missing headers
+on pages and `HttpContext.send_request` calls, enable session headers instead.
+
+```blood
+let options = crawlee.HttpCrawlerOptions {
+    session_pool: .Some(crawlee.SessionPoolOptions {
+        fingerprint: .Some(crawlee.BrowserFingerprint.FirefoxLinux.fingerprint())
+    })
+    use_fingerprint_headers: true
+}
+```
+
+By default, each new session picks one of 12 profiles at random and keeps
+it for its lifetime. Set `fingerprint` to give new sessions the same hints.
+You can also supply a `SessionFingerprint` with just a browser, platform, or
+device. The crawler uses the first matching profile in the
+[profile list](crawlee/fingerprint.blood). Empty or incompatible hints
+add no headers.
+
+In an HTTP handler, `if visit.session is .Some(session)` gives you a copy.
+Read its hints with `session.fingerprint()`. To change the session itself,
+call `visit.set_session_fingerprint(.Some(profile.fingerprint()))`. Extra
+requests and later pages on that session use the new hints. Requests
+already in flight keep their original headers.
+
+Session headers are off by default. When enabled, explicit request headers
+take precedence. A redirect to another origin, even from HTTP to HTTPS on
+the same host, drops all three headers. With robots enabled, the crawler
+sends `User-Agent: CrawleeBlood`. The profiles use fixed sample versions
+and leave the TLS handshake, HTTP transport, and Chromium unchanged.
 
 ### Extract text and structured data
 
@@ -523,7 +547,9 @@ session_pool: .Some(crawlee.SessionPoolOptions { persist_enabled: true })
 
 Checkpoints then hold the [session pool](#keep-cookies-and-change-sessions) of an
 `HttpCrawler` or `BrowserCrawler`. The next program goes on with the same session ids, error scores,
-uses, ages and cookies.
+uses, ages, cookies, and fingerprint hints. Saved hints take precedence over
+the new pool's defaults. If you cleared the hints with `set_session_fingerprint(.None)`
+or load an older checkpoint without them, the pool assigns a new fingerprint.
 
 - **The cookies are in the storage directory as plain text**, in
   `key_value_stores/default/CRAWLEE_BLOOD_SESSION_POOL_STATE`. Whoever can read this

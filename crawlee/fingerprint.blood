@@ -1,22 +1,166 @@
 namespace crawlee
 
+@derive(Copy, Eq, Show)
+pub enum FingerprintBrowser {
+    Chrome
+    Firefox
+    Safari
+    Edge
+}
+
+@derive(Copy, Eq, Show)
+pub enum FingerprintPlatform {
+    Windows
+    Macos
+    Linux
+    Android
+    Ios
+}
+
+@derive(Copy, Eq, Show)
+pub enum FingerprintDevice {
+    Desktop
+    Mobile
+}
+
+/// Hints kept with a session, even when no header profile fits all of them.
+@derive(Copy, Eq, Show)
+pub struct SessionFingerprint {
+    pub browser: Option<FingerprintBrowser> = .None
+    pub platform: Option<FingerprintPlatform> = .None
+    pub device: Option<FingerprintDevice> = .None
+}
+
+pub fn SessionFingerprint.to_json(hints: SessionFingerprint) -> std.json.Value {
+    let obj = std.json.object()
+    if hints.browser is .Some(browser) {
+        let name = match browser {
+            .Chrome => "chrome"
+            .Firefox => "firefox"
+            .Safari => "safari"
+            .Edge => "edge"
+        }
+        obj.push("browser", std.json.Value.Str(name))
+    }
+    if hints.platform is .Some(platform) {
+        let name = match platform {
+            .Windows => "windows"
+            .Macos => "macos"
+            .Linux => "linux"
+            .Android => "android"
+            .Ios => "ios"
+        }
+        obj.push("platform", std.json.Value.Str(name))
+    }
+    if hints.device is .Some(device) {
+        obj.push("device", std.json.Value.Str(if device == .Mobile { "mobile" } else { "desktop" }))
+    }
+    obj.finish()
+}
+
+/// A newer client may have saved names we don't recognize. Keep the other fields.
+pub fn SessionFingerprint.from_json(value: std.json.Value) -> Option<SessionFingerprint> {
+    if !value.is_object() { return .None }
+    .Some(SessionFingerprint {
+        browser: match fingerprint_name(value, "browser") {
+            "chrome" => .Some(.Chrome)
+            "firefox" => .Some(.Firefox)
+            "safari" => .Some(.Safari)
+            "edge" => .Some(.Edge)
+            _ => .None
+        }
+        platform: match fingerprint_name(value, "platform") {
+            "windows" => .Some(.Windows)
+            "macos" => .Some(.Macos)
+            "linux" => .Some(.Linux)
+            "android" => .Some(.Android)
+            "ios" => .Some(.Ios)
+            _ => .None
+        }
+        device: match fingerprint_name(value, "device") {
+            "desktop" => .Some(.Desktop)
+            "mobile" => .Some(.Mobile)
+            _ => .None
+        }
+    })
+}
+
+priv fn fingerprint_name(value: std.json.Value, key: str) -> str {
+    let .Some(field) = value.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
 /// Fixed browser and platform pairs for HTTP requests. Choosing a profile changes no transport settings.
 @derive(Copy, Eq, Show)
 pub enum BrowserFingerprint {
     ChromeWindows
+    ChromeMacos
+    ChromeLinux
     ChromeAndroid
     EdgeWindows
+    EdgeMacos
+    FirefoxWindows
+    FirefoxMacos
     FirefoxLinux
+    FirefoxAndroid
     SafariMacos
     SafariIos
+}
+
+/// Keep the same order as the session pool in crawlee-rs.
+priv const FINGERPRINT_PROFILES: [BrowserFingerprint; 12] = [
+    .ChromeWindows, .FirefoxWindows, .EdgeWindows,
+    .ChromeMacos, .FirefoxMacos, .SafariMacos, .EdgeMacos,
+    .ChromeLinux, .FirefoxLinux, .ChromeAndroid, .FirefoxAndroid, .SafariIos
+]
+
+priv fn default_fingerprint(draw: u64) -> SessionFingerprint {
+    FINGERPRINT_PROFILES[draw % FINGERPRINT_PROFILES.len()].fingerprint()
+}
+
+pub fn BrowserFingerprint.fingerprint(profile: BrowserFingerprint) -> SessionFingerprint {
+    let browser: FingerprintBrowser = match profile {
+        .ChromeWindows | .ChromeMacos | .ChromeLinux | .ChromeAndroid => .Chrome
+        .FirefoxWindows | .FirefoxMacos | .FirefoxLinux | .FirefoxAndroid => .Firefox
+        .EdgeWindows | .EdgeMacos => .Edge
+        .SafariMacos | .SafariIos => .Safari
+    }
+    let platform: FingerprintPlatform = match profile {
+        .ChromeWindows | .FirefoxWindows | .EdgeWindows => .Windows
+        .ChromeMacos | .FirefoxMacos | .SafariMacos | .EdgeMacos => .Macos
+        .ChromeLinux | .FirefoxLinux => .Linux
+        .ChromeAndroid | .FirefoxAndroid => .Android
+        .SafariIos => .Ios
+    }
+    let device: FingerprintDevice = if platform == .Android || platform == .Ios { .Mobile } else { .Desktop }
+    SessionFingerprint { browser: .Some(browser), platform: .Some(platform), device: .Some(device) }
+}
+
+/// The first profile matching every supplied hint. Empty or incompatible hints add no headers.
+pub fn SessionFingerprint.profile(hints: SessionFingerprint) -> Option<BrowserFingerprint> {
+    if hints == (SessionFingerprint {}) { return .None }
+    for profile in FINGERPRINT_PROFILES {
+        let candidate = profile.fingerprint()
+        if hints.browser is .Some(_) && hints.browser != candidate.browser { continue }
+        if hints.platform is .Some(_) && hints.platform != candidate.platform { continue }
+        if hints.device is .Some(_) && hints.device != candidate.device { continue }
+        return .Some(profile)
+    }
+    .None
 }
 
 pub fn BrowserFingerprint.user_agent(profile: BrowserFingerprint) -> str {
     match profile {
         .ChromeWindows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        .ChromeMacos => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        .ChromeLinux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         .ChromeAndroid => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         .EdgeWindows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+        .EdgeMacos => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+        .FirefoxWindows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+        .FirefoxMacos => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0"
         .FirefoxLinux => "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+        .FirefoxAndroid => "Mozilla/5.0 (Android 14; Mobile; rv:128.0) Gecko/128.0 Firefox/128.0"
         .SafariMacos => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
         .SafariIos => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
     }
@@ -24,14 +168,15 @@ pub fn BrowserFingerprint.user_agent(profile: BrowserFingerprint) -> str {
 
 /// A fresh map for Request.headers. The HTTP client decides which content codings it can decode.
 pub fn BrowserFingerprint.headers(profile: BrowserFingerprint) -> Map<str, str> {
-    let accept = match profile {
-        .ChromeWindows | .ChromeAndroid | .EdgeWindows => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
-        .FirefoxLinux => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-        .SafariMacos | .SafariIos => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    let browser = profile.fingerprint().browser
+    let accept = match browser {
+        .Some(.Firefox) => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        .Some(.Safari) => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        _ => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
     }
     let headers: Map<str, str> = Map.new()
     headers.insert("User-Agent", profile.user_agent())
     headers.insert("Accept", accept)
-    headers.insert("Accept-Language", if profile == .FirefoxLinux { "en-US,en;q=0.5" } else { "en-US,en;q=0.9" })
+    headers.insert("Accept-Language", if browser == .Some(.Firefox) { "en-US,en;q=0.5" } else { "en-US,en;q=0.9" })
     headers
 }

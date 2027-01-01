@@ -58,6 +58,8 @@ pub struct HttpCrawlerOptions {
     /// Gives each attempt a session, which keeps cookies between requests. Status 401, 403 or 429
     /// retires it, so that the next attempt gets another one.
     pub session_pool: Option<SessionPoolOptions> = .None
+    /// Fill missing HTTP headers from the session's browser profile on pages and extra requests.
+    pub use_fingerprint_headers: bool = false
     /// Plain HTTP and private addresses are refused unless this allows them.
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
     /// Send everything through these proxies. Each attempt uses one for the page and its redirects.
@@ -69,6 +71,7 @@ pub struct HttpCrawlerOptions {
 /// proxies can hold a function.
 @derive(Copy)
 priv struct HopOptions {
+    use_fingerprint_headers: bool
     timeout_ms: u64
     max_redirects: u32
     respect_robots_txt: bool
@@ -80,6 +83,7 @@ priv struct HopOptions {
 
 priv fn hop_options(options: HttpCrawlerOptions) -> HopOptions {
     HopOptions {
+        use_fingerprint_headers: options.use_fingerprint_headers,
         timeout_ms: options.timeout_ms,
         max_redirects: options.max_redirects,
         respect_robots_txt: options.respect_robots_txt,

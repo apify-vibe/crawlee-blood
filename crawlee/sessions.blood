@@ -14,6 +14,8 @@ pub struct SessionPoolOptions {
     pub error_score_decrement: f64 = 0.5
     pub max_usage_count: u64 = 50
     pub max_age_ms: u64 = 3_000_000
+    /// Hints for new sessions. Without them each session draws one profile when it starts.
+    pub fingerprint: Option<SessionFingerprint> = .None
     /// Save the sessions in checkpoints, with their cookies in plain text, and go on with them after
     /// `Context.load`. Everyone who can read the storage directory can use the cookies.
     pub persist_enabled: bool = false
@@ -32,6 +34,7 @@ pub enum SessionState {
 
 pub struct Session {
     priv id: str
+    priv fingerprint: Option<SessionFingerprint>
     priv limits: SessionPoolOptions
     priv cookies: http.CookieJar
     /// Where the jar has cookies, see `note_cookie_place`.
@@ -58,6 +61,15 @@ pub struct Session {
 /// letters, digits and underscores, so that Apify Proxy takes it as the session of a user name.
 pub fn Session.id(session: Session) -> str {
     session.id.clone()
+}
+
+pub fn Session.fingerprint(session: Session) -> Option<SessionFingerprint> {
+    session.fingerprint
+}
+
+/// In an HTTP handler use `HttpContext.set_session_fingerprint` to change the session itself.
+pub fn Session.set_fingerprint(mut session: Session, fingerprint: Option<SessionFingerprint>) {
+    session.fingerprint = fingerprint
 }
 
 pub fn Session.error_score(session: Session) -> f64 {
@@ -115,7 +127,7 @@ pub fn Session.set_cookie(mut session: Session, url: str, set_cookie: str) -> bo
     store_cookie(mut session, ReceivedCookie { url: target, header: set_cookie.clone(), at: session.wall_secs })
 }
 
-/// Handlers change their session with these four, because `is .Some(session)` only binds a copy.
+/// Handlers use these methods because `is .Some(session)` only binds a copy.
 /// Without a session pool they do nothing. See `Session.mark_good`.
 pub fn HttpContext.mark_session_good(mut context: HttpContext) {
     let .Some(session) = std.mem.replace(mut context.session, .None) else { return }
@@ -134,6 +146,13 @@ pub fn HttpContext.mark_session_bad(mut context: HttpContext) {
 pub fn HttpContext.retire_session(mut context: HttpContext) {
     let .Some(session) = std.mem.replace(mut context.session, .None) else { return }
     session.retire()
+    context.session = .Some(session)
+}
+
+/// Changes the profile for extra requests from this handler and later attempts with this session.
+pub fn HttpContext.set_session_fingerprint(mut context: HttpContext, fingerprint: Option<SessionFingerprint>) {
+    let .Some(session) = std.mem.replace(mut context.session, .None) else { return }
+    session.set_fingerprint(fingerprint)
     context.session = .Some(session)
 }
 
@@ -254,6 +273,7 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
     pool.sessions.push(Session {
         id
         limits
+        fingerprint: .Some(limits.fingerprint ?? default_fingerprint(random))
         cookies: http.CookieJar.with_key(source.jar_key)
         created_at: std.sys.Clock.now()
         wall_secs: unix_secs()

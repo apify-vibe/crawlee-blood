@@ -1,0 +1,69 @@
+namespace crawlee.tests
+
+test "session fingerprints round trip every browser profile with the saved hint names" {
+    for (profile, browser, platform, device) in [
+        (crawlee.BrowserFingerprint.ChromeWindows, "chrome", "windows", "desktop"),
+        (crawlee.BrowserFingerprint.FirefoxWindows, "firefox", "windows", "desktop"),
+        (crawlee.BrowserFingerprint.EdgeWindows, "edge", "windows", "desktop"),
+        (crawlee.BrowserFingerprint.ChromeMacos, "chrome", "macos", "desktop"),
+        (crawlee.BrowserFingerprint.FirefoxMacos, "firefox", "macos", "desktop"),
+        (crawlee.BrowserFingerprint.SafariMacos, "safari", "macos", "desktop"),
+        (crawlee.BrowserFingerprint.EdgeMacos, "edge", "macos", "desktop"),
+        (crawlee.BrowserFingerprint.ChromeLinux, "chrome", "linux", "desktop"),
+        (crawlee.BrowserFingerprint.FirefoxLinux, "firefox", "linux", "desktop"),
+        (crawlee.BrowserFingerprint.ChromeAndroid, "chrome", "android", "mobile"),
+        (crawlee.BrowserFingerprint.FirefoxAndroid, "firefox", "android", "mobile"),
+        (crawlee.BrowserFingerprint.SafariIos, "safari", "ios", "mobile")
+    ] {
+        let hints = profile.fingerprint()
+        let saved = hints.to_json()
+        assert saved.get("browser")?.as_str() == .Some(browser.clone())
+        assert saved.get("platform")?.as_str() == .Some(platform.clone())
+        assert saved.get("device")?.as_str() == .Some(device.clone())
+        assert crawlee.SessionFingerprint.from_json(saved) == .Some(hints)
+        assert hints.profile() == .Some(profile)
+    }
+}
+
+test "session fingerprint JSON omits unset hints and ignores unrecognized values" {
+    let mobile = crawlee.SessionFingerprint { device: .Some(.Mobile) }
+    let saved = json(r#"{"browser":"Chrome","platform":12,"device":"mobile","other":true}"#)?
+    assert crawlee.SessionFingerprint.from_json(saved) == .Some(mobile)
+    assert mobile.to_json() == json(r#"{"device":"mobile"}"#)?
+    let unknown = json(r#"{"browser":"opera","platform":"other","device":null}"#)?
+    assert crawlee.SessionFingerprint.from_json(unknown) == .Some(crawlee.SessionFingerprint {})
+    assert crawlee.SessionFingerprint {}.to_json() == json("{}")?
+    for text in ["null", "[]", "false", "42", r#""chrome""#] {
+        assert crawlee.SessionFingerprint.from_json(json(text)?) is .None
+    }
+}
+
+test "partial session fingerprints select the first compatible profile only" {
+    let firefox = crawlee.SessionFingerprint { browser: .Some(.Firefox) }
+    let mac = crawlee.SessionFingerprint { platform: .Some(.Macos) }
+    let mobile = crawlee.SessionFingerprint { device: .Some(.Mobile) }
+    assert firefox.profile() == .Some(crawlee.BrowserFingerprint.FirefoxWindows)
+    assert mac.profile() == .Some(crawlee.BrowserFingerprint.ChromeMacos)
+    assert mobile.profile() == .Some(crawlee.BrowserFingerprint.ChromeAndroid)
+    let phone = crawlee.SessionFingerprint { device: .Some(.Mobile), ..firefox }
+    assert phone.profile() == .Some(crawlee.BrowserFingerprint.FirefoxAndroid)
+    let conflict = crawlee.SessionFingerprint { device: .Some(.Mobile), ..mac }
+    assert conflict.profile() is .None
+    assert crawlee.SessionFingerprint {}.profile() is .None
+}
+
+test "additional browser fingerprint user agents identify their browser and platform" {
+    for (profile, browser, platform) in [
+        (crawlee.BrowserFingerprint.FirefoxWindows, "Firefox/", "Windows"),
+        (crawlee.BrowserFingerprint.ChromeMacos, "Chrome/", "Macintosh"),
+        (crawlee.BrowserFingerprint.FirefoxMacos, "Firefox/", "Macintosh"),
+        (crawlee.BrowserFingerprint.EdgeMacos, "Edg/", "Macintosh"),
+        (crawlee.BrowserFingerprint.ChromeLinux, "Chrome/", "Linux"),
+        (crawlee.BrowserFingerprint.FirefoxAndroid, "Firefox/", "Android")
+    ] {
+        let agent = profile.user_agent()
+        assert agent.contains(browser) && agent.contains(platform)
+        assert agent.contains("Mobile") == (platform == "Android")
+        assert profile.headers().get_cloned_str("User-Agent") == .Some(agent)
+    }
+}

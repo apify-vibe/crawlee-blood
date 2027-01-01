@@ -71,11 +71,15 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
     fails { RouteError }
 {
     let wire = request.clone()
+    // Apply once. next_hop keeps these headers on the same origin and strips them on a change.
+    if hops == 0 && config.use_fingerprint_headers && session is .Some(attempt) {
+        apply_fingerprint(mut wire, attempt.session.fingerprint())
+    }
     accept_compressed(mut wire)
     let response = send_with_session(wire, config.client, proxy, mut session) catch {
         error => fail hop_failure(error, "$error", proxy)
     }
-    if next_hop(request, response.status, response.headers, hops, config)? is .Some(target) {
+    if next_hop(wire, response.status, response.headers, hops, config)? is .Some(target) {
         return .Redirect(target)
     }
     let page = page_from_response(request.url, move response, config.max_decoded_bytes)?

@@ -507,6 +507,56 @@ priv fn record_of(f: RecordFields) -> str {
     "{\"version\":1,\"sessions\":[{\"id\":${f.id},\"error_score\":${f.score},\"usage_count\":${f.uses},\"created_at_ms\":${f.created},\"proxy\":${f.proxy},\"cookies\":${f.cookies}}]}"
 }
 
+test "the default fingerprint draw covers twelve distinct profiles" {
+    let seen: Vec<SessionFingerprint> = []
+    for i in 0u64..12 {
+        let hints = default_fingerprint(i)
+        assert !seen.contains(hints)
+        assert hints.profile() is .Some(profile) && profile.fingerprint() == hints
+        assert default_fingerprint(i + 12) == hints
+        seen.push(hints)
+    }
+}
+
+test "a pooled fingerprint stays with its session across attempts and checkpoints" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = lasting(SessionPoolOptions { max_pool_size: 1 })
+        let context = crawl_with(1, options)
+        let first = context.sessions.sessions[0].fingerprint()
+        assert first is .Some(hints) && hints.profile() is .Some(profile) && profile.fingerprint() == hints
+        let used = take_session(mut context, options)
+        assert used is .Some(attempt) && attempt.session.fingerprint() == first
+        let .Some(session) = return_session(mut context, move used) else { assert false; return }
+        let replacement = SessionFingerprint { browser: .Some(.Edge) }
+        session.set_fingerprint(.Some(replacement))
+        keep_session(mut context, .Some(session), .Ok(()))
+        context.save("storage")?
+        let fixed = BrowserFingerprint.SafariIos.fingerprint()
+        let later = lasting(SessionPoolOptions { max_pool_size: 1, fingerprint: .Some(fixed) })
+        let again = resumed(later)?
+        assert ids_in(again) == ids_in(context)
+        assert again.sessions.sessions[0].fingerprint() == .Some(replacement)
+        assert take_session(mut again, later) is .Some(next) && next.session.fingerprint() == .Some(replacement)
+        // A checkpoint from before fingerprints uses the new pool's default.
+        std.sys.write_text(STATE_FILE, record_of(RecordFields {}))?
+        assert resumed(later)?.sessions.sessions[0].fingerprint() == .Some(fixed)
+        assert resumed(options)?.sessions.sessions[0].fingerprint() is .Some(_)
+    }
+}
+
+test "a cleared fingerprint stays cleared until the session is restored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let fixed = BrowserFingerprint.ChromeLinux.fingerprint()
+        let options = lasting(SessionPoolOptions { max_pool_size: 1, fingerprint: .Some(fixed) })
+        let context = crawl_with(1, options)
+        assert context.sessions.sessions[0].fingerprint() == .Some(fixed)
+        context.sessions.sessions[0].set_fingerprint(.None)
+        assert take_session(mut context, options) is .Some(next) && next.session.fingerprint() is .None
+        context.save("storage")?
+        assert resumed(options)?.sessions.sessions[0].fingerprint() == .Some(fixed)
+    }
+}
+
 priv fn cookie_record(f: CookieFields) -> str {
     let cookie = "{\"name\":\"${f.name}\",\"value\":\"${f.value}\",\"domain\":\"${f.domain}\",\"path\":\"${f.path}\",\"host_only\":${f.host_only},\"secure\":${f.secure},\"http_only\":false,\"same_site\":${f.same_site},\"expires_at\":${f.expires}}"
     record_of(RecordFields { cookies: "[$cookie]" })
@@ -539,7 +589,8 @@ test "a record that isn't valid fails the load without a secret in the message, 
             RecordFields { score: "-1" }, RecordFields { score: "1e999" }, RecordFields { score: "null" }, RecordFields { score: "\"hidden\"" },
             RecordFields { uses: "-1" }, RecordFields { uses: "1.5" }, RecordFields { created: "-1" }, RecordFields { created: "99999999999999999999" },
             RecordFields { proxy: "\"hidden\"" }, RecordFields { proxy: "{\"label\":\"p\"}" }, RecordFields { proxy: "{\"label\":\"p\",\"number\":18446744073709551615}" },
-            RecordFields { cookies: "null" }, RecordFields { cookies: "[\"hidden\"]" }
+            RecordFields { cookies: "null" }, RecordFields { cookies: "[\"hidden\"]" },
+            RecordFields { cookies: "[],\"fingerprint\":\"hidden\"" }
         ]])
         invalid.append_cloned([cookie_record(fields) for fields in [
             CookieFields { name: "" }, CookieFields { name: "a b" }, CookieFields { value: "hidden; Domain=b.test" }, CookieFields { value: "hidden\\r\\nX: 1" }, CookieFields { value: " hidden" },

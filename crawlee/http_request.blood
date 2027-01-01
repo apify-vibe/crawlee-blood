@@ -1,5 +1,17 @@
 namespace crawlee
 
+/// Explicit request headers and the robots user agent are already in place.
+priv fn apply_fingerprint(mut wire: http.ClientRequest, fingerprint: Option<SessionFingerprint>) {
+    let .Some(hints) = fingerprint else { return }
+    let .Some(profile) = hints.profile() else { return }
+    profile.headers().for_each { name, value =>
+        if !wire.headers.contains(name) {
+            let added = try wire.headers.set(name, value)
+            assert added is .Ok(_)
+        }
+    }
+}
+
 /// Validate before opening a connection, including before a robots lookup.
 priv fn wire_request(request: Request, config: HopOptions) -> http.ClientRequest fails { RouteError } {
     let method: http.Method = match request.method {

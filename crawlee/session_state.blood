@@ -20,6 +20,8 @@ priv struct SavedPool {
 @derive(std.Json)
 priv struct SavedSession {
     id: str
+    /// Older version 1 records have no fingerprint.
+    fingerprint: Option<std.json.Value> = .None
     error_score: f64
     usage_count: u64
     /// Unix time. `Clock.now` starts anew with each boot.
@@ -85,6 +87,7 @@ priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.C
         if session.state() != .Usable || !std.f64.is_finite(session.error_score) { continue }
         saved.push(SavedSession {
             id: session.id()
+            fingerprint: if session.fingerprint is .Some(hints) { .Some(hints.to_json()) } else { .None }
             error_score: session.error_score
             usage_count: session.usage_count
             created_at_ms: now_ms - std.num.min(now_ms, session.age_ms())
@@ -206,6 +209,9 @@ priv fn invalid_sessions(path: str, reason: str) -> StorageError {
 }
 
 priv fn fault_in(session: SavedSession) -> Option<str> {
+    if session.fingerprint is .Some(value) && SessionFingerprint.from_json(value) is .None {
+        return .Some("an invalid fingerprint")
+    }
     let id: [u8] = session.id
     if id.is_empty() || id.len() > 50 { return .Some("an invalid id") }
     for b in id {
@@ -264,15 +270,23 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
     let saved = std.mem.replace(mut context.sessions.saved, [])
     if !limits.persist_enabled || saved.is_empty() { return }
     let source = context.sessions.source ?? new_source()
-    context.sessions.source = .Some(source)
     let now = std.sys.Clock.now()
     let now_ms = wall_ms()
     let proxy_numbers = numbers_by_label(proxies)
     let sessions: Vec<Session> = []
     for old in saved {
         let proxy_number = number_of_proxy(old, proxies, proxy_numbers) catch { std.NotFound {} => continue }
+        let fingerprint: Option<SessionFingerprint> = match old.fingerprint {
+            .Some(value) => SessionFingerprint.from_json(value)
+            .None => .None
+        }
+        if fingerprint is .None {
+            source.draws += 1
+            fingerprint = .Some(limits.fingerprint ?? default_fingerprint(std.rand.splitmix_word(source.seed, source.draws)))
+        }
         let session = Session {
             id: old.id.clone()
+            fingerprint
             limits
             cookies: http.CookieJar.with_key(source.jar_key)
             error_score: old.error_score
@@ -310,6 +324,7 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         }
         sessions.truncate(most)
     }
+    context.sessions.source = .Some(source)
     context.sessions.sessions = sessions
 }
 

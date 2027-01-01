@@ -61,3 +61,122 @@ test "browser fingerprint reaches HTTP pages and robots mode keeps the crawler u
         }
     }
 }
+
+priv fn fingerprint_crawler(enabled: bool, robots: bool) -> crawlee.HttpCrawler {
+    let options = crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, max_request_retries: 0
+        respect_robots_txt: robots
+        session_pool: .Some(crawlee.SessionPoolOptions {
+            max_pool_size: 1, fingerprint: .Some(crawlee.BrowserFingerprint.FirefoxLinux.fingerprint())
+        })
+    }
+    if enabled { options.use_fingerprint_headers = true }
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_url_and_body)
+    crawlee.HttpCrawler.new(move router, options)
+}
+
+@timeout(ms: 10000)
+test "session fingerprint headers are opt-in for pages and extra requests and respect robots and caller headers" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let agent = crawlee.BrowserFingerprint.FirefoxLinux.user_agent()
+        for (enabled, robots) in [(false, false), (true, false), (true, true)] {
+            let crawler = fingerprint_crawler(enabled, robots)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new("$site/page")])
+            scope {
+                let server = fork {
+                    let policy = if robots { capture_http(listener, http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /"))? } else { "" }
+                    let ok = http_reply("200 OK", "text/plain", "ok")
+                    (policy, capture_http(listener, ok)?, capture_http(listener, ok)?)
+                }
+                let stats = crawler.run_with_handler(mut context, 1) { request, visit =>
+                    let extra = crawlee.Request.new("$site/extra")
+                    extra.headers.insert("aCcEpT", "application/json")
+                    let result = try visit.send_request(extra)
+                    let _ = result?
+                    if !request.headers.is_empty() { return .Err(.Permanent { message: "Modified queued headers" }) }
+                    .Ok(())
+                }
+                let (policy, page, extra) = server.join()?
+                assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                assert page.contains("Accept: text/html,") == enabled
+                assert std.text.ascii_lower_str(extra).contains("accept: application/json\r\n")
+                assert !extra.contains("text/html,")
+                for wire in [page, extra] {
+                    assert wire.contains("Accept-Language: en-US,en;q=0.5\r\n") == enabled
+                    assert wire.contains(agent) == (enabled && !robots)
+                    if robots { assert wire.contains("User-Agent: CrawleeBlood\r\n") }
+                }
+                if robots {
+                    assert policy.contains("User-Agent: CrawleeBlood\r\n")
+                    assert !policy.contains(agent) && !policy.contains("Accept-Language:")
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "a handler fingerprint change reaches an extra request and the next page on the session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 3 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/first"), crawlee.Request.new("$site/second")])
+        let crawler = fingerprint_crawler(true, false)
+        let profile = crawlee.BrowserFingerprint.SafariIos
+        scope {
+            let server = fork {
+                let ok = http_reply("200 OK", "text/plain", "ok")
+                (capture_http(listener, ok)?, capture_http(listener, ok)?, capture_http(listener, ok)?)
+            }
+            let stats = crawler.run_with_handler(mut context, 1) { request, visit =>
+                if request.url == "$site/first" {
+                    visit.set_session_fingerprint(.Some(profile.fingerprint()))
+                    let result = try visit.send_request(crawlee.Request.new("$site/extra"))
+                    let _ = result?
+                }
+                .Ok(())
+            }
+            let (first, extra, second) = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert first.contains(crawlee.BrowserFingerprint.FirefoxLinux.user_agent())
+            assert extra.starts_with("GET /extra ") && extra.contains(profile.user_agent())
+            assert second.starts_with("GET /second ") && second.contains(profile.user_agent())
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "session fingerprint headers follow same-origin redirects and stop at an origin change" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move b)
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}/done"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://127.0.0.1:${std.sys.Net.local_port(a)?}/start")])
+        let crawler = fingerprint_crawler(true, false)
+        scope {
+            let server = fork {
+                let first = capture_http(a, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")?
+                let same = capture_http(a, "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
+                (first, same, capture_http(b, http_reply("200 OK", "text/plain", "ok"))?)
+            }
+            let stats = crawler.run_concurrent(mut context, 2)
+            let (first, same, other) = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            let agent = crawlee.BrowserFingerprint.FirefoxLinux.user_agent()
+            for wire in [first, same] {
+                assert wire.contains(agent) && wire.contains("Accept: text/html,") && wire.contains("Accept-Language: en-US,en;q=0.5")
+            }
+            assert !other.contains(agent) && !other.contains("Accept: text/html,") && !other.contains("Accept-Language:")
+        }
+    }
+}
