@@ -754,3 +754,176 @@ test "HTTP legacy bodyless POST with user_data.__crawlee.payloadBase64 sends no 
         }
     }
 }
+
+priv fn untyped_post(url: str) -> crawlee.Request {
+    let request = crawlee.Request.new(url)
+    request.method = "POST"
+    request.payload = .Some("café")
+    request.headers.insert("X-Test", "kept")
+    request
+}
+
+priv fn check_untyped_post(wire: str, target: str) {
+    assert wire.starts_with("POST $target HTTP/1.1\r\n")
+    assert wire.contains("\r\nX-Test: kept\r\n")
+    assert wire.contains("\r\nContent-Length: 5\r\n")
+    assert !std.text.ascii_lower_str(wire).contains("\r\ncontent-type:")
+    assert wire.ends_with("\r\n\r\ncafé")
+}
+
+@timeout(ms: 20000)
+test "untyped text keeps its bytes without a Content-Type on direct, redirected and proxied requests" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = untyped_post("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send")
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([request.clone()])
+        let ok = http_reply("200 OK", "text/plain", "ok")
+        scope {
+            let server = fork {
+                let first = capture_http(listener, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")?
+                (first, capture_http(listener, ok)?, capture_http(listener, ok)?)
+            }
+            let stats = redirect_crawler(false).run(mut context)
+            let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+            let downloaded = try crawlee.download(request, options, 2) { _ => true }
+            let (first, second, streamed) = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert downloaded?.bytes_written == 2
+            check_untyped_post(first, "/send")
+            check_untyped_post(second, "/echo")
+            check_untyped_post(streamed, "/send")
+        }
+        let target = "http://shop.example/submit"
+        let proxied = crawl_through(.Answer(ok), [untyped_post(target)])?
+        assert proxied.stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert proxied.requests.len() == 1
+        check_untyped_post(proxied.requests[0], target)
+    }
+}
+
+@timeout(ms: 20000)
+test "untyped text downloads follow redirects and report 429 before enforcing the body limit" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = untyped_post("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send")
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+        let large = "Content-Length: 5\r\nConnection: close\r\n\r\nlarge"
+        scope {
+            let server = fork { capture_http(listener, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\n$large")? }
+            let result = try crawlee.download(request, options, 2) { _ => true }
+            check_untyped_post(server.join()?, "/send")
+            assert result is .Err(.RateLimited { retry_after_ms: .Some(30000), .. })
+        }
+        scope {
+            let server = fork { capture_http(listener, "HTTP/1.1 200 OK\r\n$large")? }
+            let result = try crawlee.download(request, options, 2) { _ => true }
+            check_untyped_post(server.join()?, "/send")
+            assert result is .Err(.Permanent { .. })
+        }
+        scope {
+            let server = fork {
+                let first = capture_http(listener, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\n$large")?
+                (first, capture_http(listener, http_reply("200 OK", "text/plain", "ok"))?)
+            }
+            let downloaded = try crawlee.download(request, options, 2) { _ => true }
+            let (first, second) = server.join()?
+            let result = downloaded?
+            check_untyped_post(first, "/send")
+            check_untyped_post(second, "/echo")
+            assert result.status == 200 && result.bytes_written == 2
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "untyped text checks resolved addresses, transport policy and TLS identity" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, SecureProxyLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let plain = untyped_post("http://proxy.example:$port/post")
+        for client in [http.ClientFetchConfig {}, http.ClientFetchConfig { allow_http: true }] {
+            let options = crawlee.HttpCrawlerOptions { client, timeout_ms: 1000 }
+            assert (try crawlee.download(plain, options, 32) { _ => true }) is .Err(.Permanent { .. })
+        }
+        for host in ["proxy.example", "other.example"] {
+            let request = untyped_post("https://$host:$port/post")
+            let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 5000 }
+            scope {
+                let server = fork { provide { tls.Unaudited } { serve_https_proxy(listener) ?? [] } }
+                let result = try crawlee.download(request, options, 128) { _ => true }
+                let requests = server.join_ok()
+                if host == "proxy.example" {
+                    assert result?.status == 200
+                    assert requests.len() == 1
+                    check_untyped_post(requests[0], "/post")
+                } else {
+                    assert result is .Err(.Permanent { .. })
+                    assert requests.is_empty()
+                }
+            }
+        }
+    }
+}
+
+priv fn expect_post(listener: std.os.Fd, refuse: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+        if std.sys.Net.recv(peer, mut rx)? == 0 { return "" }
+    }
+    assert (rx.to_str() ?? "").ends_with("\r\n\r\n")
+    let proceed = "HTTP/1.1 100 Continue\r\n\r\n"
+    if refuse {
+        std.sys.Net.send(peer, "${proceed}HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n")?
+        while std.sys.Net.recv(peer, mut rx)? > 0 {}
+    } else {
+        std.sys.Net.send(peer, proceed)?
+        while !is_complete(rx.to_str() ?? "") {
+            if std.sys.Net.recv(peer, mut rx)? == 0 { return "" }
+        }
+        std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "ok"))?
+    }
+    rx.to_str() ?? ""
+}
+
+@timeout(ms: 10000)
+test "untyped text waits for 100 Continue and withholds the body on a simultaneous refusal" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = untyped_post("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send")
+        request.headers.insert("Expect", "100-continue")
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+        for refuse in [false, true] {
+            scope {
+                let server = fork { expect_post(listener, refuse)? }
+                let result = try crawlee.download(request, options, 8) { _ => true }
+                let wire = server.join()?
+                if refuse {
+                    assert result is .Err(.Permanent { .. })
+                    assert wire.ends_with("\r\n\r\n")
+                } else {
+                    assert result?.status == 200
+                    check_untyped_post(wire, "/send")
+                }
+            }
+        }
+        // A server ignoring Expect still gets the body before the request deadline.
+        scope {
+            let server = fork { capture_http(listener, http_reply("200 OK", "text/plain", "ok"))? }
+            let result = try crawlee.download(request, options, 8) { _ => true }
+            check_untyped_post(server.join()?, "/send")
+            assert result?.status == 200
+        }
+        // A timeout after sending POST is permanent. Replaying could duplicate the write.
+        let short = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 50 }
+        let result = try crawlee.download(request, short, 8) { _ => true }
+        assert result is .Err(.Permanent { message }) && message.contains("timed out")
+    }
+}

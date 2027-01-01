@@ -10,7 +10,7 @@ pub struct Request {
     pub method: str = "GET",
     /// Headers and payload are stored in the queue. Keep credentials out of saved requests.
     pub headers: Map<str, str> = Map.new(),
-    /// UTF-8 bytes. Defaults to text/plain; charset=utf-8 unless the headers set Content-Type.
+    /// UTF-8 bytes. Only sends Content-Type when set in headers.
     /// Cannot be set together with `payload_bytes`.
     pub payload: Option<str> = .None,
     /// Raw bytes for binary or non-UTF-8 bodies. Defaults to application/octet-stream unless the

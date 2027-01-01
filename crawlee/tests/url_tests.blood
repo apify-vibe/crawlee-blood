@@ -124,6 +124,10 @@ priv fn dedup_server_reply(path: str, site: str) -> str {
         let anchors = ""
         for href in links { anchors.push("<a href='$href'>link</a>") }
         "<title>Start</title>$anchors"
+    } else if path.starts_with("/fragments?") {
+        r#"<a href="b#1">first</a><a href="b#2">second</a>
+           <a href="B">case</a><a href="%62">escaped</a><a href="x\..\back">backslash</a>
+           <template><a href="hidden">hidden</a></template>"#
     } else {
         "<title>Page $path</title>"
     }
@@ -151,6 +155,38 @@ priv fn record_request_and_follow(request: crawlee.Request, mut context: crawlee
     context.push_data(std.json.Value.Str("${request.url}|${request.unique_key}"))
     let _ = context.enqueue_links()
     .Ok(())
+}
+
+priv fn record_loaded_url(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    assert context.request_url == request.url
+    context.push_data(std.json.Value.Str("${request.url}|${context.page.url}"))
+    let _ = context.enqueue_links()
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler removes fragments only from loaded URLs for seeds and links" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let seed = "$site/fragments?q=%23"
+        let context = crawlee.Context.new()
+        assert context.add_requests([crawlee.Request.new("$seed#1"), crawlee.Request.new("$seed#2")]) == 1
+        let crawler = local_crawler(record_loaded_url)
+        scope {
+            let server = fork { serve_dedup_site(listener, site)? }
+            let stats = crawler.run(mut context)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert hits == ["/fragments?q=%23", "/b", "/B", "/%62", "/back"]
+            assert stats == crawlee.CrawlStats { requests_finished: 5 }
+            assert recorded(context) == [
+                "$seed#1|$seed", "$site/b#1|$site/b", "$site/B|$site/B", "$site/%62|$site/%62", "$site/back|$site/back",
+            ]
+        }
+    }
 }
 
 @timeout(ms: 20000)

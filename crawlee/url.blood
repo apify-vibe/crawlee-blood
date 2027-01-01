@@ -69,6 +69,10 @@ pub fn compute_unique_key(url: str, keep_url_fragment: bool = false) -> str {
 
 priv fn fallback_key(url: str, keep_url_fragment: bool) -> str {
     if keep_url_fragment { return url.clone() }
+    without_fragment(url)
+}
+
+priv fn without_fragment(url: str) -> str {
     let bytes: [u8] = url
     let end = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
     url[0..end].clone()

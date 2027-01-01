@@ -201,6 +201,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             request_handler_timeout_ms: job.handler_timeout_ms ?? 60_000
             respect_robots_txt: job.respect_robots
             same_domain_delay_ms: job.delay_ms
+            // The loopback shop can ask for an hour. Bound both the wait and
+            // the number of rate-limit retries across all probe scenarios.
+            throttling: crawlee.ThrottlingOptions {
+                max_rate_limit_retries: .Some(job.max_retries)
+                cap_retry_after: true
+                max_delay_ms: 1000
+            }
             session_pool: if job.sessions is .Some(count) { .Some(crawlee.SessionPoolOptions { max_pool_size: count }) } else { .None }
             proxies
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }

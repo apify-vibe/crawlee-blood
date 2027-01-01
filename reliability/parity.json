@@ -390,7 +390,7 @@
    "result": [
     "a failed"
    ],
-   "gets": "a x11"
+   "gets": "a x22"
   },
   "python": {
    "result": [
@@ -404,8 +404,9 @@
    ],
    "gets": "a x22"
   },
-  "verdict": "choice",
-  "why": "All three give up. BLOOD and JavaScript stop after 10 redirects, Python after 20. BLOOD doesn't retry, because the next try would end the same way."
+  "verdict": "split",
+  "matches": "js",
+  "why": "All three give up. BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20."
  },
  "10 redirects": {
   "blood": {
@@ -432,7 +433,7 @@
    "result": [
     "0 failed"
    ],
-   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+   "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
   },
   "python": {
    "result": [
@@ -446,15 +447,16 @@
    ],
    "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
   },
-  "verdict": "choice",
-  "why": "BLOOD and JavaScript stop after 10 redirects, Python after 20. In BLOOD `max_redirects` changes that. BLOOD doesn't retry it."
+  "verdict": "split",
+  "matches": "js",
+  "why": "BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. In BLOOD `max_redirects` changes that."
  },
  "20 redirects": {
   "blood": {
    "result": [
     "0 failed"
    ],
-   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+   "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
   },
   "python": {
    "result": [
@@ -468,15 +470,16 @@
    ],
    "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
   },
-  "verdict": "choice",
-  "why": "BLOOD and JavaScript stop after 10 redirects, Python after 20. In BLOOD `max_redirects` changes that. BLOOD doesn't retry it."
+  "verdict": "split",
+  "matches": "js",
+  "why": "BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. In BLOOD `max_redirects` changes that."
  },
  "21 redirects": {
   "blood": {
    "result": [
     "0 failed"
    ],
-   "gets": "0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9"
+   "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
   },
   "python": {
    "result": [
@@ -490,8 +493,9 @@
    ],
    "gets": "0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2"
   },
-  "verdict": "choice",
-  "why": "All three give up. BLOOD and JavaScript stop after 10 redirects, Python after 20. BLOOD doesn't retry, because the next try would end the same way."
+  "verdict": "split",
+  "matches": "js",
+  "why": "All three give up. BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20."
  },
  "redirect without a location": {
   "blood": {
@@ -1851,7 +1855,7 @@
   "blood": {
    "result": [
     "a 200 \"A\"",
-    "b#1 200 \"B\""
+    "b#1 -> b 200 \"B\""
    ],
    "gets": "a, b"
   },
@@ -1868,9 +1872,7 @@
     "b#1 -> b 200 \"B\""
    ],
    "gets": "a, b"
-  },
-  "verdict": "choice",
-  "why": "Both Crawlees remove the fragment from the loaded URL. The pages fetched are the same."
+  }
  },
  "link: only a fragment": {
   "blood": {
@@ -2506,7 +2508,7 @@
  "seeds with two fragments": {
   "blood": {
    "result": [
-    "a#1 200 \"T\""
+    "a#1 -> a 200 \"T\""
    ],
    "gets": "a"
   },
@@ -2521,9 +2523,7 @@
     "a#1 -> a 200 \"T\""
    ],
    "gets": "a"
-  },
-  "verdict": "choice",
-  "why": "Both Crawlees remove the fragment from the loaded URL. The pages fetched are the same."
+  }
  },
  "the same seed twice": {
   "blood": {
@@ -2788,7 +2788,7 @@
    "result": [
     "a 200 \"T\""
    ],
-   "gets": "POST a (Content-Type: text/plain; charset=utf-8, \"{\\\"q\\\":\\\"café\\\"}\")"
+   "gets": "POST a (\"{\\\"q\\\":\\\"café\\\"}\")"
   },
   "python": {
    "result": [
@@ -2801,9 +2801,7 @@
     "a 200 \"T\""
    ],
    "gets": "POST a (\"{\\\"q\\\":\\\"café\\\"}\")"
-  },
-  "verdict": "choice",
-  "why": "BLOOD names a text payload `text/plain; charset=utf-8` if the request has no content type. Both Crawlees send the same body without the header."
+  }
  },
  "PUT": {
   "blood": {
@@ -3215,8 +3213,11 @@
  },
  "429 with Retry-After: 3600": {
   "blood": {
-   "result": [],
-   "gets": "a"
+   "result": [
+    "a failed",
+    "b 200 \"B\""
+   ],
+   "gets": "a a b"
   },
   "python": {
    "result": [
@@ -3232,8 +3233,9 @@
    ],
    "gets": "a a b"
   },
-  "verdict": "choice",
-  "why": "The hour that the site asks for is over BLOOD's limit, so both requests stay in the queue and count as postponed. By default both Crawlees ignore the header and give up on `a`."
+  "verdict": "split",
+  "matches": "js",
+  "why": "With the bounded loopback probe settings, BLOOD caps the 3600 s wait and retries `a` once before `b`, matching JavaScript. Python ignores the header and rotates sessions."
  },
  "robots.txt": {
   "blood": {

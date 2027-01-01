@@ -25,7 +25,7 @@ priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, pr
     fails { http.ClientError }
 {
     provide { tls.Unaudited } {
-        if proxy is .Some(through) { return send_through(request, config, through)? }
+        if proxy is .Some(_) || untyped_text(request) { return send_through(request, config, proxy)? }
     }
     provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
 }

@@ -84,9 +84,7 @@ priv fn next_hop(
     if !http.is_redirect(status) { return .None }
     let locations = raw_locations(headers)
     if locations.is_empty() { return .None }
-    if locations.len() != 1 || hops >= config.max_redirects {
-        fail RouteError.Permanent { message: "Invalid redirect or redirect limit reached" }
-    }
+    if locations.len() != 1 { fail RouteError.Permanent { message: "Invalid redirect" } }
     let location = std.text.from_utf8_slice(locations[0].value.view_of()) catch {
         _ => fail RouteError.Permanent { message: "Invalid redirect target" }
     }
@@ -111,5 +109,8 @@ priv fn next_hop(
             }
         }
     }
+    // Retry an exhausted chain only after validation. The caller still enforces
+    // the retry budget and the original method's replay policy.
+    if hops >= config.max_redirects { fail RouteError.HandlerFailed { message: "Redirect limit reached" } }
     .Some(target)
 }

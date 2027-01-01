@@ -10,6 +10,7 @@ priv struct SiteCrawl {
 
 /// Ten pages under `/page/`, each with links to others, plus paths that answer in special ways.
 priv fn site_response(path: str, earlier_hits: Vec<str>) -> str {
+    if path.starts_with("/parity/") { return parity_response(path, earlier_hits) }
     match path {
         "/broken" => http_reply("500 Internal Server Error", "text/html", "broken")
         "/blocked" => http_reply("403 Forbidden", "text/html", "no")
@@ -29,6 +30,12 @@ priv fn site_response(path: str, earlier_hits: Vec<str>) -> str {
             http_reply("200 OK", "text/html", "<title>On the date</title>")
         } else { limited_reply("Thu, 01 Jan 1970 00:02:00 GMT") }
         "/closed" => limited_reply("3600")
+        "/limited-first" | "/busy-first" => {
+            let count = earlier_hits.count { hit => hit == path }
+            if count >= 2 { http_reply("200 OK", "text/html", "ready") }
+            else if (count == 0) == (path == "/limited-first") { limited_reply("1") }
+            else { http_reply("503 Service Unavailable", "text/html", "busy") }
+        }
         _ => page_response(path)
     }
 }
@@ -228,6 +235,75 @@ test "a Retry-After date is understood" {
         assert std.sys.Clock.now() >= 120_000_000_000
         assert crawl.hits == ["/limited-until", "/limited-until"]
         assert crawl.stats == crawlee.CrawlStats { requests_finished: 1 }
+    }
+}
+
+@timeout(ms: 20000)
+test "a bounded 429 retry budget fails only the refused request" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for width in [1u64, 2] {
+            for retries in [0u64, 1] {
+                let router = crawlee.Router.new<crawlee.HttpContext>()
+                router.add_default_handler(save_url_and_status)
+                let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+                    client: LOCAL, timeout_ms: 2000, max_request_retries: 3
+                    throttling: crawlee.ThrottlingOptions {
+                        cap_retry_after: true, max_delay_ms: 5, max_rate_limit_retries: .Some(retries)
+                    }
+                })
+                let crawl = crawl_site(crawler, ["/closed", "/data"], width)?
+                assert crawl.hits.count { path => path == "/closed" } == 1 + retries
+                assert crawl.hits.count { path => path == "/data" } == 1
+                if width == 1 && retries == 1 { assert crawl.hits == ["/closed", "/closed", "/data"] }
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+                assert recorded(crawl.context) == ["200"]
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a bounded 429 allowance is independent of ordinary retries and other keys" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for width in [1u64, 2] {
+            let router = crawlee.Router.new<crawlee.HttpContext>()
+            router.add_default_handler(save_url_and_status)
+            let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+                client: LOCAL, timeout_ms: 2000, max_request_retries: 1
+                throttling: crawlee.ThrottlingOptions {
+                    cap_retry_after: true, max_delay_ms: 5, max_rate_limit_retries: .Some(1)
+                }
+            })
+            let crawl = crawl_site(crawler, ["/limited-first", "/busy-first"], width)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, retries: 2 }
+            for url in ["/limited-first", "/busy-first"] {
+                assert crawl.hits.count { path => path == url } == 3
+            }
+            let expected: Map<u16, u64> = Map.new()
+            for status in [200u16, 429, 503] { expected.insert(status, 2) }
+            assert crawl.context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code == expected
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a bounded 429 with no replays left still pauses other requests" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for width in [1u64, 2] {
+            let router = crawlee.Router.new<crawlee.HttpContext>()
+            router.add_default_handler(save_url_and_status)
+            let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+                client: LOCAL, timeout_ms: 2000, max_rate_limit_ms: 0, same_domain_delay_ms: 1
+                throttling: crawlee.ThrottlingOptions { max_rate_limit_retries: .Some(0) }
+            })
+            crawler.on_failed(note_failure)
+            let crawl = crawl_site(crawler, ["/closed", "/data"], width)?
+            assert crawl.hits == ["/closed"]
+            assert crawl.stats == crawlee.CrawlStats { requests_failed: 1, requests_postponed: 1 }
+            let failures = recorded(crawl.context)
+            assert failures.len() == 1
+            assert failures[0].ends_with("/closed responded with status 429")
+        }
     }
 }
 

@@ -559,9 +559,11 @@ test "a page that robots.txt forbids doesn't use up its session" {
 test "a redirect loop ends after the same number of hops with and without a pool" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for pool_size in [0u64, 1] {
-            let (crawl, _) = crawl_with_sessions(["/loop"], pool_size)?
-            assert crawl.hits.len() == 11
-            assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 }
+            for retries in [0u64, 1] {
+                let (crawl, _) = crawl_with_sessions(["/loop"], pool_size, 1, false, retries)?
+                assert crawl.hits.len() == 11 * (1 + retries)
+                assert crawl.stats == crawlee.CrawlStats { requests_failed: 1, retries }
+            }
         }
     }
 }

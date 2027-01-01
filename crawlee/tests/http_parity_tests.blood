@@ -1,0 +1,169 @@
+/// Loopback counterparts of the HTTP scenarios where Python and JavaScript disagree.
+namespace crawlee.tests
+
+priv fn parity_response(path: str, hits: Vec<str>) -> str {
+    let title = "<title>A</title>"
+    let target = "<title>B</title>"
+    let page = "<title>T</title>"
+    match path {
+        "/parity/400" => http_reply("400 Bad Request", "text/html", page)
+        "/parity/401" => http_reply("401 Unauthorized", "text/html", page)
+        "/parity/403" => http_reply("403 Forbidden", "text/html", page)
+        "/parity/404" => http_reply("404 Not Found", "text/html", page)
+        "/parity/410" => http_reply("410 Gone", "text/html", page)
+        "/parity/418" => http_reply("418 I'm a teapot", "text/html", page)
+        "/parity/missing" => http_reply("404 Not Found", "text/html", "$page<a href='b'>x</a>")
+        "/parity/case" => http_reply("200 OK", "text/html", "$title<a href='b'>x</a><a href='B'>y</a>")
+        "/parity/escaped" => http_reply("200 OK", "text/html", "$title<a href='%62'>x</a><a href='b'>y</a>")
+        "/parity/backslash" => http_reply("200 OK", "text/html", "$title<a href='x\\..\\b'>x</a>")
+        "/parity/template" => http_reply("200 OK", "text/html", "$title<template><a href='b'>x</a></template>")
+        "/parity/once" => if hits.contains(path) { http_reply("200 OK", "text/html", page) } else {
+            http_reply("429 Too Many Requests", "text/html", "")
+        }
+        "/parity/after" => if hits.contains(path) { http_reply("200 OK", "text/html", page) } else { limited_reply("1") }
+        "/parity/b" | "/parity/B" | "/parity/%62" => http_reply("200 OK", "text/html", target)
+        _ => http_reply("404 Not Found", "text/html", "unexpected")
+    }
+}
+
+priv fn check_parity(paths: Vec<str>, hits: Vec<str>, rows: Vec<str>, blocked: bool = false)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let crawl = crawl_site(local_crawler(save_and_follow, 1), paths)?
+    assert crawl.hits == hits
+    assert recorded(crawl.context) == rows
+    if blocked {
+        assert crawl.stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+    } else {
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: rows.len() }
+    }
+}
+
+priv fn check_byte_request(method: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let request = crawlee.Request.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a")
+    request.method = method.clone()
+    request.payload_bytes = .Some([0u8, 255, 65, 128])
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([move request])
+    scope {
+        let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/html", "<title>T</title>"))? }
+        let stats = local_crawler(save_and_follow, 1).run(mut context)
+        let (head, body) = server.join()?
+        assert head.starts_with("$method /a HTTP/1.1\r\n")
+        assert std.text.ascii_lower_str(head).split("\r\n").contains("content-type: application/octet-stream")
+        assert body == [0u8, 255, 65, 128]
+        assert stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert recorded(context) == ["200 T"]
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 400" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/400"], ["/parity/400"], ["400 T"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 401" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/401"], ["/parity/401", "/parity/401"], [], true)?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 403" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/403"], ["/parity/403", "/parity/403"], [], true)?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 404" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/404"], ["/parity/404"], ["404 T"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 410" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/410"], ["/parity/410"], ["410 T"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 418" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/418"], ["/parity/418"], ["418 T"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS status 404 with a link" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/missing"], ["/parity/missing", "/parity/b"], ["404 T", "200 B"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS link upper and lower case" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/case"], ["/parity/case", "/parity/b", "/parity/B"], ["200 A", "200 B", "200 B"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS link escaped letter" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/escaped"], ["/parity/escaped", "/parity/%62", "/parity/b"], ["200 A", "200 B", "200 B"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS link backslash" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/backslash"], ["/parity/backslash", "/parity/b"], ["200 A", "200 B"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches Python link in a template" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/template"], ["/parity/template"], ["200 A"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches Python POST with bytes" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_byte_request("POST")?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches Python PUT with bytes" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_byte_request("PUT")?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS 429 once" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/once", "/parity/b"], ["/parity/once", "/parity/once", "/parity/b"], ["200 T", "200 B"])?
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP parity matches JS 429 with Retry-After 1" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        check_parity(["/parity/after", "/parity/b"], ["/parity/after", "/parity/after", "/parity/b"], ["200 T", "200 B"])?
+    }
+}

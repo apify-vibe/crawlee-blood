@@ -18,6 +18,9 @@ pub struct ThrottlingOptions {
     pub max_delay_ms: u64 = 60_000
     /// Also apply max_delay_ms to a server's explicit wait.
     pub cap_retry_after: bool = false
+    /// Optional HttpCrawler limit on 429 replays per request key in this run.
+    /// The host still pauses after the last refusal.
+    pub max_rate_limit_retries: Option<u64> = .None
 }
 
 /// About 35 years. Longer waits count as this long, so that adding them up can't overflow.
@@ -60,6 +63,16 @@ priv struct Pacer {
     max_refusal_ns: u64
     hosts: Vec<Host> = []
     host_by_name: Map<str, u64> = Map.new()
+    rate_limit_retries: Map<str, u64> = Map.new()
+}
+
+/// A 429 has its own budget. Leave the normal retry count for other failures.
+priv fn reserve_rate_limit_retry(mut pacer: Pacer, key: str) -> bool {
+    let .Some(limit) = pacer.options.max_rate_limit_retries else { return true }
+    let count = pacer.rate_limit_retries.get_cloned_str(key) ?? 0
+    if count >= limit { return false }
+    pacer.rate_limit_retries.insert(key.clone(), count + 1)
+    true
 }
 
 priv enum Turn {

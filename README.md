@@ -74,7 +74,10 @@ for link discovery, JavaScript rendering, and queue receipts with optional event
   discovery (`enqueue_links` and `enqueue_links_with`), and forefront queue
   placement (`add_forefront` / `add_requests_forefront`). It runs sequentially
   by default. `run_concurrent` fetches and parses in batches of up to 64 pages,
-  then runs handlers in queue order.
+  then runs handlers in queue order. The loaded `page.url` omits the fragment.
+  The original `request_url` keeps it. If a valid redirect chain exceeds
+  `max_redirects` (10 by default), the crawler uses the normal retry budget
+  for requests it can replay.
 - Handlers return `RouteError.Permanent` for a failure that no retry can fix.
   `on_retry` runs before each retry and can change the request or stop it.
   `HttpCrawler` doesn't retry an invalid URL, a refused address or a bad certificate.
@@ -138,9 +141,9 @@ let _ = context.add_requests([request])
 ```
 
 GET is the default. GET and HEAD reject bodies. POST, PUT, PATCH, DELETE
-and OPTIONS accept UTF-8 text via `payload` (defaulting to
-`text/plain; charset=utf-8`) or raw bytes via `payload_bytes` (defaulting to
-`application/octet-stream`) when `Content-Type` is not set in `headers`.
+and OPTIONS accept UTF-8 text via `payload` or raw bytes via `payload_bytes`.
+If you omit `Content-Type` from `headers`, text goes out without that header
+and raw bytes default to `application/octet-stream`.
 Setting both `payload` and `payload_bytes` on one request fails validation.
 Queue deduplication still uses the request key, so give different searches
 distinct keys. Queue files store headers, text payloads and base64-encoded
@@ -888,6 +891,16 @@ Both delay settings have a 1 ms minimum. Only `cap_retry_after: true` shortens
 a server's requested wait to that maximum. If the pause would take a run
 of 429s past `max_rate_limit_ms` (15 minutes), the crawler leaves that
 domain's pending requests queued and counts them in `requests_postponed`.
+
+To limit retries separately for each request, set `max_rate_limit_retries`
+in `ThrottlingOptions`. With `.Some(1)`, `HttpCrawler` can replay a request
+once after a 429 if the method and the domain's wait budget permit it.
+A second 429 fails that request and still pauses the domain. The count resets
+each run. By default, only the wait budget applies.
+
+The loopback parity probe caps waits at one second and sets the 429 retry
+limit to the job's retry count. It compares request order and outcomes.
+It doesn't measure whether clients wait the same amount of time.
 
 After a 429, the domain can use half its previous batch width, rounded
 down to at least one request. Each later success adds `1 / cap` to that

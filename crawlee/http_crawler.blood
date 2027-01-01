@@ -2,7 +2,7 @@ namespace crawlee
 
 /// A fetched page.
 pub struct Page {
-    /// Where the page came from, after redirects.
+    /// Where the page came from, after redirects and without the fragment.
     pub url: str
     pub status: u16
     /// As the server sent them. If the body came compressed, `Content-Encoding` and `Content-Length` are
@@ -182,7 +182,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
         }
         let ended = std.sys.Clock.now()
         if replayable(request) && outcome is .Err(err) {
-            if err is .RateLimited { retry_after_ms, .. } {
+            if err is .RateLimited { retry_after_ms, .. } && reserve_rate_limit_retry(mut pacer, request.unique_key) {
                 let retry_count = request.retry_count
                 refuse(mut pacer, request.clone(), retry_after_ms)
                 complete_request_attempt(mut context, RequestOutcome {
@@ -251,7 +251,8 @@ priv fn settle(
         return
     }
     // A redirect or a failed handler can follow a successful write.
-    let retries = if can_retry { crawler.options.max_request_retries } else { 0u64 }
+    // A 429 reaching settlement either exhausted its own budget or cannot be replayed.
+    let retries = if can_retry && !(outcome is .Err(.RateLimited { .. })) { crawler.options.max_request_retries } else { 0u64 }
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
         request, attempt, status_code, outcome, ended_at_ns,
@@ -425,6 +426,7 @@ priv fn dispatch_attempts(
                 if outcome is .Err(err) && err is .RateLimited { retry_after_ms, .. } {
                     // A completed extra write still pauses the domain, but must never run again.
                     let replay = write is .None && replayable(batch[i])
+                        && reserve_rate_limit_retry(mut pacer, batch[i].unique_key)
                     refused.push((i, retry_after_ms, replay))
                     if replay {
                         complete_request_attempt(mut context, RequestOutcome {
@@ -624,7 +626,7 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     let answer = decoded(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
     let body = decode_body(answer)
     let document = response_document(answer, body)
-    Page { url: answer.url.clone(), status, headers: answer.headers.clone(), body, document }
+    Page { url: without_fragment(answer.url), status, headers: answer.headers.clone(), body, document }
 }
 
 /// Adds the status to an error about the body of a page, in the words that `error_status_code` looks for, so

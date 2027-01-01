@@ -22,6 +22,9 @@ Every crawler ran with its defaults, apart from one retry per request, a timeout
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429, robots.txt, cookies,
 extra requests and proxies). By default both Crawlees use a session pool and BLOOD doesn't. In the scenarios about cookies
 and extra requests all three have a pool of one session.
+For 429 scenarios, BLOOD's loopback probe sets `max_rate_limit_retries` to the job retry count, `cap_retry_after` to
+`true` and `max_delay_ms` to 1000 so the comparison checks outcomes and request order rather than elapsed waits.
+Public defaults stay unchanged.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
 All three crawlers drop one trailing slash from the default request key. For example,
