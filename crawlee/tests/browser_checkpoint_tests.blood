@@ -1,0 +1,101 @@
+namespace crawlee.tests
+
+priv fn interrupt_browser(crawler: crawlee.BrowserCrawler, mut context: crawlee.Context, options: crawlee.CheckpointOptions) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    provide { StopAfter(2) } {
+        try { let _ = crawler.run_with_checkpoints(mut context, options)?; "" } catch {
+            std.sys.IoError { path, .. } => path.clone()
+            crawlee.StorageError { reason, .. } => reason.clone()
+            crawlee.CdpError { message } => message.clone()
+        }
+    }
+}
+
+priv fn check_browser_restart(robots: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let policy = http_reply("200 OK", "text/plain", "User-agent: *\nDisallow: /visit/child\n")
+    let crawler = crawlee.BrowserCrawler.new(save_browser_page)
+    crawler.disable_chromium_sandbox = true
+    crawler.robots_client = LOCAL
+    crawler.respect_robots_txt = robots
+    let (owner, nonce) = std.sys.Fs.temp_seed("browser-checkpoints")
+    let dir = "/tmp/crawlee-checkpoint-$owner-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("$site/visit"), crawlee.Request.new("$site/second")])
+    scope {
+        let server = fork { browser_site(listener, policy, site, robots)? }
+        // The initial checkpoint and /visit reach disk. Saving /second fails.
+        let failure = interrupt_browser(crawler, mut context, crawlee.CheckpointOptions { storage_dir: dir.clone(), interval_ms: 0 })
+        let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stop?
+        assert failure == "$dir/datasets/default/000000001.json"
+        assert recorded(context) == ["rendered /visit", "rendered /second"]
+        assert context.requests.pending_count() == 1
+        if robots { assert hits == ["/robots.txt", "/visit", "/second"] }
+        else { assert hits == ["/visit", "/second"] }
+    }
+    let resumed = crawlee.Context.load(dir)?
+    assert recorded(resumed) == ["rendered /visit"]
+    assert resumed.requests.pending_count() == 2
+    scope {
+        let server = fork { browser_site(listener, policy, site, robots)? }
+        // A long interval requires the final save to persist the rest.
+        let last = crawlee.CheckpointOptions { storage_dir: dir.clone(), interval_ms: 3_600_000 }
+        let run: Option<crawlee.BrowserRun> = try crawler.run_with_checkpoints(mut resumed, last)
+        let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stop?
+        let assert .Some(result) = run
+        assert result.pid > 0
+        let assert .Err(err) = try std.sys.Process.kill(result.pid.to_u64(), 0)
+        assert err.code == std.os.ESRCH
+        if robots {
+            assert hits == ["/robots.txt", "/second"]
+            assert result.stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+        } else {
+            assert hits == ["/second", "/visit/child"]
+            assert result.stats == crawlee.CrawlStats { requests_finished: 2 }
+        }
+    }
+    let done = crawlee.Context.load(dir)?
+    assert done.requests.is_finished()
+    assert done.requests.handled_count() == 3
+    if robots { assert recorded(done) == ["rendered /visit", "rendered /second"] }
+    else { assert recorded(done) == ["rendered /visit", "rendered /second", "rendered /visit/child"] }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser checkpoints replay the unsaved page and keep discovered work in both robots modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            check_browser_restart(robots)?
+        }
+    }
+}
+
+test "browser checkpoints reject invalid queue data before starting Chromium" {
+    provide { std.sys.Host } {
+        let context = crawlee.Context.new()
+        let bad = keyed("not-storable")
+        bad.user_data = .Null
+        let _ = context.add_requests([bad])
+        let crawler = crawlee.BrowserCrawler.new(save_browser_page)
+        let reason = try { let _ = crawler.run_with_checkpoints(mut context, EVERY_REQUEST)?; "" } catch {
+            crawlee.StorageError { reason, .. } => reason.clone()
+            std.sys.IoError { path, .. } => path.clone()
+            crawlee.CdpError { message } => message.clone()
+        }
+        assert reason.contains("user_data")
+        assert context.requests.pending_count() == 1
+    }
+}
