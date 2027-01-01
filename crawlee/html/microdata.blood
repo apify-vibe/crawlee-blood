@@ -9,11 +9,13 @@ priv struct Microdata {
     ancestors: Set<u64> = Set.new()
     remaining: u64 = 100_000
     text_left: u64 = 16_777_216
+    visits_left: u64 = 1_000_000
 }
 
 /// Top-level items, each with properties and optional type (a list) and id. Nested items stay
 /// under their property names. Repeated properties become arrays. URLs stay as written.
-/// Fail as a whole past 32 item levels, 100,000 items and property values or 16 MiB of strings.
+/// Fail as a whole past 32 item levels, 100,000 items and property values, 16 MiB of
+/// source strings before whitespace collapse or 1,000,000 node visits during expansion.
 pub fn Document.extract_microdata(document: Document) -> Vec<std.json.Value> fails { MicrodataLimit } {
     let state = Microdata {}
     let roots: Vec<u64> = []
@@ -36,9 +38,10 @@ priv fn has_scope(node: Node) -> bool {
     attribute_value(node.attributes, "itemscope") is .Some(_)
 }
 
-priv fn item_tokens(node: Node, name: str) -> Vec<str> {
+priv fn item_tokens(node: Node, name: str, mut state: Microdata) -> Vec<str> fails { MicrodataLimit } {
     let tokens: Vec<str> = []
     let .Some(raw) = attribute_value(node.attributes, name) else { return tokens }
+    state.charge(raw.len())?
     let collapsed = ""
     append_collapsed(mut collapsed, raw)
     let seen: Set<str> = Set.new()
@@ -49,9 +52,12 @@ priv fn item_tokens(node: Node, name: str) -> Vec<str> {
 }
 
 /// Collect one subtree iteratively. A nested scope may itself be a property, but owns its children.
-priv fn collect_properties(nodes: [Node], root: u64, mut seen: Set<u64>, mut found: Vec<u64>) {
+priv fn collect_properties(
+    nodes: [Node], root: u64, mut seen: Set<u64>, mut found: Vec<u64>, mut state: Microdata,
+) fails { MicrodataLimit } {
     let i = root
     while true {
+        state.visit(1)?
         if seen.insert(i) {
             if attribute_value(nodes[i].attributes, "itemprop") is .Some(_) { found.push(i) }
             if !has_scope(nodes[i]) && !(nodes[i].kind is .Template) && nodes[i].first != 0 {
@@ -65,21 +71,29 @@ priv fn collect_properties(nodes: [Node], root: u64, mut seen: Set<u64>, mut fou
     }
 }
 
-priv fn item_properties(nodes: [Node], scope: u64, ids: Map<str, u64>) -> Vec<u64> {
+priv fn item_properties(nodes: [Node], scope: u64, mut state: Microdata) -> Vec<u64> fails { MicrodataLimit } {
     let found: Vec<u64> = []
     let seen: Set<u64> = Set.new()
     let child = nodes[scope].first
     while child != 0 && !(nodes[scope].kind is .Template) {
-        collect_properties(nodes, child, mut seen, mut found)
+        collect_properties(nodes, child, mut seen, mut found, mut state)?
         child = nodes[child].next
     }
     let own = found.len()
-    for name in item_tokens(nodes[scope], "itemref") {
-        if ids.get_cloned_str(name) is .Some(id) { collect_properties(nodes, id, mut seen, mut found) }
+    for name in item_tokens(nodes[scope], "itemref", mut state)? {
+        if state.ids.get_cloned_str(name) is .Some(id) {
+            collect_properties(nodes, id, mut seen, mut found, mut state)?
+        }
     }
     // Document node numbers are already in tree order, including after HTML error recovery.
     if found.len() > own { found.sort() }
     found
+}
+
+// Many scopes can reference the same subtree, even if it has no properties to count.
+priv fn Microdata.visit(mut state: Microdata, count: u64) fails { MicrodataLimit } {
+    if count > state.visits_left { fail MicrodataLimit {} }
+    state.visits_left -= count
 }
 
 priv fn Microdata.charge(mut state: Microdata, size: u64) fails { MicrodataLimit } {
@@ -97,8 +111,7 @@ priv fn read_item(document: Document, mut state: Microdata, id: u64) -> std.json
         return item.finish()
     }
     let types = std.buf.new<std.json.Value>()
-    for name in move item_tokens(document.nodes[id], "itemtype") {
-        state.charge(name.len())?
+    for name in move item_tokens(document.nodes[id], "itemtype", mut state)? {
         types.push(.Str(move name))
     }
     if types.len() > 0 { item.push("type", .List { items: move types }) }
@@ -110,17 +123,15 @@ priv fn read_item(document: Document, mut state: Microdata, id: u64) -> std.json
     }
     let keys: Vec<str> = []
     let groups: Map<str, Vec<std.json.Value>> = Map.new()
-    let elements = item_properties(document.nodes, id, state.ids)
+    let elements = item_properties(document.nodes, id, mut state)?
     for element in elements {
-        for name in move item_tokens(document.nodes[element], "itemprop") {
+        for name in move item_tokens(document.nodes[element], "itemprop", mut state)? {
             if state.remaining == 0 { fail MicrodataLimit {} }
             state.remaining -= 1
-            state.charge(name.len())?
             let value = if has_scope(document.nodes[element]) {
                 read_item(document, mut state, element)?
             } else {
-                let text = property_text(document, Element { node: element })
-                state.charge(text.len())?
+                let text = property_text(document, element, mut state)?
                 std.json.Value.Str(move text)
             }
             let values = groups.remove(name) ?? []
@@ -139,8 +150,8 @@ priv fn read_item(document: Document, mut state: Microdata, id: u64) -> std.json
     item.finish()
 }
 
-priv fn property_text(document: Document, element: Element) -> str {
-    let attribute = match document.nodes[element.node].tag {
+priv fn property_text(document: Document, element: u64, mut state: Microdata) -> str fails { MicrodataLimit } {
+    let attribute = match document.nodes[element].tag {
         "meta" => "content"
         "audio" | "embed" | "iframe" | "img" | "source" | "track" | "video" => "src"
         "a" | "area" | "link" => "href"
@@ -150,10 +161,23 @@ priv fn property_text(document: Document, element: Element) -> str {
         _ => ""
     }
     if !attribute.is_empty() {
-        if document.attribute(element, attribute) is .Some(value) { return value }
+        if attribute_value(document.nodes[element].attributes, attribute) is .Some(value) {
+            state.charge(value.len())?
+            return value.to_owned()
+        }
         if attribute != "datetime" { return "" }
     }
     let text = ""
-    append_collapsed(mut text, document.text(element))
+    // As in Document.text, skip template contents. Count the skipped nodes too,
+    // since next_visible walks them. Charge raw text before building the result.
+    let i = element
+    while true {
+        let next = next_visible(document.nodes, i)
+        state.visit(next - i)?
+        if next >= document.nodes.len() || document.nodes[next].parent < element { break }
+        i = next
+        state.charge(document.nodes[i].text.len())?
+        append_collapsed(mut text, document.nodes[i].text)
+    }
     text.trim().clone()
 }

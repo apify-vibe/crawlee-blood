@@ -196,8 +196,9 @@ let blocks = context.page.document.extract_json_ld()
 ```
 
 - `to_text()` returns body text with line breaks between blocks and tabs after
-  table cells. It preserves whitespace inside `pre` and skips scripts, styles,
-  and templates. If the source omits `<body>`, it includes the title too.
+  table cells. It preserves whitespace inside `pre`, then trims both ends of
+  the result. It skips scripts, styles, and templates. If the source omits
+  `<body>`, it includes the title too.
 - `parse_open_graph()` returns a JSON object with the built-in crawlee-rs
   fields. For example, `og:image` and `og:image:width` become
   `{"image":{"imageValue":"photo.jpg","width":"640"}}`.
@@ -211,7 +212,9 @@ let blocks = context.page.document.extract_json_ld()
 
 The [microdata reader](crawlee/html/microdata.blood) reports `MicrodataLimit`
 if expansion exceeds 32 item levels, 100,000 items and property values combined,
-or 16 MiB of names and text. The example uses an empty list in that case.
+1,000,000 node visits, or 16 MiB of names, references, and values before
+whitespace collapse. Each repeated visit counts, even when several items
+reference the same subtree. The example uses an empty list on failure.
 See the [loopback test](crawlee/tests/page_data_tests.blood) for how to save the results.
 
 ### Keep retries from duplicating rows

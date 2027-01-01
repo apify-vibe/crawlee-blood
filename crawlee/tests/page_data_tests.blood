@@ -4,6 +4,7 @@ test "page data includes the title only when the source omits the body tag" {
     assert crawlee.html.parse("<title>Title</title><p>Body</p>").to_text() == "Title\nBody"
     assert crawlee.html.parse("<title>Title</title><BODY><p>Body</p>").to_text() == "Body"
     assert crawlee.html.parse("<title>Title</title><!-- <body> --><p>Body").to_text() == "Title\nBody"
+    assert crawlee.html.parse("<pre>  one   two  </pre>").to_text() == "one   two"
 }
 
 test "page data keeps inline words, block breaks, preformatted text and cells apart" {
@@ -94,6 +95,40 @@ test "page data deep markup does not exhaust the text walker or expand unbounded
     let page = crawlee.html.parse(html)
     assert page.to_text() == "end"
     assert (try page.extract_microdata()) is .Err(_)
+}
+
+test "page data shares a visit budget across references to a subtree without properties" {
+    let html = "<div id='shared'>"
+    html.push(std.text.repeat("<br>", 999))
+    html.push("</div>")
+    html.push(std.text.repeat("<div itemscope itemref='shared'></div>", 1000))
+    assert crawlee.html.parse(html).extract_microdata()?.len() == 1000
+    html.push("<div itemscope itemref='shared'></div>")
+    assert (try crawlee.html.parse(html).extract_microdata()) is .Err(_)
+}
+
+test "page data counts repeated text walks for property aliases" {
+    let html = "<div itemscope><div itemprop='a b c d e f g h i j' id='shared'>"
+    html.push(std.text.repeat("<br>", 1000))
+    html.push("</div></div>")
+    html.push(std.text.repeat("<div itemscope itemref='shared'></div>", 99))
+    assert (try crawlee.html.parse(html).extract_microdata()) is .Err(_)
+}
+
+test "page data charges text before collapsing whitespace" {
+    let html = "<div id='shared' itemprop='description'>"
+    html.push(std.text.repeat(" ", 262_144))
+    html.push("</div>")
+    html.push(std.text.repeat("<div itemscope itemref='shared'></div>", 64))
+    assert (try crawlee.html.parse(html).extract_microdata()) is .Err(_)
+}
+
+test "page data counts both items and their values across roots" {
+    let html = "<div id='shared'>"
+    html.push(std.text.repeat("<meta itemprop='x'>", 100))
+    html.push("</div>")
+    html.push(std.text.repeat("<div itemscope itemref='shared'></div>", 1000))
+    assert (try crawlee.html.parse(html).extract_microdata()) is .Err(_)
 }
 
 test "page data on an empty document has no text or structured values" {
