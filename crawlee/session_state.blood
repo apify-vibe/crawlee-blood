@@ -1,0 +1,333 @@
+/// Keeps the session pool of a crawler in the checkpoints of a crawl, as a record in the folder of
+/// the key-value store. The store itself neither loads nor saves it, so handlers can't read or replace
+/// it. Crawlee does the same, but its records have another form and another key, so neither reads the
+/// other's.
+///
+/// `Context.load` checks the whole record and has no crawler yet. The sessions wait in the pool until
+/// one runs, whose limits and proxies then decide which of them it takes.
+namespace crawlee
+
+priv const SESSION_STATE_KEY: str = "CRAWLEE_BLOOD_SESSION_POOL_STATE"
+priv const SESSION_STATE_VERSION: u64 = 1
+
+@derive(std.Json)
+priv struct SavedPool {
+    version: u64
+    sessions: Vec<SavedSession>
+}
+
+/// A usable session. Others are out of the pool for good, so they aren't saved.
+@derive(std.Json)
+priv struct SavedSession {
+    id: str
+    error_score: f64
+    usage_count: u64
+    /// Unix time. `Clock.now` starts anew with each boot.
+    created_at_ms: u64
+    /// `None` if the last attempt went out without a proxy.
+    proxy: Option<SavedProxy>
+    cookies: Vec<SavedCookie>
+}
+
+/// What may be known about a proxy on disk: its URL can hold a login.
+@derive(std.Json)
+priv struct SavedProxy {
+    /// `http://host:port`
+    label: str
+    number: u64
+}
+
+@derive(Eq, std.Json)
+priv struct SavedCookie {
+    name: str
+    value: str
+    domain: str
+    path: str
+    host_only: bool
+    secure: bool
+    http_only: bool
+    same_site: Option<str>
+    /// Unix time in seconds.
+    expires_at: Option<i64>
+}
+
+// --- save ---
+
+/// Writes the sessions if the crawler wants that. Otherwise it removes those of an earlier crawl, whose
+/// cookies nobody expects there any more. Comes before the request queue, which completes a checkpoint.
+priv fn save_sessions(context: Context, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let folder = store_folder(storage_dir)
+    let path = record_path(folder, SESSION_STATE_KEY)?
+    if !context.sessions.is_persisted {
+        // Without its metadata a record doesn't count, so a crash in between leaves no half of one.
+        for file in ["$path$RECORD_METADATA_SUFFIX", path] {
+            if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+        }
+        return
+    }
+    let pool = SavedPool { version: SESSION_STATE_VERSION, sessions: saved_sessions(context.sessions) }
+    std.sys.Fs.make_dir_all(folder)?
+    write_record(path, SESSION_STATE_KEY, Record { content_type: JSON_TYPE, content: std.json.encode_pretty(pool) })?
+}
+
+priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.Clock } {
+    let saved = pool.saved.clone()
+    let now_ms = wall_ms()
+    for pooled in pool.sessions {
+        let session = pooled.clone()
+        update_age(mut session)
+        // JSON has no place for an infinite score.
+        if session.state() != .Usable || !std.f64.is_finite(session.error_score) { continue }
+        let proxy: Option<SavedProxy> = match (session.proxy_label, session.proxy_number) {
+            (.Some(label), .Some(number)) => .Some(SavedProxy { label: label.clone(), number })
+            _ => .None
+        }
+        saved.push(SavedSession {
+            id: session.id()
+            error_score: session.error_score
+            usage_count: session.usage_count
+            created_at_ms: now_ms - std.num.min(now_ms, session.age_ms())
+            proxy
+            // A cookie that a load refuses would take the whole crawl with it.
+            cookies: [cookie.clone() for cookie in saved_cookies(session) if is_restorable(cookie)]
+        })
+    }
+    saved
+}
+
+priv fn saved_cookies(session: Session) -> Vec<SavedCookie> {
+    [to_saved_cookie(cookie) for cookie in cookies_of(session)]
+}
+
+/// All cookies that are still valid, oldest first. The jar lists only those for one URL, so this asks
+/// for each place where it got one.
+priv fn cookies_of(session: Session) -> Vec<http.StoredCookie> {
+    let found: Vec<http.StoredCookie> = []
+    let known: Set<u64> = Set.new()
+    for place in session.cookie_places.items_view() {
+        let bytes: [u8] = place
+        let slash = std.bytes.find_byte(bytes, 0, bytes.len(), '/')
+        let host = place[0..slash].clone()
+        let path = place[slash..place.len()].clone()
+        for cookie in session.cookies.matching_cookies(host, path, true, session.wall_secs) {
+            if known.insert(cookie.creation_seq) { found.push(cookie.clone()) }
+        }
+    }
+    found.sort_by_key { cookie => cookie.creation_seq }
+    found
+}
+
+priv fn to_saved_cookie(cookie: http.StoredCookie) -> SavedCookie {
+    let same_site: Option<str> = match cookie.same_site {
+        .Some(.Strict) => .Some("Strict")
+        .Some(.Lax) => .Some("Lax")
+        .Some(.None) => .Some("None")
+        .None => .None
+    }
+    SavedCookie {
+        name: cookie.name.clone()
+        value: cookie.value.clone()
+        domain: cookie.domain.clone()
+        path: cookie.path.clone()
+        host_only: cookie.host_only
+        secure: cookie.secure
+        http_only: cookie.http_only
+        same_site
+        expires_at: cookie.expires_at
+    }
+}
+
+/// Remembers where a cookie that the jar took can be found again, as `host/path`.
+priv fn note_cookie_place(mut session: Session, host: str, request_path: str, header: str) {
+    let _ = session.cookie_places.insert("$host${cookie_path(request_path, header)}")
+    // Places whose cookie was deleted, expired or moved out add up.
+    if session.cookie_places.len() > 2 * session.cookies.len() + 16 {
+        let places: Set<str> = Set.new()
+        for cookie in cookies_of(session) { let _ = places.insert("${cookie.domain}${cookie.path}") }
+        session.cookie_places = places
+    }
+}
+
+/// The path that `CookieJar` gives to a cookie, by the rules of RFC 6265, sections 5.1.4 and 5.2.4.
+priv fn cookie_path(request_path: str, header: str) -> str {
+    let path = ""
+    let parts = header.split(";")
+    for i in 1..parts.len() {
+        let bytes: [u8] = parts[i]
+        let equals = std.bytes.find_byte(bytes, 0, bytes.len(), '=')
+        if std.text.ascii_lower_str(parts[i][0..equals].trim()) != "path" { continue }
+        let value = if equals < bytes.len() { parts[i][equals + 1..bytes.len()].trim() } else { "" }
+        // The jar ignores an attribute that is too long.
+        if value.len() <= 1024 { path = if value.starts_with("/") { value } else { "" } }
+    }
+    if !path.is_empty() { return path }
+    let bytes: [u8] = request_path
+    let end = std.bytes.rfind_byte(bytes, '/') ?? 0
+    if end == 0 { "/" } else { request_path[0..end].clone() }
+}
+
+// --- load ---
+
+/// Fails if the record isn't one that `save_sessions` could have written.
+priv fn load_sessions(storage_dir: str) -> SessionPool needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let path = record_path(store_folder(storage_dir), SESSION_STATE_KEY)?
+    if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists("$path$RECORD_METADATA_SUFFIX")? { return SessionPool {} }
+    let record = read_json<std.json.Value>(path)?
+    let version: Option<u64> = if record.get_view("version") is .Some(value) { value.as_u64() } else { .None }
+    if version != .Some(SESSION_STATE_VERSION) { fail invalid_sessions(path, "the version isn't $SESSION_STATE_VERSION") }
+    let pool = std.json.decode<SavedPool>(std.json.encode(record)) catch {
+        bad => fail invalid_sessions(path, bad.format())
+    }
+    let ids: Set<str> = Set.new()
+    for i in 0..pool.sessions.len() {
+        let session = pool.sessions[i]
+        if fault_in(session) is .Some(fault) { fail invalid_sessions(path, "session ${i + 1} has $fault") }
+        if !ids.insert(session.id.clone()) { fail invalid_sessions(path, "session ${i + 1} has the id of another one") }
+    }
+    SessionPool { is_persisted: true, saved: pool.sessions }
+}
+
+/// The reason never quotes a value, which may be a secret.
+priv fn invalid_sessions(path: str, reason: str) -> StorageError {
+    StorageError { path: path.clone(), reason: "invalid saved sessions: $reason" }
+}
+
+priv fn fault_in(session: SavedSession) -> Option<str> {
+    let id: [u8] = session.id
+    if id.is_empty() || id.len() > 50 { return .Some("an invalid id") }
+    for b in id {
+        // Proxy functions put the id into a user name.
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && b != '_' { return .Some("an invalid id") }
+    }
+    if !std.f64.is_finite(session.error_score) || session.error_score < 0.0 { return .Some("an invalid error score") }
+    // The turns of the proxies go on from there.
+    if session.proxy is .Some(proxy) && proxy.number > u64.MAX / 2 { return .Some("an invalid proxy number") }
+    for cookie in session.cookies { if !is_restorable(cookie) { return .Some("an invalid cookie") } }
+    .None
+}
+
+/// Whether the cookie comes out of a jar as it went in. If not, something in it ended its part of the header.
+priv fn is_restorable(cookie: SavedCookie) -> bool {
+    if cookie.expires_at is .Some(end) && end <= 0 { return false }
+    let jar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
+    if !restore_cookie(mut jar, cookie, 0) { return false }
+    let kept = jar.matching_cookies(cookie.domain, cookie.path, true, 0)
+    kept.len() == 1 && to_saved_cookie(kept[0]) == cookie
+}
+
+/// Puts a cookie into a jar, which only takes `Set-Cookie` headers. Returns whether the jar took it, or
+/// dropped it as expired. `now_secs` is Unix time. Check a cookie from a file with `is_restorable` first.
+priv fn restore_cookie(mut jar: http.CookieJar, cookie: SavedCookie, now_secs: i64) -> bool {
+    let now = std.num.max(now_secs, 0)
+    let header = "${cookie.name}=${cookie.value}"
+    // The path is the default one for a page right below it, so no attribute has to hold a semicolon or
+    // more than 1,024 bytes. Only a name that starts with `__Host-` needs the attribute, and its path is /.
+    if cookie.path == "/" { header.push("; Path=/") }
+    if !cookie.host_only { header.push("; Domain=${cookie.domain}") }
+    if cookie.secure { header.push("; Secure") }
+    if cookie.http_only { header.push("; HttpOnly") }
+    if cookie.same_site is .Some(value) { header.push("; SameSite=$value") }
+    if cookie.expires_at is .Some(end) { header.push("; Max-Age=${end - now}") }
+    // A domain such as 0.0.1 looks like an IP address, whose cookies the jar keeps for that host only.
+    let host = if cookie.host_only { cookie.domain.clone() } else { "www.${cookie.domain}" }
+    jar.store_set_cookie(host, "${cookie.path}/", true, header, now)
+}
+
+// --- resume ---
+
+/// Called when a crawler starts, after its first checkpoint, so a first save that fails leaves the
+/// loaded sessions as they were. Its limits replace those of the crawler that saved the sessions.
+/// What they no longer allow is dropped, and so is a session that couldn't keep its proxy. A crawler
+/// without a session pool leaves the saved sessions for the next one.
+priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>)
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let .Some(limits) = pool else { return }
+    context.sessions.is_persisted = limits.persist_enabled
+    let saved = std.mem.replace(mut context.sessions.saved, [])
+    if !limits.persist_enabled || saved.is_empty() { return }
+    let source = context.sessions.source ?? new_source()
+    context.sessions.source = .Some(source)
+    let now = std.sys.Clock.now()
+    let now_ms = wall_ms()
+    let proxy_numbers = numbers_by_label(proxies)
+    let sessions: Vec<Session> = []
+    for old in saved {
+        let proxy_number = number_of_proxy(old, proxies, proxy_numbers) catch { std.NotFound {} => continue }
+        let session = Session {
+            id: old.id.clone()
+            limits
+            cookies: http.CookieJar.with_key(source.jar_key)
+            error_score: old.error_score
+            usage_count: old.usage_count
+            created_at: now
+            earlier_ns: (now_ms - std.num.min(now_ms, old.created_at_ms)) * 1_000_000
+            proxy_number
+            wall_secs: 0
+        }
+        update_age(mut session)
+        if session.state() != .Usable { continue }
+        for cookie in old.cookies {
+            if cookie.expires_at is .Some(end) && end <= session.wall_secs { continue }
+            if restore_cookie(mut session.cookies, cookie, session.wall_secs) {
+                let _ = session.cookie_places.insert("${cookie.domain}${cookie.path}")
+            }
+        }
+        if proxy_number is .Some(number) { context.proxies.next = std.num.max(context.proxies.next, number + 1) }
+        sessions.push(session)
+    }
+    let most = std.num.max(limits.max_pool_size, 1)
+    if sessions.len() > most {
+        // The same order as in `least_useful`.
+        sessions.sort_by { a, b =>
+            if a.error_score < b.error_score || (a.error_score == b.error_score && a.usage_count < b.usage_count) {
+                Ordering.Less
+            } else if a.error_score == b.error_score && a.usage_count == b.usage_count {
+                Ordering.Equal
+            } else {
+                Ordering.Greater
+            }
+        }
+        sessions.truncate(most)
+    }
+    context.sessions.sessions = sessions
+}
+
+/// The position in the list of each proxy that its label names, or `None` if several have that label.
+/// They can have different logins, and only the login tells which of them a session had.
+priv fn numbers_by_label(proxies: Option<ProxyConfiguration>) -> Map<str, Option<u64>> {
+    let numbers: Map<str, Option<u64>> = Map.new()
+    let .Some(config) = proxies else { return numbers }
+    for i in 0..config.urls.len() {
+        let label = proxy_label(.Some(Proxy { url: config.urls[i].clone() })) ?? ""
+        match numbers.get_cloned_str(label) {
+            .None => numbers.insert(label, .Some(i))
+            .Some(.Some(first)) => if config.urls[first] != config.urls[i] { numbers.insert(label, .None) }
+            .Some(.None) => ()
+        }
+    }
+    numbers
+}
+
+/// A session goes out as before or not at all: a site can tie its cookies to the address. Fails if that
+/// isn't certain. A proxy function gives the same answer for the same arguments, so there the number is
+/// enough, and the label shows whether the function changed.
+priv fn number_of_proxy(old: SavedSession, proxies: Option<ProxyConfiguration>, numbers: Map<str, Option<u64>>) -> Option<u64>
+    fails { std.NotFound }
+{
+    let .Some(proxy) = old.proxy else {
+        if proxies is .Some(_) { fail std.NotFound {} }
+        return .None
+    }
+    let .Some(config) = proxies else { fail std.NotFound {} }
+    if config.choose is .Some(_) {
+        let now = proxy_label(.Some(proxy_at(config, .Some(old.id.clone()), proxy.number)))
+        if now != .Some(proxy.label.clone()) { fail std.NotFound {} }
+        return .Some(proxy.number)
+    }
+    let .Some(.Some(number)) = numbers.get_cloned_str(proxy.label) else { fail std.NotFound {} }
+    .Some(number)
+}

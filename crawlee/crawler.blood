@@ -11,7 +11,7 @@ pub struct Context {
     /// Stays empty unless an `HttpCrawler` has a `session_pool`. Later runs go on with it, and a
     /// failed handler's rollback leaves it alone.
     priv sessions: SessionPool = SessionPool {}
-    /// The turns of an `HttpCrawler`'s proxies. Like the sessions, checkpoints leave it out.
+    /// The turns of an `HttpCrawler`'s proxies. Checkpoints leave it out.
     priv proxies: ProxyRotation = ProxyRotation.new()
     pub dataset: Dataset
     pub store: KeyValueStore

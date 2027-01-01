@@ -718,7 +718,7 @@ priv fn crawl_with_session_as(mode: str) -> (crawlee.Context, Option<crawlee.Cra
 }
 
 @timeout(ms: 20000)
-test "sessions work with checkpoints and autoscaling, but aren't saved" {
+test "sessions work with checkpoints and autoscaling, but aren't saved by default" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
         for mode in ["checkpoints", "both", "autoscaled"] {
             let (context, stats, hits) = crawl_with_session_as(mode)?

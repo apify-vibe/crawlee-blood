@@ -56,7 +56,8 @@ pub fn Context.load(storage_dir: str) -> Context needs { std.sys.Fs } fails { st
     let dataset = Dataset.load(storage_dir)?
     let store = KeyValueStore.load(storage_dir)?
     let statistics = Statistics.open(StatisticsOptions {}, store, 0)?
-    Context { requests, dataset, store, statistics }
+    let sessions = load_sessions(storage_dir)?
+    Context { requests, dataset, store, statistics, sessions }
 }
 
 /// Saves the dataset, the key-value store (including persisted `Statistics` when enabled), and the
@@ -81,9 +82,11 @@ pub fn Context.save(context: Context, storage_dir: str)
         persisted_stats.save(mut store, std.sys.Clock.now())
         context.dataset.save(storage_dir)?
         store.save(storage_dir)?
+        save_sessions(context, storage_dir)?
         context.requests.save(storage_dir)?
         return
     }
+    save_sessions(context, storage_dir)?
     save_context_files(context, storage_dir)?
 }
 
@@ -91,8 +94,8 @@ pub fn Context.save(context: Context, storage_dir: str)
 /// written, the crawl stops with that error, and the context can still be used or saved elsewhere.
 /// After a critical error the last checkpoint holds the interrupted requests, ready for another run.
 /// Limits such as `max_requests` and per-run `CrawlStats` start anew with each run, while
-/// `context.statistics` persists in the key-value store. The sessions of an `HttpCrawler`, their
-/// cookies and their proxies aren't saved.
+/// `context.statistics` persists in the key-value store. The sessions of an `HttpCrawler` are saved
+/// if its pool has `persist_enabled`.
 pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Context, options: CheckpointOptions) -> CrawlStats
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }

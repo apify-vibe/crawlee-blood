@@ -239,7 +239,7 @@ pub fn KeyValueStore.load(storage_dir: str) -> KeyValueStore needs { std.sys.Fs 
     for name in file_names(folder)? {
         if !name.ends_with(RECORD_METADATA_SUFFIX) { continue }
         let record = read_json<RecordMetadata>(std.path.join(folder, name))?
-        if record.key.starts_with(QUEUE_STATE_PREFIX) || record.key == INPUT_FILE { continue }
+        if record.key.starts_with(QUEUE_STATE_PREFIX) || record.key == INPUT_FILE || record.key == SESSION_STATE_KEY { continue }
         let path = record_path(folder, record.key)?
         if "$path$RECORD_METADATA_SUFFIX" != std.path.join(folder, name) { continue }
         if !std.sys.Fs.exists(path)? { continue }
@@ -308,10 +308,10 @@ priv fn replace_record(path: str, key: str, record: Record) needs { std.sys.Fs }
     write_record(path, key, record)?
 }
 
-/// Metadata files and the order of a queue live in the same folder as the records. `INPUT.json` is
-/// the file for the key `INPUT`.
+/// Metadata files, the order of a queue and saved sessions live in the same folder as the records.
+/// `INPUT.json` is the file for the key `INPUT`.
 priv fn is_reserved(key: str) -> bool {
-    key == METADATA || key == INPUT_FILE || key.ends_with(RECORD_METADATA_SUFFIX) || key.starts_with(QUEUE_STATE_PREFIX)
+    key == METADATA || key == INPUT_FILE || key == SESSION_STATE_KEY || key.ends_with(RECORD_METADATA_SUFFIX) || key.starts_with(QUEUE_STATE_PREFIX)
 }
 
 /// Crawlee stores numbers and booleans as text and reads them back as strings. JSON keeps their type.

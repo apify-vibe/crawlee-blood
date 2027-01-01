@@ -14,6 +14,9 @@ pub struct SessionPoolOptions {
     pub error_score_decrement: f64 = 0.5
     pub max_usage_count: u64 = 50
     pub max_age_ms: u64 = 3_000_000
+    /// Save the sessions in checkpoints, with their cookies in plain text, and go on with them after
+    /// `Context.load`. Everyone who can read the storage directory can use the cookies.
+    pub persist_enabled: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -31,6 +34,8 @@ pub struct Session {
     priv id: str
     priv limits: SessionPoolOptions
     priv cookies: http.CookieJar
+    /// Where the jar has cookies, see `note_cookie_place`.
+    priv cookie_places: Set<str> = Set.new()
     priv error_score: f64 = 0.0
     priv usage_count: u64 = 0
     priv is_retired: bool = false
@@ -38,8 +43,12 @@ pub struct Session {
     priv is_judged: bool = false
     /// A reading of `Clock.now`.
     priv created_at: u64
+    /// How old it was then. Only a resumed session isn't new.
+    priv earlier_ns: u64 = 0
     /// Which of the crawler's proxies it uses, by `proxy_at`.
     priv proxy_number: Option<u64> = .None
+    /// That proxy without its login, by the configuration of the last crawler.
+    priv proxy_label: Option<str> = .None
     /// The age and the Unix time in seconds when the crawler last looked. Handlers have no clock.
     priv age_ns: u64 = 0
     priv wall_secs: i64
@@ -146,7 +155,9 @@ priv struct ReceivedCookie {
 
 priv fn store_cookie(mut session: Session, cookie: ReceivedCookie) -> bool {
     let url = cookie.url
-    session.cookies.store_set_cookie(url.host, path_of(url), url.scheme is .Https, cookie.header, cookie.at)
+    let is_stored = session.cookies.store_set_cookie(url.host, path_of(url), url.scheme is .Https, cookie.header, cookie.at)
+    if is_stored { note_cookie_place(mut session, url.host, path_of(url), cookie.header) }
+    is_stored
 }
 
 priv fn path_of(url: http.Url) -> str {
@@ -159,6 +170,10 @@ priv fn path_of(url: http.Url) -> str {
 priv struct SessionPool {
     sessions: Vec<Session> = []
     source: Option<SessionSource> = .None
+    /// Whether checkpoints have the sessions.
+    is_persisted: bool = false
+    /// Loaded sessions that wait for a crawler, see `resume_sessions`.
+    saved: Vec<SavedSession> = []
 }
 
 /// Where ids, random picks and the hash key of the cookie jars come from.
@@ -192,8 +207,15 @@ priv fn take_session(mut context: Context, options: HttpCrawlerOptions, unique_k
         let id = context.sessions.sessions[i].id()
         context.sessions.sessions[i].proxy_number = .Some(next_number(mut context.proxies, config, .Some(id), failed))
     }
+    context.sessions.sessions[i].proxy_label = label_of(context.sessions.sessions[i], options.proxies)
     context.sessions.sessions[i].usage_count += 1
     .Some(SessionUse { session: context.sessions.sessions[i].clone() })
+}
+
+priv fn label_of(session: Session, proxies: Option<ProxyConfiguration>) -> Option<str> {
+    let .Some(config) = proxies else { return .None }
+    let .Some(number) = session.proxy_number else { return .None }
+    proxy_label(.Some(proxy_at(config, .Some(session.id()), number)))
 }
 
 /// The position of a usable session: a new one until the pool is full, then a random one. If all have a
@@ -220,8 +242,15 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
             pool.sessions.retain { session => session.id != replaced }
         }
     }
+    let id = "session_$random"
+    // Without random bytes a resumed crawl can count through the same ids again.
+    while position_of(pool, id) < pool.sessions.len() {
+        source.draws += 1
+        id = "session_${std.rand.splitmix_word(source.seed, source.draws)}"
+    }
+    pool.source = .Some(source)
     pool.sessions.push(Session {
-        id: "session_$random"
+        id
         limits
         cookies: http.CookieJar.with_key(source.jar_key)
         created_at: std.sys.Clock.now()
@@ -332,7 +361,7 @@ priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchC
 
 priv fn update_age(mut session: Session) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    session.age_ns = now - std.num.min(now, session.created_at)
+    session.age_ns = session.earlier_ns + now - std.num.min(now, session.created_at)
     session.wall_secs = unix_secs()
 }
 

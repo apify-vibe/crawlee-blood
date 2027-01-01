@@ -156,6 +156,7 @@ pub fn Context.checkpoint(mut context: Context, storage_dir: str)
         validate_store_key(storage_dir, context.statistics.persist_state_key())?
     }
     checkpoint_statistics(mut context, std.sys.Clock.now())
+    save_sessions(context, storage_dir)?
     save_context_files(context, storage_dir)?
 }
 
@@ -171,5 +172,6 @@ pub fn Context.load_checkpoint(
     let store = KeyValueStore.load(storage_dir)?
     let requests = RequestQueue.load(storage_dir)?
     let statistics = Statistics.open(stats_options, store, std.sys.Clock.now())?
-    Context { requests, dataset, store, statistics }
+    let sessions = load_sessions(storage_dir)?
+    Context { requests, dataset, store, statistics, sessions }
 }

@@ -1,0 +1,905 @@
+/// Saved sessions, without a network and on a clock that moves only when something sleeps.
+namespace crawlee
+
+priv const STATE_FILE: str = "storage/key_value_stores/default/CRAWLEE_BLOOD_SESSION_POOL_STATE"
+
+priv fn lasting(limits: SessionPoolOptions) -> HttpCrawlerOptions {
+    HttpCrawlerOptions { session_pool: .Some(SessionPoolOptions { persist_enabled: true, ..limits }) }
+}
+
+priv fn lasting_through(config: ProxyConfiguration) -> HttpCrawlerOptions {
+    HttpCrawlerOptions { proxies: .Some(config.clone()), ..lasting(SessionPoolOptions { max_pool_size: 6 }) }
+}
+
+/// The crawl as the next program finds it when its crawler starts.
+priv fn resumed(options: HttpCrawlerOptions) -> Context
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let context = Context.load("storage")?
+    resume_sessions(mut context, options.session_pool, options.proxies)
+    context
+}
+
+/// A crawl with this many sessions, each used once. Session `i` has an error score of `i / 2`.
+priv fn crawl_with(count: u64, options: HttpCrawlerOptions) -> Context needs { std.sys.Clock, std.sys.Random } {
+    let context = Context.new()
+    resume_sessions(mut context, options.session_pool, options.proxies)
+    for i in 0..count {
+        let _ = take_route(mut context, options, "key")
+        context.sessions.sessions[i].error_score = i.to_f64() / 2.0
+    }
+    context
+}
+
+/// The same, with a cookie in each session.
+priv fn crawl_with_cookies(count: u64) -> Context needs { std.sys.Clock, std.sys.Random } {
+    let context = crawl_with(count, lasting(SessionPoolOptions {}))
+    for i in 0..count {
+        let session = context.sessions.sessions[i].clone()
+        let _ = session.set_cookie("http://a.test/", "n=$i")
+        context.sessions.sessions[i] = session
+    }
+    context
+}
+
+priv fn ids_in(context: Context) -> Vec<str> {
+    [session.id() for session in context.sessions.sessions]
+}
+
+/// Every file below `storage` with its content.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(folder)? { return out }
+    for entry in std.sys.Fs.list(folder)? {
+        let path = std.path.join(folder, entry.name)
+        if entry.kind == .File { out.push("$path ${std.sys.Fs.read_text(path) ?? ""}") } else { out.append_cloned(files_in(path)?) }
+    }
+    out.sort()
+    out
+}
+
+/// What a cookie is, without its number in the jar.
+priv fn cookie_list(session: Session) -> Vec<str> {
+    [std.json.encode(to_saved_cookie(cookie)) for cookie in cookies_of(session)]
+}
+
+@timeout(ms: 60000)
+test "every cookie that a jar takes comes back the same, and goes to the same pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.time.sleep(std.time.seconds(1_000_000))
+        let urls: Vec<str> = [
+            "http://a.test/", "https://a.test/", "https://www.a.test/shop/cart", "http://www.a.test/shop/cart?x=/y/z", "https://www.a.test/shop/cart#x/y",
+            "http://localhost/x/", "http://127.0.0.1/x/y", "http://[::1]/x/y", "https://WWW.A.test/A b/", "https://www.0.0.1/x", "https://www.127.0.0.1/x", "https://www.a.test./x", "https://www.a.test//x"
+        ]
+        // A cookie without a path gets the folder of its page, which can hold what ends an attribute.
+        let long = std.text.repeat("x", 1100)
+        for folder in ["folder", ";", "a;b", "a;Domain=b.test", "a;Path=/", "a;Max-Age=0", "a;Secure", long, "$long;Path=/"] {
+            for page in ["/page", "//page", "//"] { urls.push("https://www.a.test/$folder$page") }
+        }
+        let values = ["n=1", "n=a=b c", "__Host-n=č", "__Secure-n="]
+        let attributes = [
+            "", "; Path=/", "; path = /shop ", "; Path=/shop/", "; Path=shop", "; Path=/x; Path", "; Path=/x; Path=/", "; Path=/a;b", "; Domain=a.test", "; Domain=.A.test; Path=/",
+            "; Domain=localhost", "; Domain=127.0.0.1", "; Domain=0.0.1", "; Domain=127.0.0.1; Path=/x", "; Domain=a.test.", "; Secure", "; Secure; Path=/", "; HttpOnly", "; SameSite=Lax", "; SameSite=Strict", "; Secure; SameSite=None", "; Max-Age=60",
+            "; Max-Age=99999999999999999999", "; Expires=Fri, 31 Dec 9999 23:59:59 GMT", "; Max-Age=60; Domain=www.a.test; Path=/shop; HttpOnly; Secure"
+        ]
+        let stored: u64 = 0
+        for url in urls {
+            for value in values {
+                for attribute in attributes {
+                    let options = lasting(SessionPoolOptions { max_pool_size: 1 })
+                    let context = crawl_with(1, options)
+                    let session = context.sessions.sessions[0].clone()
+                    update_age(mut session)
+                    if !session.set_cookie(url, "$value$attribute") { continue }
+                    stored += 1
+                    assert cookies_of(session).len() == session.cookies.len()
+                    context.sessions.sessions[0] = session.clone()
+                    context.save("storage")?
+                    let after = resumed(options)?
+                    assert after.sessions.sessions.len() == 1
+                    assert cookie_list(after.sessions.sessions[0]) == cookie_list(session)
+                    for target in urls { assert after.sessions.sessions[0].cookie_header(target) == session.cookie_header(target) }
+                }
+            }
+        }
+        assert stored > 1400
+    }
+}
+
+/// A clock that is set to a time before 1970.
+layer TooEarly: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns - 1_000_000_000_000 } }
+    ..
+}
+
+test "a cookie that no load would take is left out, and the crawl stays loadable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { TooEarly } {
+            let options = lasting(SessionPoolOptions { max_pool_size: 1 })
+            let context = crawl_with(1, options)
+            let session = context.sessions.sessions[0].clone()
+            assert session.set_cookie("http://a.test/", "early=1; Max-Age=60") && session.set_cookie("http://a.test/", "kept=1")
+            assert session.cookie_header("http://a.test/") == .Some("early=1; kept=1")
+            context.sessions.sessions[0] = session
+            context.save("storage")?
+            assert resumed(options)?.sessions.sessions[0].cookie_header("http://a.test/") == .Some("kept=1")
+        }
+    }
+}
+
+test "cookies keep their order, and deleted or expired ones don't come back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = lasting(SessionPoolOptions { max_pool_size: 1 })
+        let context = crawl_with(1, options)
+        let session = context.sessions.sessions[0].clone()
+        let url = "http://a.test/"
+        for header in ["z=1", "gone=1", "y=2; Max-Age=90", "short=1; Max-Age=30", "x=3", "gone=; Max-Age=0", "z=4"] {
+            assert session.set_cookie(url, header)
+        }
+        context.sessions.sessions[0] = session
+        context.save("storage")?
+        assert files_in("storage")?.count { file => file.contains("gone") } == 0
+        assert resumed(options)?.sessions.sessions[0].cookie_header(url) == .Some("z=4; y=2; short=1; x=3")
+        // The program is away for a minute.
+        std.time.sleep(std.time.seconds(60))
+        let later = resumed(options)?
+        assert later.sessions.sessions[0].cookie_header(url) == .Some("z=4; y=2; x=3")
+        later.save("storage")?
+        assert files_in("storage")?.count { file => file.contains("short") } == 0
+    }
+}
+
+test "a session that gets cookies on very many pages keeps only the places that matter" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let session = crawl_with(1, lasting(SessionPoolOptions {})).sessions.sessions[0].clone()
+        assert session.set_cookie("http://a.test/", "kept=1")
+        for n in 0..3000 { assert session.set_cookie("http://a.test/$n/page", "n=$n") }
+        // The jar has room for 50 cookies of one domain.
+        assert session.cookies.len() == 50
+        assert session.cookie_places.len() <= 116
+        assert cookies_of(session).len() == 50
+    }
+}
+
+/// The clock after a reboot, which set the uptime back by this much.
+layer Rebooted(lost_ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() - lost_ns }
+    ..
+}
+
+test "the age of a session goes on over a reboot, and counts the time in between" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = lasting(SessionPoolOptions {})
+        let context = crawl_with(1, options)
+        std.time.sleep(std.time.seconds(48 * 60))
+        context.save("storage")?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        provide { Rebooted(49 * 60 * 1_000_000_000) } {
+            let again = resumed(options)?
+            assert ids_in(again) == ids_in(context)
+            assert again.sessions.sessions[0].age_ms() == 49 * 60 * 1000
+            std.sys.Clock.Test.advance(std.time.seconds(59))
+            // Saved twice, it is as old as before.
+            again.save("storage")?
+            assert resumed(options)?.sessions.sessions[0].age_ms() == (49 * 60 + 59) * 1000
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert resumed(options)?.sessions.sessions.is_empty()
+            again.save("storage")?
+            assert Context.load("storage")?.sessions.saved.is_empty()
+        }
+    }
+}
+
+test "the limits of the resuming crawler count, not the saved ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for size in [1u64, 2, 5] {
+            let wide = SessionPoolOptions { max_pool_size: size }
+            let context = crawl_with(size, lasting(wide))
+            for i in 0..size { context.sessions.sessions[i].usage_count = i + 1 }
+            std.time.sleep(std.time.seconds(10))
+            context.save("storage")?
+            let ids = ids_in(context)
+            assert ids_in(resumed(lasting(wide))?) == ids
+            // The least used ones with the lowest scores stay.
+            for most in 0..size + 2 {
+                let kept = std.num.min(size, std.num.max(most, 1))
+                let smaller = resumed(lasting(SessionPoolOptions { max_pool_size: most }))?
+                assert ids_in(smaller) == ids.slice(0, kept)
+            }
+            for most in 1..size + 2 {
+                let fewer = resumed(lasting(SessionPoolOptions { max_usage_count: most }))?
+                assert ids_in(fewer) == ids.slice(0, std.num.min(size, most - 1))
+                let stricter = resumed(lasting(SessionPoolOptions { max_error_score: most.to_f64() / 2.0 }))?
+                assert ids_in(stricter) == ids.slice(0, std.num.min(size, most))
+            }
+            assert resumed(lasting(SessionPoolOptions { max_age_ms: 10_000 }))?.sessions.sessions.is_empty()
+            assert ids_in(resumed(lasting(SessionPoolOptions { max_age_ms: 10_001 }))?) == ids
+            // Later marks go by the new limits too.
+            let session = resumed(lasting(SessionPoolOptions { max_error_score: 1.0 }))?.sessions.sessions[0].clone()
+            session.mark_bad()
+            assert session.state() == .Blocked
+        }
+    }
+}
+
+test "sessions stay in the files until a crawler with a pool decides about them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = lasting(SessionPoolOptions {})
+        let context = crawl_with(3, options)
+        context.save("storage")?
+        let saved = std.sys.Fs.read_text(STATE_FILE)?
+        // Such as a program that only adds seeds, or a crawler without sessions.
+        let between = resumed(HttpCrawlerOptions {})?
+        assert between.sessions.sessions.is_empty()
+        assert between.store.get(SESSION_STATE_KEY) is .None
+        between.save("storage")?
+        assert std.sys.Fs.read_text(STATE_FILE)? == saved
+        between.checkpoint("storage")?
+        assert std.sys.Fs.read_text(STATE_FILE)? == saved
+        let again = Context.load_checkpoint("storage")?
+        resume_sessions(mut again, options.session_pool, options.proxies)
+        assert ids_in(again) == ids_in(context)
+        // A crawler that doesn't want them on disk removes them.
+        let without = resumed(pool_of(3))?
+        assert without.sessions.sessions.is_empty()
+        without.save("storage")?
+        assert files_in("storage")?.count { file => file.contains("SESSION_POOL") || file.contains("session_") } == 0
+        // So does a new crawl in the same directory.
+        context.save("storage")?
+        Context.new().save("storage")?
+        assert Context.load("storage")?.sessions.saved.is_empty()
+        assert !std.sys.Fs.exists(STATE_FILE)?
+    }
+}
+
+/// Proxies with a login each, several at one address if `addresses` is smaller than `count`.
+priv fn secret_proxies(count: u64, addresses: u64, shift: u64 = 0) -> ProxyConfiguration {
+    ProxyConfiguration { urls: ["http://user${(n + shift) % count}:secret@p${(n + shift) % count % addresses}.example:8000" for n in 0..count] }
+}
+
+priv fn proxies_by_id(context: Context, config: ProxyConfiguration) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for session in context.sessions.sessions {
+        if session.proxy_number is .Some(number) { out.insert(session.id(), proxy_at(config, .Some(session.id()), number).url.clone()) }
+    }
+    out
+}
+
+test "a resumed session has the same proxy or is dropped, and no login gets into a file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let limits = SessionPoolOptions { max_pool_size: 6 }
+        for count in 1u64..5 {
+            for addresses in 1u64..count + 1 {
+                let config = secret_proxies(count, addresses)
+                let context = crawl_with(6, lasting_through(config))
+                context.save("storage")?
+                for file in files_in("storage")? { assert !file.contains("secret") && !file.contains("user") }
+                let before = proxies_by_id(context, config)
+                for shift in 0..count {
+                    let moved = secret_proxies(count, addresses, shift)
+                    let after = resumed(lasting_through(moved))?
+                    let same = proxies_by_id(after, moved)
+                    for id in ids_in(after) { assert same.get_cloned_str(id) == before.get_cloned_str(id) }
+                    // An address that two logins share says nothing about the login.
+                    let expected: u64 = 0
+                    for i in 0u64..6 {
+                        let address = i % count % addresses
+                        let logins = [n for n in 0..count if n % addresses == address]
+                        if logins.len() == 1 { expected += 1 }
+                    }
+                    assert after.sessions.sessions.len() == expected
+                    // The next new session doesn't start at the first proxy again.
+                    if expected == 6 && shift == 0 { assert after.proxies.next == (if count > 6 { 6 } else { count }) }
+                }
+                assert resumed(lasting(limits))?.sessions.sessions.is_empty()
+                let other = ProxyConfiguration { urls: ["http://other.example"] }
+                assert resumed(lasting_through(other))?.sessions.sessions.is_empty()
+            }
+        }
+        // The same proxy twice in a list is one proxy.
+        let twice = ProxyConfiguration { urls: ["http://p.example", "http://p.example"] }
+        let context = crawl_with(2, lasting_through(twice))
+        context.save("storage")?
+        assert ids_in(resumed(lasting_through(twice))?) == ids_in(context)
+        // Cookies from a direct connection don't go through a proxy.
+        crawl_with(2, lasting(limits)).save("storage")?
+        assert resumed(lasting_through(twice))?.sessions.sessions.is_empty()
+        assert resumed(lasting(limits))?.sessions.sessions.len() == 2
+    }
+}
+
+priv fn proxy_of_user(session_id: Option<str>, number: u64) -> str {
+    "http://${session_id ?? "any"}:secret@p${number % 2}.example"
+}
+
+priv fn other_proxy_of_user(session_id: Option<str>, number: u64) -> str {
+    "http://${session_id ?? "any"}:secret@p${(number + 1) % 2}.example"
+}
+
+test "a session of a proxy function keeps its number, unless the function now names another proxy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = ProxyConfiguration.from_function(proxy_of_user)
+        let context = crawl_with(3, lasting_through(config))
+        context.save("storage")?
+        for file in files_in("storage")? { assert !file.contains("secret") }
+        let after = resumed(lasting_through(config))?
+        assert ids_in(after) == ids_in(context)
+        assert [session.proxy_number ?? 99 for session in after.sessions.sessions] == [0u64, 1, 2]
+        // No other session gets one of these numbers.
+        assert after.proxies.next == 3
+        let other = ProxyConfiguration.from_function(other_proxy_of_user)
+        assert resumed(lasting_through(other))?.sessions.sessions.is_empty()
+    }
+}
+
+/// A record with one session, as JSON fields.
+priv struct RecordFields {
+    id: str = "\"session_1\""
+    score: str = "0.5"
+    uses: str = "1"
+    created: str = "0"
+    proxy: str = "null"
+    cookies: str = "[]"
+}
+
+priv struct CookieFields {
+    name: str = "n"
+    value: str = "hidden"
+    domain: str = "a.test"
+    path: str = "/"
+    host_only: bool = true
+    secure: bool = false
+    same_site: str = "null"
+    expires: str = "null"
+}
+
+priv fn record_of(f: RecordFields) -> str {
+    "{\"version\":1,\"sessions\":[{\"id\":${f.id},\"error_score\":${f.score},\"usage_count\":${f.uses},\"created_at_ms\":${f.created},\"proxy\":${f.proxy},\"cookies\":${f.cookies}}]}"
+}
+
+priv fn cookie_record(f: CookieFields) -> str {
+    let cookie = "{\"name\":\"${f.name}\",\"value\":\"${f.value}\",\"domain\":\"${f.domain}\",\"path\":\"${f.path}\",\"host_only\":${f.host_only},\"secure\":${f.secure},\"http_only\":false,\"same_site\":${f.same_site},\"expires_at\":${f.expires}}"
+    record_of(RecordFields { cookies: "[$cookie]" })
+}
+
+test "a record that isn't valid fails the load without a secret in the message, and nothing changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = lasting(SessionPoolOptions {})
+        crawl_with(1, options).save("storage")?
+        let valid = [record_of(fields) for fields in [
+            RecordFields {}, RecordFields { score: "0" }, RecordFields { created: "18446744073709551615" }, RecordFields { proxy: "{\"label\":\"http://p:1\",\"number\":7}" }
+        ]]
+        valid.append_cloned([cookie_record(fields) for fields in [
+            CookieFields {}, CookieFields { path: "/shop" }, CookieFields { path: "/a;b" }, CookieFields { path: "/; Domain=b.test/" },
+            // Such as from www.127.0.0.1, which is a name.
+            CookieFields { domain: "127.0.0.1", host_only: false }, CookieFields { host_only: false }, CookieFields { expires: "9223372036854775807" }
+        ]])
+        for record in valid {
+            std.sys.write_text(STATE_FILE, record)?
+            let _ = resumed(options)?
+        }
+        let twice = record_of(RecordFields { cookies: "[]},{\"id\":\"session_1\",\"error_score\":0,\"usage_count\":1,\"created_at_ms\":0,\"proxy\":null,\"cookies\":[]" })
+        let invalid: Vec<str> = [
+            "null", "[]", "7", "{}", "{\"version\":2,\"sessions\":[]}", "{\"version\":\"1\",\"sessions\":[]}", "{\"version\":1}", "{\"version\":1,\"sessions\":{}}",
+            "{\"version\":1,\"sessions\":[null]}", "{\"version\":1,\"sessions\":[", "", twice
+        ]
+        let long = std.text.repeat("x", 5000)
+        invalid.append_cloned([record_of(fields) for fields in [
+            RecordFields { id: "7" }, RecordFields { id: "\"\"" }, RecordFields { id: "\"a b\"" }, RecordFields { id: "\"a:hidden@b\"" }, RecordFields { id: "\"$long\"" },
+            RecordFields { score: "-1" }, RecordFields { score: "1e999" }, RecordFields { score: "null" }, RecordFields { score: "\"hidden\"" },
+            RecordFields { uses: "-1" }, RecordFields { uses: "1.5" }, RecordFields { created: "-1" }, RecordFields { created: "99999999999999999999" },
+            RecordFields { proxy: "\"hidden\"" }, RecordFields { proxy: "{\"label\":\"p\"}" }, RecordFields { proxy: "{\"label\":\"p\",\"number\":18446744073709551615}" },
+            RecordFields { cookies: "null" }, RecordFields { cookies: "[\"hidden\"]" }
+        ]])
+        invalid.append_cloned([cookie_record(fields) for fields in [
+            CookieFields { name: "" }, CookieFields { name: "a b" }, CookieFields { value: "hidden; Domain=b.test" }, CookieFields { value: "hidden\\r\\nX: 1" }, CookieFields { value: " hidden" },
+            CookieFields { value: long }, CookieFields { domain: "" }, CookieFields { domain: "A.test" }, CookieFields { domain: ".a.test" }, CookieFields { domain: "a.test/x" },
+            CookieFields { domain: "test", host_only: false }, CookieFields { domain: "::1", host_only: false },
+            CookieFields { path: "" }, CookieFields { path: "shop" }, CookieFields { path: "/a?b" },
+            CookieFields { same_site: "\"Maybe\"" }, CookieFields { same_site: "\"None\"" }, CookieFields { name: "__Secure-n" }, CookieFields { name: "__Host-n", secure: true, path: "/shop" },
+            CookieFields { expires: "0" }, CookieFields { expires: "-5" }, CookieFields { expires: "1.5" }
+        ]])
+        for record in invalid {
+            std.sys.write_text(STATE_FILE, record)?
+            let before = files_in("storage")?
+            let loaded: Option<str> = try { let _ = Context.load("storage")?; .None } catch {
+                StorageError { reason, .. } => .Some(reason.clone())
+                std.sys.IoError { .. } => .Some("hidden I/O error")
+            }
+            assert loaded is .Some(reason) && !reason.contains("hidden") && !reason.contains("b.test")
+            let checkpoint: Option<Context> = try Context.load_checkpoint("storage")
+            assert checkpoint is .None
+            assert files_in("storage")? == before
+        }
+    }
+}
+
+test "sessions are refused while a handler is active, and a new id never repeats a resumed one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let options = lasting(SessionPoolOptions { max_pool_size: 8 })
+        let context = crawl_with(3, options)
+        let _ = begin_writes(mut context)
+        let refused: Option<()> = try context.save("storage")
+        assert refused is .None
+        assert files_in("storage")?.is_empty()
+        context.store.recording = false
+        context.save("storage")?
+        // The fixed bytes give the next program the same ids again.
+        let again = resumed(options)?
+        for _ in 0..40 { let _ = take_route(mut again, options, "key") }
+        let ids: Set<str> = Set.new()
+        for id in ids_in(again) { assert ids.insert(id.clone()) }
+        assert ids.len() == 8
+    }
+}
+
+/// A handler that stores a record under a key from the page.
+priv fn stores_forged_sessions(_request: Request, mut context: Context) -> Result<(), RouteError> {
+    context.store.set(SESSION_STATE_KEY, std.json.Value.Str("forged"))
+    .Ok(())
+}
+
+test "a record that a handler stores under the key of the sessions is refused before any file changes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for has_statistics in [true, false] {
+            for is_checkpoint in [true, false] {
+                for is_persisted in [true, false] {
+                    for content in ["null", "\"forged\"", "{\"version\":1,\"sessions\":[]}", record_of(RecordFields {})] {
+                        provide { std.sys.MemFs } {
+                            let options = if is_persisted { lasting(SessionPoolOptions {}) } else { pool_of(1000) }
+                            let context = crawl_with(2, options)
+                            context.statistics = Statistics.new(StatisticsOptions { persist_enabled: has_statistics })
+                            for is_new in [true, false] {
+                                let before = files_in("storage")?
+                                assert before.is_empty() == is_new
+                                let start = begin_writes(mut context)
+                                context.store.set(SESSION_STATE_KEY, std.json.Value.parse(content)?)
+                                end_writes(mut context, start, .Ok(()))
+                                let saved: Option<()> = if is_checkpoint { try context.checkpoint("storage") } else { try context.save("storage") }
+                                assert saved is .None
+                                assert files_in("storage")? == before
+                                // Without the record the crawl is saved as usual, and the next one has its sessions.
+                                let _ = context.store.values.remove(SESSION_STATE_KEY)
+                                if is_checkpoint { context.checkpoint("storage")? } else { context.save("storage")? }
+                                let expected = if is_persisted { ids_in(context) } else { [] }
+                                assert ids_in(resumed(options)?) == expected
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a crawl whose handler stores a record of sessions stops, and the last checkpoint still loads" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        crawl_with(2, lasting(SessionPoolOptions {})).save("storage")?
+        let context = Context.load("storage")?
+        let _ = context.add_requests([Request.new("http://a.test/")])
+        let router = Router.new<Context>()
+        router.add_default_handler(stores_forged_sessions)
+        let reason = try {
+            let _ = BasicCrawler.new(move router).run_with_checkpoints(mut context, CheckpointOptions { storage_dir: "storage", interval_ms: 0 })?
+            ""
+        } catch {
+            StorageError { reason, .. } => reason.clone()
+            std.sys.IoError { .. } => "I/O error"
+        }
+        assert reason.contains("reserved")
+        let loaded = Context.load("storage")?
+        assert loaded.requests.pending_count() == 1 && loaded.sessions.saved.len() == 2
+    }
+}
+
+test "a crawl without sessions writes the same bytes as its three storages alone" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = Context.new()
+        let _ = context.add_requests([Request.new("http://a.test/")])
+        context.push_data(.Null)
+        for key in ["state", "CRAWLEE_BLOOD_SESSION_POOL_STATE_2", "a b"] { context.store.set(key, std.json.Value.Str(key.clone())) }
+        let expected = provide { std.sys.MemFs } {
+            let store = context.store.clone()
+            let statistics = context.statistics.clone()
+            statistics.save(mut store, std.sys.Clock.now())
+            context.dataset.save("storage")?
+            store.save("storage")?
+            context.requests.save("storage")?
+            files_in("storage")?
+        }
+        provide { std.sys.MemFs } {
+            context.save("storage")?
+            assert files_in("storage")? == expected
+            assert expected.len() > 10
+        }
+        provide { std.sys.MemFs } {
+            context.checkpoint("storage")?
+            assert files_in("storage")? == expected
+        }
+    }
+}
+
+/// Sessions that are saved with a crawl and used again by the next program.
+namespace crawlee.tests
+
+/// How one program crawls. Both programs of a test share the directory `storage`.
+priv struct Program {
+    paths: Vec<str>
+    concurrency: u64 = 1
+    is_scaled: bool = false
+    robots: bool = false
+    interval_ms: u64 = 0
+    /// Kill it after this many checkpoints. Zero lets it finish.
+    stop_after: u64 = 0
+    retries: u64 = 3
+    handler_timeout_ms: u64 = 60_000
+    pool: Option<crawlee.SessionPoolOptions> = .None
+    proxies: Option<crawlee.ProxyConfiguration> = .None
+}
+
+priv fn lasting_pool(max_pool_size: u64, max_usage_count: u64 = 50) -> Option<crawlee.SessionPoolOptions> {
+    .Some(crawlee.SessionPoolOptions { max_pool_size, max_usage_count, persist_enabled: true })
+}
+
+/// Loads the crawl, adds the paths and crawls with checkpoints.
+priv fn run_program(site: str, program: Program) -> (crawlee.Context, crawlee.CrawlStats)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    if program.proxies is .Some(_) { router.add_default_handler(save_session_and_proxy) } else { router.add_default_handler(note_session) }
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, respect_robots_txt: program.robots
+        max_request_retries: program.retries, request_handler_timeout_ms: program.handler_timeout_ms
+        session_pool: program.pool, proxies: program.proxies.clone()
+    })
+    let context = crawlee.Context.load("storage")?
+    let _ = context.add_requests([crawlee.Request.new("$site$path") for path in program.paths])
+    let options = crawlee.CheckpointOptions { storage_dir: "storage", interval_ms: program.interval_ms }
+    let stats = if program.is_scaled {
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+        crawler.run_autoscaled_with_checkpoints(mut context, mut pool, options)?
+    } else {
+        crawler.run_with_checkpoints(mut context, options, program.concurrency)?
+    }
+    (context, stats)
+}
+
+/// Runs the programs one after the other against one site. Returns the crawl of each and the hits.
+priv fn run_programs(programs: [Program]) -> (Vec<crawlee.Context>, Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.test.Asserts }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    scope {
+        let server = fork { serve_cookies(listener, "")? }
+        let contexts: Vec<crawlee.Context> = []
+        for program in programs {
+            let crawl: Option<(crawlee.Context, crawlee.CrawlStats)> = if program.stop_after > 0 {
+                provide { StopAfter(program.stop_after) } { try run_program(site, program) }
+            } else {
+                try run_program(site, program)
+            }
+            let loaded: Option<crawlee.Context> = try crawlee.Context.load("storage")
+            if program.stop_after > 0 {
+                // All that is left of a killed program is in the files.
+                if loaded is .Some(context) { contexts.push(context.clone()) }
+            } else if crawl is .Some((context, _)) {
+                contexts.push(context.clone())
+            }
+        }
+        let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stop?
+        assert contexts.len() == programs.len()
+        (contexts, pages_in(hits))
+    }
+}
+
+priv fn total_uses(context: crawlee.Context) -> u64 {
+    let uses: u64 = 0
+    for session in context.sessions.sessions { uses += session.usage_count() }
+    uses
+}
+
+/// Every way to run a crawl with checkpoints.
+priv fn ways_to_crawl() -> Vec<Program> {
+    let ways: Vec<Program> = []
+    for robots in [false, true] {
+        for interval_ms in [0u64, 3_600_000] {
+            for (concurrency, is_scaled) in [(1u64, false), (2, false), (8, false), (2, true)] {
+                ways.push(Program { paths: [], concurrency, is_scaled, robots, interval_ms })
+            }
+        }
+    }
+    ways
+}
+
+@timeout(ms: 60000)
+test "a resumed crawl goes on with the saved sessions and their cookies" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for way in ways_to_crawl() {
+            for pool_size in [1u64, 2, 3] {
+                provide { std.sys.MemFs } {
+                    let first = Program { paths: ["/set/a", "/bad", "/set/c"], pool: lasting_pool(pool_size), ..way.clone() }
+                    let second = Program { paths: ["/show"], ..first.clone() }
+                    let (contexts, hits) = run_programs([first, second])?
+                    assert hits.len() == 4
+                    let after = contexts[1].sessions.sessions
+                    for old in contexts[0].sessions.sessions {
+                        let same = [session.clone() for session in after if session.id() == old.id()]
+                        assert same.len() == 1
+                        if same.len() != 1 { continue }
+                        assert same[0].cookie_header("http://127.0.0.1/") == old.cookie_header("http://127.0.0.1/")
+                    }
+                    assert total_uses(contexts[1]) == total_uses(contexts[0]) + 1
+                    if pool_size == 1 {
+                        assert hits[3] == "/show a=1; c=1"
+                        assert after[0].usage_count() == 4 && after[0].error_score() == 0.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "each checkpoint has the sessions as of the requests that it counts as handled" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for way in ways_to_crawl() {
+            for pool_size in [1u64, 2] {
+                for stop_after in 1u64..6 {
+                    provide { std.sys.MemFs } {
+                        let first = Program { paths: ["/set/a", "/set/c", "/set/d"], pool: lasting_pool(pool_size), stop_after, ..way.clone() }
+                        let second = Program { paths: [], stop_after: 0, ..first.clone() }
+                        let (contexts, _) = run_programs([first, second])?
+                        let uses: u64 = 0
+                        let cookies: u64 = 0
+                        for session in contexts[0].sessions.saved {
+                            uses += session.usage_count
+                            cookies += session.cookies.len()
+                        }
+                        let handled = contexts[0].requests.handled_count()
+                        assert uses == handled && cookies == handled
+                        // What was lost with the program is done again, and counts once.
+                        assert contexts[1].requests.is_finished()
+                        assert total_uses(contexts[1]) == 3
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a handler that succeeds too late raises the score, and each checkpoint has that score and the cookies" {
+    // Every handler takes one step of this clock, which is just over a millisecond.
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, SteppingClock(1_000_001), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let pool: Option<crawlee.SessionPoolOptions> = .Some(crawlee.SessionPoolOptions { max_pool_size: 1, max_error_score: 10.0, persist_enabled: true })
+        for way in ways_to_crawl() {
+            for handler_timeout_ms in [1u64, 2] {
+                for page_count in 1u64..3 {
+                    let paths = ["/set/$name" for name in ["a", "c"]].slice(0, page_count)
+                    let is_late = handler_timeout_ms == 1
+                    let attempts = if is_late { 2 * paths.len() } else { paths.len() }
+                    for stop_after in 1..attempts + 2 {
+                        provide { std.sys.MemFs } {
+                            let first = Program { paths: paths.clone(), pool, stop_after, retries: 1, handler_timeout_ms, ..way.clone() }
+                            let second = Program { paths: [], stop_after: 0, ..first.clone() }
+                            let (contexts, hits) = run_programs([first, second])?
+                            let errors = contexts[0].statistics.error_tracker_retry.total() + contexts[0].statistics.error_tracker.total()
+                            for session in contexts[0].sessions.saved {
+                                assert session.error_score == errors.to_f64()
+                                assert session.usage_count == (if is_late { errors } else { contexts[0].requests.handled_count() })
+                                assert !session.cookies.is_empty() && session.cookies.len() <= paths.len()
+                                assert session.cookies[0].name == "a" && session.cookies[0].value == "1"
+                            }
+                            // A checkpoint without a session comes before the first page.
+                            if contexts[0].sessions.saved.is_empty() { assert errors == 0 && contexts[0].requests.handled_count() == 0 }
+                            let sessions = contexts[1].sessions.sessions
+                            assert sessions.len() == 1
+                            assert sessions[0].error_score() == (if is_late { attempts.to_f64() } else { 0.0 })
+                            assert sessions[0].usage_count() == attempts
+                            assert sessions[0].cookie_header("http://127.0.0.1/") == .Some(if paths.len() == 1 { "a=1" } else { "a=1; c=1" })
+                            assert hits.len() >= attempts
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Loads the crawl, adds one page, whose handler sends an extra request if it is the first, and saves.
+priv fn run_with_extra(site: str, path: str, concurrency: u64) -> crawlee.CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, session_pool: lasting_pool(1)
+    })
+    let context = crawlee.Context.load("storage")?
+    let _ = context.add_requests([crawlee.Request.new("$site$path")])
+    let stats = crawler.run_with_handler(mut context, concurrency) { request, visit =>
+        if request.url.ends_with("/first") {
+            let extra = try visit.send_request(crawlee.Request.new("$site/set/extra"))
+            let _ = extra?
+        }
+        .Ok(())
+    }
+    context.save("storage")?
+    stats
+}
+
+@timeout(ms: 20000)
+test "cookies from extra requests of a handler are saved with its session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 2] {
+            provide { std.sys.MemFs } {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+                defer std.sys.Net.close_quiet(move listener)
+                let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+                scope {
+                    let server = fork { serve_cookies(listener, "")? }
+                    let first: Option<crawlee.CrawlStats> = try run_with_extra(site, "/first", concurrency)
+                    let second: Option<crawlee.CrawlStats> = try run_with_extra(site, "/show", concurrency)
+                    let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                    let hits = server.join()?
+                    let _ = stop?
+                    assert first == .Some(crawlee.CrawlStats { requests_finished: 1 }) && second == first
+                    assert hits == ["/first", "/set/extra", "/show extra=1"]
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a blocked session doesn't come back, and a crawler can leave the sessions behind" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for way in ways_to_crawl() {
+            provide { std.sys.MemFs } {
+                let first = Program { paths: ["/set/a", "/blocked"], pool: lasting_pool(1), ..way.clone() }
+                let second = Program { paths: ["/show", "/set/c"], ..first.clone() }
+                let pool: Option<crawlee.SessionPoolOptions> = .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+                let third = Program { paths: ["/last"], pool, ..first.clone() }
+                let (contexts, hits) = run_programs([first, second, third])?
+                assert hits_of(hits, "/blocked").len() == 2
+                assert hits_of(hits, "/show") == ["/show"]
+                assert contexts[1].sessions.sessions.len() == 1
+                assert contexts[1].sessions.sessions[0].cookie_header("http://127.0.0.1/") == .Some("c=1")
+                // This one doesn't want saved sessions, so it takes none and leaves none.
+                assert hits_of(hits, "/last") == ["/last"]
+                assert !std.sys.Fs.exists(crawlee.STATE_FILE)?
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a resumed session loads its pages through the same proxy, also when the list has another order" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let left = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move left)
+        let right = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move right)
+        let (a, b) = (std.sys.Net.local_port(left)?, std.sys.Net.local_port(right)?)
+        for way in ways_to_crawl() {
+            for pool_size in [1u64, 2, 3] {
+                provide { std.sys.MemFs } {
+                    let urls: Vec<str> = ["http://user:secret@127.0.0.1:$a", "http://user:secret@127.0.0.1:$b"]
+                    let first = Program { paths: ["/page/$n" for n in 1..5], pool: lasting_pool(pool_size), proxies: .Some(local_proxies(urls)?), ..way.clone() }
+                    urls.reverse()
+                    let second = Program { paths: ["/page/$n" for n in 5..9], proxies: .Some(local_proxies(urls)?), ..first.clone() }
+                    scope {
+                        let one = fork { run_proxy(left, .OnlyUser)? }
+                        let two = fork { run_proxy(right, .OnlyUser)? }
+                        let before: Option<(crawlee.Context, crawlee.CrawlStats)> = try run_program("http://shop.example", first)
+                        let after: Option<(crawlee.Context, crawlee.CrawlStats)> = try run_program("http://shop.example", second)
+                        stop_proxy(a)
+                        stop_proxy(b)
+                        let served = one.join()
+                        let _ = two.join()?
+                        let _ = served?
+                        let assert .Some((_, stats)) = before
+                        let assert .Some((context, more)) = after
+                        assert stats == crawlee.CrawlStats { requests_finished: 4 } && more == stats
+                        let proxies: Map<str, str> = Map.new()
+                        for row in recorded(context) {
+                            let id = row.split(" ")[0].clone()
+                            let known = proxies.get_cloned_str(id) ?? row
+                            assert known == row
+                            proxies.insert(id, row.clone())
+                        }
+                        // Both programs together have no more sessions than one.
+                        assert proxies.len() == pool_size
+                    }
+                    for file in crawlee.files_in("storage")? { assert !has_login(file) }
+                }
+            }
+        }
+    }
+}
+
+/// What the next program finds of the sessions.
+priv fn saved_content() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, crawlee.StorageError } {
+    [std.json.encode(session) for session in crawlee.Context.load("storage")?.sessions.saved]
+}
+
+/// Saves by one of the three ways through the code.
+priv fn save_as(crawl: crawlee.Context, way: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, crawlee.StorageError } {
+    let context = crawl.clone()
+    context.statistics = crawlee.Statistics.new(crawlee.StatisticsOptions { persist_enabled: way != "without statistics" })
+    if way == "checkpoint" { context.checkpoint("storage")? } else { context.save("storage")? }
+}
+
+test "a save that is killed at any file change leaves the old sessions, or the new ones before new requests" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        // No sessions at all, or one or two with a cookie.
+        let crawls: Vec<crawlee.Context> = []
+        for count in 0u64..3 {
+            let context = if count == 0 { crawlee.Context.new() } else { crawlee.crawl_with_cookies(count) }
+            let _ = context.add_requests([keyed("request $count")])
+            crawls.push(context)
+        }
+        let contents = [provide { std.sys.MemFs } { crawl.save("storage")?; saved_content()? } for crawl in crawls]
+        for way in ["with statistics", "without statistics", "checkpoint"] {
+            for before in 0..crawls.len() {
+                assert contents[before].len() == before
+                for after in 0..crawls.len() {
+                    let cut: u64 = 0
+                    while !(provide { std.sys.MemFs } {
+                        save_as(crawls[before], way)?
+                        let saved: Option<()> = provide { CutFs(cut) } { try save_as(crawls[after], way) }
+                        let found = saved_content()?
+                        assert found == contents[before] || found == contents[after]
+                        let is_queue_new = crawlee.Context.load("storage")?.requests.entry_by_key.contains_str("request $after")
+                        if is_queue_new { assert found == contents[after] }
+                        // The next save repairs what is left over.
+                        save_as(crawls[after], way)?
+                        assert saved_content()? == contents[after]
+                        assert std.sys.Fs.exists(crawlee.STATE_FILE)? == (after > 0)
+                        saved is .Some(_)
+                    }) { cut += 1 }
+                    assert cut > 5
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a first save that fails leaves the loaded sessions for another try" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for wants_sessions in [true, false] {
+            for way in ways_to_crawl() {
+                provide { std.sys.MemFs } {
+                    crawlee.crawl_with_cookies(2).save("storage")?
+                    let before = saved_content()?
+                    let context = crawlee.Context.load("storage")?
+                    let router = crawlee.Router.new<crawlee.HttpContext>()
+                    router.add_default_handler(note_session)
+                    let limits = crawlee.SessionPoolOptions { max_pool_size: 1, persist_enabled: wants_sessions }
+                    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { session_pool: .Some(limits), respect_robots_txt: way.robots })
+                    let options = crawlee.CheckpointOptions { storage_dir: "other", interval_ms: way.interval_ms }
+                    let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+                    let stats: Option<crawlee.CrawlStats> = provide { CutFs(0) } {
+                        if way.is_scaled {
+                            try crawler.run_autoscaled_with_checkpoints(mut context, mut pool, options)
+                        } else {
+                            try crawler.run_with_checkpoints(mut context, options, way.concurrency)
+                        }
+                    }
+                    assert stats is .None
+                    assert [std.json.encode(session) for session in context.sessions.saved] == before
+                    assert context.sessions.is_persisted && context.sessions.sessions.is_empty()
+                    context.save("storage")?
+                    assert saved_content()? == before
+                }
+            }
+        }
+    }
+}

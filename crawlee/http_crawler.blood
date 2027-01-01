@@ -157,6 +157,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
     }
     let pacer = http_pacer(crawler.options)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
+    resume_sessions(mut context, crawler.options.session_pool, crawler.options.proxies)
     let stats = CrawlStats {}
     let policies: Map<str, CachedRobots> = Map.new()
     begin_crawl(mut context, std.sys.Clock.now())
@@ -310,6 +311,7 @@ priv fn drive_with_handler(
     let limit = initial
     let pacer = http_pacer(config)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
+    resume_sessions(mut context, config.session_pool, config.proxies)
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(first) {
