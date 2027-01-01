@@ -122,13 +122,30 @@ pub fn HttpCrawler.run_with_checkpoints(crawler: HttpCrawler, mut context: Conte
     stats
 }
 
-/// Like `run_autoscaled`, with the checkpoints of `BasicCrawler.run_with_checkpoints`. The target of
-/// the pool isn't saved.
+/// Resume the desired width from the supplied context, bounded by the current pool options.
+/// A fresh pool starts with empty load history. Temporary throttling isn't a saved target.
 pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, options: CheckpointOptions) -> CrawlStats
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, StorageError }
 {
-    let saver = open_saver(context, options)?
+    if context.in_transaction() {
+        fail StorageError { path: options.storage_dir.clone(), reason: "cannot save while a handler transaction is active" }
+    }
+    let previous = context.requests.autoscaled_target
+    let desired = previous ?? pool.desired_concurrency()
+    let target = std.num.max(pool.options.min_concurrency, std.num.min(desired, pool.options.max_concurrency))
+    context.requests.autoscaled_target = .Some(target)
+    let saver = open_saver(context, options) catch {
+        std.sys.IoError { path, kind } => {
+            context.requests.autoscaled_target = previous
+            fail std.sys.IoError { path: path.clone(), kind }
+        }
+        StorageError { path, reason } => {
+            context.requests.autoscaled_target = previous
+            fail StorageError { path: path.clone(), reason: reason.clone() }
+        }
+    }
+    pool.desired = target
     let stats = scale_batches(crawler, mut context, mut pool) { current, until => save_if_due(mut saver, current, until) }
     raise_failure(saver)?
     stats

@@ -1,0 +1,166 @@
+namespace crawlee.tests
+
+/// A full tick and a 500 drop the desired width from four to three. Current overload
+/// throttles the pool to one. A new pool must start with three and no old load samples.
+@timeout(ms: 20000)
+test "autoscaling checkpoint restores the final target for the first HTTP batch after restart" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let paths = ["/broken", "/page/0", "/page/1", "/data", "/page/2", "/page/3", "/page/4"]
+        let _ = context.add_requests([crawlee.Request.new("$site$path") for path in paths])
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_requests: 3, max_request_retries: 0
+        })
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 4 })
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        scope {
+            let server = fork { serve_site(listener)? }
+            let first: Option<crawlee.CrawlStats> = try crawler.run_autoscaled_with_checkpoints(mut context, mut pool, AT_THE_END)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert first == .Some(crawlee.CrawlStats { requests_finished: 2, requests_failed: 1 })
+            assert hits.len() == 3
+            assert pool.desired_concurrency() == 3
+            assert pool.concurrency() == 1
+        }
+        let saved = crawlee.Context.load("storage")?
+        saved.save("again")?
+        let resumed = crawlee.Context.load_checkpoint("again")?
+        let fresh = crawlee.AutoscaledPool.new()
+        scope {
+            let server = fork { serve_site(listener)? }
+            let second: Option<crawlee.CrawlStats> = try local_crawler(stop_on_data).run_autoscaled_with_checkpoints(
+                mut resumed, mut fresh, crawlee.CheckpointOptions { storage_dir: "again" },
+            )
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            let assert .Some(stats) = second
+            assert stats.critical_error == .Some("stop now")
+            hits.sort()
+            assert hits == ["/data", "/page/2", "/page/3"]
+            assert fresh.concurrency() == 3
+            assert !fresh.current_status().overloaded()
+        }
+    }
+}
+
+test "autoscaling checkpoint honors changed bounds and ignores stale destination metadata" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let crawler = local_crawler(save_url_and_status)
+        let context = crawlee.Context.new()
+        context.save("storage")?
+        let legacy = crawlee.Context.load("storage")?
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 7 })
+        let _ = crawler.run_autoscaled_with_checkpoints(mut legacy, mut pool, AT_THE_END)?
+        assert pool.desired_concurrency() == 7
+
+        let lower = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { max_concurrency: 4 })
+        let loaded = crawlee.Context.load("storage")?
+        let _ = crawler.run_autoscaled_with_checkpoints(mut loaded, mut lower, AT_THE_END)?
+        assert lower.desired_concurrency() == 4
+        let higher = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { min_concurrency: 5, initial_concurrency: 8 })
+        let again = crawlee.Context.load("storage")?
+        let _ = crawler.run_autoscaled_with_checkpoints(mut again, mut higher, AT_THE_END)?
+        assert higher.desired_concurrency() == 5
+
+        let plain = crawlee.AutoscaledPool.new()
+        let _ = crawler.run_autoscaled(mut again, mut plain)
+        assert plain.desired_concurrency() == 1
+        again.checkpoint("storage")?
+        let manual = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        assert manual.get("autoscaled_target")? == json("1")?
+        let fresh = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2 })
+        let _ = crawler.run_autoscaled_with_checkpoints(mut context, mut fresh, AT_THE_END)?
+        assert fresh.desired_concurrency() == 2
+        let metadata = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        assert metadata.get("autoscaled_target")? == json("2")?
+    }
+}
+
+test "autoscaling checkpoint rejects corrupt targets before modifying the pool or the storage" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let crawler = local_crawler(save_url_and_status)
+        let context = crawlee.Context.new()
+        context.save("storage")?
+        let path = "$QUEUE/__metadata__.json"
+        let original = std.sys.Fs.read_text(path)?
+        context.push_data(.Null)
+        for value in ["0", "65", "-1", "1.5", "\"bad\""] {
+            let broken = original.replace("{", "{\"autoscaled_target\":$value,")
+            std.sys.write_text(path, broken)?
+            let loaded: Option<crawlee.Context> = try crawlee.Context.load("storage")
+            assert loaded is .None
+            let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 6 })
+            let error = try { let _ = crawler.run_autoscaled_with_checkpoints(mut context, mut pool, AT_THE_END)?; "" } catch {
+                crawlee.StorageError { path: failed, .. } => failed.clone()
+                std.sys.IoError { .. } => "I/O error"
+            }
+            assert error == path
+            assert pool.desired_concurrency() == 6
+            assert std.sys.Fs.read_text(path)? == broken
+            assert crawlee.Dataset.load("storage")?.get_data().is_empty()
+        }
+    }
+}
+
+test "autoscaling checkpoint rolls back a failed initial save and persists interval changes before the final save" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let crawler = local_crawler(save_url_and_status, 0)
+        let context = crawlee.Context.new()
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 6 })
+        let _ = crawler.run_autoscaled_with_checkpoints(mut context, mut pool, EVERY_REQUEST)?
+        let loaded = crawlee.Context.load("storage")?
+        let changed = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 4 })
+        provide { StopAfter(0) } {
+            let failed: Option<crawlee.CrawlStats> = try crawler.run_autoscaled_with_checkpoints(mut loaded, mut changed, EVERY_REQUEST)
+            assert failed is .None
+        }
+        assert changed.desired_concurrency() == 2
+        loaded.save("storage")?
+        let previous = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        assert previous.get("autoscaled_target")? == json("6")?
+
+        // A transport failure triggers overload. Interrupt the final save so the only
+        // record of the changed target comes from the interval save after the batch.
+        let _ = loaded.add_requests([crawlee.Request.new("http://unresolved.test/")])
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        provide { StopAfter(2) } {
+            let interrupted: Option<crawlee.CrawlStats> = try crawler.run_autoscaled_with_checkpoints(mut loaded, mut changed, EVERY_REQUEST)
+            assert interrupted is .None
+        }
+        assert changed.desired_concurrency() == 3
+        let interval = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        assert interval.get("autoscaled_target")? == json("3")?
+    }
+}
+
+test "autoscaling checkpoint refuses an active handler transaction without writing" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let crawler = local_crawler(save_url_and_status)
+        let context = crawlee.Context.new()
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 4 })
+        let _ = context.add_requests([keyed("seed")])
+        let basic = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+        let refused = false
+        let _ = basic.run_timed_with(mut context) { _request, inner =>
+            let _ = crawler.run_autoscaled_with_checkpoints(mut inner, mut pool, AT_THE_END) catch {
+                crawlee.StorageError { reason, .. } => {
+                    refused = reason.contains("transaction")
+                    crawlee.CrawlStats {}
+                }
+                std.sys.IoError { .. } => crawlee.CrawlStats {}
+            }
+            .Ok(())
+        }
+        assert refused
+        assert pool.desired_concurrency() == 4
+        assert !std.sys.Fs.exists("storage")?
+    }
+}

@@ -33,6 +33,8 @@ pub struct RequestQueue {
     priv handled: u64
     /// A link to a seed that has not reached the queue yet must use the seed's data.
     priv seeds: Map<str, Request> = Map.new()
+    /// The desired HTTP batch width at the last autoscaling boundary. Queue metadata commits last.
+    priv autoscaled_target: Option<u64> = .None
 }
 
 pub fn RequestQueue.new() -> RequestQueue {
