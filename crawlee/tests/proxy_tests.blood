@@ -14,6 +14,8 @@ priv enum ProxyMode {
     Answer(str)
     /// Sends this text, also from the far end of a tunnel. A ~ stands for the byte 0xE9, which isn't UTF-8.
     Raw(str)
+    /// Sends these bytes, also from the far end of a tunnel, and records the request in the tunnel.
+    Bytes(Vec<u8>)
     /// Agrees to a tunnel and closes the connection.
     Cut
     /// Opens a tunnel whose far end reads the request and hangs up.
@@ -67,9 +69,15 @@ priv fn run_proxy(listener: std.os.Fd, mode: ProxyMode) -> Vec<str>
             .Cut => std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n\r\n")?
             .Raw(text) => if request.starts_with("CONNECT ") {
                 std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
-                let _ = serve_tls(peer, .Some(text.clone())) ?? ""
+                let _ = serve_tls(peer, .Some(raw_bytes(text))) ?? ""
             } else {
                 std.sys.Net.send(peer, raw_bytes(text))?
+            }
+            .Bytes(answer) => if request.starts_with("CONNECT ") {
+                std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
+                requests.push("tunnel: ${serve_tls(peer, .Some(answer.clone())) ?? ""}")
+            } else {
+                std.sys.Net.send(peer, answer)?
             }
             .HangInTunnel => {
                 std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
@@ -77,7 +85,7 @@ priv fn run_proxy(listener: std.os.Fd, mode: ProxyMode) -> Vec<str>
             }
             .Serve | .OnlyUser => if request.starts_with("CONNECT ") {
                 std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
-                let inner = serve_tls(peer, .Some(http_reply("200 OK", "text/html", "<title>Behind TLS</title>"))) ?? ""
+                let inner = serve_tls(peer, .Some(raw_bytes(http_reply("200 OK", "text/html", "<title>Behind TLS</title>")))) ?? ""
                 if !inner.is_empty() { requests.push("tunnel: $inner") }
             } else {
                 let path = path_of(request)
@@ -131,7 +139,7 @@ priv fn test_identity() -> tls.ServerIdentity fails { tls.CertWriteError, tls.Se
 }
 
 /// Plays the site at the other end of the tunnel: reads one request and sends the answer, if any.
-priv fn serve_tls(peer: std.os.Fd, answer: Option<str>) -> str
+priv fn serve_tls(peer: std.os.Fd, answer: Option<Vec<u8>>) -> str
     needs { std.sys.Net, std.sys.Random }
     fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
 {
@@ -141,7 +149,7 @@ priv fn serve_tls(peer: std.os.Fd, answer: Option<str>) -> str
         let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
         let request = read_tls(peer, conn) ?? ""
         let tx: Vec<u8> = []
-        if answer is .Some(text) && !request.is_empty() && (try tls.Tls.seal(conn, raw_bytes(text), mut tx)) is .Ok(_) {
+        if answer is .Some(bytes) && !request.is_empty() && (try tls.Tls.seal(conn, bytes, mut tx)) is .Ok(_) {
             let _ = tls.Tls.close_notify(move conn, mut tx)
         } else {
             tls.Tls.close(move conn)
@@ -210,14 +218,16 @@ priv struct ProxyCrawl {
 }
 
 /// Crawls through one proxy with `login` in its URL.
-priv fn crawl_through(mode: ProxyMode, requests: [crawlee.Request], concurrency: u64 = 1, login: str = "user:secret") -> ProxyCrawl
+priv fn crawl_through(
+    mode: ProxyMode, requests: [crawlee.Request], concurrency: u64 = 1, login: str = "user:secret", robots: bool = false,
+) -> ProxyCrawl
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, crawlee.InvalidProxy }
 {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let crawler = proxy_crawler(local_proxies(["http://$login@127.0.0.1:$port"])?)
+    let crawler = proxy_crawler(local_proxies(["http://$login@127.0.0.1:$port"])?, robots)
     let context = crawlee.Context.new()
     let _ = context.add_requests(requests.to_vec())
     scope {
@@ -338,6 +348,27 @@ test "an https page goes through a tunnel, and the login of the proxy stays outs
         for i in [1u64, 3] {
             assert !has_login(crawl.requests[i])
             assert !std.text.ascii_lower_str(crawl.requests[i]).contains("proxy-")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "compressed pages and robots.txt are asked for and unpacked through a tunnel" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        // One answer that is a page and a robots.txt at the same time.
+        let packed = std.compress.gzip.compress("User-agent: *\nDisallow: /hidden\n<title>Packed</title>")
+        let answer = raw_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: ${packed.len()}\r\nConnection: close\r\n\r\n")
+        answer.push_bytes(packed)
+        for concurrency in [1u64, 4] {
+            let requests = pages(["https://shop.example/hidden", "https://shop.example/page"])
+            let crawl = crawl_through(.Bytes(answer.clone()), requests, concurrency, "user:secret", true)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+            assert recorded(crawl.context) == ["Packed via ${crawl.label}"]
+            assert crawl.requests.len() == 4
+            assert crawl.requests[1].starts_with("tunnel: GET /robots.txt ")
+            assert crawl.requests[3].starts_with("tunnel: GET /page ")
+            for i in [1u64, 3] { assert crawl.requests[i].contains("\r\nAccept-Encoding: gzip, deflate") }
         }
     }
 }

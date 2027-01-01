@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 71 of 108 scenarios all three did the same.
-The other 37 are below.
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 76 of 121 scenarios all three did the same.
+The other 45 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
@@ -18,11 +18,10 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 
 ## Not built yet
 
-BLOOD lacks the feature. 5 scenarios.
+BLOOD lacks the feature. 4 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
-| gzip body | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>GET `a` | `a 200 "T"`<br>GET `a` | BLOOD doesn't decompress. It also doesn't notice: the page counts as finished, with unreadable text and no links. It doesn't ask for compression, so only servers that compress anyway are affected. |
 | link: query in another order | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>`b?y=2&x=1 200 "B"`<br>GET `a, b?x=1&y=2, b?y=2&x=1` | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>GET `a, b?x=1&y=2` | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>GET `a, b?x=1&y=2` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
 | link: utm parameters | `a 200 "A"`<br>`b 200 "B"`<br>`b?utm_source=x 200 "B"`<br>GET `a, b, b?utm_source=x` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
 | link: empty query | `a 200 "A"`<br>`b 200 "B"`<br>`b? 200 "B"`<br>GET `a, b, b?` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
@@ -30,7 +29,7 @@ BLOOD lacks the feature. 5 scenarios.
 
 ## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it. 13 scenarios.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 17 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -42,15 +41,19 @@ BLOOD differs from at least one Crawlee, and there is a reason for it. 13 scenar
 | content type text/plain | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
 | content type image/png | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
 | content type application/octet-stream | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
+| gzip body in two members | `a 200 "T"`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | `a 200 "T"`<br>GET `a` | A gzip file can have several parts, and RFC 1952 makes them one text. Python stops after the first and saves half a page. |
+| deflate and gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | BLOOD undoes several codings in reverse order, as RFC 9110 says. Both Crawlees save unreadable text. |
+| unknown content coding | `a failed`<br>GET `a` | `a 200 "T"`<br>GET `a` | `a 200 "T"`<br>GET `a` | BLOOD refuses a coding that it can't undo and doesn't retry. Both Crawlees hand over the body as it came. Here it isn't compressed at all, so their text is right. With a body that is, it's unreadable. |
 | handler blocks past its time limit | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | The handler may take 1 second and blocks for 2.5 without an `await`. Both Crawlees notice the limit only when the handler gives control back, and by then it has succeeded. BLOOD checks the time when the handler returns, so the attempt fails and is retried. |
 | 429 once | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session. |
 | 429 with Retry-After: 1 | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | A 429 pauses the host in BLOOD, so `a` is asked again before `b` goes out. Both Crawlees go on with `b` and try `a` again with another session. |
 | 429 with Retry-After: 3600 | no row, no failure<br>GET `a` | `a failed`<br>`b 200 "B"`<br>GET `a b a a a a a a a a a` | `a failed`<br>`b 200 "B"`<br>GET `a b a` | BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`. |
 | robots.txt | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page. |
+| robots.txt with gzip | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page. |
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 19 scenarios.
+BLOOD does the same as one of them. 24 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -64,6 +67,11 @@ BLOOD does the same as one of them. 19 scenarios.
 | content type application/json | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 null end=None`<br>GET `a` | Python parses every body as HTML. BLOOD and JavaScript don't parse JSON. |
 | content type None | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses a page without a content type. BLOOD and Python read it as HTML. |
 | charset in a meta tag | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "Caf�"`<br>GET `a` | JavaScript doesn't read the encoding from the meta tag. BLOOD and Python do. |
+| x-gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>GET `a` | RFC 9110 makes `x-gzip` the same as `gzip`. Python doesn't know it and saves unreadable text. |
+| deflate body without a zlib header | `a 200 "T"`<br>GET `a` | `a failed`<br>GET `a x2` | `a 200 "T"`<br>GET `a` | Some servers send `deflate` without the zlib header that the standard asks for. BLOOD and JavaScript read both forms. |
+| gzip body cut off | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | `a 200 "T" end=None`<br>GET `a` | BLOOD and Python fail and retry a page whose end is missing. JavaScript saves the part that arrived. |
+| gzip body without its checksum | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | `a 200 "T"`<br>GET `a` | Only the last 8 bytes are missing here, so the text is whole. BLOOD and Python can't know that and retry. |
+| gzip body with bytes after it | `a failed`<br>GET `a x2` | `a 200 "T"`<br>GET `a` | `a failed`<br>GET `a x2` | BLOOD and JavaScript treat bytes after the compressed page as damage. Python ignores them. |
 | link: same page, two fragments | `a 200 "A"`<br>`b#1 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b#1 -> b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b#1 200 "B"`<br>GET `a, b` | Python removes the fragment from the loaded URL. The pages fetched are the same. |
 | link: upper and lower case | `B 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `B, a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `B 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `B, a, b` | Python ignores upper and lower case in the whole URL and loses the second page. BLOOD and JavaScript fetch both. |
 | link: escaped letter | `%62 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `%62, a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `%62 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `%62, a, b` | Python treats `%62` and `b` as one URL. BLOOD and JavaScript fetch both. |

@@ -1118,7 +1118,241 @@
  "gzip body": {
   "blood": {
    "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "gzip body in two members": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T</\" end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "choice",
+  "why": "A gzip file can have several parts, and RFC 1952 makes them one text. Python stops after the first and saves half a page."
+ },
+ "x-gzip body": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
     "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. Python doesn't know it and saves unreadable text."
+ },
+ "deflate body": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "deflate body without a zlib header": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Some servers send `deflate` without the zlib header that the standard asks for. BLOOD and JavaScript read both forms."
+ },
+ "deflate and gzip body": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "choice",
+  "why": "BLOOD undoes several codings in reverse order, as RFC 9110 says. Both Crawlees save unreadable text."
+ },
+ "gzip body cut off": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\" end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "BLOOD and Python fail and retry a page whose end is missing. JavaScript saves the part that arrived."
+ },
+ "gzip body without its checksum": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Only the last 8 bytes are missing here, so the text is whole. BLOOD and Python can't know that and retry."
+ },
+ "gzip body with a wrong checksum": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "gzip body with bytes after it": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "split",
+  "why": "BLOOD and JavaScript treat bytes after the compressed page as damage. Python ignores them."
+ },
+ "gzip header on a plain body": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
+ "unknown content coding": {
+  "blood": {
+   "result": [
+    "a failed"
    ],
    "gets": "a"
   },
@@ -1134,8 +1368,28 @@
    ],
    "gets": "a"
   },
-  "verdict": "missing",
-  "why": "BLOOD doesn't decompress. It also doesn't notice: the page counts as finished, with unreadable text and no links. It doesn't ask for compression, so only servers that compress anyway are affected."
+  "verdict": "choice",
+  "why": "BLOOD refuses a coding that it can't undo and doesn't retry. Both Crawlees hand over the body as it came. Here it isn't compressed at all, so their text is right. With a body that is, it's unreadable."
+ },
+ "gzip header without a body": {
+  "blood": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  }
  },
  "link: same page, two fragments": {
   "blood": {
@@ -2326,6 +2580,33 @@
   "why": "BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`."
  },
  "robots.txt": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop no/b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop no/b"
+  },
+  "verdict": "choice",
+  "why": "BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page."
+ },
+ "robots.txt with gzip": {
   "blood": {
    "result": [
     "a 200 \"A\"",

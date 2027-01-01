@@ -1,5 +1,6 @@
 """What the three crawlers are compared on. Each scenario has its own folder on one site."""
 import gzip
+import zlib
 
 from faults import BROKEN_MARKUP, CUTS, Page, page_body
 
@@ -55,7 +56,25 @@ def main_site(port):
     add("charset in the header", {"a": Page(latin, headers={"Content-Type": "text/html; charset=iso-8859-1"})})
     add("charset in a meta tag", {"a": Page(b"<meta charset=iso-8859-1>" + latin, headers={"Content-Type": "text/html"})})
     add("invalid UTF-8", {"a": Page(latin)})
-    add("gzip body", {"a": Page(gzip.compress(html()), headers={"Content-Encoding": "gzip"})})
+    def coded(name, coding, body):
+        add(name, {"a": Page(body, headers={"Content-Encoding": coding})})
+
+    packed = gzip.compress(html(rest="".join(f"<p>{i * i}</p>" for i in range(300))))
+    raw = zlib.compressobj(wbits=-15)
+    coded("gzip body", "gzip", gzip.compress(html()))
+    coded("gzip body in two members", "gzip", gzip.compress(html()[:10]) + gzip.compress(html()[10:]))
+    coded("x-gzip body", "X-GZIP", gzip.compress(html()))
+    coded("deflate body", "deflate", zlib.compress(html()))
+    coded("deflate body without a zlib header", "deflate", raw.compress(html()) + raw.flush())
+    coded("deflate and gzip body", "deflate, gzip", gzip.compress(zlib.compress(html())))
+    # The connection ends properly, so only the compressed bytes show that something is missing.
+    coded("gzip body cut off", "gzip", packed[:len(packed) * 3 // 4])
+    coded("gzip body without its checksum", "gzip", packed[:-8])
+    coded("gzip body with a wrong checksum", "gzip", packed[:-8] + bytes(4) + packed[-4:])
+    coded("gzip body with bytes after it", "gzip", packed + b"<!-- served by x -->")
+    coded("gzip header on a plain body", "gzip", html())
+    coded("unknown content coding", "compress", html())
+    add("gzip header without a body", {"a": Page(b"", headers={"Content-Encoding": "gzip"})})
 
     def links(name, *hrefs, targets=("b",), before="", rest=""):
         pages = {"a": Page(before.encode() + html("A", hrefs, rest))}
@@ -138,6 +157,9 @@ def separate_runs(port):
             at_root({"/s/a": Page(html(), always="429:3600"), "/s/b": html("B")}), ["/s/a", "/s/b"], one),
         "robots.txt": (at_root({"/robots.txt": Page(robots, headers=plain), **checked}),
                        ["/s/a", "/s/no/b"], {**one, "respectRobots": True}),
+        "robots.txt with gzip": (
+            at_root({"/robots.txt": Page(gzip.compress(robots), headers={**plain, "Content-Encoding": "gzip"}), **checked}),
+            ["/s/a", "/s/no/b"], {**one, "respectRobots": True}),
         "robots.txt is missing": (at_root(checked), ["/s/a"], {**one, "respectRobots": True}),
         "robots.txt fails with 500": (at_root({"/robots.txt": Page(b"", 500), **checked}),
                                       ["/s/a"], {**one, "respectRobots": True}),

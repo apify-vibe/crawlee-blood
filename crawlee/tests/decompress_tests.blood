@@ -1,0 +1,141 @@
+namespace crawlee
+
+/// `packed_page` as Python 3.13 compresses it (zlib 1.3.1, level 9), in base64. The gzip file carries a
+/// name and a time, and `TWO_MEMBERS` is the page in two parts.
+priv const GZIP: str = "H4sICADxU2UC/3BhZ2UuaHRtbAB90UEOgjAQBdCrjBzAUmihTUo36srEeAVCq5CANNCNh/BWHkyJs5iF6WqS//9bjdm5uYvP4KGP02hNHOLo7WGewuLX1TsI7d0b9otNsKaFfvG3JmNbwfLMXr8XcsNaC928xhVyOL9fe8PCnz3HPSf7sk6AAkFBQC0SoERQEsB5AggEggChEkAikAQomQAVgoqAokiAGkFNgNQJoBAoAnSVABqBpn8oCYDBNf7h7Oly3IIPEpVhtScCAAA="
+priv const TWO_MEMBERS: str = "H4sIAAAAAAAC/7NRTMlPLqksSFXIKMnNsbMpySzJSbVzzs8tKEotLk5NUShITE+10YcI2xTY2SQqZBSlptkq6YMk9A2U7AKAtIKBjX6inUJyfnFJsYKBgveRXj0b/QIs6g2h6g2R1Bub49FgBNVghKTB3ASPBmOoBmMkDYaGeDSYQDWYIGkwscCmAQBx+h3BLAEAAB+LCAAAAAAAAv9T0i9ITE/VN1WyCwDSCqY2+ol2Csn5xSXFChamCt5HevVs9AvsbIAoUSGjKDXNVgmiwQyqwQxJg5ERHg3mUA3mSBpMLfFosIBqsEDSYGmGR4MlVIMlkgZjYyQNCpkptql5KXaufi4gAQCP7EJP+wAAAA=="
+priv const ZLIB: str = "eNp90UEOgjAQBdCrjBzAUmihTUo36srEeAVCq5CANNCNh/BWHkyJs5iF6WqS//9bjdm5uYvP4KGP02hNHOLo7WGewuLX1TsI7d0b9otNsKaFfvG3JmNbwfLMXr8XcsNaC928xhVyOL9fe8PCnz3HPSf7sk6AAkFBQC0SoERQEsB5AggEggChEkAikAQomQAVgoqAokiAGkFNgNQJoBAoAnSVABqBpn8oCYDBNf7h7Oly3IIP/GGq9g=="
+priv const RAW: str = "fdFBDoIwEAXQq4wcwFJooU1KN+rKxHgFQquQgDTQjYfwVh5MibOYhelqkv//W43ZubmLz+Chj9NoTRzi6O1hnsLi19U7CO3dG/aLTbCmhX7xtyZjW8HyzF6/F3LDWgvdvMYVcji/X3vDwp89xz0n+7JOgAJBQUAtEqBEUBLAeQIIBIIAoRJAIpAEKJkAFYKKgKJIgBpBTYDUCaAQKAJ0lQAagaZ/KAmAwTX+4ezpctyCDw=="
+/// First zlib, then gzip.
+priv const ZLIB_IN_GZIP: str = "H4sIAAAAAAAC/wG4AEf/eNp90UEOgjAQBdCrjBzAUmihTUo36srEeAVCq5CANNCNh/BWHkyJs5iF6WqS//9bjdm5uYvP4KGP02hNHOLo7WGewuLX1TsI7d0b9otNsKaFfvG3JmNbwfLMXr8XcsNaC928xhVyOL9fe8PCnz3HPSf7sk6AAkFBQC0SoERQEsB5AggEggChEkAikAQomQAVgoqAokiAGkFNgNQJoBAoAnSVABqBpn8oCYDBNf7h7Oly3IIP/GGq9jaYL5q4AAAA"
+
+priv fn packed_page() -> str {
+    let page = "<!doctype html><title>Compressed page</title>"
+    for i in 0u64..10 { page.push("<p><a href=\"/page/$i\">Page $i</a> costs ${i * 37 % 100} Kč.</p>") }
+    page.push("<p id=end>END</p>")
+    page
+}
+
+priv fn unpacked(text: str) -> Vec<u8> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(text, .Standard) else { return [] }
+    bytes
+}
+
+/// What a page with these `Content-Encoding` lines decodes to.
+priv fn decode_lines(lines: [str], body: [u8], max_bytes: u64 = 1_000_000) -> Result<http.ClientResponse, RouteError> {
+    let response = http.ClientResponse { status: 200, body: body.to_vec(), url: "http://a.example/" }
+    for line in lines {
+        let added = try response.headers.append("Content-Encoding", line)
+        assert added is .Ok(_)
+    }
+    let sized = try response.headers.append("Content-Length", "${body.len()}")
+    assert sized is .Ok(_)
+    try decoded(move response, max_bytes)
+}
+
+priv fn decode_one(line: str, body: [u8], max_bytes: u64 = 1_000_000) -> Result<http.ClientResponse, RouteError> {
+    decode_lines([line.clone()], body, max_bytes)
+}
+
+priv fn decodes_to_page(lines: [str], body: [u8]) -> bool {
+    match decode_lines(lines, body) {
+        .Ok(response) => {
+            !response.headers.contains("Content-Encoding") && !response.headers.contains("Content-Length")
+                && std.text.from_utf8_lossy(response.body) == packed_page()
+        }
+        .Err(_) => false
+    }
+}
+
+test "decompression reads each coding as a reference compressor writes it" {
+    assert packed_page().len() == 551
+    assert decodes_to_page(["gzip"], unpacked(GZIP))
+    assert decodes_to_page(["gzip"], unpacked(TWO_MEMBERS))
+    assert decodes_to_page(["x-gzip"], unpacked(GZIP))
+    assert decodes_to_page([" GZip ,"], unpacked(GZIP))
+    assert decodes_to_page(["identity, gzip, Identity"], unpacked(GZIP))
+    assert decodes_to_page(["deflate"], unpacked(ZLIB))
+    assert decodes_to_page(["deflate"], unpacked(RAW))
+}
+
+test "decompression undoes several codings from last to first, in one header or in several" {
+    let body = unpacked(ZLIB_IN_GZIP)
+    assert decodes_to_page(["deflate, gzip"], body)
+    assert decodes_to_page(["deflate", "gzip"], body)
+    assert decode_lines(["gzip, deflate"], body) is .Err(.HandlerFailed(_))
+    let deep = unpacked(GZIP)
+    for _ in 1..MAX_CODINGS { deep = std.compress.gzip.compress(deep) }
+    assert decodes_to_page(["gzip, gzip, gzip", "gzip, gzip"], deep)
+    deep = std.compress.gzip.compress(deep)
+    assert decode_lines(["gzip, gzip, gzip", "gzip, gzip, gzip"], deep) is .Err(.Permanent(_))
+}
+
+test "decompression leaves answers alone that have no coding or no body" {
+    let plain = decode_lines(["identity"], "text")
+    assert plain is .Ok(response) && response.body == [116u8, 101, 120, 116] && response.header("Content-Length") == .Some("4")
+    // A HEAD answer names the coding that a GET would have.
+    let empty = decode_lines(["gzip, unknown"], "")
+    assert empty is .Ok(response) && response.body.is_empty() && response.header("Content-Encoding") == .Some("gzip, unknown")
+}
+
+test "decompression refuses an unknown coding without trying the others" {
+    for lines in [["zstd"], ["gzip, compress"], ["utf-8"], ["gzip gzip"]] {
+        assert decode_lines(lines, unpacked(GZIP)) is .Err(.Permanent(_))
+    }
+}
+
+test "decompression takes a page of exactly the limit and refuses one more byte for good" {
+    let size = packed_page().len()
+    for (coding, text) in [("gzip", GZIP), ("gzip", TWO_MEMBERS), ("deflate", ZLIB), ("deflate", RAW)] {
+        let body = unpacked(text)
+        assert decode_one(coding, body, size) is .Ok(_)
+        for limit in [size - 1, 301, 300, 1, 0] {
+            assert decode_one(coding, body, limit) is .Err(.Permanent(_))
+        }
+    }
+    // The limit holds after each coding, so a small page can't hide a large step.
+    assert decode_lines(["gzip, gzip"], std.compress.gzip.compress(std.compress.gzip.compress(Vec.zeroed_u8(5000))), 1000) is .Err(.Permanent(_))
+}
+
+test "decompression stops at the limit and doesn't look at the rest of a bomb" {
+    // 10 MB that unpack to 10 GB, more than twice the memory of the test container.
+    let member = std.compress.gzip.compress(Vec.zeroed_u8(1_048_576))
+    let bomb: Vec<u8> = []
+    while bomb.len() < 10_000_000 { bomb.push_bytes(member) }
+    assert decode_lines(["gzip"], bomb, 8_388_608) is .Err(.Permanent(_))
+    // Damage behind the limit would be another error if anything read that far.
+    for (coding, packed) in [
+        ("gzip", std.compress.gzip.compress(Vec.zeroed_u8(1_048_576)))
+        ("deflate", std.compress.deflate.deflate_zlib(Vec.zeroed_u8(1_048_576)))
+        ("deflate", std.compress.deflate.deflate(Vec.zeroed_u8(1_048_576)))
+    ] {
+        let cut = packed[0..packed.len() / 4 * 3]
+        assert decode_one(coding, cut, 100_000) is .Err(.Permanent(_))
+        assert decode_one(coding, cut, 2_000_000) is .Err(.HandlerFailed(_))
+    }
+}
+
+test "decompression of a cut-off page always fails, and never for good" {
+    for (coding, text) in [("gzip", GZIP), ("deflate", ZLIB), ("deflate", RAW), ("deflate, gzip", ZLIB_IN_GZIP)] {
+        let body = unpacked(text)
+        for end in 1..body.len() {
+            assert decode_one(coding, body[0..end]) is .Err(.HandlerFailed(_))
+        }
+    }
+}
+
+test "decompression never gives a page with wrong text for one damaged byte" {
+    // Without a checksum, a raw stream can't promise this.
+    for (coding, text) in [("gzip", GZIP), ("gzip", TWO_MEMBERS), ("deflate", ZLIB)] {
+        let body = unpacked(text)
+        for at in 0..body.len() {
+            let damaged = body.clone()
+            damaged[at] = damaged[at] ^ 0x10
+            match decode_one(coding, damaged) {
+                // The time and the name in a gzip header don't matter.
+                .Ok(response) => { assert std.text.from_utf8_lossy(response.body) == packed_page() }
+                .Err(error) => { assert error is .HandlerFailed(_) }
+            }
+        }
+    }
+}

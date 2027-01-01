@@ -110,6 +110,29 @@ byte count on success. Discard partial output on error or cancellation.
 This standalone operation checks redirects and optional robots rules,
 and runs outside the queue, pacing and retry loop.
 
+`download` and `fetch` don't ask for compression. They deliver the bytes as the
+server sends them, and `Content-Encoding` in the returned headers says if they are
+compressed.
+
+### Compressed pages
+
+`HttpCrawler` asks for `gzip` and `deflate` and [unpacks](crawlee/decompress.blood)
+pages and `robots.txt` before decoding the text, with and without a proxy.
+Handlers see the headers without `Content-Encoding` and `Content-Length`,
+which describe the compressed bytes. An answer without a body keeps both. An
+`Accept-Encoding` header on the request replaces the default. A request with a
+`Range` header asks for none.
+
+| Answer | What happens |
+|---|---|
+| Cut off or damaged | The attempt fails and is retried |
+| Larger than `max_decoded_bytes` after unpacking | The request fails at once. Unpacking stops at the limit |
+| Another coding, such as `zstd`, or more than five at once | The request fails at once |
+
+`max_decoded_bytes` is 8 MiB by default, which is also the limit for an answer
+on the wire. A `deflate` answer without the zlib header works too, but it has no
+checksum, so damage in it can go unnoticed.
+
 ### Keep retries from duplicating rows
 
 All three crawlers roll back a failed handler's in-memory dataset appends,
@@ -572,8 +595,7 @@ and `Big5` with HKSCS). It checks a byte order mark first, then the HTTP
 `Content-Type` charset, and finally HTML `<meta>` declarations in the first
 1,024 bytes (mapping UTF-16 labels in `<meta>` to UTF-8 and `x-user-defined`
 to Windows-1252). Missing or unsupported labels fall back to UTF-8 with
-replacement characters. Responses stay compressed if the server sends
-compressed data.
+replacement characters.
 
 `BrowserCrawler` reuses one
 Chromium tab and passes rendered body text to the handler. The DevTools

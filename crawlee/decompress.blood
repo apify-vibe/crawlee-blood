@@ -1,0 +1,90 @@
+/// What pages and robots.txt files are compressed with. The transport returns an answer as it came,
+/// and `decoded` is the only place that unpacks it.
+namespace crawlee
+
+/// Only what `decode_coding` can read.
+priv const ACCEPTED_CODINGS: str = "gzip, deflate"
+/// How many codings one answer may stack. curl has the same limit.
+priv const MAX_CODINGS: u64 = 5
+
+priv enum CodingError {
+    /// The decoded bytes don't fit under the cap. Another attempt would end the same way.
+    TooLarge
+    /// Cut off or damaged on the way.
+    Broken(str)
+}
+
+/// Asks for a compressed answer. A caller's own `Accept-Encoding` stays. A request for a `Range` asks
+/// for none, because a part of a compressed page can't be unpacked.
+priv fn accept_compressed(mut wire: http.ClientRequest) {
+    if wire.headers.contains("Accept-Encoding") || wire.headers.contains("Range") { return }
+    let added = try wire.headers.set("Accept-Encoding", ACCEPTED_CODINGS)
+    assert added is .Ok(_)
+}
+
+/// Undoes the `Content-Encoding` of an answer, and drops that header and `Content-Length`, because both
+/// describe the compressed bytes. An answer without a body, as for HEAD or status 204, stays as it is.
+/// `max_bytes` is a hard limit for the output of each coding. Decoding stops there.
+priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.ClientResponse fails { RouteError } {
+    if response.body.is_empty() { return response }
+    let codings = content_codings(response.headers)
+    if codings.is_empty() { return response }
+    let http.ClientResponse { status, headers, body, method, url } = move response
+    if codings.len() > MAX_CODINGS {
+        fail RouteError.Permanent { message: "$url has ${codings.len()} content codings, the limit is $MAX_CODINGS" }
+    }
+    for coding in codings {
+        if coding != "gzip" && coding != "deflate" {
+            fail RouteError.Permanent { message: "$url has the unsupported content coding $coding" }
+        }
+    }
+    // The header lists them in the order in which the server applied them.
+    codings.reverse()
+    for coding in codings {
+        body = decode_coding(coding, body, max_bytes) catch {
+            CodingError.TooLarge => fail RouteError.Permanent { message: "$url is larger than $max_bytes bytes after decoding $coding" }
+            CodingError.Broken(reason) => fail RouteError.HandlerFailed { message: "$url has a broken $coding body: $reason" }
+        }
+    }
+    headers.remove("Content-Encoding")
+    headers.remove("Content-Length")
+    http.ClientResponse { status, headers, body, method, url }
+}
+
+/// The codings of all `Content-Encoding` lines in lower case, without `identity`.
+priv fn content_codings(headers: http.ClientHeaders) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in headers.get_all("Content-Encoding") {
+        for part in line.split(",") {
+            let coding = std.text.ascii_lower_str(part.trim())
+            if coding.is_empty() || coding == "identity" { continue }
+            found.push(if coding == "x-gzip" { "gzip" } else { coding })
+        }
+    }
+    found
+}
+
+priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails { CodingError } {
+    if coding == "gzip" {
+        return std.compress.gzip.decompress(body, max_bytes) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail CodingError.TooLarge
+            error => fail CodingError.Broken("$error")
+        }
+    }
+    inflate_body(body, max_bytes) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail CodingError.TooLarge
+        error => fail CodingError.Broken("$error")
+    }
+}
+
+/// HTTP's `deflate` is a zlib stream, but some servers send the raw one without its header and checksum.
+/// A raw stream can't look like the header: it would start with a stored block with a padding bit set.
+priv fn inflate_body(body: [u8], max_bytes: u64) -> Vec<u8> fails { std.compress.deflate.Error } {
+    let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
+    let is_zlib = body.len() >= 2 && (body[0] & 0x0f) == 8 && std.bytes.load_u16_be(body, 0) % 31 == 0
+    if is_zlib { return std.compress.deflate.inflate_zlib(body, options)? }
+    let raw = std.compress.deflate.inflate_consumed(body, options, std.compress.deflate.WINDOW)?
+    // Nothing checks a raw stream, so bytes after its end are the only other sign of damage.
+    if raw.consumed != body.len() { fail .Malformed }
+    raw.bytes
+}

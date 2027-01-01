@@ -1,0 +1,284 @@
+/// Compressed answers over loopback. The packed pages are in decompress_tests.blood.
+namespace crawlee
+
+priv const ON_LOOPBACK: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+priv fn packed_answer(status: str, headers: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// `is_first` picks the damaged answer of a page that works the second time.
+priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
+    let gzip = unpacked(GZIP)
+    let damaged = gzip.clone()
+    damaged[100] = damaged[100] ^ 0x10
+    let gzip_line = "Content-Encoding: gzip\r\n"
+    match path {
+        "/robots.txt" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress("User-agent: *\nDisallow: /hidden\n"))
+        "/gzip" => packed_answer("200 OK", gzip_line, gzip)
+        "/zlib" => packed_answer("200 OK", "Content-Encoding: deflate\r\n", unpacked(ZLIB))
+        "/raw" => packed_answer("200 OK", "content-encoding: Deflate\r\n", unpacked(RAW))
+        "/stacked" => packed_answer("200 OK", "Content-Encoding: deflate\r\nContent-Encoding: gzip\r\n", unpacked(ZLIB_IN_GZIP))
+        "/missing" => packed_answer("404 Not Found", gzip_line, gzip)
+        "/cut" => packed_answer("200 OK", gzip_line, gzip[0..if is_first { 100u64 } else { gzip.len() }])
+        "/damaged" => packed_answer("200 OK", gzip_line, if is_first { damaged } else { gzip })
+        "/always-cut" => packed_answer("200 OK", gzip_line, gzip[0..100])
+        "/bomb" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress(Vec.zeroed_u8(20_000_000)))
+        "/unknown" => packed_answer("200 OK", "Content-Encoding: compress\r\n", gzip)
+        "/empty" => packed_answer("200 OK", gzip_line, "")
+        "/no-content" => packed_answer("204 No Content", gzip_line, "")
+        "/not-modified" => packed_answer("304 Not Modified", gzip_line, "")
+        "/moved" => packed_answer("302 Found", "Location: /gzip\r\n", "")
+        _ => packed_answer("200 OK", "", "<title>Plain</title>")
+    }
+}
+
+/// Answers until `/stop`, as a site or as a proxy, which gets full URLs. Returns each path with what it was
+/// asked to be compressed with.
+priv fn serve_packed(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let request = head.to_str() ?? ""
+        let words = request.split(" ")
+        let path = if words.len() > 1 { words[1].replace("http://shop.example", "") } else { "" }
+        let asked = "nothing"
+        for line in request.split("\r\n") {
+            if std.text.ascii_lower_str(line).starts_with("accept-encoding:") { asked = line[16..].trim().clone() }
+        }
+        let is_first = true
+        for hit in hits { if hit.starts_with("$path: ") { is_first = false } }
+        let _ = try std.sys.Net.send(peer, packed_site(path, is_first).view_of())
+        if path == "/stop" { break }
+        hits.push("$path: $asked")
+    }
+    hits
+}
+
+priv fn save_page(request: Request, mut context: HttpContext) -> Result<(), RouteError> {
+    let titles = context.page.document.select("title") ?? []
+    let title = if titles.is_empty() { "no title" } else { context.page.document.text(titles[0]) }
+    let links = (context.page.document.links(context.page.url) ?? []).len()
+    let headers = context.page.headers
+    let left = if headers.contains("Content-Encoding") || headers.contains("Content-Length") { "sized" } else { "decoded" }
+    let path = request.url.split("/")
+    context.push_data(.Str("${path[path.len() - 1]} ${context.page.status} $title, $links links, $left"))
+    .Ok(())
+}
+
+priv fn save_error(request: Request, error: RouteError, mut context: Context) {
+    let path = request.url.split("/")
+    let kind = match error {
+        .HandlerFailed(_) => "broken"
+        .Permanent(_) => "refused"
+        _ => "other"
+    }
+    context.push_data(.Str("${path[path.len() - 1]} $kind after ${request.retry_count} retries"))
+}
+
+priv struct PackedCrawl {
+    stats: CrawlStats
+    rows: Vec<str>
+    hits: Vec<str>
+}
+
+priv fn own_proxy(url: str) -> ProxyConfiguration fails { InvalidProxy } {
+    let proxies = ProxyConfiguration.new([url.clone()])?
+    proxies.allow_private_ips = true
+    proxies
+}
+
+/// `proxied` asks for the pages of shop.example, a name that only the proxy knows.
+priv fn crawl_packed(
+    requests: [Request],
+    concurrency: u64,
+    respect_robots_txt: bool = false,
+    max_decoded_bytes: u64 = 1_000_000,
+    proxied: bool = false,
+) -> PackedCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(save_page)
+    let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        max_request_retries: 1, timeout_ms: 5000, client: ON_LOOPBACK, respect_robots_txt, max_decoded_bytes,
+        proxies: if proxied { .Some(own_proxy(site)?) } else { .None }
+    })
+    crawler.on_failed(save_error)
+    let context = Context.new()
+    for request in requests {
+        let here = Request.new("${if proxied { "http://shop.example" } else { site }}${request.url}")
+        here.method = request.method.clone()
+        here.headers = request.headers.clone()
+        let _ = context.add_requests([here])
+    }
+    scope {
+        let server = fork { serve_packed(listener)? }
+        let stats = crawler.run_concurrent(mut context, concurrency)
+        let stopped = try fetch("$site/stop", 2000, ON_LOOPBACK)
+        let hits = server.join()?
+        let _ = stopped?
+        let rows: Vec<str> = []
+        for item in context.dataset.get_data() { rows.push(item.as_str() ?? "") }
+        rows.sort()
+        hits.sort()
+        PackedCrawl { stats, rows, hits }
+    }
+}
+
+@timeout(ms: 30000)
+test "compressed pages reach the handler as text, one at a time, in parallel and with robots.txt" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let paths = ["/gzip", "/zlib", "/raw", "/stacked", "/missing", "/moved", "/plain"]
+        for robots in [false, true] {
+            for concurrency in [1u64, 4] {
+                let crawl = crawl_packed([Request.new(path) for path in paths], concurrency, robots)?
+                assert crawl.stats == CrawlStats { requests_finished: 7 }
+                assert crawl.rows == [
+                    "gzip 200 Compressed page, 10 links, decoded"
+                    "missing 404 Compressed page, 10 links, decoded"
+                    "moved 200 Compressed page, 10 links, decoded"
+                    "plain 200 Plain, 0 links, sized"
+                    "raw 200 Compressed page, 10 links, decoded"
+                    "stacked 200 Compressed page, 10 links, decoded"
+                    "zlib 200 Compressed page, 10 links, decoded"
+                ]
+                // Every hop asks, robots.txt too.
+                assert crawl.hits.len() == if robots { 9u64 } else { 8u64 }
+                for hit in crawl.hits { assert hit.ends_with(": $ACCEPTED_CODINGS") }
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a cut-off or damaged compressed page is tried again, a bomb or an unknown coding isn't" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/unknown"]
+            let crawl = crawl_packed([Request.new(path) for path in paths], concurrency)?
+            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 3, retries: 3 }
+            assert crawl.rows == [
+                "always-cut broken after 1 retries"
+                "bomb refused after 0 retries"
+                "cut 200 Compressed page, 10 links, decoded"
+                "damaged 200 Compressed page, 10 links, decoded"
+                "unknown refused after 0 retries"
+            ]
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "the decoded size limit is an option" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let small = crawl_packed([Request.new("/gzip"), Request.new("/plain")], 1, false, 500)?
+        assert small.rows == ["gzip refused after 0 retries", "plain 200 Plain, 0 links, sized"]
+        let large = crawl_packed([Request.new("/bomb")], 1, false, 20_000_000)?
+        assert large.rows == ["bomb 200 no title, 0 links, decoded"]
+    }
+}
+
+@timeout(ms: 30000)
+test "answers without a body keep their Content-Encoding and don't fail" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = crawl_packed([Request.new(path) for path in ["/empty", "/no-content", "/not-modified"]], 1)?
+        assert crawl.rows == ["empty 200 no title, 0 links, sized", "no-content 204 no title, 0 links, sized", "not-modified 304 no title, 0 links, sized"]
+        // This server sends a body even for HEAD. The client doesn't read it.
+        let head = Request.new("/gzip")
+        head.method = "HEAD"
+        assert crawl_packed([head], 1)?.rows == ["gzip 200 no title, 0 links, sized"]
+    }
+}
+
+@timeout(ms: 30000)
+test "gzipped robots.txt rules are obeyed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let crawl = crawl_packed([Request.new("/hidden"), Request.new("/gzip")], concurrency, true)?
+            assert crawl.stats == CrawlStats { requests_finished: 1, requests_skipped: 1 }
+            assert crawl.hits == ["/gzip: $ACCEPTED_CODINGS", "/robots.txt: $ACCEPTED_CODINGS"]
+        }
+        // A policy that can't be read allows nothing.
+        let unread = crawl_packed([Request.new("/gzip")], 1, true, 10)?
+        assert unread.rows == ["gzip refused after 0 retries"]
+        assert unread.hits == ["/robots.txt: $ACCEPTED_CODINGS"]
+    }
+}
+
+@timeout(ms: 30000)
+test "a request's own Accept-Encoding stays, and a range isn't asked for compressed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let own = Request.new("/moved")
+        own.headers.insert("accept-encoding", "identity")
+        let part = Request.new("/plain")
+        part.headers.insert("Range", "bytes=0-9")
+        let crawl = crawl_packed([own, part], 1)?
+        assert crawl.stats == CrawlStats { requests_finished: 2 }
+        // The redirect stays on this origin, so it keeps the header.
+        assert crawl.hits == ["/gzip: identity", "/moved: identity", "/plain: nothing"]
+    }
+}
+
+@timeout(ms: 30000)
+test "through a proxy, compressed pages and robots.txt are unpacked and a cut-off page is tried again" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let paths = ["/gzip", "/moved", "/hidden", "/cut", "/always-cut", "/bomb"]
+            let crawl = crawl_packed([Request.new(path) for path in paths], concurrency, true, 1_000_000, true)?
+            assert crawl.stats == CrawlStats { requests_finished: 3, requests_failed: 2, requests_skipped: 1, retries: 2 }
+            assert crawl.rows == [
+                "always-cut broken after 1 retries"
+                "bomb refused after 0 retries"
+                "cut 200 Compressed page, 10 links, decoded"
+                "gzip 200 Compressed page, 10 links, decoded"
+                "moved 200 Compressed page, 10 links, decoded"
+            ]
+            assert crawl.hits == ["$path: $ACCEPTED_CODINGS" for path in [
+                "/always-cut", "/always-cut", "/bomb", "/cut", "/cut", "/gzip", "/gzip", "/moved", "/robots.txt"
+            ]]
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "fetch and download don't ask for compression and give the bytes as they came, with and without a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for proxied in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let url = if proxied { "http://shop.example/gzip" } else { "$site/gzip" }
+            let options = HttpCrawlerOptions {
+                client: ON_LOOPBACK, timeout_ms: 5000, respect_robots_txt: true,
+                proxies: if proxied { .Some(own_proxy(site)?) } else { .None }
+            }
+            let proxy: Option<Proxy> = if proxied { .Some(Proxy { url: site.clone(), allow_private_ips: true }) } else { .None }
+            let output: Vec<u8> = []
+            scope {
+                let server = fork { serve_packed(listener)? }
+                let result = try download(Request.new(url), options, 1000) { chunk =>
+                    output.push_bytes(chunk)
+                    true
+                }
+                let fetched = try fetch(url, 2000, ON_LOOPBACK, 10, proxy)
+                let stopped = try fetch("$site/stop", 2000, ON_LOOPBACK)
+                assert server.join()? == ["/robots.txt: $ACCEPTED_CODINGS", "/gzip: nothing", "/gzip: nothing"]
+                let _ = stopped?
+                assert result?.headers.get("Content-Encoding") == .Some("gzip")
+                assert output == unpacked(GZIP)
+                assert fetched?.body == output
+            }
+        }
+    }
+}
