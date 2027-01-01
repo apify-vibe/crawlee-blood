@@ -8,7 +8,7 @@ test "autoscaling measures dispatch time even for requests rejected before trans
         request.method = "INVALID"
         let _ = context.add_requests([request])
         let measured: u64 = 0
-        let stats = drive_batches(crawler, mut context, 1, true, { _, _ => true }) { batch =>
+        let stats = drive_batches(crawler, mut context, 1, true, { _, _ => true }) { batch, _queue =>
             measured = batch.dispatch_ns
             1u64
         }

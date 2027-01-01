@@ -17,9 +17,13 @@ priv fn record_batch(mut pending: LoadSnapshot, batch: BatchLoad) {
 
 /// Fetch bounded batches, changing the width only after handlers have finished.
 /// The calling thread owns the pool. Use a fresh pool to start with empty history.
+/// This path always takes its initial width from the caller's pool. A subsequent
+/// manual context save records that pool's latest target.
 pub fn HttpCrawler.run_autoscaled(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
 {
+    if context.in_transaction() { return CrawlStats {} }
+    context.requests.autoscaled_target = .Some(pool.desired_concurrency())
     scale_batches(crawler, mut context, mut pool) { _, _ => true }
 }
 
@@ -31,7 +35,7 @@ priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: Auto
     let _ = monitor.sample(std.sys.Clock.now())
     let pending = LoadSnapshot {}
     let initial = pool.concurrency()
-    drive_batches(crawler, mut context, initial, true, save) { batch =>
+    drive_batches(crawler, mut context, initial, true, save) { batch, queue =>
         record_batch(mut pending, batch)
         let now = std.sys.Clock.now()
         if due(pool.snapshots, now) {
@@ -45,6 +49,8 @@ priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: Auto
             pool.observe(pending, batch.requests)
             pending = LoadSnapshot {}
         }
+        // Checkpoint the long-term target before the interval or final save, even during overload.
+        queue.autoscaled_target = .Some(pool.desired_concurrency())
         pool.concurrency()
     }
 }

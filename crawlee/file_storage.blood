@@ -54,6 +54,29 @@ priv struct QueueMetadata {
     total_request_count: u64
 }
 
+/// Keep the default queue format unchanged. Only autoscaled crawls write the extra field.
+@derive(std.Json)
+priv struct AutoscaledQueueMetadata {
+    @std.Json(flatten)
+    queue: QueueMetadata
+    autoscaled_target: u64
+}
+
+@derive(std.Json)
+priv struct QueueResume {
+    @std.Json(flatten)
+    base: StorageMetadata
+    autoscaled_target: Option<u64> = .None
+}
+
+priv fn read_queue_resume(path: str) -> QueueResume needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let resume = read_json<QueueResume>(path)?
+    if resume.autoscaled_target is .Some(target) && (target == 0 || target > 64) {
+        fail StorageError { path: path.clone(), reason: "autoscaled_target must be between 1 and 64" }
+    }
+    resume
+}
+
 @derive(std.Json)
 priv struct RecordMetadata {
     key: str
@@ -335,7 +358,8 @@ pub fn RequestQueue.validate_save(queue: RequestQueue, storage_dir: str)
             let _ = read_json<StoredRequest>(path)?
         }
     }
-    validate_metadata(folder)?
+    let metadata = std.path.join(folder, METADATA)
+    if std.sys.Fs.exists(metadata)? { let _ = read_queue_resume(metadata)? }
 }
 
 /// Validates dataset, key-value store, and request queue before writing any checkpoint files.
@@ -422,13 +446,19 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
     let state_key = "$QUEUE_STATE_PREFIX${base.id}"
     let record = Record { content_type: "application/json", content: std.json.encode_pretty(state) }
     write_record(std.path.join(store, state_key), state_key, record)?
-    write_json(std.path.join(folder, METADATA), QueueMetadata {
+    let metadata = QueueMetadata {
         base
         had_multiple_clients: false
         handled_request_count: queue.handled_count()
         pending_request_count: queue.pending_count()
         total_request_count: queue.total_count()
-    })?
+    }
+    let path = std.path.join(folder, METADATA)
+    if queue.autoscaled_target is .Some(target) {
+        write_json(path, AutoscaledQueueMetadata { queue: metadata, autoscaled_target: target })?
+    } else {
+        write_json(path, metadata)?
+    }
 }
 
 /// Handled requests stay handled. All others wait again in their old order, also those that were in
@@ -451,7 +481,7 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
             assert handled is .Ok(_)
         }
     }
-    let order = load_order(storage_dir)?
+    let order = load_order(storage_dir, mut queue)?
     waiting.sort_by_key { item => order.get_cloned_str(item.0.unique_key) ?? (2, 0) }
     for (request, depth) in move waiting { let _ = add_at_depth(mut queue, move request, depth) }
     queue
@@ -488,10 +518,12 @@ priv fn add_to_order(mut state: QueueState, unique_key: str) {
 
 /// Sort keys in the order Crawlee fetches: requests added to the front, newest first, then the
 /// regular ones, oldest first. A queue saved from here has only regular ones.
-priv fn load_order(storage_dir: str) -> Map<str, (u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+priv fn load_order(storage_dir: str, mut queue: RequestQueue) -> Map<str, (u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     let metadata = std.path.join(queue_folder(storage_dir), METADATA)
     if !std.sys.Fs.exists(metadata)? { return Map.new() }
-    let id = read_json<StorageMetadata>(metadata)?.id
+    let resume = read_queue_resume(metadata)?
+    queue.autoscaled_target = resume.autoscaled_target
+    let id = resume.base.id
     let path = std.path.join(store_folder(storage_dir), "$QUEUE_STATE_PREFIX$id")
     if !std.sys.Fs.exists(path)? { return Map.new() }
     let state = read_json<QueueState>(path)?
