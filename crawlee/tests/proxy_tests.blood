@@ -893,7 +893,7 @@ priv fn refuse_two_locations(first: str, second: str, robots: bool, proxied: boo
     let router = crawlee.Router.new<crawlee.HttpContext>()
     router.add_default_handler(save_title_and_proxy)
     let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, respect_robots_txt: robots, proxies }
-    let crawler = crawlee.HttpCrawler.new(move router, options.clone())
+    let crawler = crawlee.HttpCrawler.new(move router, options)
     let site = if proxied { "http://shop.example" } else { "http://127.0.0.1:$port" }
     let context = crawlee.Context.new()
     let _ = context.add_requests(pages(["$site/page"]))
@@ -923,6 +923,45 @@ test "a redirect with two Location headers is refused, with and without a proxy"
                 refuse_two_locations("/a", "/bad~", robots, proxied)?
                 refuse_two_locations("/bad~", "/a", robots, proxied)?
             }
+        }
+    }
+}
+
+/// The statuses that the statistics count for two pages of one host, if the proxy answers with `answer`.
+priv fn counted_statuses(answer: str, robots: bool, concurrency: u64) -> Map<u16, u64>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let crawler = pooled_crawler(["http://127.0.0.1:$port"], 0, robots, save_title_and_proxy)?
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["http://shop.example/a", "http://shop.example/b"]))
+    scope {
+        let proxy = fork { run_proxy(listener, .Answer(answer.clone()))? }
+        let _ = crawler.run_concurrent(mut context, concurrency)
+        stop_proxy(port)
+        let _ = proxy.join()?
+    }
+    context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code
+}
+
+@timeout(ms: 30000)
+test "the statistics count the statuses of pages, not those of the proxy itself" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 2] {
+            for refusal in ["407 Proxy Authentication Required", "502 Bad Gateway", "504 Gateway Timeout"] {
+                assert counted_statuses("HTTP/1.1 $refusal\r\nContent-Length: 0\r\n\r\n", false, concurrency)?.is_empty()
+            }
+            let missing: Map<u16, u64> = Map.new()
+            missing.insert(404u16, 2)
+            assert counted_statuses("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", false, concurrency)? == missing
+            // One robots.txt answer, which both pages of a batch share.
+            let limited: Map<u16, u64> = Map.new()
+            limited.insert(429u16, 1)
+            let answer = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\n\r\n"
+            assert counted_statuses(answer, true, concurrency)? == limited
         }
     }
 }
