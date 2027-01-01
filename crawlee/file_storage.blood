@@ -407,6 +407,9 @@ priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> 
     StoredRequest {
         unique_key: request.unique_key.clone()
         url: request.url.clone()
+        method: request.method.clone()
+        payload: request.payload.clone()
+        headers: request.headers.clone()
         user_data: user_data.finish()
         retry_count: request.retry_count
         handled_at
@@ -428,6 +431,9 @@ priv fn from_stored(stored: StoredRequest) -> Request {
     Request {
         url: stored.url.clone()
         unique_key: stored.unique_key.clone()
+        method: stored.method.clone()
+        payload: stored.payload.clone()
+        headers: stored.headers.clone()
         label
         user_data: user_data.finish()
         retry_count: stored.retry_count

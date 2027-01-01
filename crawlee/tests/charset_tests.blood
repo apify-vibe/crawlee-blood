@@ -1,0 +1,28 @@
+namespace crawlee
+
+priv fn text_body(content_type: str, move bytes: Vec<u8>) -> str fails { http.InvalidHeader } {
+    let response = http.ClientResponse { status: 200, body: bytes }
+    response.headers.append("Content-Type", content_type)?
+    decode_body(response)
+}
+
+test "charset uses BOM then quoted HTTP parameters then HTML meta and defaults to UTF-8" {
+    assert text_body("text/plain; charset=latin1", [0xef, 0xbb, 0xbf, 0xc3, 0xa9])? == "é"
+    assert text_body("text/plain; x=\";charset=utf8\"; CHARSET = \"Windows-1252\"", [0x80, 0xe9])? == "€é"
+    assert text_body("text/plain; charset=cp1250", [0x8a, 0xe8])? == "Šč"
+    assert text_body("text/plain; charset=iso-8859-2", [0xa1, 0xff])? == "Ą˙"
+    assert text_body("text/plain; charset=windows-1251", [0xc0, 0xff])? == "Ая"
+    assert text_body("text/html; charset=unknown", [0x41, 0xff])? == "A�"
+    let prefix: [u8] = "<!-- <meta charset=utf-8> --><META http-equiv=Content-Type content='text/html;charset=latin1'>"
+    let body = prefix.to_vec()
+    body.push(0xe9)
+    assert text_body("text/html", body.clone())?.ends_with("é")
+    assert text_body("text/html; charset=utf-8", body)?.ends_with("�")
+}
+
+test "charset UTF-16 handles byte order, surrogate pairs and truncated input" {
+    assert text_body("text/plain", [0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde])? == "😀"
+    assert text_body("text/plain; charset=utf-8", [0xfe, 0xff, 0x00, 0x41])? == "A"
+    assert text_body("text/plain; charset=UTF-16BE", [0, 0x61, 0])? == "a�"
+    assert text_body("text/plain; charset=utf-16le", [0, 0xd8])? == "�"
+}

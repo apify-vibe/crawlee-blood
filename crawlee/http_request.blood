@@ -1,0 +1,74 @@
+namespace crawlee
+
+/// Validate before opening a connection, including before a robots lookup.
+priv fn wire_request(request: Request, config: HttpCrawlerOptions) -> http.ClientRequest fails { RouteError } {
+    let method: http.Method = match request.method {
+        "GET" => .Get
+        "HEAD" => .Head
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "OPTIONS" => .Options
+        _ => fail RouteError.Permanent { message: "Unsupported HTTP method" }
+    }
+    let wire = http.ClientRequest.new(method, request.url).with_timeout(http.ClientTimeout { total_ms: config.timeout_ms })
+    if request.payload is .Some(data) {
+        if method == .Get || method == .Head {
+            fail RouteError.Permanent { message: "GET and HEAD requests cannot have a payload" }
+        }
+        wire.body = .Text { data: data.clone() }
+    }
+    let valid = true
+    request.headers.for_each { name, value =>
+        if !http.is_valid_request_header(name, value) || wire.headers.contains(name) {
+            valid = false
+        } else if (try wire.headers.append(name, value)) is .Err(_) {
+            valid = false
+        }
+    }
+    if !valid { fail RouteError.Permanent { message: "Invalid or duplicate HTTP header" } }
+    if wire.body.is_empty() && wire.headers.contains("Expect") {
+        fail RouteError.Permanent { message: "Expect requires a nonempty payload" }
+    }
+    if config.respect_robots_txt {
+        wire.headers.set("User-Agent", ROBOTS_AGENT) catch {
+            _ => fail RouteError.Permanent { message: "Invalid User-Agent" }
+        }
+    }
+    wire
+}
+
+/// Let the transport apply redirect semantics, then remove custom headers too.
+/// A body-preserving redirect must stay on the original origin.
+priv fn next_hop(
+    request: http.ClientRequest, status: u16, headers: http.ClientHeaders, hops: u32, config: HttpCrawlerOptions,
+) -> Option<http.ClientRequest> fails { RouteError } {
+    if !http.is_redirect(status) || !headers.contains("Location") { return .None }
+    let locations = headers.get_all("Location")
+    if locations.len() != 1 || hops >= config.max_redirects {
+        fail RouteError.Permanent { message: "Invalid redirect or redirect limit reached" }
+    }
+    let .Ok(url) = try http.parse_url(request.url) else {
+        fail RouteError.Permanent { message: "Invalid HTTP URL" }
+    }
+    let next = http.redirect_next_request(status, url.scheme, url.host, url.port, locations[0], request.clone()) catch {
+        _ => fail RouteError.Permanent { message: "Invalid redirect target" }
+    }
+    let .Some(target) = move next else { return .None }
+    let .Ok(destination) = try http.parse_url(target.url) else {
+        fail RouteError.Permanent { message: "Invalid redirect target" }
+    }
+    if !http.same_origin(url, destination) {
+        if !target.body.is_empty() {
+            fail RouteError.Permanent { message: "Refusing to send a payload to another origin" }
+        }
+        target.headers = http.ClientHeaders.new()
+        if config.respect_robots_txt {
+            target.headers.set("User-Agent", ROBOTS_AGENT) catch {
+                _ => fail RouteError.Permanent { message: "Invalid User-Agent" }
+            }
+        }
+    }
+    .Some(target)
+}

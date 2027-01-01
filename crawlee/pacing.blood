@@ -155,9 +155,14 @@ priv fn note_start(mut pacer: Pacer, url: str, started: u64) {
 /// Puts a request back in front after its host answered 429. `retry_after_ms` is what the host asked
 /// for. Without it the pause doubles each time, from 2 seconds up to 60.
 priv fn refuse(mut pacer: Pacer, move request: Request, retry_after_ms: Option<u64>) needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
     let i = host_index(mut pacer, request.url)
     pacer.hosts[i].waiting.push_front(request)
+    pause_after_limit(mut pacer, i, retry_after_ms)
+}
+
+/// A rate-limited write pauses the host even when we cannot replay the write itself.
+priv fn pause_after_limit(mut pacer: Pacer, i: u64, retry_after_ms: Option<u64>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
     let since = pacer.hosts[i].refused_since ?? now
     pacer.hosts[i].refused_since = .Some(since)
 

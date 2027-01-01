@@ -1,0 +1,99 @@
+namespace crawlee
+
+/// A BOM overrides transport metadata. For HTML with no declared charset,
+/// inspect the first 1024 bytes for meta declarations before assuming UTF-8.
+priv fn decode_body(response: http.ClientResponse) -> str {
+    let bytes: [u8] = response.body
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        return std.text.from_utf8_lossy(bytes[3..])
+    }
+    if bytes.len() >= 2 {
+        if bytes[0] == 0xff && bytes[1] == 0xfe { return decode_wide(bytes[2..], false) }
+        if bytes[0] == 0xfe && bytes[1] == 0xff { return decode_wide(bytes[2..], true) }
+    }
+    let content_type = std.text.ascii_lower_str(response.header("content-type") ?? "")
+    let label = charset_parameter(content_type)
+    if label.is_empty() && (content_type.is_empty() || content_type.contains("html")) {
+        label = meta_charset(bytes[0..std.num.min(bytes.len(), 1024)])
+    }
+    match label {
+        "utf-16" | "utf-16le" | "utf16le" => decode_wide(bytes, false)
+        "utf-16be" | "utf16be" => decode_wide(bytes, true)
+        "windows-1252" | "cp1252" | "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1" | "ascii" | "us-ascii" => std.text.from_windows_1252(bytes)
+        "windows-1250" | "cp1250" => decode_single_byte(bytes, 128, WINDOWS_CENTRAL)
+        "windows-1251" | "cp1251" => decode_single_byte(bytes, 128, WINDOWS_CYRILLIC)
+        "iso-8859-2" | "iso8859-2" | "latin2" | "latin-2" => decode_single_byte(bytes, 160, LATIN_TWO)
+        _ => std.text.from_utf8_lossy(bytes)
+    }
+}
+
+/// Read parameter names only outside quoted values.
+priv fn charset_parameter(value: str) -> str {
+    let raw: [u8] = value
+    let pos = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    while pos < raw.len() {
+        let start = pos + 1
+        pos = start
+        let quote: u8 = 0
+        while pos < raw.len() {
+            let b = raw[pos]
+            if quote != 0 {
+                if b == quote { quote = 0 }
+                else if b == '\\' && pos + 1 < raw.len() { pos += 1 }
+            } else if b == ';' { break }
+            else if b == '"' || b == '\'' { quote = b }
+            pos += 1
+        }
+        let eq = std.bytes.find_byte(raw, start, pos, '=')
+        if eq == pos || value[start..eq].trim() != "charset" { continue }
+        let label = value[eq + 1..pos].trim()
+        if label.len() >= 2 && ((label.starts_with("\"") && label.ends_with("\"")) || (label.starts_with("'") && label.ends_with("'"))) {
+            return label[1..label.len() - 1].trim().clone()
+        }
+        return label.clone()
+    }
+    ""
+}
+
+priv fn meta_charset(prefix: [u8]) -> str {
+    let source = std.text.from_utf8_lossy(prefix)
+    if !std.text.ascii_lower_str(source).contains("charset") { return "" }
+    let document = crawlee.html.parse(source)
+    for element in document.select("meta") ?? [] {
+        let label = document.attribute(element, "charset") ?? ""
+        if label.is_empty() && std.text.eq_ignore_ascii_case(document.attribute(element, "http-equiv") ?? "", "content-type") {
+            label = charset_parameter(std.text.ascii_lower_str(document.attribute(element, "content") ?? ""))
+        }
+        if !label.is_empty() {
+            let name = std.text.ascii_lower_str(label.trim())
+            if name.starts_with("utf-16") || name.starts_with("utf16") { return "utf-8" }
+            return name
+        }
+    }
+    ""
+}
+
+priv fn decode_wide(bytes: [u8], big: bool) -> str {
+    let units: Vec<u16> = []
+    for i in 0..(bytes.len() / 2) {
+        units.push(if big { std.bytes.load_u16_be(bytes, i * 2) } else { std.bytes.load_u16_le(bytes, i * 2) })
+    }
+    if bytes.len() % 2 != 0 { units.push(0xfffd) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// One BMP scalar per non-ASCII byte, in byte order. Derived from the
+/// Python standard library's cp1250, cp1251 and iso8859-2 decoding tables.
+priv const WINDOWS_CENTRAL: str = "€�‚�„…†‡�‰Š‹ŚŤŽŹ�‘’“”•–—�™š›śťžź\u{a0}ˇ˘Ł¤Ą¦§¨©Ş«¬\u{ad}®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙"
+priv const WINDOWS_CYRILLIC: str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—�™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя"
+priv const LATIN_TWO: str = "\u{a0}Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u{ad}ŽŻ°ą˛ł´ľśˇ¸šşťź˝žżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙"
+
+priv fn decode_single_byte(bytes: [u8], first: u8, table: str) -> str {
+    let map = std.utf16.utf8_to_utf16(table)
+    let out = ""
+    for b in bytes {
+        let code = if b < first { b.to_u32() } else { map[(b - first).to_u64()].to_u32() }
+        std.text.push_scalar(mut out, code)
+    }
+    out
+}

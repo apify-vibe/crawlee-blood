@@ -1,0 +1,71 @@
+namespace crawlee
+
+/// Metadata for a completed download. Only the sink receives the body.
+pub struct DownloadInfo {
+    pub url: str
+    pub status: u16
+    pub headers: http.ClientHeaders
+    pub bytes_written: u64
+}
+
+/// Stream a successful response in chunks up to 16 KiB, without decoding it.
+/// The sink returns false to cancel. Discard its partial output on any error.
+/// Uses the crawler's transport, timeout, redirect and robots policies. A single
+/// download has no queue, pacing or automatic retries.
+@inline
+pub fn download(
+    request: Request,
+    options: HttpCrawlerOptions,
+    max_bytes: u64,
+    sink: ([u8]) -> bool,
+) -> DownloadInfo
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let config = http.ClientReactorConfig {
+        allow_http: options.client.allow_http
+        allow_private_ips: options.client.allow_private_ips
+        max_stream_body_bytes: .Some(max_bytes)
+    }
+    let wire = wire_request(request, options)?
+    let policies: Map<str, CachedRobots> = Map.new()
+    let hops: u32 = 0
+    provide { tls.Unaudited, http.Client.Reactor(config) } {
+        loop {
+            if options.respect_robots_txt {
+                let .Ok(url) = try http.parse_url(wire.url) else {
+                    fail RouteError.Permanent { message: "Invalid HTTP URL" }
+                }
+                if !check_policy(url, options, mut policies)? {
+                    fail RouteError.Permanent { message: "Download denied by robots.txt" }
+                }
+            }
+            let opened = http.Client.open(wire) catch { error => fail fetch_error(error, "$error") }
+            let (status, headers, body) = opened.into_parts()
+            defer http.Client.close_body_quiet(move body)
+            if next_hop(wire, status, headers, hops, options)? is .Some(next) {
+                wire = next
+                hops += 1
+                continue
+            }
+            if status == 429 {
+                fail RouteError.RateLimited { message: "Download rate limited", retry_after_ms: retry_after_ms(headers) }
+            }
+            if status < 200 || status >= 300 {
+                fail RouteError.Permanent { message: "Download failed with status $status" }
+            }
+            let bytes_written: u64 = 0
+            loop {
+                let chunk = http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) catch {
+                    error => fail RouteError.Permanent { message: "Download interrupted: $error" }
+                }
+                if !chunk.data.is_empty() && !sink(chunk.data) {
+                    fail RouteError.Permanent { message: "Download cancelled by sink" }
+                }
+                bytes_written += chunk.data.len()
+                if chunk.done { break }
+            }
+            return DownloadInfo { url: wire.url.clone(), status, headers, bytes_written }
+        }
+    }
+}

@@ -6,7 +6,7 @@ pub struct Page {
     pub url: str
     pub status: u16
     pub headers: http.ClientHeaders
-    /// The body read as UTF-8, whatever charset the server names. Invalid bytes become U+FFFD.
+    /// Text decoded from the response bytes before HTML parsing.
     pub body: str
     /// Empty if the response isn't HTML or XML.
     pub document: crawlee.html.Document
@@ -90,7 +90,8 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
 /// Crawls within the configured limits. Timeouts, lost connections, server errors (5xx)
 /// and a status that means blocked (401 or 403) are retried. Errors that stay, such as an invalid
 /// URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
-/// see `RouteError.RateLimited`. Handlers see every other status, 404 too.
+/// see `RouteError.RateLimited`. POST and PATCH are never retried, even when
+/// rate limited. Handlers see every other status, 404 too.
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -102,10 +103,10 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     let stats = CrawlStats {}
     while next_request(mut pacer, mut context) is .Some(request) {
         note_start(mut pacer, request.url, std.sys.Clock.now())
-        let loaded = try load_page(request.url, crawler.options)
+        let loaded = try load_page(request, crawler.options)
         prepare_children(mut context, request, crawler.options.max_depth)
         let outcome = dispatch_page(crawler, request, mut context, move loaded)
-        if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+        if replayable(request) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
             refuse(mut pacer, request, retry_after_ms)
         } else {
             settle(mut pacer, mut context, mut stats, crawler, request, outcome)
@@ -115,7 +116,11 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     stats
 }
 
-/// Finishes an attempt whose answer wasn't 429.
+priv fn replayable(request: Request) -> bool {
+    request.method != "POST" && request.method != "PATCH"
+}
+
+/// Finishes an attempt that wasn't put back at the front of the host queue.
 priv fn settle(
     mut pacer: Pacer,
     mut context: Context,
@@ -123,10 +128,16 @@ priv fn settle(
     crawler: HttpCrawler,
     request: Request,
     outcome: Result<(), RouteError>,
-) {
-    accept(mut pacer, request.url)
+) needs { std.sys.Clock } {
+    if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+        let host = host_index(mut pacer, request.url)
+        pause_after_limit(mut pacer, host, retry_after_ms)
+    } else {
+        accept(mut pacer, request.url)
+    }
     let options = CrawlerOptions {
-        max_request_retries: crawler.options.max_request_retries,
+        // A redirect or a failed handler can follow a successful write.
+        max_request_retries: if replayable(request) { crawler.options.max_request_retries } else { 0 },
         max_requests: crawler.options.max_requests,
         max_depth: crawler.options.max_depth
     }
@@ -172,7 +183,7 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
                 .Some(page) => {
                     prepare_children(mut context, batch[i], config.max_depth)
                     let outcome = dispatch_page(crawler, batch[i], mut context, move page)
-                    if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+                    if replayable(batch[i]) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
                         refused.push((i, retry_after_ms))
                     } else {
                         settle(mut pacer, mut context, mut stats, crawler, batch[i], outcome)
@@ -197,7 +208,7 @@ priv fn unchecked_pages(batch: [Request], config: HttpCrawlerOptions) -> Vec<Att
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     std.tasks.for_n_bounded<Attempt>(batch.len(), batch.len()) { i =>
-        Attempt { started: std.sys.Clock.now(), loaded: .Some(try load_page(batch[i].url, config)) }
+        Attempt { started: std.sys.Clock.now(), loaded: .Some(try load_page(batch[i], config)) }
     }
 }
 
@@ -230,14 +241,19 @@ priv fn dispatch_page(
     }
 }
 
-priv fn load_page(url: str, options: HttpCrawlerOptions) -> Page
+priv fn load_page(request: Request, options: HttpCrawlerOptions) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let response = fetch(url, options.timeout_ms, options.client, options.max_redirects) catch {
-        error => fail fetch_error(error, "$error")
+    let wire = wire_request(request, options)?
+    let hops: u32 = 0
+    loop {
+        match move page_hop(wire, options, hops)? {
+            .Page(page) => return page
+            .Redirect(next) => wire = next
+        }
+        hops += 1
     }
-    page_from_response(url, response)?
 }
 
 /// Timeouts and lost connections can pass. An invalid URL, a refused address or a bad certificate stays.
@@ -248,19 +264,19 @@ priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
 priv fn page_from_response(url: str, response: http.ClientResponse) -> Page needs { std.sys.Clock } fails { RouteError } {
     let status = response.status
     if status == 429 {
-        fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: retry_after_ms(response) }
+        fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
     }
     if status >= 500 || status == 401 || status == 403 {
         fail RouteError.HandlerFailed { message: "$url responded with status $status" }
     }
-    let body = std.text.from_utf8_lossy(response.body)
+    let body = decode_body(response)
     let document = crawlee.html.parse(if is_markup(response) { body } else { "" })
     Page { url: response.url.clone(), status, headers: response.headers.clone(), body, document }
 }
 
 /// The pause that the `Retry-After` header asks for, which is a number of seconds or a date.
-priv fn retry_after_ms(response: http.ClientResponse) -> Option<u64> needs { std.sys.Clock } {
-    let .Some(value) = response.header("retry-after") else { return .None }
+priv fn retry_after_ms(headers: http.ClientHeaders) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(value) = headers.get("retry-after") else { return .None }
     let .Some(wait_ns) = http.parse_retry_after_ns(value) else { return .None }
     .Some(wait_ns / 1_000_000)
 }

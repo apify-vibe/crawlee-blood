@@ -1,0 +1,270 @@
+namespace crawlee.tests
+
+test "HTTP request fields survive JSON and request queue persistence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let request = crawlee.Request.with_key("https://example.org/items", "create")
+        request.method = "POST"
+        request.payload = .Some(r#"{"text":"čaj"}"#)
+        request.headers.insert("Content-Type", "application/json")
+        assert crawlee.Request.decode(request.encode())? == request
+        let queue = crawlee.RequestQueue.new()
+        assert queue.add(request.clone())
+        queue.save("http-storage")?
+        let saved = crawlee.RequestQueue.load("http-storage")?
+        assert saved.fetch_next() == .Some(request)
+    }
+}
+
+/// Read a complete HTTP request, including a body sent after the headers.
+priv fn capture_http(listener: std.os.Fd, response: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let received = std.bytes.Bytes.new()
+    while std.sys.Net.recv(peer, mut received)? > 0 {
+        let full = received.to_str() ?? ""
+        let end = std.bytes.find(full, 0, full.len(), "\r\n\r\n")
+        if end == full.len() { continue }
+        let length: u64 = 0
+        for line in full[0..end].clone().split("\r\n") {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                length = std.num.parse_u64(line[15..].trim()) ?? 0
+            }
+        }
+        if full.len() >= end + 4 + length { break }
+    }
+    std.sys.Net.send(peer, response)?
+    received.to_str() ?? ""
+}
+
+@timeout(ms: 20000)
+test "HTTP request methods and UTF-8 payloads reach the server, including on 307 redirects" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = local_crawler(save_url_and_status, 0)
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] {
+            let request = crawlee.Request.new("$site/send")
+            request.method = method.clone()
+            request.headers.insert("X-Test", "kept")
+            request.headers.insert("Content-Type", "application/json")
+            if method != "HEAD" { request.payload = .Some(r#"{"text":"čaj"}"#) }
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request])
+            scope {
+                let server = fork {
+                    let first = capture_http(listener, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")?
+                    let second = capture_http(listener, http_reply("200 OK", "text/plain", ""))?
+                    (first, second)
+                }
+                let stats = crawler.run(mut context)
+                let (first, second) = server.join()?
+                assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                assert first.starts_with("$method /send HTTP/1.1")
+                assert second.starts_with("$method /echo HTTP/1.1")
+                for wire in [first, second] {
+                    assert wire.contains("X-Test: kept\r\n")
+                    assert wire.contains("Content-Type: application/json\r\n")
+                    if method != "HEAD" { assert wire.ends_with(r#"{"text":"čaj"}"#) }
+                }
+            }
+        }
+    }
+}
+
+priv fn redirect_crawler(robots: bool) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_url_and_body)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, respect_robots_txt: robots, timeout_ms: 2000, max_request_retries: 0
+    })
+}
+
+@timeout(ms: 10000)
+test "HTTP request HEAD and streaming HEAD accept a nonzero Content-Length without a body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = crawlee.Request.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/file")
+        request.method = "HEAD"
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([request.clone()])
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+        let received: u64 = 0
+        scope {
+            let server = fork { (capture_http(listener, response)?, capture_http(listener, response)?) }
+            let stats = redirect_crawler(false).run(mut context)
+            let streamed = try crawlee.download(request, options, 0) { chunk =>
+                received += chunk.len()
+                true
+            }
+            let (page, file) = server.join()?
+            assert page.starts_with("HEAD /file ") && file.starts_with("HEAD /file ")
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(context) == ["file", ""]
+            let info = streamed?
+            assert info.headers.get("Content-Length") == .Some("8192")
+            assert info.bytes_written == 0 && received == 0
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP request never sends a POST payload across origins on 307 or 308" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move b)
+        let from = "http://127.0.0.1:${std.sys.Net.local_port(a)?}/send"
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}"
+        let request = crawlee.Request.new(from)
+        request.method = "POST"
+        request.payload = .Some("only for the first origin")
+        for code in ["307", "308"] {
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request.clone()])
+            let response = "HTTP/1.1 $code Redirect\r\nLocation: $to/done\r\nContent-Length: 0\r\n\r\n"
+            let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+            scope {
+                let first = fork { (capture_http(a, response)?, capture_http(a, response)?) }
+                let other = fork { serve_site(b)? }
+                let stats = redirect_crawler(false).run(mut context)
+                let streamed = try crawlee.download(request, options, 1024) { _ => true }
+                let stop = try crawlee.fetch("$to/stop", 2000, LOCAL)
+                let hits = other.join()
+                let (page, file) = first.join()?
+                let _ = stop?
+                assert page.ends_with("only for the first origin") && file.ends_with("only for the first origin")
+                assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                assert streamed is .Err(.Permanent { message: "Refusing to send a payload to another origin" })
+                assert hits?.is_empty()
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP request on a cross-origin 303 loses the payload and private headers, including with robots" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move b)
+        let from = "http://127.0.0.1:${std.sys.Net.local_port(a)?}/send"
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}/done"
+        for robots in [false, true] {
+            let request = crawlee.Request.new(from)
+            request.method = "POST"
+            request.payload = .Some("first origin only")
+            for name in ["Cookie", "X-Private", "Authorization", "Proxy-Authorization"] {
+                request.headers.insert(name.clone(), "first origin only")
+            }
+            let crawler = redirect_crawler(robots)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request])
+            scope {
+                let server = fork {
+                    let policy = http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /")
+                    let a_policy = if robots { capture_http(a, policy)? } else { "" }
+                    let start = capture_http(a, "HTTP/1.1 303 See Other\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
+                    let b_policy = if robots { capture_http(b, policy)? } else { "" }
+                    let finish = capture_http(b, http_reply("200 OK", "text/plain", "ok"))?
+                    (a_policy, start, b_policy, finish)
+                }
+                let stats = crawler.run_concurrent(mut context, 2)
+                let (a_policy, start, b_policy, finish) = server.join()?
+                assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                assert recorded(context) == ["done", "ok"]
+                assert start.starts_with("POST /send ") && start.ends_with("first origin only")
+                assert start.contains("X-Private: first origin only")
+                assert finish.starts_with("GET /done ") && !finish.contains("Content-Type:")
+                for wire in [a_policy, b_policy, finish] {
+                    assert !wire.contains("first origin only")
+                    if robots { assert wire.contains("User-Agent: CrawleeBlood") }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP request validation happens before robots and a failed POST is never retried" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, respect_robots_txt: true, timeout_ms: 2000
+        })
+        let bad = crawlee.Request.new("$site/header")
+        bad.headers.insert("X-Test", "bad\r\nHost: forged")
+        let framing = crawlee.Request.new("$site/framing")
+        framing.headers.insert("Content-Length", "42")
+        let method = crawlee.Request.new("$site/method")
+        method.method = "UNKNOWN"
+        let body = crawlee.Request.new("$site/body")
+        body.payload = .Some("unexpected")
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([bad, framing, method, body])
+        for (name, value) in [("hOsT", "wrong.test"), ("transfer-encoding", "chunked"),
+                              ("Connection", "Host"), ("Bad Name", "value"), ("Expect", "100-continue")] {
+            let invalid = crawlee.Request.with_key("$site/invalid", name)
+            invalid.headers.insert(name.clone(), value.clone())
+            let _ = context.add_requests([invalid])
+        }
+        let duplicate = crawlee.Request.new("$site/duplicate")
+        duplicate.headers.insert("Accept", "text/plain")
+        duplicate.headers.insert("aCcEpT", "text/html")
+        let _ = context.add_requests([duplicate])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let invalid = crawler.run(mut context)
+            let post = crawlee.Request.new("$site/broken")
+            post.method = "POST"
+            let _ = context.add_requests([post])
+            let failed = crawler.run(mut context)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            assert server.join()? == ["/robots.txt", "/broken"]
+            let _ = stopped?
+            assert invalid == crawlee.CrawlStats { requests_failed: 10 }
+            assert failed == crawlee.CrawlStats { requests_failed: 1 }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "HTTP request 429 pauses the host but never requeues a POST, even on a redirect policy lookup" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move b)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(a)?}"
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}/done"
+        for robots in [false, true] {
+            let crawler = redirect_crawler(robots)
+            let post = crawlee.Request.new("$site/send")
+            post.method = "POST"
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([post, crawlee.Request.new("$site/data")])
+            scope {
+                let server = fork {
+                    if robots {
+                        reply(a, http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /"))?
+                        reply(a, "HTTP/1.1 303 See Other\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
+                    }
+                    if robots { capture_http(b, limited_reply("3600"))? } else { capture_http(a, limited_reply("3600"))? }
+                }
+                let stats = crawler.run(mut context)
+                let wire = server.join()?
+                assert wire.starts_with(if robots { "GET /robots.txt " } else { "POST /send " })
+                // Only /data remains queued. Counting the POST as postponed would replay it on resume.
+                assert stats == crawlee.CrawlStats { requests_failed: 1, requests_postponed: 1 }
+            }
+        }
+    }
+}

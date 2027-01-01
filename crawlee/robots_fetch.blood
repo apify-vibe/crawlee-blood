@@ -29,7 +29,7 @@ priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRul
         }
     }
     if response.status == 429 {
-        fail RouteError.RateLimited { message: "$origin/robots.txt responded with status 429", retry_after_ms: retry_after_ms(response) }
+        fail RouteError.RateLimited { message: "$origin/robots.txt responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
     }
     if response.is_ok() {
         return .Some(parse_robots(std.text.from_utf8_lossy(response.body), ROBOTS_AGENT))
@@ -56,7 +56,7 @@ priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<s
 
 priv enum PageHop {
     Page(Page)
-    Redirect(str)
+    Redirect(http.ClientRequest)
 }
 
 priv struct HopReply {
@@ -65,28 +65,17 @@ priv struct HopReply {
 }
 
 /// Fetch one hop so the next URL goes back through the same policy check.
-priv fn page_hop(url: http.Url, config: HttpCrawlerOptions, hops: u32) -> PageHop
+priv fn page_hop(request: http.ClientRequest, config: HttpCrawlerOptions, hops: u32) -> PageHop
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let address = http.url_text(url)
-    let request = identified_get(address, config.timeout_ms) catch {
-        _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
-    }
     let response = provide { tls.Unaudited, http.ClientFetch(config.client) } {
         http.Client.execute(request) catch { error => fail fetch_error(error, "$error") }
     }
-    if http.is_redirect(response.status) && response.headers.contains("Location") {
-        let locations = response.headers.get_all("Location")
-        if locations.len() != 1 || hops >= config.max_redirects {
-            fail RouteError.Permanent { message: "Invalid redirect or redirect limit reached" }
-        }
-        let next = http.redirect_next_request(response.status, url.scheme, url.host, url.port, locations[0], move request) catch {
-            error => fail RouteError.Permanent { message: "$error" }
-        }
-        if next is .Some(target) { return .Redirect(target.url.clone()) }
+    if next_hop(request, response.status, response.headers, hops, config)? is .Some(target) {
+        return .Redirect(target)
     }
-    .Page(page_from_response(address, response)?)
+    .Page(page_from_response(request.url, response)?)
 }
 
 /// Resolve policies on the caller before releasing workers. Only redirects
@@ -96,14 +85,20 @@ priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: M
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let attempts: Vec<Attempt> = [Attempt {} for _ in 0..batch.len()]
-    let pending = [(i, batch[i].url.clone()) for i in 0..batch.len()]
+    let pending: Vec<(u64, http.ClientRequest)> = []
+    for i in 0..batch.len() {
+        match try wire_request(batch[i], config) {
+            .Ok(wire) => pending.push((i, wire))
+            .Err(error) => attempts[i].loaded = .Some(.Err(error))
+        }
+    }
     let hops: u32 = 0
     // A failed lookup isn't cached, but it counts for everything in this batch.
     let failures: Map<str, RouteError> = Map.new()
     while !pending.is_empty() {
-        let allowed: Vec<(u64, http.Url)> = []
-        for (i, address) in pending {
-            let .Ok(url) = try http.parse_url(address) else {
+        let allowed: Vec<(u64, http.ClientRequest)> = []
+        for (i, wire) in move pending {
+            let .Ok(url) = try http.parse_url(wire.url) else {
                 attempts[i].loaded = .Some(.Err(.Permanent { message: "Invalid HTTP URL" }))
                 continue
             }
@@ -113,7 +108,7 @@ priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: M
                 continue
             }
             match try check_policy(url, config, mut cache) {
-                .Ok(true) => allowed.push((i, url))
+                .Ok(true) => allowed.push((i, wire))
                 .Ok(false) => ()
                 .Err(error) => {
                     attempts[i].loaded = .Some(.Err(error.clone()))
@@ -134,7 +129,7 @@ priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: M
             match move hop {
                 .Err(error) => attempts[i].loaded = .Some(.Err(error))
                 .Ok(.Page(page)) => attempts[i].loaded = .Some(.Ok(page))
-                .Ok(.Redirect(address)) => pending.push((i, address))
+                .Ok(.Redirect(wire)) => pending.push((i, wire))
             }
             j += 1
         }

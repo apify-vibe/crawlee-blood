@@ -48,7 +48,7 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
 
 - `BasicCrawler` processes a FIFO queue with duplicate filtering, label routing,
   retries, failure callbacks, and crawl statistics.
-- `HttpCrawler` supports GET, redirects, and same-host link discovery. It runs
+- `HttpCrawler` supports custom HTTP requests, redirects, and same-host link discovery. It runs
   sequentially by default. `run_concurrent` fetches and parses in batches of
   up to 64 pages, then runs handlers in queue order.
 - Handlers return `RouteError.Permanent` for a failure that no retry can fix.
@@ -62,6 +62,32 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
 - Datasets, key-value stores, and request queues run in memory. Call `save` and
   `load` explicitly. Use a dedicated storage directory because saving replaces
   the previous dataset and queue files.
+
+### Send a request or stream a download
+
+```blood
+let request = crawlee.Request.with_key("https://example.org/search", "search:books")
+request.method = "POST"
+request.headers.insert("Content-Type", "application/json")
+request.payload = .Some(r#"{"query":"books"}"#)
+let _ = context.add_requests([request])
+```
+
+GET is the default. GET and HEAD reject bodies. POST, PUT, PATCH, DELETE
+and OPTIONS accept UTF-8 payloads. Queue deduplication still uses the request
+key, so give different searches distinct keys. Queue files store headers and
+payloads in plain text. Keep credentials out of them.
+
+The HTTP crawler never retries POST or PATCH. A redirect to a different
+origin drops caller headers and fails if it would forward a nonempty body.
+With robots enabled the crawler sets its own user agent.
+
+For binary data use [`crawlee.download(request, options, max_bytes)`](crawlee/download.blood)
+with a callback that accepts a byte slice and returns `true` to continue.
+It delivers up to 16 KiB per call and returns response metadata and the
+byte count on success. Discard partial output on error or cancellation.
+This standalone operation checks redirects and optional robots rules,
+and runs outside the queue, pacing and retry loop.
 
 ### Keep retries from duplicating rows
 
@@ -118,7 +144,14 @@ pages and finds the same elements as Chromium's `querySelectorAll`. Namespaces,
 `:nth-child(… of …)`, and pseudo-classes for state, such as `:checked`, fail as
 unsupported. `:nth-child()` slows down with thousands of siblings.
 
-HTTP assumes UTF-8 and doesn't decompress responses. `BrowserCrawler` reuses one
+The [text decoder](crawlee/charset.blood) checks a byte order mark first,
+then the HTTP charset and finally HTML meta declarations in the first
+1,024 bytes. It supports UTF-8, UTF-16LE/BE, Windows-1250 through 1252 and
+ISO-8859-2. Latin-1 labels use Windows-1252. Missing or unsupported labels
+fall back to UTF-8 with replacement characters. Responses stay compressed
+if the server sends compressed data.
+
+`BrowserCrawler` reuses one
 Chromium tab and passes rendered body text to the handler. A URL or text over 1 MiB fails.
 
 This port lacks session pools, proxies, sitemaps,

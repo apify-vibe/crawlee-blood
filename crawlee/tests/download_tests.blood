@@ -1,0 +1,77 @@
+namespace crawlee.tests
+
+/// Hold back the second HTTP chunk until the sink signals on a separate socket.
+/// A buffering client cannot pass: it would wait for EOF before invoking the sink.
+priv fn split_response(listener: std.os.Fd, signal: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut bytes)?
+    std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\na\0b\r\n")?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, signal.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000))?
+    std.sys.Net.send(peer, "2\r\ncd\r\n0\r\n\r\n")?
+    ready > 0
+}
+
+@timeout(ms: 10000)
+test "download streams binary data to the sink before the server sends the last chunk" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move sender)
+        let signal = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move signal)
+        let request = crawlee.Request.new("http://127.0.0.1:$port/report")
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 5000 }
+        let output: Vec<u8> = []
+        scope {
+            let server = fork { split_response(listener, signal)? }
+            let result = try crawlee.download(request, options, 5) { chunk =>
+                for byte in chunk { output.push(byte) }
+                if output.len() == 3 { return (try std.sys.Net.send(sender, "go")) is .Ok(_) }
+                true
+            }
+            assert server.join()?
+            let info = result?
+            assert info.status == 200 && info.bytes_written == 5 && info.url == request.url
+            assert output == [97u8, 0u8, 98u8, 99u8, 100u8]
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "download enforces its byte limit, refuses HTTP errors and stops on cancellation" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, respect_robots_txt: true }
+        scope {
+            let server = fork { serve_site(listener)? }
+            let received: u64 = 0
+            let capped = try crawlee.download(crawlee.Request.new("$site/data"), options, 1) { chunk =>
+                received += chunk.len()
+                true
+            }
+            assert capped is .Err(_) && received <= 1
+            let missing = try crawlee.download(crawlee.Request.new("$site/missing"), options, 1024) { _ =>
+                received += 1000
+                true
+            }
+            assert missing is .Err(_) && received <= 1
+            let cancelled = try crawlee.download(crawlee.Request.new("$site/old"), options, 1024) { _ => false }
+            assert cancelled is .Err(.Permanent { message: "Download cancelled by sink" })
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            assert server.join()? == ["/robots.txt", "/data", "/robots.txt", "/missing", "/robots.txt", "/old", "/page/7"]
+            let _ = stopped?
+        }
+    }
+}
