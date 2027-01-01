@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 82 of 123 scenarios all three did the same.
-The other 41 are below.
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 94 of 143 scenarios all three did the same.
+The other 49 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
@@ -42,7 +42,7 @@ BLOOD differs from at least one Crawlee, and there is a reason for it. 17 scenar
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 24 scenarios.
+BLOOD does the same as one of them. 32 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -56,6 +56,14 @@ BLOOD does the same as one of them. 24 scenarios.
 | content type application/json | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 null end=None`<br>GET `a` | Python parses every body as HTML. BLOOD and JavaScript don't parse JSON. |
 | content type None | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses a page without a content type. BLOOD and Python read it as HTML. |
 | charset in a meta tag | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "Caf�"`<br>GET `a` | JavaScript doesn't read the encoding from the meta tag. BLOOD and Python do. |
+| charset: iso-2022-jp in the header | `a 200 "日本語"`<br>GET `a` | `a 200 "日本語"`<br>GET `a` | `a failed`<br>GET `a x2` | JavaScript fails the page and tries it again in vain. BLOOD and Python read it. |
+| charset: utf-16le in the header | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | JavaScript finds neither the title nor the end of the page. BLOOD and Python read it. |
+| charset: shift_jis in a meta tag | `a 200 "日本語"`<br>GET `a` | `a 200 "日本語"`<br>GET `a` | `a 200 "���{��"`<br>GET `a` | JavaScript doesn't read the encoding from the meta tag and saves unreadable text. BLOOD and Python do. |
+| charset: gbk in an http-equiv tag | `a 200 "中文"`<br>GET `a` | `a 200 "中文"`<br>GET `a` | `a 200 "����"`<br>GET `a` | JavaScript doesn't read the encoding from the meta tag and saves unreadable text. BLOOD and Python do. |
+| charset: UTF-8 mark and another header | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "CafÃ©"`<br>GET `a` | The page starts with the byte order mark of UTF-8, and the header says `iso-8859-1`. BLOOD and Python follow the mark, as browsers do. JavaScript follows the header. |
+| charset: UTF-16 mark without a header | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | Only the byte order mark says that this is UTF-16. BLOOD and Python follow it. JavaScript finds neither the title nor the end of the page. |
+| charset: unknown label | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a failed`<br>GET `a x2` | JavaScript fails a page whose header names an encoding that doesn't exist, and tries it again. BLOOD and Python read it as UTF-8, which it is here. |
+| charset: euro sign as iso-8859-1 | `a 200 "5 €"`<br>GET `a` | `a 200 "5 €"`<br>GET `a` | `a 200 "5 "`<br>GET `a` | Browsers read `iso-8859-1` as `windows-1252`, which has the euro sign at this byte. So do BLOOD and Python. JavaScript saves a control character. |
 | x-gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>GET `a` | RFC 9110 makes `x-gzip` the same as `gzip`. Python doesn't know it and saves unreadable text. |
 | deflate body without a zlib header | `a 200 "T"`<br>GET `a` | `a failed`<br>GET `a x2` | `a 200 "T"`<br>GET `a` | Some servers send `deflate` without the zlib header that the standard asks for. BLOOD and JavaScript read both forms. |
 | gzip body cut off | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | `a 200 "T" end=None`<br>GET `a` | BLOOD and Python fail and retry a page whose end is missing. JavaScript saves the part that arrived. |

@@ -59,6 +59,30 @@ def main_site(port):
     add("charset in the header", {"a": Page(latin, headers={"Content-Type": "text/html; charset=iso-8859-1"})})
     add("charset in a meta tag", {"a": Page(b"<meta charset=iso-8859-1>" + latin, headers={"Content-Type": "text/html"})})
     add("invalid UTF-8", {"a": Page(latin)})
+
+    def text(title, codec, before=""):
+        return f"{before}<title>{title}</title><p id=end>END</p>".encode(codec)
+
+    def charset(name, body, label=None):
+        kind = "text/html" if label is None else f"text/html; charset={label}"
+        add(f"charset: {name}", {"a": Page(body, headers={"Content-Type": kind})})
+
+    for label, title in (("shift_jis", "日本語"), ("euc-jp", "日本語"), ("iso-2022-jp", "日本語"), ("euc-kr", "한국어"),
+                         ("gbk", "中文"), ("gb18030", "中文 😀"), ("big5", "中文"), ("windows-1251", "Привет"),
+                         ("koi8-r", "Привет"), ("iso-8859-2", "Žluť"), ("utf-16le", "Café")):
+        charset(f"{label} in the header", text(title, label), label)
+    charset("shift_jis in a meta tag", text("日本語", "shift_jis", "<meta charset=shift_jis>"))
+    charset("gbk in an http-equiv tag",
+            text("中文", "gbk", '<meta http-equiv="Content-Type" content="text/html; charset=gbk">'))
+    charset("header and meta tag disagree", text("Привет", "windows-1251", "<meta charset=koi8-r>"), "windows-1251")
+    charset("UTF-8 mark and another header", b"\xef\xbb\xbf" + text("Café", "utf-8"), "iso-8859-1")
+    charset("UTF-16 mark without a header", b"\xff\xfe" + text("Café", "utf-16le"))
+    charset("quotes around the label", text("Привет", "windows-1251"), '"windows-1251"')
+    charset("old name for shift_jis", text("日本語", "shift_jis"), "x-sjis")
+    charset("unknown label", text("Café", "utf-8"), "no-such-charset")
+    # Browsers read this label as windows-1252, which has a euro sign where ISO 8859-1 has a control character.
+    charset("euro sign as iso-8859-1", text("5 €", "cp1252"), "iso-8859-1")
+
     def coded(name, coding, body):
         add(name, {"a": Page(body, headers={"Content-Encoding": coding})})
 

@@ -1115,6 +1115,422 @@
    "gets": "a"
   }
  },
+ "charset: shift_jis in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: euc-jp in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: iso-2022-jp in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "split",
+  "why": "JavaScript fails the page and tries it again in vain. BLOOD and Python read it."
+ },
+ "charset: euc-kr in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"한국어\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"한국어\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"한국어\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: gbk in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: gb18030 in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"中文 😀\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"中文 😀\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"中文 😀\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: big5 in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: windows-1251 in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: koi8-r in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: iso-8859-2 in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"Žluť\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Žluť\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Žluť\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: utf-16le in the header": {
+  "blood": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "JavaScript finds neither the title nor the end of the page. BLOOD and Python read it."
+ },
+ "charset: shift_jis in a meta tag": {
+  "blood": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"���{��\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "JavaScript doesn't read the encoding from the meta tag and saves unreadable text. BLOOD and Python do."
+ },
+ "charset: gbk in an http-equiv tag": {
+  "blood": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"中文\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"����\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "JavaScript doesn't read the encoding from the meta tag and saves unreadable text. BLOOD and Python do."
+ },
+ "charset: header and meta tag disagree": {
+  "blood": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: UTF-8 mark and another header": {
+  "blood": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"CafÃ©\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "The page starts with the byte order mark of UTF-8, and the header says `iso-8859-1`. BLOOD and Python follow the mark, as browsers do. JavaScript follows the header."
+ },
+ "charset: UTF-16 mark without a header": {
+  "blood": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Only the byte order mark says that this is UTF-16. BLOOD and Python follow it. JavaScript finds neither the title nor the end of the page."
+ },
+ "charset: quotes around the label": {
+  "blood": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Привет\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: old name for shift_jis": {
+  "blood": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"日本語\""
+   ],
+   "gets": "a"
+  }
+ },
+ "charset: unknown label": {
+  "blood": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Café\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "split",
+  "why": "JavaScript fails a page whose header names an encoding that doesn't exist, and tries it again. BLOOD and Python read it as UTF-8, which it is here."
+ },
+ "charset: euro sign as iso-8859-1": {
+  "blood": {
+   "result": [
+    "a 200 \"5 €\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"5 €\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"5 \""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "why": "Browsers read `iso-8859-1` as `windows-1252`, which has the euro sign at this byte. So do BLOOD and Python. JavaScript saves a control character."
+ },
  "gzip body": {
   "blood": {
    "result": [
