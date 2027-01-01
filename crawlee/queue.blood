@@ -19,6 +19,8 @@ priv struct QueuedRequest {
     depth: u64
     /// The request as it was added, if a retry has changed it.
     first: Option<Request> = .None
+    /// Returned after the host exceeded its 429 budget. A fresh seed may pass it.
+    postponed: bool = false
 }
 
 /// Requests in first-in, first-out order, each `unique_key` once. Handled requests stay known, so
@@ -29,6 +31,8 @@ pub struct RequestQueue {
     /// Positions in `entries` that wait to be fetched.
     priv pending: std.VecDeque<u64>
     priv handled: u64
+    /// A link to a seed that has not reached the queue yet must use the seed's data.
+    priv seeds: Map<str, Request> = Map.new()
 }
 
 pub fn RequestQueue.new() -> RequestQueue {
@@ -42,6 +46,10 @@ pub fn RequestQueue.add(mut queue: RequestQueue, move request: Request) -> bool 
 
 priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64) -> bool {
     if queue.entry_by_key.contains_str(request.unique_key) { return false }
+    // Keep the reservation through handler rollback. The list releases it on transfer.
+    if depth > 0 && queue.seeds.get_cloned_str(request.unique_key) is .Some(seed) {
+        return add_at_depth(mut queue, move seed, 0)
+    }
     let entry = queue.entries.len()
     queue.entry_by_key.insert(request.unique_key.clone(), entry)
     queue.entries.push(QueuedRequest { request, state: .Pending, depth })
@@ -54,6 +62,7 @@ priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64)
 pub fn RequestQueue.fetch_next(mut queue: RequestQueue) -> Option<Request> {
     let .Some(entry) = queue.pending.pop_front() else { return .None }
     queue.entries[entry].state = .InProgress
+    queue.entries[entry].postponed = false
     .Some(queue.entries[entry].request.clone())
 }
 

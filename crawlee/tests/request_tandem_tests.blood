@@ -11,7 +11,7 @@ test "request list restores interrupted work, reclaimed FIFO, depth and all requ
         c.label = .Some("DETAIL")
         c.headers.insert("X-Test", "ok")
         c.user_data = std.json.Value.parse(r#"{"meta":[1,null,true]}"#)?
-        let manager = RequestManagerTandem.new(RequestList.new([a.clone(), b.clone(), c.clone()]))
+        let manager = RequestManagerTandem.new(RequestList.new([a.clone(), b.clone(), c.clone()])?)
         assert manager.refill(2) == 2
         assert manager.refill(2) == 0
         let child = Request.new("https://a.test/child")
@@ -48,7 +48,7 @@ test "request list restores interrupted work, reclaimed FIFO, depth and all requ
 test "request list rejects inconsistent progress and preserves the last good save" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let manager = RequestManagerTandem.new(RequestList.stream())
-        assert manager.list.add(Request.new("https://a.test/a"))
+        assert manager.list.add(Request.new("https://a.test/a"))?
         manager.save("storage")?
         assert manager.refill(1) == 1
         let start = begin_writes(mut manager.context)

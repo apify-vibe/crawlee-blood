@@ -10,11 +10,41 @@ pub fn RequestManagerTandem.new(move list: RequestList) -> RequestManagerTandem 
     RequestManagerTandem { list, context: Context.new() }
 }
 
-/// Top up between runs. Existing work, including links found by handlers, takes priority.
+/// Reserve newly supplied keys before handlers can discover them. If a link was
+/// already queued by an earlier chunk, promote it only before its first attempt.
+priv fn reserve_seeds(list: RequestList, mut queue: RequestQueue) {
+    for i in queue.seeds.len()..list.pending.len() {
+        let assert .Some(seed) = list.pending.get(i)
+        if queue.entry_by_key.get_cloned_str(seed.unique_key) is .Some(index) {
+            let entry = queue.entries[index]
+            if entry.state == .Pending && entry.depth > 0 && entry.request.retry_count == 0 && !entry.postponed {
+                queue.entries[index].request = seed.to_owned()
+                queue.entries[index].depth = 0
+            }
+        }
+        queue.seeds.insert(seed.unique_key.clone(), seed.to_owned())
+    }
+}
+
+/// Top up ready seeds between runs. Links and requests postponed by a 429 do
+/// not consume seed slots. Keep postponed work behind newly available seeds.
 pub fn RequestManagerTandem.refill(mut manager: RequestManagerTandem, capacity: u64) -> u64 {
-    let pending = manager.context.requests.pending_count()
-    if pending >= capacity { return 0 }
-    manager.list.enqueue_into(mut manager.context, capacity - pending)
+    if manager.context.store.recording || capacity == 0 { return 0 }
+    reserve_seeds(manager.list, mut manager.context.requests)
+    let ready: u64 = 0
+    let later: Vec<u64> = []
+    for _ in 0..manager.context.requests.pending.len() {
+        let assert .Some(index) = manager.context.requests.pending.pop_front()
+        if manager.context.requests.entries[index].postponed {
+            later.push(index)
+        } else {
+            if manager.context.requests.entries[index].depth == 0 { ready += 1 }
+            manager.context.requests.pending.push_back(index)
+        }
+    }
+    let added = manager.list.enqueue_into(mut manager.context, capacity - std.num.min(ready, capacity))
+    for index in later { manager.context.requests.pending.push_back(index) }
+    added
 }
 
 pub fn RequestManagerTandem.is_finished(manager: RequestManagerTandem) -> bool {
@@ -29,6 +59,7 @@ priv struct RequestListState {
     cursor: Option<str>
     transferred: Vec<str>
     remaining: Vec<Request>
+    postponed: Vec<str> = []
 }
 
 priv fn request_list_path(storage_dir: str) -> str {
@@ -56,13 +87,9 @@ pub fn RequestManagerTandem.save(manager: RequestManagerTandem, storage_dir: str
     let remaining: Vec<Request> = []
     for i in 0..manager.list.pending.len() {
         let assert .Some(request) = manager.list.pending.get(i)
-        // Once the producer acknowledges the cursor it may discard this chunk.
-        // Only new keys need to fit the queue. A known key keeps its original request.
-        if !manager.context.requests.entry_by_key.contains_str(request.unique_key) {
-            let _ = stored_request(request, 0, .None, path)?
-        }
         remaining.push(request.to_owned())
     }
+    let postponed = [entry.request.unique_key.clone() for entry in manager.context.requests.entries if entry.postponed]
     manager.context.save(storage_dir)?
     write_json(path, RequestListState {
         version: 1
@@ -70,6 +97,7 @@ pub fn RequestManagerTandem.save(manager: RequestManagerTandem, storage_dir: str
         cursor: manager.list.next_cursor.clone()
         transferred: manager.list.transferred.clone()
         remaining
+        postponed
     })?
 }
 
@@ -84,6 +112,11 @@ pub fn RequestManagerTandem.load(storage_dir: str) -> RequestManagerTandem
     }
     let context = Context.load(storage_dir)?
     check_transfers(state.transferred, context, path)?
+    for key in state.postponed {
+        if context.requests.entry_by_key.get_cloned_str(key) is .Some(index) {
+            if context.requests.entries[index].state == .Pending { context.requests.entries[index].postponed = true }
+        }
+    }
     let list = RequestList.stream()
     for key in move state.transferred {
         if list.seen.contains(key) {
@@ -93,11 +126,12 @@ pub fn RequestManagerTandem.load(storage_dir: str) -> RequestManagerTandem
         list.transferred.push(move key)
     }
     for request in move state.remaining {
-        if !list.add(move request) {
+        if !list.add(move request)? {
             fail StorageError { path: path.clone(), reason: "duplicate request list key" }
         }
     }
     list.next_cursor = state.cursor
     if state.closed { list.close() }
+    reserve_seeds(list, mut context.requests)
     RequestManagerTandem { list, context }
 }

@@ -213,14 +213,14 @@ visits up to 50 distinct request keys across the seeds and their direct links.
 ### Resume a request list
 
 Use `RequestList.new` for a fixed set of seeds. For input that arrives in
-chunks, call `RequestList.stream()`, `add(request)` for each seed, then
+chunks, call `RequestList.stream()`, `add(request)?` for each seed, then
 `close()` after the last chunk. An empty stream stays open until you close it.
-For a paged source, call `job.list.add_chunk(requests, next_cursor)` and
+For a paged source, call `job.list.add_chunk(requests, next_cursor)?` and
 save the job before acknowledging the chunk. After a restart, continue
 from `job.list.cursor()`.
 
 ```blood
-let seeds = crawlee.RequestList.new([crawlee.Request.new(url) for url in urls])
+let seeds = crawlee.RequestList.new([crawlee.Request.new(url) for url in urls])?
 let job = crawlee.RequestManagerTandem.new(move seeds)
 let _ = job.refill(100)
 job.save("storage")?
@@ -228,28 +228,38 @@ let stats = crawler.run(mut job.context)
 job.save("storage")?
 ```
 
-Keep the original seeds until the first save succeeds. If that save stops
-before it creates `request_list.json`, rebuild the job from those seeds
-before running the crawler. After the first save, restart with
-`let job = crawlee.RequestManagerTandem.load("storage")?`.
-Repeat the refill, run, and save steps until `job.is_finished()`. Stop on
-critical errors and respect postponed requests. If an open stream runs dry,
-wait for more input. You can replay a chunk using the same unique keys.
+Call `refill(100)` before each run to top up to 100 waiting seeds. Links
+and requests postponed after HTTP 429 do not use these slots. The queue
+tries fresh seeds before postponed work. If a link matches a seed already
+in the list, the queue uses the seed's data, label, and depth zero. A later
+chunk can still replace a waiting link. Handled keys stay handled, and
+retries keep their own data. Supply all seeds up front when labels or
+depth limits must apply from the first run.
 
-`refill(100)` tops up the queue to 100 pending requests. Links already in
-the queue take priority. The queue handles retries and ignores known keys,
-including completed ones. Use `max_requests` to cap each crawl separately.
+Repeat until `job.is_finished()`. Stop on critical errors. If a run makes
+no progress, check for a depth limit, postponed requests, or an empty open
+stream before trying again. `max_requests` limits each run. Set a separate
+budget in your loop to limit the entire job.
+
+Save before the first run. Use the same directory for `run_with_checkpoints`
+and `job.save`. Restart with `let job = crawlee.RequestManagerTandem.load("storage")?`.
+If the first save stopped before creating `request_list.json`, rebuild
+the list from the original source. If the crawler already wrote checkpoints,
+set `job.context = crawlee.Context.load("storage")?` before refilling or saving.
 
 Save between runs to a directory dedicated to this job. The tandem saves
 the crawl through `Context.save`, then atomically replaces `request_list.json`
 with the cursor, transferred keys, pending seeds, and stream status.
-If a checkpoint interrupts the crawl, an older list can offer a seed again.
+After a crash following a checkpoint, an older list can offer a seed again.
 The queue ignores any key it already knows. Loading fails if a transferred
 key is missing from the queue.
 
 Use a JSON object for `user_data`. Set labels through `Request.label` and
-leave `user_data.__crawlee.crawlDepth` to the queue. The tandem checks
-pending seeds against the queue format before saving the crawl.
+leave `user_data.__crawlee.crawlDepth` to the queue. An invalid seed raises
+`StorageError` before the list accepts the chunk or advances its cursor.
+
+Each save rewrites all request files and transferred keys. With 100,000
+seeds in batches of 100, saving before and after each run means 2,000 saves.
 Keep credentials out of requests. The job holds known keys and queued
 records in memory. The [checkpoint limits](#continue-after-a-crash) on
 repeating requests, dataset writes, and external effects also apply here.

@@ -7,10 +7,10 @@ test "request list keeps the first request per key and transfers in order" {
     let second = Request.with_key(first.url, "other")
     second.method = "POST"
     second.payload = .Some("data")
-    let list = RequestList.new([first.clone(), Request.new("https://a.test/p#later"), second.clone()])
+    let list = RequestList.new([first.clone(), Request.new("https://a.test/p#later"), second.clone()])?
     let context = Context.new()
     assert list.is_closed()
-    assert !list.add(Request.new("https://a.test/new"))
+    assert !list.add(Request.new("https://a.test/new"))?
     assert list.total_count() == 2
     assert list.enqueue_into(mut context, 0) == 0
     assert list.pending_count() == 2
@@ -23,7 +23,7 @@ test "request list keeps the first request per key and transfers in order" {
     assert context.requests.fetch_next() == .Some(first)
     assert context.requests.fetch_next() == .Some(second)
     assert !context.requests.is_finished()
-    assert RequestList.new([]).is_finished()
+    assert RequestList.new([])?.is_finished()
 }
 
 test "request list skips handled, in-progress and pending keys without spending the limit" {
@@ -36,7 +36,7 @@ test "request list skips handled, in-progress and pending keys without spending 
     let assert .Some(done) = context.requests.fetch_next()
     context.requests.mark_handled(done)?
     assert context.requests.fetch_next() == .Some(b.clone())
-    let list = RequestList.new([a, b, c.clone(), d.clone()])
+    let list = RequestList.new([a, b, c.clone(), d.clone()])?
     assert list.enqueue_into(mut context, 1) == 1
     assert list.handled_count() == 4
     assert list.is_finished()
@@ -53,15 +53,15 @@ test "request list stream survives empty intervals and drains after close" {
     assert !list.is_closed()
     assert list.enqueue_into(mut context) == 0
     assert !list.is_finished()
-    assert list.add(Request.new("https://a.test/a"))
+    assert list.add(Request.new("https://a.test/a"))?
     assert list.enqueue_into(mut context) == 1
     assert !list.is_finished()
-    assert !list.add(Request.new("https://a.test/a#again"))
-    assert list.add(Request.new("https://a.test/b"))
+    assert !list.add(Request.new("https://a.test/a#again"))?
+    assert list.add(Request.new("https://a.test/b"))?
     list.close()
     assert list.is_closed()
     assert !list.is_finished()
-    assert !list.add(Request.new("https://a.test/c"))
+    assert !list.add(Request.new("https://a.test/c"))?
     assert list.enqueue_into(mut context) == 1
     assert list.is_finished()
     assert context.requests.total_count() == 2
@@ -69,7 +69,7 @@ test "request list stream survives empty intervals and drains after close" {
 
 test "request list keeps its place during a transaction or at the depth limit" {
     let context = Context.new()
-    let list = RequestList.new([Request.new("https://a.test/")])
+    let list = RequestList.new([Request.new("https://a.test/")])?
     let start = begin_writes(mut context)
     assert list.enqueue_into(mut context) == 0
     end_writes(mut context, start, .Err(.Critical { message: "stop" }))

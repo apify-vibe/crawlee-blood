@@ -24,7 +24,7 @@ test "request list resumes a capped crawl without refetching seeds or discovered
         let list = crawlee.RequestList.new([
             crawlee.Request.new("$site/page/0"), crawlee.Request.new("$site/data"),
             crawlee.Request.new("$site/page/1#seed"), crawlee.Request.new("$site/missing"),
-        ])
+        ])?
         let manager = crawlee.RequestManagerTandem.new(move list)
         scope {
             let server = fork { serve_site(listener)? }
@@ -58,6 +58,36 @@ test "request list resumes a capped crawl without refetching seeds or discovered
 }
 
 @timeout(ms: 20000)
+test "request list lets another host pass a postponed seed after restart" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let site = "http://127.0.0.1:$port"
+        let list = crawlee.RequestList.new([
+            crawlee.Request.new("$site/closed"),
+            crawlee.Request.new("http://127.0.0.2:$port/data"),
+        ])?
+        let job = crawlee.RequestManagerTandem.new(move list)
+        let crawler = limited_crawler(1, 0)
+        scope {
+            let server = fork { serve_site(listener)? }
+            assert job.refill(1) == 1
+            assert crawler.run(mut job.context).requests_postponed == 1
+            let resumed = restart_tandem(job)
+            assert resumed.refill(1) == 1
+            // Nothing listens on the other address. A failure proves it got the only slot.
+            assert crawler.run(mut resumed.context).requests_failed == 1
+            assert !resumed.is_finished()
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits == ["/closed"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
 test "request list accepts another stream chunk after restart and retries only a failed fetch" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
@@ -67,13 +97,13 @@ test "request list accepts another stream chunk after restart and retries only a
         let first = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())
         scope {
             let server = fork { serve_site(listener)? }
-            assert first.list.add(crawlee.Request.new("$site/data"))
+            assert (try first.list.add(crawlee.Request.new("$site/data"))) is .Ok(true)
             assert first.refill(1) == 1
             assert crawler.run(mut first.context).requests_finished == 1
             assert !first.is_finished()
             let next = restart_tandem(first)
-            assert !next.list.add(crawlee.Request.new("$site/data#replay"))
-            assert next.list.add(crawlee.Request.new("$site/flaky"))
+            assert (try next.list.add(crawlee.Request.new("$site/data#replay"))) is .Ok(false)
+            assert (try next.list.add(crawlee.Request.new("$site/flaky"))) is .Ok(true)
             next.list.close()
             let last = restart_tandem(next)
             assert last.refill(1) == 1

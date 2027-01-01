@@ -11,9 +11,9 @@ pub struct RequestList {
 }
 
 /// A static list accepts its input once. The first request for each key wins.
-pub fn RequestList.new(move requests: Vec<Request>) -> RequestList {
+pub fn RequestList.new(move requests: Vec<Request>) -> RequestList fails { StorageError } {
     let list = RequestList.stream()
-    for request in move requests { let _ = list.add(move request) }
+    for request in move requests { let _ = list.add(move request)? }
     list.close()
     list
 }
@@ -24,18 +24,28 @@ pub fn RequestList.stream() -> RequestList {
 }
 
 /// Returns false after close or if this key appeared earlier in the stream.
-pub fn RequestList.add(mut list: RequestList, move request: Request) -> bool {
+pub fn RequestList.add(mut list: RequestList, move request: Request) -> bool fails { StorageError } {
     if list.closed || list.seen.contains(request.unique_key) { return false }
+    let _ = stored_request(request, 0, .None, "request_list.json")?
+    append_seed(mut list, move request)
+    true
+}
+
+priv fn append_seed(mut list: RequestList, move request: Request) {
     let _ = list.seen.insert(request.unique_key.clone())
     list.pending.push_back(move request)
-    true
 }
 
 /// Accept the whole chunk, including any repeated keys, before moving the source cursor.
 /// Resume the producer from the cursor in the last successful tandem save.
-pub fn RequestList.add_chunk(mut list: RequestList, move requests: Vec<Request>, next_cursor: str) -> bool {
+pub fn RequestList.add_chunk(mut list: RequestList, move requests: Vec<Request>, next_cursor: str) -> bool fails { StorageError } {
     if list.closed { return false }
-    for request in move requests { let _ = list.add(move request) }
+    // Validate before changing either the list or its cursor.
+    let chunk = RequestList.stream()
+    for request in move requests {
+        if !list.seen.contains(request.unique_key) { let _ = chunk.add(move request)? }
+    }
+    while chunk.pending.pop_front() is .Some(request) { append_seed(mut list, move request) }
     list.next_cursor = .Some(next_cursor.clone())
     true
 }
@@ -67,6 +77,7 @@ pub fn RequestList.enqueue_into(mut list: RequestList, mut context: Context, lim
     let added: u64 = 0
     while added < limit {
         let .Some(request) = list.pending.pop_front() else { break }
+        let _ = context.requests.seeds.remove(request.unique_key)
         list.transferred.push(request.unique_key.clone())
         if add_at_depth(mut context.requests, move request, depth) { added += 1 }
     }
