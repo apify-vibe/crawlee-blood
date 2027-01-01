@@ -1,0 +1,90 @@
+/// Single hops through a proxy next to the same hop without one.
+namespace crawlee
+
+priv const LOOPBACK: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+priv fn loopback_proxy(port: u16) -> Option<Proxy> {
+    .Some(Proxy { url: "http://127.0.0.1:$port", allow_private_ips: true })
+}
+
+@timeout(ms: 30000)
+test "an upload that nobody reads ends with the timeout for the headers, with and without a proxy" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // The kernel accepts the connection into the backlog, and its buffers can't hold the payload.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let payload = Vec.filled<u8>(32_000_000, 'x')
+        for proxy in [Option<Proxy>.None, loopback_proxy(port)] {
+            let request = http.ClientRequest.post("http://127.0.0.1:$port/").with_bytes_body(payload.clone())
+                .with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 300, total_ms: 5000, idle_ms: 5000 })
+            let start = std.sys.Clock.now()
+            let sent = try send_hop(request, LOOPBACK, proxy)
+            let took_ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert sent is .Err(.Request { .. })
+            assert took_ms >= 250 && took_ms < 3000
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a body of tiny chunks is refused when its framing outgrows the limit, with and without a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for count in [1_000u64, 290_000] {
+            let answer = std.bytes.Bytes.new()
+            answer.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            for _ in 0..count { answer.push_str("1\r\na\r\n") }
+            answer.push_str("0\r\n\r\n")
+            for proxy in [Option<Proxy>.None, loopback_proxy(port)] {
+                scope {
+                    let server = fork {
+                        try {
+                            let peer = std.sys.Net.accept(listener)?
+                            defer std.sys.Net.close_quiet(move peer)
+                            let head = std.bytes.Bytes.new()
+                            let _ = std.sys.Net.recv(peer, mut head)?
+                            std.sys.Net.send(peer, answer)?
+                        }
+                    }
+                    let request = http.ClientRequest.get("http://127.0.0.1:$port/").with_max_response_bytes(300_000)
+                    let result = try send_hop(request, LOOPBACK, proxy)
+                    // A refused answer can break the server's last write.
+                    let _ = server.join_ok()
+                    match result {
+                        .Ok(response) => assert count == 1_000 && response.body.len() == count
+                        .Err(error) => assert count == 290_000 && error is .Response { kind: .BodyTooLarge { .. }, .. }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a cancelled hop says so, and doesn't blame the proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for proxy in [Option<Proxy>.None, loopback_proxy(port)] {
+            let was_cancelled = std.sync.Atomic.new(false)
+            scope {
+                let hop = fork {
+                    let result = try send_hop(http.ClientRequest.get("http://127.0.0.1:$port/"), LOOPBACK, proxy)
+                    was_cancelled.store(result is .Err(.Request { kind: .Cancelled, .. }), .SeqCst)
+                }
+                // The hop is connected and waits for an answer, which never comes.
+                let peer = try std.sys.Net.accept(listener)
+                std.tasks.Task.cancel(move hop)
+                match move peer {
+                    .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                    .Err(_) => assert false
+                }
+            }
+            assert was_cancelled.load(.SeqCst)
+        }
+    }
+}

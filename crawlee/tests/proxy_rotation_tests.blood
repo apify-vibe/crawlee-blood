@@ -221,3 +221,16 @@ test "in a full pool without a working proxy a new session replaces the least us
         }
     }
 }
+
+test "a function that looks at the session id can give a lookup another proxy than the page" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = proxied(ProxyConfiguration.from_function(url_from_arguments), 1)
+        let context = Context.new()
+        let .Some(lookup) = lookup_proxy(context, options, "key") else { assert false; return }
+        // The number is the same, but the lookup comes before the session, so it has no id.
+        assert lookup.url == "http://any-0.example"
+        let attempt = start_attempt(mut context, options, "key")
+        let .Some(used) = attempt.session else { assert false; return }
+        assert url_of(attempt) == "http://${used.session.id()}-0.example"
+    }
+}

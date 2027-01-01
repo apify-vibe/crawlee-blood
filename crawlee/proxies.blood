@@ -62,7 +62,8 @@ pub fn ProxyConfiguration.new(urls: [str]) -> ProxyConfiguration fails { Invalid
 
 /// Asks `choose` for the URL of each proxy. It gets the session id and a number. Each session has one
 /// number for life, and without a session pool each attempt gets the next one. The function has to
-/// give the same answer for the same arguments. An invalid URL fails the request for good.
+/// give the same answer for the same arguments. An invalid URL fails the request for good. The
+/// robots.txt lookup before a page comes before its session, so there the id is `None`.
 pub fn ProxyConfiguration.from_function(choose: fn(Option<str>, u64) -> str) -> ProxyConfiguration {
     ProxyConfiguration { choose: .Some(ProxyFunction { run: choose }) }
 }
@@ -128,8 +129,10 @@ priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: O
 }
 
 /// The proxy for the robots.txt lookup before the first hop, when the attempt has no session yet: the
-/// one whose turn is next, without taking the turn. So a new session, or an attempt without a session
-/// pool, goes on with the same proxy. Lookups after a redirect use the proxy of the attempt.
+/// one whose turn is next, without taking the turn. With a list, a new session, or an attempt without a
+/// session pool, goes on with the same proxy. The page gets another proxy than its lookup if its session
+/// isn't new, or if a function looks at the session id, which a lookup can't give it. Lookups after a
+/// redirect use the proxy of the attempt.
 priv fn lookup_proxy(context: Context, options: HttpCrawlerOptions, unique_key: str) -> Option<Proxy> {
     let .Some(config) = options.proxies else { return .None }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
@@ -156,7 +159,9 @@ priv fn note_proxy(mut context: Context, options: HttpCrawlerOptions, unique_key
 }
 
 /// Like `fetch_error`, but a proxy that refuses or can't be reached is a fault of the session, which
-/// would use the same one again. `send_through` reports it, and nothing else, as `Connect` or `Dns`.
+/// would use the same one again. So is a tunnel that fails before TLS is up. `open_through` reports
+/// these, and nothing else, as `Connect` or `Dns`. A connection that breaks later fails like one
+/// without a proxy: the session keeps its proxy, and its error score goes up.
 priv fn hop_failure(error: http.ClientError, message: str, proxy: Option<Proxy>) -> RouteError {
     let is_proxy = match error {
         .Request { kind, .. } => kind is .Connect(_) || kind is .Dns { .. }

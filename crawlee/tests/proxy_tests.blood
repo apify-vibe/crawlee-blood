@@ -12,8 +12,12 @@ priv enum ProxyMode {
     OnlyUser
     /// Sends this text instead.
     Answer(str)
+    /// Sends this text, also from the far end of a tunnel. A ~ stands for the byte 0xE9, which isn't UTF-8.
+    Raw(str)
     /// Agrees to a tunnel and closes the connection.
     Cut
+    /// Opens a tunnel whose far end reads the request and hangs up.
+    HangInTunnel
     /// Closes the connection without an answer.
     Hang
 }
@@ -61,9 +65,19 @@ priv fn run_proxy(listener: std.os.Fd, mode: ProxyMode) -> Vec<str>
             .Hang => ()
             .Answer(text) => std.sys.Net.send(peer, text)?
             .Cut => std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n\r\n")?
+            .Raw(text) => if request.starts_with("CONNECT ") {
+                std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
+                let _ = serve_tls(peer, .Some(text.clone())) ?? ""
+            } else {
+                std.sys.Net.send(peer, raw_bytes(text))?
+            }
+            .HangInTunnel => {
+                std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
+                let _ = serve_tls(peer, .None) ?? ""
+            }
             .Serve | .OnlyUser => if request.starts_with("CONNECT ") {
                 std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
-                let inner = serve_tls(peer) ?? ""
+                let inner = serve_tls(peer, .Some(http_reply("200 OK", "text/html", "<title>Behind TLS</title>"))) ?? ""
                 if !inner.is_empty() { requests.push("tunnel: $inner") }
             } else {
                 let path = path_of(request)
@@ -73,6 +87,11 @@ priv fn run_proxy(listener: std.os.Fd, mode: ProxyMode) -> Vec<str>
         }
     }
     requests
+}
+
+priv fn raw_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    [if b == '~' { 0xE9u8 } else { b } for b in bytes]
 }
 
 /// The path in "GET http://host/path HTTP/1.1".
@@ -111,8 +130,8 @@ priv fn test_identity() -> tls.ServerIdentity fails { tls.CertWriteError, tls.Se
     tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()), key.view_of(), ["shop.example"])?
 }
 
-/// Plays the site at the other end of the tunnel: reads one request and sends one page.
-priv fn serve_tls(peer: std.os.Fd) -> str
+/// Plays the site at the other end of the tunnel: reads one request and sends the answer, if any.
+priv fn serve_tls(peer: std.os.Fd, answer: Option<str>) -> str
     needs { std.sys.Net, std.sys.Random }
     fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
 {
@@ -120,25 +139,33 @@ priv fn serve_tls(peer: std.os.Fd) -> str
         let server = tls.Tls.open_server(tls.ServerConfig { identities: [test_identity()?], fallback: .Some(0), alpn: ["http/1.1"] })?
         defer tls.Tls.close_server(move server)
         let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
-        defer tls.Tls.close(move conn)
-        let sealed: Vec<u8> = []
-        while true {
-            let tx: Vec<u8> = []
-            let step = tls.Tls.step(conn, mut sealed, mut tx)?
-            std.sys.Net.send(peer, tx)?
-            if !(step is .NeedMore) { break }
-            receive_sealed(peer, mut sealed)?
-        }
-        let plain: Vec<u8> = []
-        while !is_complete(std.text.from_utf8_lossy(plain)) {
-            let tx: Vec<u8> = []
-            if tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)? is .NeedMore { receive_sealed(peer, mut sealed)? }
-        }
+        let request = read_tls(peer, conn) ?? ""
         let tx: Vec<u8> = []
-        tls.Tls.seal(conn, http_reply("200 OK", "text/html", "<title>Behind TLS</title>"), mut tx)?
+        if answer is .Some(text) && !request.is_empty() && (try tls.Tls.seal(conn, raw_bytes(text), mut tx)) is .Ok(_) {
+            let _ = tls.Tls.close_notify(move conn, mut tx)
+        } else {
+            tls.Tls.close(move conn)
+        }
         std.sys.Net.send(peer, tx)?
-        std.text.from_utf8_lossy(plain)
+        request
     }
+}
+
+priv fn read_tls(peer: std.os.Fd, conn: tls.Conn) -> str needs { std.sys.Net, tls.Tls } fails { std.sys.IoError, tls.Error } {
+    let sealed: Vec<u8> = []
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut sealed, mut tx)?
+        std.sys.Net.send(peer, tx)?
+        if !(step is .NeedMore) { break }
+        receive_sealed(peer, mut sealed)?
+    }
+    let plain: Vec<u8> = []
+    while !is_complete(std.text.from_utf8_lossy(plain)) {
+        let tx: Vec<u8> = []
+        if tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)? is .NeedMore { receive_sealed(peer, mut sealed)? }
+    }
+    std.text.from_utf8_lossy(plain)
 }
 
 priv fn receive_sealed(peer: std.os.Fd, mut sealed: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError, tls.Error } {
@@ -770,6 +797,257 @@ test "a critical error in the same batch doesn't hide that a proxy failed" {
                     // The session with the wrong login is gone, and the request won't get that login again.
                     assert [session.proxy_number ?? 99 for session in context.sessions.sessions] == [0u64]
                     assert context.proxies.failed.len() == 1
+                }
+            }
+        }
+    }
+}
+
+/// Refuses the request after its headers and returns everything that came.
+priv fn refuse_payload(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let received = std.bytes.Bytes.new()
+    while !(received.to_str() ?? "").contains("\r\n\r\n") {
+        if std.sys.Net.recv(peer, mut received)? == 0 { break }
+    }
+    std.sys.Net.send(peer, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+    while std.sys.Net.recv(peer, mut received)? > 0 { continue }
+    received.to_str() ?? ""
+}
+
+@timeout(ms: 20000)
+test "without a proxy a request with Expect keeps its payload until the server agrees" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = crawlee.Request.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/form")
+        request.method = "PUT"
+        request.payload = .Some("only after the server agrees")
+        request.headers.insert("Expect", "100-continue")
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([request])
+        scope {
+            let server = fork { refuse_payload(listener)? }
+            let stats = local_crawler(save_and_follow, 0).run(mut context)
+            let received = server.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(context) == ["417 no title"]
+            assert received.contains("Expect: 100-continue") && !received.contains("only after")
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a request with Expect is refused before anything goes to a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let request = crawlee.Request.new("http://shop.example/form")
+        request.method = "PUT"
+        request.payload = .Some("only after the server agrees")
+        request.headers.insert("expect", "100-continue")
+        for robots in [false, true] {
+            for concurrency in [1u64, 2] {
+                let crawler = pooled_crawler(["http://127.0.0.1:$port"], 1, robots, save_title_and_proxy)?
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([request.clone()])
+                let options = crawlee.HttpCrawlerOptions {
+                    client: LOCAL, timeout_ms: 2000, respect_robots_txt: robots, proxies: .Some(local_proxies(["http://127.0.0.1:$port"])?)
+                }
+                scope {
+                    let proxy = fork { run_proxy(listener, .Answer("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n"))? }
+                    let stats = crawler.run_concurrent(mut context, concurrency)
+                    let download = try crawlee.download(request, options, 10) { _ => true }
+                    stop_proxy(port)
+                    let requests = proxy.join()?
+                    assert requests.is_empty()
+                    assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                    assert recorded(context)[0].contains("Expect")
+                    assert download is .Err(.Permanent(_))
+                    assert context.sessions.sessions.is_empty() && context.proxies.next == 0
+                }
+            }
+        }
+    }
+}
+
+/// Fetches a page and crawls one with a robots lookup, while every answer names two addresses.
+priv fn refuse_two_locations(second: str, proxied: bool)
+    needs { std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let proxies: Option<crawlee.ProxyConfiguration> = .None
+    let proxy: Option<crawlee.Proxy> = .None
+    if proxied {
+        let config = local_proxies(["http://127.0.0.1:$port"])?
+        let rotation = crawlee.ProxyRotation.new()
+        proxy = .Some(rotation.pick(config))
+        proxies = .Some(config)
+    }
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, respect_robots_txt: true, proxies })
+    let site = if proxied { "http://shop.example" } else { "http://127.0.0.1:$port" }
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["$site/page"]))
+    let answer = "HTTP/1.1 302 Found\r\nLocation: /a\r\nlocation: $second\r\nContent-Length: 0\r\n\r\n"
+    scope {
+        let server = fork { run_proxy(listener, .Answer(answer.clone()))? }
+        let fetched = try crawlee.fetch("$site/start", 2000, LOCAL, 3, proxy)
+        let stats = crawler.run(mut context)
+        stop_proxy(port)
+        let requests = server.join()?
+        assert requests.len() == 2
+        assert fetched is .Err(.Request { kind: .InvalidUrl { .. }, .. })
+        // The robots.txt lookup fails for good, and nothing follows either address.
+        assert stats == crawlee.CrawlStats { requests_failed: 1 }
+    }
+}
+
+@timeout(ms: 20000)
+test "a redirect with two Location headers is refused, with and without a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for proxied in [false, true] {
+            for second in ["/b", "/a"] { refuse_two_locations(second, proxied)? }
+        }
+    }
+}
+
+priv fn save_everything(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let row = "${context.page.status} ${context.page.body}"
+    for header in context.page.headers.entries() {
+        // The length shows whether a byte that isn't UTF-8 was replaced.
+        row.push(" ${header.name}=${std.text.from_utf8_lossy(header.value)}/${header.value.len()}")
+    }
+    context.push_data(std.json.Value.Str(row))
+    .Ok(())
+}
+
+priv fn save_error_kind(_request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    let kind = match error {
+        .HandlerFailed(_) => "temporary"
+        .Permanent(_) => "permanent"
+        .Session(_) => "session"
+        _ => "other"
+    }
+    context.push_data(std.json.Value.Str(kind))
+}
+
+/// What a handler sees, or what kind of error it is, if the page's server sends `answer`.
+priv fn outcome_of(answer: str, method: str, scheme: str, proxied: bool) -> str
+    needs { std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_everything)
+    let proxies: Option<crawlee.ProxyConfiguration> = if proxied { .Some(local_proxies(["http://127.0.0.1:$port"])?) } else { .None }
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, max_request_retries: 0, proxies })
+    crawler.on_failed(save_error_kind)
+    let request = crawlee.Request.new(if proxied { "$scheme://shop.example/" } else { "http://127.0.0.1:$port/" })
+    request.method = method.clone()
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([request])
+    scope {
+        let server = fork { run_proxy(listener, .Raw(answer.clone()))? }
+        let _ = crawler.run(mut context)
+        stop_proxy(port)
+        let _ = server.join()?
+    }
+    let rows = recorded(context)
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+@timeout(ms: 60000)
+test "an answer means the same through a proxy and through a tunnel as without a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        let hint = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+        let hints = std.text.join([hint.clone() for _ in 0..8], "")
+        let answers = [
+            ok.clone(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=b\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil the end",
+            "HTTP/1.0 200 OK\r\n\r\nold",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\nno",
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+            "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n",
+            "HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\nno",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
+            "$hint$ok",
+            "HTTP/1.1 100 Continue\r\n\r\n$ok",
+            "$hints$ok",
+            "$hints$hint$ok",
+            "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n$ok",
+            "HTTP/1.1 103 Early Hints\r\nConnection: x, Upgrade\r\n\r\n$ok",
+            "HTTP/1.1 103 Early Hints\r\nContent-Length: 2\r\n\r\n$ok",
+            "HTTP/1.1 200 OK\r\nX-Name: caf~\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nX-Folded: a\r\n b\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nX-Empty:\r\nX-Spaces:  a b  \r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nBad Name: a\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nno colon\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok?",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length: two\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\nok",
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nshort",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nok\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nok",
+            "HTTP/2 200 OK\r\n\r\nok",
+            "garbage\r\n\r\n"
+        ]
+        let differences: Vec<str> = []
+        for answer in answers {
+            for method in ["GET", "HEAD", "POST"] {
+                let direct = outcome_of(answer, method, "http", false)?
+                for scheme in ["http", "https"] {
+                    let proxied = outcome_of(answer, method, scheme, true)?
+                    if proxied != direct { differences.push("$method $scheme ${std.json.Value.Str(answer.clone()).encode()}: direct $direct, proxied $proxied") }
+                }
+            }
+        }
+        assert std.text.join(differences, "\n") == ""
+    }
+}
+
+@timeout(ms: 20000)
+test "a failed tunnel costs the session its proxy, and a page that breaks off inside one doesn't" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for concurrency in [1u64, 2] {
+            for is_up in [false, true] {
+                let urls = ["http://user:secret@127.0.0.1:$port", "http://other:secret@127.0.0.1:$port"]
+                let crawler = pooled_crawler(urls, 1, false, save_title_and_proxy)?
+                let context = crawlee.Context.new()
+                let _ = context.add_requests(pages(["https://shop.example/"]))
+                scope {
+                    let proxy = fork { run_proxy(listener, if is_up { ProxyMode.HangInTunnel } else { ProxyMode.Cut })? }
+                    let stats = crawler.run_concurrent(mut context, concurrency)
+                    stop_proxy(port)
+                    let requests = proxy.join()?
+                    assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+                    assert requests.len() == 2
+                    // The retry has the same session and login only if the tunnel was up.
+                    assert requests[1].contains(LOGIN) == is_up
+                    assert context.sessions.sessions.len() == (if is_up { 1u64 } else { 0u64 })
+                    if is_up { assert context.sessions.sessions[0].error_score() == 2.0 }
                 }
             }
         }

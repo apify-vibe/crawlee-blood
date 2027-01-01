@@ -61,6 +61,7 @@ priv struct HopOptions {
     timeout_ms: u64
     max_redirects: u32
     respect_robots_txt: bool
+    has_proxies: bool
     client: http.ClientFetchConfig
 }
 
@@ -69,6 +70,7 @@ priv fn hop_options(options: HttpCrawlerOptions) -> HopOptions {
         timeout_ms: options.timeout_ms,
         max_redirects: options.max_redirects,
         respect_robots_txt: options.respect_robots_txt,
+        has_proxies: options.proxies is .Some(_),
         client: options.client
     }
 }

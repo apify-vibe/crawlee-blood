@@ -43,8 +43,8 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
     let hops: u32 = 0
     loop {
         let response = send_hop(request, config, proxy)?
-        let location = response.header("location") ?? ""
-        if !http.is_redirect(response.status) || location.is_empty() { return response }
+        let location = if http.is_redirect(response.status) { redirect_location(request, response.headers)? } else { "" }
+        if location.is_empty() { return response }
         if hops >= max_redirects {
             fail hop_error(request, .TooManyRedirects { max: std.num.min(max_redirects, 255).to_u8() })
         }
@@ -54,5 +54,16 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
         }
         request = move next
         hops += 1
+    }
+}
+
+/// Empty without a `Location`. Two of them are refused, as in pkg/http, because a client and a proxy
+/// could choose different ones.
+priv fn redirect_location(request: http.ClientRequest, headers: http.ClientHeaders) -> str fails { http.ClientError } {
+    let locations = headers.entries().to_vec().filter { header => std.text.ascii_lower_str(header.name) == "location" }
+    if locations.len() > 1 { fail hop_error(request, .InvalidUrl { detail: "multiple Location headers" }) }
+    if locations.is_empty() { return "" }
+    std.text.from_utf8_slice(locations[0].value.view_of()) catch {
+        _ => fail hop_error(request, .InvalidUrl { detail: "Location header isn't UTF-8" })
     }
 }

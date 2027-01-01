@@ -25,6 +25,8 @@ priv struct ProxyReply {
     rx: std.bytes.Bytes
     /// How much of the body has been handed out.
     taken: u64 = 0
+    /// How much of a chunked body has been read, with the framing.
+    wire: u64 = 0
     total_at: u64
 }
 
@@ -69,7 +71,7 @@ priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig
     let bytes = request_bytes(request, url, endpoint)?
     let rx = std.bytes.Bytes.new()
     let head_at = deadline_after(std.sys.Clock.now(), request.timeout.headers_ms, total_at)
-    let answer = try ask(mut stream, mut rx, request, proxy, bytes.view_of(), head_at, total_at)
+    let answer = try ask(mut stream, mut rx, request, proxy, bytes.view_of(), head_at)
     // Outside a tunnel a proxy that hangs up without a word has refused. A slow answer can be the page's.
     if url.scheme is .Http && rx.is_empty() && std.sys.Clock.now() < head_at {
         if answer is .Err(error) { fail unreachable_by(error) }
@@ -80,12 +82,7 @@ priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig
         fail proxy_refusal(request, proxy, head.status)
     }
     if head.framing is .Sized { len } && len > request.max_response_bytes { fail too_large(request, head.status, len) }
-    let headers = http.ClientHeaders.new()
-    for line in head.headers.split("\r\n") {
-        if line.is_empty() { continue }
-        let colon = line.find(":") ?? fail bad_reply(request, proxy)
-        headers.append(line[0..colon].clone(), line[colon + 1..].trim().clone()) catch { _ => fail bad_reply(request, proxy) }
-    }
+    let headers = parse_headers(head.lines) catch { _ => fail bad_reply(request, proxy) }
     ProxyReply { stream, status: head.status, headers, framing: head.framing, decoder: http.ChunkedDecoder.new(), rx, total_at }
 }
 
@@ -96,12 +93,12 @@ priv fn ask(
     proxy: Proxy,
     bytes: [u8],
     head_at: u64,
-    total_at: u64,
-) -> http.ReplyHead
+) -> ProxyHead
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
     fails { http.ClientError }
 {
-    send(mut stream, bytes, total_at) catch { error => fail lost(request, proxy, error) }
+    // As in pkg/http, the time for the headers starts with the upload.
+    send(mut stream, bytes, head_at) catch { error => fail lost(request, proxy, error) }
     read_head(mut stream, mut rx, request, proxy, request.method is .Head, head_at)?
 }
 
@@ -123,11 +120,15 @@ priv fn next_chunk(mut reply: ProxyReply, request: http.ClientRequest, proxy: Pr
             }
             .Chunked => {
                 if reply.decoder.is_done() { return .None }
-                let used = reply.decoder.feed_bounded(reply.rx.view_of(), mut chunk, max) catch {
-                    http.BodyTooLarge { len, .. } => fail too_large(request, reply.status, len)
+                let used = reply.decoder.feed_bounded(reply.rx.view_of(), mut chunk, max - reply.taken) catch {
+                    http.BodyTooLarge { len, .. } => fail too_large(request, reply.status, reply.taken + len)
                     _ => fail bad_reply(request, proxy)
                 }
                 drop_front(mut reply.rx, used)
+                reply.wire += used
+                // Many tiny chunks can be far longer than the body in them.
+                let wire = if reply.decoder.is_done() { reply.wire } else { reply.wire + reply.rx.len() }
+                if wire > max && wire - max > http.MAX_REPLY_HEAD { fail too_large(request, reply.status, wire) }
             }
             .UntilClose => {
                 chunk.push_bytes(reply.rx.view_of())
@@ -136,6 +137,7 @@ priv fn next_chunk(mut reply: ProxyReply, request: http.ClientRequest, proxy: Pr
         }
         reply.taken += chunk.len()
         if reply.taken > max { fail too_large(request, reply.status, reply.taken) }
+        if reply.status == 205 && !chunk.is_empty() { fail bad_reply(request, proxy) }
         if !chunk.is_empty() { return .Some(chunk) }
         if reply.framing is .Chunked && reply.decoder.is_done() { return .None }
         let idle_at = deadline_after(std.sys.Clock.now(), request.timeout.idle_ms, reply.total_at)
@@ -269,6 +271,51 @@ priv fn receive_bytes(mut stream: ProxyStream, mut rx: std.bytes.Bytes, deadline
     false
 }
 
+priv struct ProxyHead {
+    status: u16
+    framing: http.BodyFraming
+    /// The header lines as they came, because a value doesn't have to be UTF-8.
+    lines: Vec<u8>
+}
+
+priv fn parse_head(bytes: [u8], head_only: bool) -> ProxyHead fails { http.BadReply } {
+    let span = http.parse_reply_head_span(bytes, head_only) catch {
+        _ => {
+            // This one also joins folded lines, but it replaces bytes that aren't UTF-8.
+            let head = http.parse_reply_head(bytes, head_only)?
+            return ProxyHead { status: head.status, framing: head.framing, lines: std.bytes.of_str(head.headers) }
+        }
+    }
+    ProxyHead { status: span.status, framing: span.framing, lines: bytes[span.head_start..span.head_end].to_vec() }
+}
+
+priv fn parse_headers(lines: [u8]) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        let (from, to) = (std.num.min(colon + 1, end), end)
+        while from < to && http.is_ows(lines[from]) { from += 1 }
+        while to > from && http.is_ows(lines[to - 1]) { to -= 1 }
+        headers.append_bytes(std.text.from_utf8_lossy(lines[at..colon]), lines[from..to])?
+        at = end + 2
+    }
+    headers
+}
+
+/// Whether an interim answer announces the end of the connection or another protocol. pkg/http refuses
+/// that, because the real answer couldn't follow.
+priv fn ends_connection(head: ProxyHead) -> bool {
+    let .Ok(headers) = try parse_headers(head.lines) else { return true }
+    for value in headers.get_all("Connection") {
+        for token in std.text.ascii_lower_str(value).split(",") {
+            if token.trim() == "close" || token.trim() == "upgrade" { return true }
+        }
+    }
+    false
+}
+
 /// Reads up to the end of the response's head and leaves what follows in `rx`.
 priv fn read_head(
     mut stream: ProxyStream,
@@ -277,7 +324,7 @@ priv fn read_head(
     proxy: Proxy,
     head_only: bool,
     deadline: u64,
-) -> http.ReplyHead
+) -> ProxyHead
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
     fails { http.ClientError }
 {
@@ -285,9 +332,10 @@ priv fn read_head(
     let interim: u64 = 0
     while interim <= MAX_INTERIM_REPLIES && rx.len() <= http.MAX_REPLY_HEAD {
         if (try http.scan_head(rx.view_of(), mut scanned)) is .Ok(end) {
-            let head = http.parse_reply_head(rx.view_of()[0..end], head_only) catch { _ => fail bad_reply(request, proxy) }
+            let head = parse_head(rx.view_of()[0..end], head_only) catch { _ => fail bad_reply(request, proxy) }
             drop_front(mut rx, end)
             if head.status >= 200 || head.status == 101 { return head }
+            if ends_connection(head) { fail bad_reply(request, proxy) }
             scanned = 0
             interim += 1
             continue
@@ -324,6 +372,7 @@ priv fn dial_proxy(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEnd
         let timeout = std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
         if (try std.sys.Net.connect(targets[i], .Some(timeout))) is .Ok(fd) { return fd }
     }
+    if std.tasks.scope_cancelled() { fail hop_error(request, .Cancelled) }
     fail hop_error(request, .Connect { detail: "can't connect to proxy $proxy" })
 }
 
@@ -418,6 +467,7 @@ priv fn bad_reply(request: http.ClientRequest, proxy: Proxy) -> http.ClientError
 
 /// What a broken connection means for a retry. Only a fault in TLS itself stays.
 priv fn lost(request: http.ClientRequest, proxy: Proxy, error: tls.Error) -> http.ClientError {
+    if std.tasks.scope_cancelled() { return hop_error(request, .Cancelled) }
     match error {
         .Io { fault } => {
             let reason = if fault.kind is .TimedOut { "timed out" } else { "was lost" }

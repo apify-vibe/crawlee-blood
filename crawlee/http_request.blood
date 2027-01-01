@@ -38,6 +38,10 @@ priv fn wire_request(request: Request, config: HopOptions) -> http.ClientRequest
     if wire.body.is_empty() && wire.headers.contains("Expect") {
         fail RouteError.Permanent { message: "Expect requires a nonempty payload" }
     }
+    // The hop through a proxy doesn't wait for the server before it sends the payload.
+    if config.has_proxies && wire.headers.contains("Expect") {
+        fail RouteError.Permanent { message: "Expect doesn't work with a proxy" }
+    }
     if config.respect_robots_txt {
         wire.headers.set("User-Agent", ROBOTS_AGENT) catch {
             _ => fail RouteError.Permanent { message: "Invalid User-Agent" }
