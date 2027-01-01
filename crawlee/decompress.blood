@@ -82,7 +82,8 @@ priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails 
 }
 
 /// HTTP's `deflate` is a zlib stream, but some servers send the raw one without its header and checksum.
-/// A raw stream can't look like the header: it would start with a stored block with a padding bit set.
+/// A raw stream that looks like the header would start with a stored block whose padding isn't zero.
+/// The format allows that, but compressors write zeros.
 priv fn inflate_body(body: [u8], max_bytes: u64) -> Vec<u8> fails { std.compress.deflate.Error } {
     let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
     let is_zlib = body.len() >= 2 && (body[0] & 0x0f) == 8 && std.bytes.load_u16_be(body, 0) % 31 == 0
