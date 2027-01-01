@@ -6,6 +6,7 @@ The other 35 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
+By default both Crawlees use a session pool and BLOOD doesn't. BLOOD's sessions have tests of their own.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
 Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and a row with the title T was saved.
@@ -13,11 +14,11 @@ Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and 
 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
-It covers HTTP crawls only, not `BrowserCrawler`.
+It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
 
-## Not built yet (5)
+## Not built yet
 
-BLOOD lacks the feature.
+BLOOD lacks the feature. 5 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -27,9 +28,9 @@ BLOOD lacks the feature.
 | link: empty query | `a 200 "A"`<br>`b 200 "B"`<br>`b? 200 "B"`<br>GET `a, b, b?` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
 | link: trailing slash | `a 200 "A"`<br>`b 200 "B"`<br>`b/ 200 "B"`<br>GET `a, b, b/` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
 
-## Different on purpose (12)
+## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 12 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -46,9 +47,9 @@ BLOOD differs from at least one Crawlee, and there is a reason for it.
 | 429 with Retry-After: 3600 | no row, no failure<br>GET `a` | `a failed`<br>`b 200 "B"`<br>GET `a b a a a a a a a a a` | `a failed`<br>`b 200 "B"`<br>GET `a b a` | BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. Both Crawlees ignore the header and give up on `a`. |
 | robots.txt | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page. |
 
-## The two Crawlees disagree (18)
+## The two Crawlees disagree
 
-BLOOD does the same as one of them.
+BLOOD does the same as one of them. 18 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|

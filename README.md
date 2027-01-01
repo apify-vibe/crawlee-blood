@@ -494,8 +494,10 @@ Chromium tab and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
-This port lacks proxies and adaptive crawling.
-See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
+This port lacks proxies and adaptive crawling. Links that differ only in
+query order, `utm_` parameters or a trailing slash are fetched more than once.
+See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates,
+and [how the behavior differs](docs/parity.md) from Crawlee for Python and JavaScript.
 
 ## Local crawl benchmarks
 

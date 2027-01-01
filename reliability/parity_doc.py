@@ -18,6 +18,7 @@ The other {different} are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
+By default both Crawlees use a session pool and BLOOD doesn't. BLOOD's sessions have tests of their own.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
 Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and a row with the title T was saved.
@@ -25,7 +26,7 @@ Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and 
 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
-It covers HTTP crawls only, not `BrowserCrawler`.
+It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
 """
 
 
@@ -41,7 +42,8 @@ def render(recorded):
         rows = {name: seen for name, seen in different.items() if seen["verdict"] == verdict}
         if not rows:
             continue
-        parts.append(f"## {title} ({len(rows)})\n\n{text}\n")
+        # No number in the heading, because gaps.md links to it.
+        parts.append(f"## {title}\n\n{text} {len(rows)} scenarios.\n")
         parts.append("| Scenario | BLOOD | Python | JavaScript | Why |\n|---|---|---|---|---|")
         for name, seen in rows.items():
             parts.append(f"| {name} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |")
