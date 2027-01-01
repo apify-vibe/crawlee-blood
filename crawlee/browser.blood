@@ -109,7 +109,11 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (Contex
     let handler = crawler.handler
     let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, save) { request, inner =>
         match try rendered_text(port, request.url) {
-            .Ok(text) => handler(request, text, mut inner).clone()
+            .Ok(text) => {
+                let call = begin_handler(mut inner, std.sys.Clock.now())
+                let returned = handler(request, text, mut inner).clone()
+                end_handler(mut inner, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
+            }
             .Err(error) => .Err(.HandlerFailed { message: error.message.clone() })
         }
     }
@@ -154,10 +158,9 @@ priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context, 
         let outcome = match move page {
             .Ok(.None) => Result<(), RouteError>.Err(.Skipped { message: "Disallowed by robots.txt" })
             .Ok(.Some(text)) => {
-                let start = begin_writes(mut context)
-                let result = handler(request, text, mut context).clone()
-                end_writes(mut context, start, result)
-                result
+                let call = begin_handler(mut context, std.sys.Clock.now())
+                let returned = handler(request, text, mut context).clone()
+                end_handler(mut context, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }

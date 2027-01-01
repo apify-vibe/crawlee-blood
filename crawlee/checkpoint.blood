@@ -99,7 +99,7 @@ pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Con
 {
     let saver = open_saver(context, options)?
     let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, current, until) }) { request, inner =>
-        try crawler.router.dispatch(request, mut inner)
+        call_router(crawler, request, mut inner)
     }
     raise_failure(saver)?
     stats

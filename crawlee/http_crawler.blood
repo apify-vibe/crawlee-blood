@@ -34,6 +34,9 @@ pub struct HttpCrawlerOptions {
     pub max_depth: u64 = u64.MAX
     /// Counts for each redirect hop, see `fetch`.
     pub timeout_ms: u64 = 30_000
+    /// How long a request handler may take, without fetching and parsing the page. See
+    /// `CrawlerOptions.request_handler_timeout_ms`.
+    pub request_handler_timeout_ms: u64 = 60_000
     pub max_redirects: u32 = 10
     /// Look up the CrawleeBlood rules once per origin before fetching a page.
     pub respect_robots_txt: bool = false
@@ -453,12 +456,14 @@ priv fn dispatch_page(
         }
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
-            let start = begin_writes(mut context)
+            let call = begin_handler(mut context, std.sys.Clock.now())
             let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), request_url: request.url.clone(), page, session }
-            let outcome = try crawler.router.dispatch(request, mut visit)
+            let returned = try crawler.router.dispatch(request, mut visit)
             let HttpContext { crawl, session: marked, .. } = move visit
             context = crawl
-            end_writes(mut context, start, outcome)
+            let outcome = end_handler(
+                mut context, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now(),
+            )
             keep_session(mut context, move marked, outcome)
             outcome
         }

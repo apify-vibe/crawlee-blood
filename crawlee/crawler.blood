@@ -26,6 +26,10 @@ pub struct CrawlerOptions {
     pub max_requests: u64 = u64.MAX
     /// Seeds are at depth zero. Each handler adds requests one level deeper.
     pub max_depth: u64 = u64.MAX
+    /// How long a request handler may take. A handler can't be interrupted, so the crawler checks the
+    /// time when it returns. If it took longer, its writes are undone and the attempt counts as
+    /// `HandlerFailed`. Zero means no limit. `BasicCrawler.run` has no clock and never applies it.
+    pub request_handler_timeout_ms: u64 = 60_000
 }
 
 /// The result of one `run`.
@@ -107,22 +111,32 @@ pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request,
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
-/// Crawls queued requests and handler additions within this run's limits.
+/// Crawls queued requests and handler additions within this run's limits. Its clock stands still, so
+/// `request_handler_timeout_ms` has no effect. Use `run_timed` to apply it.
 pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
     provide { std.sys.Clock.Fixed } {
         crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
-            try crawler.router.dispatch(request, mut inner)
+            call_router(crawler, request, mut inner)
         }
     }
 }
 
-/// Crawls queued requests using `std.sys.Clock` for request durations, periodic logs, and checkpoints.
+/// Crawls queued requests using `std.sys.Clock` for request durations, the time limit of handlers,
+/// periodic logs, and checkpoints.
 pub fn BasicCrawler.run_timed(crawler: BasicCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Clock }
 {
     crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
-        try crawler.router.dispatch(request, mut inner)
+        call_router(crawler, request, mut inner)
     }
+}
+
+priv fn call_router(crawler: BasicCrawler, request: Request, mut context: Context) -> Result<(), RouteError>
+    needs { std.sys.Clock }
+{
+    let call = begin_handler(mut context, std.sys.Clock.now())
+    let outcome = try crawler.router.dispatch(request, mut context)
+    end_handler(mut context, call, move outcome, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
 }
 
 /// Crawls queued requests with an inline handler closure that may use `std.sys.Clock`.
@@ -143,9 +157,11 @@ pub fn BasicCrawler.run_timed_with(
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, crawler.options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let start = begin_writes(mut context)
-        let outcome = handle(request, mut context)
-        end_writes(mut context, start, outcome)
+        let call = begin_handler(mut context, std.sys.Clock.now())
+        let returned = handle(request, mut context)
+        let outcome = end_handler(
+            mut context, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now(),
+        )
         finish_attempt(
             mut context, mut stats, mut limits, crawler.options.max_request_retries, crawler.on_failure,
             request, attempt, .None, outcome, std.sys.Clock.now(),
@@ -157,7 +173,8 @@ pub fn BasicCrawler.run_timed_with(
     stats
 }
 
-/// The sequential loop. `handle` is one attempt at one request, and `save` is `save_if_due`.
+/// The sequential loop. `handle` is one attempt at one request, which calls the handler between
+/// `begin_handler` and `end_handler`. `save` is `save_if_due`.
 priv fn crawl_timed(
     mut context: Context,
     options: CrawlerOptions,
@@ -176,9 +193,7 @@ priv fn crawl_timed(
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let start = begin_writes(mut context)
         let outcome = handle(request, mut context)
-        end_writes(mut context, start, outcome)
         finish_attempt(
             mut context, mut stats, mut limits, options.max_request_retries, on_failure,
             request, attempt, .None, outcome, std.sys.Clock.now(),

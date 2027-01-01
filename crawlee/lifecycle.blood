@@ -50,6 +50,43 @@ priv fn begin_request_attempt(mut context: Context, mut request: Request, now_ns
     RequestAttempt { unique_key: request.unique_key.clone(), started_at_ns: now_ns }
 }
 
+/// One call of a request handler: where its writes begin and when it started.
+@derive(Copy)
+priv struct HandlerCall {
+    writes: Checkpoint
+    started_at_ns: u64
+}
+
+/// Single point before a request handler runs, in every crawler. Call it after the page is loaded, so
+/// that fetching and waiting for other handlers don't count toward the handler's time.
+priv fn begin_handler(mut context: Context, now_ns: u64) -> HandlerCall {
+    HandlerCall { writes: begin_writes(mut context), started_at_ns: now_ns }
+}
+
+/// Single point after a request handler returned, in every crawler. Keeps or undoes its writes, and
+/// returns what the attempt came to.
+///
+/// A handler that succeeds after more than `limit_ms` fails here. BLOOD can't stop one while it runs:
+/// `with_timeout` waits until its body returns, and a task may not borrow or take over the context. An
+/// error that comes late stays as it is, because its writes are undone anyway, and a stop or a skip
+/// that the handler asked for shouldn't turn into a retry. A limit of zero means no limit.
+priv fn end_handler(
+    mut context: Context,
+    call: HandlerCall,
+    move outcome: Result<(), RouteError>,
+    limit_ms: u64,
+    now_ns: u64,
+) -> Result<(), RouteError> {
+    let took_ns = now_ns - std.num.min(now_ns, call.started_at_ns)
+    if outcome is .Ok(_) && limit_ms > 0 && took_ns > to_ns(limit_ms) {
+        // Rounded up, so that the message never shows a time within the limit.
+        let took_ms = (took_ns - 1) / 1_000_000 + 1
+        outcome = .Err(.HandlerFailed { message: "Request handler timed out: it took $took_ms ms, the limit is $limit_ms ms" })
+    }
+    end_writes(mut context, call.writes, outcome)
+    outcome
+}
+
 /// Single request result boundary for every crawler (`BasicCrawler`, `HttpCrawler`, `BrowserCrawler`).
 /// Future session and proxy error-scoring and retirement hooks attach here.
 priv fn complete_request_attempt(mut context: Context, outcome: RequestOutcome) {

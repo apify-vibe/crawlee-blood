@@ -1,0 +1,455 @@
+/// The time limit of request handlers.
+///
+/// A handler in a router has no clock, so these tests slow it down in three ways. Closures of
+/// `run_timed_with` sleep on the test clock. `SteppingClock` moves on with each reading, so every
+/// handler takes exactly one step. And `burn` keeps a handler really busy, on the live clock.
+namespace crawlee.tests
+
+priv fn timed_out(took_ms: u64, limit_ms: u64) -> str {
+    "Request handler timed out: it took $took_ms ms, the limit is $limit_ms ms"
+}
+
+priv fn check_undone(mut request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    assert error == .HandlerFailed { message: timed_out(101, 100) }
+    assert request.retry_count == 0
+    assert recorded(context) == ["exact"]
+    assert context.store.get("latest") == .Some(std.json.Value.Str("exact"))
+    assert context.store.get("new") is .None
+    record(mut context, "retrying")
+    .Ok(())
+}
+
+test "a handler may take as long as the limit, and a late success is undone and retried" {
+    provide { std.sys.Clock.Test } {
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 100, max_request_retries: 3 }
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+        crawler.on_retry(check_undone)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("exact"), keyed("late")])
+        let added: Vec<u64> = []
+        let stats = crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, request.unique_key)
+            if request.unique_key == "exact" || request.unique_key == "late" {
+                inner.store.set("latest", std.json.Value.Str(request.unique_key.clone()))
+            }
+            if request.unique_key == "late" {
+                inner.store.set("new", std.json.Value.Null)
+                added.push(inner.add_requests([keyed("child")]))
+            }
+            let is_late = request.unique_key == "late" && request.retry_count == 0
+            std.time.sleep(std.time.nanos(if is_late { 100_000_001 } else { 100_000_000 }))
+            .Ok(())
+        }
+        assert stats == crawlee.CrawlStats { requests_finished: 3, retries: 1 }
+        // The link was new both times, so the first attempt didn't leave it in the queue.
+        assert added == [1, 1]
+        assert recorded(context) == ["exact", "retrying", "late", "child"]
+        assert context.store.get("latest") == .Some(std.json.Value.Str("late"))
+        assert context.store.get("new") == .Some(std.json.Value.Null)
+        assert context.statistics.retry_histogram() == [2, 1]
+        assert context.statistics.error_tracker.total() == 0
+        assert context.statistics.error_tracker_retry.total() == 1
+    }
+}
+
+test "a handler that is always late uses up the retries and fails once" {
+    provide { std.sys.Clock.Test } {
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 1000, max_request_retries: 2, max_requests: 1, max_depth: 1 }
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("slow"), keyed("over the limit of one request")])
+        let attempts: u64 = 0
+        let stats = crawler.run_timed_with(mut context) { _, inner =>
+            attempts += 1
+            record(mut inner, "row")
+            assert inner.add_requests([keyed("child")]) == 1
+            std.time.sleep(std.time.seconds(3))
+            .Ok(())
+        }
+        assert attempts == 3
+        assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 2 }
+        assert recorded(context) == ["slow failed: ${timed_out(3000, 1000)}"]
+        // Neither a row nor a link is left, and the other seed still waits for the next run.
+        assert context.add_requests([keyed("child")]) == 1
+        let snap = context.statistics.snapshot(std.sys.Clock.now())
+        assert snap.requests_succeeded == 0 && snap.requests_failed == 1 && snap.requests_retries == 1
+        assert snap.request_retry_histogram == [0, 0, 1]
+        assert snap.request_total_failed_duration_ms == 3000
+        assert context.statistics.error_tracker.total() == 1
+        assert context.statistics.error_tracker_retry.total() == 2
+        assert crawler_with(visit).run(mut context) == crawlee.CrawlStats { requests_finished: 2 }
+    }
+}
+
+test "an error that comes late keeps its meaning" {
+    provide { std.sys.Clock.Test } {
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 1000, max_request_retries: 1 }
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed(key) for key in ["skip", "permanent", "failed", "critical", "never"]])
+        let stats = crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, "row")
+            std.time.sleep(std.time.seconds(5))
+            let message = "own message"
+            match request.unique_key {
+                "skip" => .Err(.Skipped { message })
+                "permanent" => .Err(.Permanent { message })
+                "critical" => .Err(.Critical { message })
+                _ => .Err(.HandlerFailed { message })
+            }
+        }
+        assert stats == crawlee.CrawlStats {
+            critical_error: .Some("own message"), requests_skipped: 1, requests_failed: 1, retries: 1
+        }
+        assert recorded(context) == ["permanent failed: own message"]
+        // The interrupted request and those behind it are still there.
+        assert crawler_with(visit).run(mut context) == crawlee.CrawlStats { requests_finished: 3 }
+        assert recorded(context) == ["permanent failed: own message", "critical", "never", "failed"]
+    }
+}
+
+test "the default limit is 60 seconds, and zero means no limit" {
+    assert crawlee.HttpCrawlerOptions {}.request_handler_timeout_ms == 60_000
+    provide { std.sys.Clock.Test } {
+        for (options, expected) in [
+            (crawlee.CrawlerOptions { max_request_retries: 0 }, crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }),
+            (crawlee.CrawlerOptions { max_request_retries: 0, request_handler_timeout_ms: 0 }, crawlee.CrawlStats { requests_finished: 2 }),
+            (crawlee.CrawlerOptions { max_request_retries: 0, request_handler_timeout_ms: u64.MAX }, crawlee.CrawlStats { requests_finished: 2 }),
+        ] {
+            let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([keyed("60 s"), keyed("longer")])
+            let stats = crawler.run_timed_with(mut context) { request, _ =>
+                std.time.sleep(std.time.millis(if request.unique_key == "60 s" { 60_000 } else { 60_001 }))
+                .Ok(())
+            }
+            assert stats == expected
+        }
+    }
+}
+
+/// Moves on by `step` nanoseconds with each reading, and by the whole time of a sleep.
+priv layer SteppingClock(step: u64): std.sys.Clock {
+    let time: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn now() -> u64 {
+        time.with_mutex { mut at =>
+            at += step
+            at
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        time.with_mutex { mut at => at += std.num.max(d.ns, 0).to_u64() }
+    }
+}
+
+priv fn save_with_child(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    context.store.set("from the handler", std.json.Value.Null)
+    let _ = context.add_requests([keyed("${request.unique_key}/child")])
+    visit(request, mut context)
+}
+
+test "timed runs and checkpoints apply the limit, and a run without a clock doesn't" {
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(save_with_child)
+    let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 1, max_request_retries: 1, max_depth: 1 }
+    let crawler = crawlee.BasicCrawler.new(move router, options)
+    crawler.on_failed(note_failure)
+
+    let untimed = crawlee.Context.new()
+    let _ = untimed.add_requests([keyed("a")])
+    assert crawler.run(mut untimed) == crawlee.CrawlStats { requests_finished: 2 }
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed, SteppingClock(1_000_000) } {
+        let on_time = crawlee.Context.new()
+        let _ = on_time.add_requests([keyed("a")])
+        assert crawler.run_timed(mut on_time) == crawlee.CrawlStats { requests_finished: 2 }
+    }
+    provide { std.sys.MemFs, std.sys.Random.Fixed, SteppingClock(1_000_001) } {
+        let late = crawlee.Context.new()
+        let _ = late.add_requests([keyed("a")])
+        let failed = crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+        assert crawler.run_timed(mut late) == failed
+
+        let saved = crawlee.Context.new()
+        let _ = saved.add_requests([keyed("a")])
+        let every_time = crawlee.CheckpointOptions { storage_dir: "storage", interval_ms: 0 }
+        assert crawler.run_with_checkpoints(mut saved, every_time)? == failed
+        let loaded = crawlee.Context.load("storage")?
+        assert recorded(loaded) == ["a failed: ${timed_out(2, 1)}"]
+        assert loaded.store.get("from the handler") is .None
+        assert loaded.statistics.requests_failed() == 1
+        // The failed seed counts as handled, and its link was never saved.
+        assert loaded.add_requests([keyed("a"), keyed("a/child")]) == 1
+    }
+}
+
+priv fn stepping_crawler(limit_ms: u64, respect_robots_txt: bool) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_and_follow)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        max_request_retries: 1, max_depth: 0, client: LOCAL, respect_robots_txt, request_handler_timeout_ms: limit_ms
+    })
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+/// Every handler takes one step of the clock, which is just over a millisecond.
+@timeout(ms: 30000)
+test "every loop of the HTTP crawler applies the limit to the handler's own time" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.MemFs, SteppingClock(1_000_001), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for mode in ["sequential", "concurrent", "robots", "concurrent robots", "autoscaled"] {
+            for limit_ms in [2u64, 1] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+                defer std.sys.Net.close_quiet(move listener)
+                let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+                let crawler = stepping_crawler(limit_ms, mode.contains("robots"))
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 0..5])
+                let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 4, max_concurrency: 4 })
+                scope {
+                    let server = fork { serve_site(listener)? }
+                    let stats = match mode {
+                        "autoscaled" => crawler.run_autoscaled(mut context, mut pool)
+                        "sequential" | "robots" => crawler.run(mut context)
+                        _ => crawler.run_concurrent(mut context, 4)
+                    }
+                    let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                    let hits = server.join()?
+                    let _ = stop?
+                    hits.retain { path => path != "/robots.txt" }
+                    let rows = recorded(context)
+                    if limit_ms == 2 {
+                        assert stats == crawlee.CrawlStats { requests_finished: 5 }
+                        assert rows == ["200 Page $n" for n in 0..5]
+                        assert hits.len() == 5
+                    } else {
+                        assert stats == crawlee.CrawlStats { requests_failed: 5, retries: 5 }
+                        assert rows == ["$site/page/$n failed: ${timed_out(2, 1)}" for n in 0..5]
+                        assert hits.len() == 10
+                        assert context.statistics.requests_failed() == 5
+                        assert context.statistics.error_tracker_retry.total() == 5
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a late handler of a POST request fails without a second request" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, SteppingClock(1_000_001), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let context = crawlee.Context.new()
+            let request = crawlee.Request.with_key("$site/page/1", "post")
+            request.method = "POST"
+            let _ = context.add_requests([request])
+            scope {
+                let server = fork { serve_site(listener)? }
+                let stats = stepping_crawler(1, false).run_concurrent(mut context, concurrency)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                assert hits == ["/page/1"]
+                assert recorded(context) == ["post failed: ${timed_out(2, 1)}"]
+            }
+        }
+    }
+}
+
+priv fn burn(rounds: u64) -> u64 {
+    let word: u64 = 1
+    for i in 0..rounds { word = std.u64.black_box(word ^ (word << 7) ^ i) ^ (word >> 9) }
+    word
+}
+
+/// How many rounds keep this machine busy for at least about `ms`. The fastest of five samples counts,
+/// because other programs can only slow one down.
+priv fn rounds_for(ms: u64) -> u64 needs { std.sys.Clock } {
+    let sample: u64 = 4_000_000
+    let fastest = u64.MAX
+    for _ in 0..5 {
+        let start = std.sys.Clock.now()
+        let _ = burn(sample)
+        fastest = std.num.min(fastest, std.sys.Clock.now() - start)
+    }
+    sample * ms / std.num.max(fastest / 1000, 1) * 1000
+}
+
+/// Keeps the handler busy for the number of rounds that the test stored.
+priv fn stay_busy(mut context: crawlee.Context) {
+    let rounds = (context.store.get("rounds") ?? .Null).as_u64() ?? 0
+    context.store.set("burned", std.json.Value.from_u64(burn(rounds) % 2))
+}
+
+/// Takes long on the first attempt at page 1, after it has saved everything.
+priv fn slow_at_first(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let _ = save_and_follow(request, mut context)
+    if context.session is .Some(session) { context.push_data(std.json.Value.Str("score ${session.error_score()}")) }
+    if request.url.ends_with("/page/1") && request.retry_count == 0 { stay_busy(mut context.crawl) }
+    .Ok(())
+}
+
+/// Its handler may take 300 ms.
+priv fn busy_crawler(session_pool: Option<crawlee.SessionPoolOptions>) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(slow_at_first)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        max_request_retries: 1, max_depth: 0, client: LOCAL, request_handler_timeout_ms: 300, session_pool
+    })
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+/// Like `serve_site`, but each page takes longer than handlers may.
+priv fn serve_slowly(listener: std.os.Fd, delay_ms: i64) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    loop {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        if path != "/stop" { std.time.sleep(std.time.millis(delay_ms)) }
+        std.sys.Net.send(peer, site_response(path, hits))?
+        if path == "/stop" { return hits }
+        hits.push(path)
+    }
+}
+
+@timeout(ms: 60000)
+test "one busy handler in a batch is retried, its siblings keep their rows and slow pages don't count" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = busy_crawler(.None)
+        let rounds = rounds_for(1200)
+        for concurrency in [1u64, 4] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let context = crawlee.Context.new()
+            context.store.set("rounds", std.json.Value.from_u64(rounds))
+            let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 0..4])
+            scope {
+                let server = fork { serve_slowly(listener, 400)? }
+                let stats = crawler.run_concurrent(mut context, concurrency)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                assert stats == crawlee.CrawlStats { requests_finished: 4, retries: 1 }
+                assert recorded(context) == ["200 Page 0", "200 Page 2", "200 Page 3", "200 Page 1"]
+                assert context.store.get("burned") is .None
+                hits.sort()
+                assert hits == ["/page/0", "/page/1", "/page/1", "/page/2", "/page/3"]
+            }
+            let errors = context.statistics.error_tracker_retry.most_popular_errors(10)
+            assert errors.len() == 1 && errors[0].count == 1
+            assert errors[0].path[0] == "HandlerFailed"
+            assert errors[0].path[1].starts_with("Request handler timed out: it took ")
+            assert errors[0].path[1].ends_with(" ms, the limit is 300 ms")
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a busy handler raises the error score of its session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = busy_crawler(.Some(crawlee.SessionPoolOptions { max_pool_size: 1 }))
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        context.store.set("rounds", std.json.Value.from_u64(rounds_for(1200)))
+        let _ = context.add_requests([crawlee.Request.new("$site/page/1")])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler.run(mut context)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+        }
+        assert recorded(context) == ["200 Page 1", "score 1.0"]
+    }
+}
+
+priv fn busy_retry(mut _request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    stay_busy(mut context)
+    record(mut context, "retry callback")
+    .Ok(())
+}
+
+priv fn busy_failure(_request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) {
+    stay_busy(mut context)
+    record(mut context, "failure callback")
+}
+
+@timeout(ms: 30000)
+test "the callbacks for retries and failures have no limit" {
+    provide { std.sys.Clock.Live } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(always_fails)
+        let options = crawlee.CrawlerOptions { max_request_retries: 1, request_handler_timeout_ms: 300 }
+        let crawler = crawlee.BasicCrawler.new(move router, options)
+        crawler.on_retry(busy_retry)
+        crawler.on_failed(busy_failure)
+        let context = crawlee.Context.new()
+        context.store.set("rounds", std.json.Value.from_u64(rounds_for(1200)))
+        let _ = context.add_requests([keyed("a")])
+        let start = std.sys.Clock.now()
+        assert crawler.run_timed(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+        // Both callbacks took longer than the limit.
+        assert std.sys.Clock.now() - start > 600_000_000
+        assert recorded(context) == ["retry callback", "failure callback"]
+    }
+}
+
+priv fn busy_browser_page(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, "$text, attempt ${request.retry_count + 1}")
+    if request.retry_count == 0 && text.ends_with("/slow") { stay_busy(mut context) }
+    .Ok(())
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "the browser crawler applies the limit with and without robots.txt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let policy = http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /\n")
+        let crawler = crawlee.BrowserCrawler.new(busy_browser_page, crawlee.CrawlerOptions {
+            max_request_retries: 1, request_handler_timeout_ms: 300
+        })
+        crawler.disable_chromium_sandbox = true
+        crawler.robots_client = LOCAL
+        crawler.on_failed(note_failure)
+        let rounds = rounds_for(1200)
+        for respect_robots_txt in [false, true] {
+            crawler.respect_robots_txt = respect_robots_txt
+            let context = crawlee.Context.new()
+            context.store.set("rounds", std.json.Value.from_u64(rounds))
+            let _ = context.add_requests([crawlee.Request.new("$site/slow"), crawlee.Request.new("$site/other")])
+            scope {
+                let server = fork { browser_site(listener, policy, site, false)? }
+                let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let _ = server.join()?
+                let _ = stop?
+                let assert .Some(result) = run
+                assert result.stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+            }
+            assert recorded(context) == ["rendered /other, attempt 1", "rendered /slow, attempt 2"]
+            assert context.store.get("burned") is .None
+        }
+    }
+}
