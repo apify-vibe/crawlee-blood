@@ -118,8 +118,9 @@ external effects need their own safeguards against duplicates.
 
 All three crawlers accept these `RouteError` variants from a request handler.
 
-- `Session` uses the request's retry budget. Use `on_retry` to replace session
-  information before the next attempt. This version has no session pool.
+- `Session` uses the request's retry budget. With a [session pool](#keep-cookies-and-change-sessions)
+  `HttpCrawler` retires the session, so the next attempt gets another one.
+  Otherwise use `on_retry` to replace session information.
 - `Skipped` marks the request handled and increments `requests_skipped`.
 - `Critical` stops dispatch and sets `CrawlStats.critical_error` to the message.
   Interrupted requests stay queued unless the HTTP crawler already started a
@@ -131,6 +132,34 @@ You can also return `Skipped` or `Critical` from `on_retry`. Both bypass
 `on_failed`. Other errors from `on_retry` end the request and go to `on_failed`.
 If you match every variant, add the three new cases. `CrawlStats` and
 `BrowserRun` now own the error message, so they no longer implement `Copy`.
+
+### Keep cookies and change sessions
+
+```blood
+let options = crawlee.HttpCrawlerOptions {
+    session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 20 })
+}
+let crawler = crawlee.HttpCrawler.new(move router, options)
+```
+
+With `session_pool`, `HttpCrawler` gives each attempt a session, which keeps
+cookies between requests and across redirects. A failure adds 1 to its error
+score, a success takes off 0.5, and at 3 the session is blocked. Status 401, 403
+or 429 retires it at once, so the next attempt gets another one. By default a
+session lasts for 50 uses or 50 minutes.
+
+- The crawler makes new sessions until the pool is full, 1,000 by default, and
+  then picks a random one. Use `max_pool_size: 1` if all pages need the same cookies.
+- Handlers read `context.session`. They can call `context.mark_session_bad()`,
+  `context.mark_session_good()` or `context.retire_session()`, and add a cookie
+  with `context.set_session_cookie(url, "name=value")`.
+- `Skipped` and `Critical` don't change the score. Session changes stay when a
+  failed handler's writes are rolled back.
+- A `Cookie` header on a request replaces the session's cookies for its own origin.
+- **There is no public suffix list.** A site on `a.co.uk` can set a cookie for
+  all of `co.uk`, and the crawler then sends it to other sites there.
+- Checkpoints don't save the pool. After a restart the crawl begins with new
+  sessions and no cookies.
 
 ### Continue after a crash
 
@@ -155,6 +184,7 @@ It goes on from the last checkpoint and ignores start URLs that it already knows
   the ones it knows.
 - Each checkpoint rewrites all files. Choose a longer interval for large crawls.
 - `max_requests`, the statistics and the pauses of hosts start anew with each run.
+  Sessions and their cookies aren't saved either.
 
 `BasicCrawler` and `HttpCrawler` have `run_with_checkpoints`. For `HttpCrawler` it
 takes the concurrency as its last argument, and `run_autoscaled_with_checkpoints`
@@ -261,8 +291,7 @@ Chromium tab and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
-This port lacks session pools, proxies, sitemaps,
-and adaptive crawling.
+This port lacks proxies, sitemaps, and adaptive crawling.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
 ## Local crawl benchmarks
