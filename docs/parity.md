@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 117 of 161 scenarios all three did the same.
-The other 44 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 119 of 161 scenarios all three did the same.
+The other 42 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429, robots.txt, cookies,
@@ -29,19 +29,14 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 
 ## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it. 16 scenarios.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 11 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
-| content type application/json | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | Both Crawlees extract the title and the link from HTML served as `application/json`. BLOOD gives the handler the body without a parsed document. |
-| content type text/plain | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
-| content type image/png | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
-| content type application/octet-stream | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
 | gzip body in two members | `a 200 "T"`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | A gzip file can have several parts, and RFC 1952 makes them one text. Both Crawlees stop after the first and save half a page. |
 | x-gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | RFC 9110 makes `x-gzip` the same as `gzip`. BLOOD unpacks it. Neither Crawlee finds the title or the end of the page. |
 | deflate body without a zlib header | `a 200 "T"`<br>GET `a` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | Some servers send `deflate` without the zlib header that the standard asks for. BLOOD reads both forms. Both Crawlees fail the page. |
 | deflate and gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | BLOOD undoes several codings in reverse order, as RFC 9110 says. Neither Crawlee finds the title or the end of the page. |
-| unknown content coding | `a failed`<br>GET `a` | `a 200 "T"`<br>GET `a` | `a 200 "T"`<br>GET `a` | BLOOD refuses a coding that it can't undo and doesn't retry. Both Crawlees hand over the body as it came. Here it isn't compressed at all, so their text is right. With a body that is, it's unreadable. |
 | POST answered with 500 once | `a failed`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}")` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | BLOOD never retries a POST, because the server may have acted on it before it failed. Both Crawlees send it again like a GET. |
 | custom header and a redirect to another host | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | BLOOD drops all headers of the request when a redirect leaves the origin, because one of them can be a key for the first site. Both Crawlees pass `X-Test` on to the other host. |
 | handler blocks past its time limit | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | The handler may take 1 second and blocks for 2.5 without an `await`. Both Crawlees notice the limit only when the handler gives control back, and by then it has succeeded. BLOOD checks the time when the handler returns, so the attempt fails and is retried. |
@@ -52,7 +47,7 @@ BLOOD differs from at least one Crawlee, and there is a reason for it. 16 scenar
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 28 scenarios (17 JavaScript, 11 Python).
+BLOOD does the same as one of them. 31 scenarios (17 JavaScript, 14 Python).
 
 | Scenario | Matches | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|---|
@@ -67,6 +62,9 @@ BLOOD does the same as one of them. 28 scenarios (17 JavaScript, 11 Python).
 | 11 redirects | JavaScript | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 -> 11 200 "Goal"`<br>GET `0, 1, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. In BLOOD `max_redirects` changes that. |
 | 20 redirects | JavaScript | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 -> 20 200 "Goal"`<br>GET `0, 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 2, 20, 3, 4, 5, 6, 7, 8, 9` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. In BLOOD `max_redirects` changes that. |
 | 21 redirects | JavaScript | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 11 x2, 12 x2, 13 x2, 14 x2, 15 x2, 16 x2, 17 x2, 18 x2, 19 x2, 2 x2, 20 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | All three give up. BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. |
+| content type text/plain | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML. |
+| content type image/png | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML. |
+| content type application/octet-stream | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML. |
 | content type None | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses a page without a content type. BLOOD and Python read it as HTML. |
 | charset: iso-2022-jp in the header | Python | `a 200 "日本語"`<br>GET `a` | `a 200 "日本語"`<br>GET `a` | `a failed`<br>GET `a x2` | JavaScript fails the page and tries it again in vain. BLOOD and Python read it. |
 | charset: UTF-8 mark and another header | Python | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "CafÃ©"`<br>GET `a` | The page starts with the byte order mark of UTF-8, and the header says `iso-8859-1`. BLOOD and Python follow the mark, as browsers do. JavaScript follows the header. |

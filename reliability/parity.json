@@ -903,9 +903,10 @@
  "content type application/json": {
   "blood": {
    "result": [
-    "a 200 null end=None"
+    "a 200 \"T\"",
+    "b 200 \"B\""
    ],
-   "gets": "a"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -920,16 +921,15 @@
     "b 200 \"B\""
    ],
    "gets": "a, b"
-  },
-  "verdict": "choice",
-  "why": "Both Crawlees extract the title and the link from HTML served as `application/json`. BLOOD gives the handler the body without a parsed document."
+  }
  },
  "content type text/plain": {
   "blood": {
    "result": [
-    "a 200 null end=None"
+    "a 200 \"T\"",
+    "b 200 \"B\""
    ],
-   "gets": "a"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -944,8 +944,9 @@
    ],
    "gets": "a"
   },
-  "verdict": "choice",
-  "why": "JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document."
+  "verdict": "split",
+  "matches": "python",
+  "why": "JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML."
  },
  "content type application/xml": {
   "blood": {
@@ -996,9 +997,10 @@
  "content type image/png": {
   "blood": {
    "result": [
-    "a 200 null end=None"
+    "a 200 \"T\"",
+    "b 200 \"B\""
    ],
-   "gets": "a"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -1013,15 +1015,17 @@
    ],
    "gets": "a"
   },
-  "verdict": "choice",
-  "why": "JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document."
+  "verdict": "split",
+  "matches": "python",
+  "why": "JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML."
  },
  "content type application/octet-stream": {
   "blood": {
    "result": [
-    "a 200 null end=None"
+    "a 200 \"T\"",
+    "b 200 \"B\""
    ],
-   "gets": "a"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -1036,8 +1040,9 @@
    ],
    "gets": "a"
   },
-  "verdict": "choice",
-  "why": "JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document."
+  "verdict": "split",
+  "matches": "python",
+  "why": "JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML."
  },
  "content type None": {
   "blood": {
@@ -1810,7 +1815,7 @@
  "unknown content coding": {
   "blood": {
    "result": [
-    "a failed"
+    "a 200 \"T\""
    ],
    "gets": "a"
   },
@@ -1825,9 +1830,7 @@
     "a 200 \"T\""
    ],
    "gets": "a"
-  },
-  "verdict": "choice",
-  "why": "BLOOD refuses a coding that it can't undo and doesn't retry. Both Crawlees hand over the body as it came. Here it isn't compressed at all, so their text is right. With a body that is, it's unreadable."
+  }
  },
  "gzip header without a body": {
   "blood": {
