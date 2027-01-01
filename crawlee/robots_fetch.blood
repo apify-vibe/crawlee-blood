@@ -61,17 +61,16 @@ priv enum PageHop {
 
 priv struct HopReply {
     started: u64
+    session: Option<SessionUse>
     hop: Result<PageHop, RouteError>
 }
 
 /// Fetch one hop so the next URL goes back through the same policy check.
-priv fn page_hop(request: http.ClientRequest, config: HttpCrawlerOptions, hops: u32) -> PageHop
+priv fn page_hop(request: http.ClientRequest, config: HttpCrawlerOptions, hops: u32, mut session: Option<SessionUse>) -> PageHop
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let response = provide { tls.Unaudited, http.ClientFetch(config.client) } {
-        http.Client.execute(request) catch { error => fail fetch_error(error, "$error") }
-    }
+    let response = send_with_session(request, config.client, mut session) catch { error => fail fetch_error(error, "$error") }
     if next_hop(request, response.status, response.headers, hops, config)? is .Some(target) {
         return .Redirect(target)
     }
@@ -80,11 +79,11 @@ priv fn page_hop(request: http.ClientRequest, config: HttpCrawlerOptions, hops: 
 
 /// Resolve policies on the caller before releasing workers. Only redirects
 /// re-enter the loop. Each result keeps its original position for dispatch.
-priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
+priv fn checked_pages(batch: [Request], sessions: [Option<SessionUse>], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
     -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    let attempts: Vec<Attempt> = [Attempt {} for _ in 0..batch.len()]
+    let attempts: Vec<Attempt> = [Attempt { session: session.clone() } for session in sessions]
     let pending: Vec<(u64, http.ClientRequest)> = []
     for i in 0..batch.len() {
         match try wire_request(batch[i], config) {
@@ -118,14 +117,18 @@ priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: M
         }
         if allowed.is_empty() { break }
         let replies = std.tasks.for_n_bounded<HopReply>(allowed.len(), allowed.len()) { j =>
-            HopReply { started: std.sys.Clock.now(), hop: try page_hop(allowed[j].1, config, hops) }
+            let session = attempts[allowed[j].0].session.clone()
+            let started = std.sys.Clock.now()
+            let hop = try page_hop(allowed[j].1, config, hops, mut session)
+            HopReply { started, session, hop }
         }
         pending = []
         let j: u64 = 0
         for reply in move replies {
             let i = allowed[j].0
-            let HopReply { started, hop } = move reply
+            let HopReply { started, session, hop } = move reply
             attempts[i].started = .Some(started)
+            attempts[i].session = session
             match move hop {
                 .Err(error) => attempts[i].loaded = .Some(.Err(error))
                 .Ok(.Page(page)) => attempts[i].loaded = .Some(.Ok(page))

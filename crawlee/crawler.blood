@@ -8,6 +8,9 @@ pub struct Context {
     priv child_depth: Option<u64> = .Some(0)
     /// With a request cap, stop searching the FIFO once no retry is waiting.
     priv queued_retries: u64 = 0
+    /// Stays empty unless an `HttpCrawler` has a `session_pool`. Later runs go on with it, and a
+    /// failed handler's rollback leaves it alone.
+    priv sessions: SessionPool = SessionPool {}
     pub dataset: Dataset
     pub store: KeyValueStore
 }

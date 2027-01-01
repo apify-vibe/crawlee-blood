@@ -1,0 +1,275 @@
+/// Sessions: each is one visitor to the sites, with its own cookies and a score of its errors.
+/// The limits and their defaults follow the `SessionPool` of Crawlee for Python. Different here: a
+/// use counts when an attempt starts, so attempts at the same time can't pass the limit, and each
+/// attempt changes the score once.
+namespace crawlee
+
+@derive(Copy)
+pub struct SessionPoolOptions {
+    /// New sessions are made up to this number. After that each attempt gets a random one.
+    pub max_pool_size: u64 = 1000
+    /// A session is blocked when its errors reach this score. A failure adds one.
+    pub max_error_score: f64 = 3.0
+    /// What a success takes off the score.
+    pub error_score_decrement: f64 = 0.5
+    pub max_usage_count: u64 = 50
+    pub max_age_ms: u64 = 3_000_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionState {
+    Usable
+    /// Its errors reached `max_error_score`.
+    Blocked
+    /// Older than `max_age_ms`.
+    Expired
+    /// Used `max_usage_count` times, or taken out by `retire` or by status 401, 403 or 429.
+    Retired
+}
+
+pub struct Session {
+    priv id: str
+    priv limits: SessionPoolOptions
+    priv cookies: http.CookieJar
+    priv error_score: f64 = 0.0
+    priv usage_count: u64 = 0
+    priv is_retired: bool = false
+    /// Whether the score already reflects the current attempt.
+    priv is_judged: bool = false
+    /// A reading of `Clock.now`.
+    priv created_at: u64
+    /// The age and the Unix time in seconds when the crawler last looked. Handlers have no clock.
+    priv age_ns: u64 = 0
+    priv wall_secs: i64
+}
+
+/// Stays the same for the life of the session, and no two sessions of a crawl share it. At most 50
+/// letters, digits and underscores, so that Apify Proxy takes it as the session of a user name.
+pub fn Session.id(session: Session) -> str {
+    session.id.clone()
+}
+
+pub fn Session.error_score(session: Session) -> f64 {
+    session.error_score
+}
+
+/// The attempts that used this session, with the current one.
+pub fn Session.usage_count(session: Session) -> u64 {
+    session.usage_count
+}
+
+/// The age when the handler was called.
+pub fn Session.age_ms(session: Session) -> u64 {
+    session.age_ns / 1_000_000
+}
+
+/// Only a usable session is given to another attempt.
+pub fn Session.state(session: Session) -> SessionState {
+    if session.is_retired { return .Retired }
+    if session.error_score >= session.limits.max_error_score { return .Blocked }
+    if session.age_ns >= to_ns(session.limits.max_age_ms) { return .Expired }
+    if session.usage_count >= session.limits.max_usage_count { return .Retired }
+    .Usable
+}
+
+/// Lowers the error score. Once an attempt has marked its session, the crawler doesn't do it again.
+pub fn Session.mark_good(mut session: Session) {
+    session.is_judged = true
+    if session.is_retired || session.error_score >= session.limits.max_error_score { return }
+    session.error_score = std.num.max(session.error_score - session.limits.error_score_decrement, 0.0)
+}
+
+/// Raises the error score by one, also if the handler then succeeds.
+pub fn Session.mark_bad(mut session: Session) {
+    session.is_judged = true
+    session.error_score += 1.0
+}
+
+/// Takes the session out of use for good.
+pub fn Session.retire(mut session: Session) {
+    session.is_judged = true
+    session.is_retired = true
+}
+
+/// The `Cookie` header that the session sends to this URL, or `None` if it has no cookie for it.
+pub fn Session.cookie_header(session: Session, url: str) -> Option<str> {
+    let .Ok(target) = try http.parse_url(url) else { return .None }
+    session.cookies.cookie_header(target.host, path_of(target), target.scheme is .Https, session.wall_secs)
+}
+
+/// Stores a cookie as if this URL had answered with the header `Set-Cookie: $set_cookie`. Returns
+/// `false` if that URL may not set it, such as for the domain of another host.
+pub fn Session.set_cookie(mut session: Session, url: str, set_cookie: str) -> bool {
+    let .Ok(target) = try http.parse_url(url) else { return false }
+    store_cookie(mut session, ReceivedCookie { url: target, header: set_cookie.clone(), at: session.wall_secs })
+}
+
+/// A `Set-Cookie` header, with what is needed to store it again in another jar.
+priv struct ReceivedCookie {
+    url: http.Url
+    header: str
+    /// Unix time in seconds.
+    at: i64
+}
+
+priv fn store_cookie(mut session: Session, cookie: ReceivedCookie) -> bool {
+    let url = cookie.url
+    session.cookies.store_set_cookie(url.host, path_of(url), url.scheme is .Https, cookie.header, cookie.at)
+}
+
+priv fn path_of(url: http.Url) -> str {
+    let bytes: [u8] = url.target
+    url.target[0..std.bytes.find_byte(bytes, 0, bytes.len(), '?')].clone()
+}
+
+/// The sessions that may be used again. Handlers can't reach it.
+priv struct SessionPool {
+    sessions: Vec<Session> = []
+    source: Option<SessionSource> = .None
+}
+
+/// Where ids, random picks and the hash key of the cookie jars come from.
+@derive(Copy)
+priv struct SessionSource {
+    seed: u64
+    draws: u64 = 0
+    jar_key: std.crypto.SipKey
+}
+
+/// One attempt's own copy of a session. Attempts at the same time may have copies of the same one.
+/// When an attempt ends, the pooled session takes over the cookies that the attempt received, one
+/// by one. So a cookie that only one of them changed is kept, and if both changed the same one, the
+/// attempt whose handler runs last wins.
+priv struct SessionUse {
+    session: Session
+    received: Vec<ReceivedCookie> = []
+    was_sent: bool = false
+    is_blocked: bool = false
+}
+
+/// Takes a session for one attempt, or `None` if the crawler has no session pool.
+priv fn take_session(mut context: Context, options: HttpCrawlerOptions) -> Option<SessionUse>
+    needs { std.sys.Clock, std.sys.Random }
+{
+    let .Some(limits) = options.session_pool else { return .None }
+    let i = choose_session(mut context.sessions, limits)
+    context.sessions.sessions[i].usage_count += 1
+    .Some(SessionUse { session: context.sessions.sessions[i].clone() })
+}
+
+/// The position of a usable session: a new one until the pool is full, then a random one.
+priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let source = pool.source ?? new_source()
+    source.draws += 1
+    pool.source = .Some(source)
+    let random = std.rand.splitmix_word(source.seed, source.draws)
+    let count = pool.sessions.len()
+    if count > 0 && count >= limits.max_pool_size {
+        let i = random % count
+        update_age(mut pool.sessions[i])
+        if pool.sessions[i].state() == .Usable { return i }
+        for session in mut pool.sessions { update_age(mut session) }
+        pool.sessions.retain { session => session.state() == .Usable }
+    }
+    pool.sessions.push(Session {
+        id: "session_$random"
+        limits
+        cookies: http.CookieJar.with_key(source.jar_key)
+        created_at: std.sys.Clock.now()
+        wall_secs: unix_secs()
+    })
+    pool.sessions.len() - 1
+}
+
+/// If the system has no random bytes, the clock picks the sessions. Their ids aren't secrets.
+priv fn new_source() -> SessionSource needs { std.sys.Clock, std.sys.Random } {
+    let seed = match try std.sys.Random.bytes(8) {
+        .Ok(bytes) => std.bytes.load_u64_le(bytes, 0)
+        .Err(_) => std.sys.Clock.now()
+    }
+    let jar_key = match try std.crypto.SipKey.random() {
+        .Ok(key) => key
+        .Err(_) => std.crypto.SipKey.from_bytes([0u8; 16])
+    }
+    SessionSource { seed, jar_key }
+}
+
+/// Ends an attempt: takes its session out of the pool for the handler, with the attempt's cookies.
+/// `keep_session` puts it back. A blocked session is retired, and one that no request went out with
+/// gets its use back.
+priv fn return_session(mut context: Context, move used: Option<SessionUse>) -> Option<Session> needs { std.sys.Clock } {
+    let .Some(attempt) = move used else { return .None }
+    let SessionUse { session, received, was_sent, is_blocked } = move attempt
+    match try context.sessions.sessions.swap_remove(position_of(context.sessions, session.id)) {
+        .Ok(pooled) => {
+            session = pooled
+            for cookie in received { let _ = store_cookie(mut session, cookie) }
+        }
+        // It was dropped in the meantime, because another attempt blocked it or used it up.
+        .Err(_) => session.is_retired = true
+    }
+    update_age(mut session)
+    if !was_sent {
+        session.usage_count -= 1
+        session.is_judged = true
+    }
+    if is_blocked { session.retire() }
+    .Some(session)
+}
+
+/// Gives a session back after the handler, which may have marked it. If not, the outcome decides.
+/// `Skipped` and `Critical` say nothing about the session, so they leave its score alone.
+priv fn keep_session(mut context: Context, move returned: Option<Session>, outcome: Result<(), RouteError>) {
+    let .Some(session) = move returned else { return }
+    if outcome is .Err(.Session(_)) { session.retire() }
+    let is_neutral = outcome is .Err(.Skipped(_)) || outcome is .Err(.Critical(_))
+    if !session.is_judged && !is_neutral {
+        if outcome is .Ok(_) { session.mark_good() } else { session.mark_bad() }
+    }
+    session.is_judged = false
+    if session.state() == .Usable { context.sessions.sessions.push(session) }
+}
+
+/// The end of the vector if the session isn't there.
+priv fn position_of(pool: SessionPool, id: str) -> u64 {
+    pool.sessions.find_index { session => session.id == id } ?? pool.sessions.len()
+}
+
+/// Sends one hop, with the cookies of the session that belong to its URL, and keeps those that the
+/// answer sets. A `Cookie` header of the queued request goes before them. `request` itself stays
+/// without the session's cookies, so that `next_hop` can't pass them on.
+priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchConfig, mut used: Option<SessionUse>) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError }
+{
+    let .Some(attempt) = std.mem.replace(mut used, .None) else { return send_hop(request, config)? }
+    defer used = .Some(attempt)
+    attempt.session.wall_secs = unix_secs()
+    let wire = request.clone()
+    if !wire.headers.contains("Cookie") && attempt.session.cookie_header(wire.url) is .Some(cookies) {
+        // The jar keeps only what fits in a header.
+        let added = try wire.headers.set("Cookie", cookies)
+        assert added is .Ok(_)
+    }
+    attempt.was_sent = true
+    let response = send_hop(wire, config)?
+    attempt.is_blocked = response.status == 401 || response.status == 403 || response.status == 429
+    let parsed = try http.parse_url(wire.url)
+    if parsed is .Ok(url) {
+        for header in response.headers.get_all("Set-Cookie") {
+            let cookie = ReceivedCookie { url: url.clone(), header: header.clone(), at: unix_secs() }
+            if store_cookie(mut attempt.session, cookie) { attempt.received.push(cookie) }
+        }
+    }
+    response
+}
+
+priv fn update_age(mut session: Session) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    session.age_ns = now - std.num.min(now, session.created_at)
+    session.wall_secs = unix_secs()
+}
+
+priv fn unix_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}

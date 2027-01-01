@@ -16,9 +16,11 @@ pub struct Page {
 pub struct HttpContext {
     pub crawl: Context
     pub page: Page
+    /// What the page was fetched with, or `None` without a `session_pool`. Unless the handler marks
+    /// it, success lowers its error score and an error raises it. Changes stay when the handler fails.
+    pub session: Option<Session> = .None
 }
 
-@derive(Copy)
 pub struct HttpCrawlerOptions {
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
@@ -38,6 +40,9 @@ pub struct HttpCrawlerOptions {
     /// How long a host may answer nothing but 429, including the pause it asks for. After that its
     /// requests stay in the queue, and the crawl ends without them.
     pub max_rate_limit_ms: u64 = 900_000
+    /// Gives each attempt a session, which keeps cookies between requests. Status 401, 403 or 429
+    /// retires it, so that the next attempt gets another one.
+    pub session_pool: Option<SessionPoolOptions> = .None
     /// Plain HTTP and private addresses are refused unless this allows them.
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
 }
@@ -73,7 +78,7 @@ pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = 
 }
 
 pub fn HttpCrawler.new(move router: Router<HttpContext>, options: HttpCrawlerOptions = HttpCrawlerOptions {}) -> HttpCrawler {
-    HttpCrawler { router, options }
+    HttpCrawler { router, options: options.clone() }
 }
 
 /// Sets what runs once for a request that is given up on, with its last error.
@@ -111,9 +116,10 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
     let stats = CrawlStats {}
     while next_request(mut pacer, mut context, save) is .Some(request) {
         note_start(mut pacer, request.url, std.sys.Clock.now())
-        let loaded = try load_page(request, crawler.options)
+        let session = take_session(mut context, crawler.options)
+        let loaded = try load_page(request, crawler.options, mut session)
         prepare_children(mut context, request, crawler.options.max_depth)
-        let outcome = dispatch_page(crawler, request, mut context, move loaded)
+        let outcome = dispatch_page(crawler, request, mut context, move loaded, move session)
         if replayable(request) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
             refuse(mut pacer, request, retry_after_ms)
         } else {
@@ -203,18 +209,22 @@ priv fn drive_batches(
             let .Go(request) = take_turn(mut pacer, mut context) else { break }
             batch.push(move request)
         }
+        let sessions = [take_session(mut context, config) for _ in 0..batch.len()]
         let attempts = if config.respect_robots_txt {
-            checked_pages(batch, config, mut policies)
+            checked_pages(batch, sessions, config, mut policies)
         } else {
-            unchecked_pages(batch, config)
+            unchecked_pages(batch, sessions, config)
         }
         let i: u64 = 0
         let activity = BatchLoad {}
         let dispatch_start = if measure { std.sys.Clock.now() } else { 0u64 }
         let refused: Vec<(u64, Option<u64>)> = []
         for attempt in move attempts {
-            let Attempt { started, loaded } = move attempt
+            let Attempt { started, session, loaded } = move attempt
             if stats.critical_error is .Some(_) {
+                // The handler doesn't run, so nobody judges the page, but its cookies count.
+                let interrupted = return_session(mut context, move session)
+                keep_session(mut context, move interrupted, .Err(.Critical { message: "interrupted" }))
                 if started is .Some(_) && !replayable(batch[i]) {
                     prepare_children(mut context, batch[i], config.max_depth)
                     finish_attempt(mut context, mut stats, mut pacer.limits, 0, crawler.on_failure, batch[i], interrupted_write(batch[i]))
@@ -234,7 +244,7 @@ priv fn drive_batches(
                         }
                     }
                     prepare_children(mut context, batch[i], config.max_depth)
-                    let outcome = dispatch_page(crawler, batch[i], mut context, move page)
+                    let outcome = dispatch_page(crawler, batch[i], mut context, move page, move session)
                     if replayable(batch[i]) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
                         refused.push((i, retry_after_ms))
                     } else {
@@ -242,6 +252,8 @@ priv fn drive_batches(
                     }
                 }
                 .None => {
+                    let unused = return_session(mut context, move session)
+                    keep_session(mut context, move unused, .Ok(()))
                     finish(mut context, batch[i])
                     stats.requests_skipped += 1
                 }
@@ -263,13 +275,18 @@ priv fn drive_batches(
     stats
 }
 
-priv fn unchecked_pages(batch: [Request], config: HttpCrawlerOptions) -> Vec<Attempt>
+priv fn unchecked_pages(batch: [Request], sessions: [Option<SessionUse>], config: HttpCrawlerOptions) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     std.tasks.for_n_bounded<Attempt>(batch.len(), batch.len()) { i =>
+        let session = sessions[i].clone()
         match try wire_request(batch[i], config) {
-            .Err(error) => Attempt { loaded: .Some(.Err(error)) }
-            .Ok(wire) => Attempt { started: .Some(std.sys.Clock.now()), loaded: .Some(try load_wire(move wire, config)) }
+            .Err(error) => Attempt { session, loaded: .Some(.Err(error)) }
+            .Ok(wire) => {
+                let started = std.sys.Clock.now()
+                let loaded = try load_wire(move wire, config, mut session)
+                Attempt { started: .Some(started), session, loaded: .Some(loaded) }
+            }
         }
     }
 }
@@ -278,6 +295,7 @@ priv fn unchecked_pages(batch: [Request], config: HttpCrawlerOptions) -> Vec<Att
 priv struct Attempt {
     /// The last hop's start time. None until the transport takes the request.
     started: Option<u64> = .None
+    session: Option<SessionUse> = .None
     /// `None` if robots.txt forbids the page.
     loaded: Option<Result<Page, RouteError>> = .None
 }
@@ -287,36 +305,43 @@ priv fn dispatch_page(
     request: Request,
     mut context: Context,
     move loaded: Result<Page, RouteError>,
-) -> Result<(), RouteError> {
+    move used: Option<SessionUse>,
+) -> Result<(), RouteError> needs { std.sys.Clock } {
+    let session = return_session(mut context, move used)
     match move loaded {
-        .Err(error) => .Err(error)
+        .Err(error) => {
+            let outcome = Result<(), RouteError>.Err(error)
+            keep_session(mut context, move session, outcome)
+            outcome
+        }
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
             let start = begin_writes(mut context)
-            let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), page }
+            let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), page, session }
             let outcome = try crawler.router.dispatch(request, mut visit)
-            let HttpContext { crawl: used, .. } = move visit
-            context = used
+            let HttpContext { crawl, session: marked, .. } = move visit
+            context = crawl
             end_writes(mut context, start, outcome)
+            keep_session(mut context, move marked, outcome)
             outcome
         }
     }
 }
 
-priv fn load_page(request: Request, options: HttpCrawlerOptions) -> Page
+priv fn load_page(request: Request, options: HttpCrawlerOptions, mut session: Option<SessionUse>) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    load_wire(wire_request(request, options)?, options)?
+    load_wire(wire_request(request, options)?, options, mut session)?
 }
 
-priv fn load_wire(move wire: http.ClientRequest, options: HttpCrawlerOptions) -> Page
+priv fn load_wire(move wire: http.ClientRequest, options: HttpCrawlerOptions, mut session: Option<SessionUse>) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
     let hops: u32 = 0
     loop {
-        match move page_hop(wire, options, hops)? {
+        match move page_hop(wire, options, hops, mut session)? {
             .Page(page) => return page
             .Redirect(next) => wire = next
         }
