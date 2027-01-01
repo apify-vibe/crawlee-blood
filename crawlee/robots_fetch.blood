@@ -5,7 +5,7 @@ priv const ROBOTS_TTL_NS: u64 = 86_400_000_000_000
 
 priv struct CachedRobots {
     fetched: u64
-    /// None means the server was unreachable. An empty set of rules allows all paths.
+    /// None denies access after an HTTP response. Transport errors are never cached.
     rules: Option<RobotsRules>
 }
 
@@ -18,12 +18,16 @@ priv fn identified_get(url: str, timeout_ms: u64) -> http.ClientRequest fails { 
 /// Treat rate limiting as temporary unavailability and skip that origin too.
 priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRules>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
 {
-    let .Ok(request) = try identified_get("$origin/robots.txt", config.timeout_ms) else { return .None }
-    let result = provide { tls.Unaudited, http.ClientFetch(config.client) } {
-        try http.execute_with_redirects(request, http.RedirectConfig { max_redirects: config.max_redirects })
+    let request = identified_get("$origin/robots.txt", config.timeout_ms) catch {
+        _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
     }
-    let .Ok(response) = result else { return .None }
+    let response = provide { tls.Unaudited, http.ClientFetch(config.client) } {
+        http.execute_with_redirects(request, http.RedirectConfig { max_redirects: config.max_redirects }) catch {
+            error => fail RouteError.HandlerFailed { message: "$origin/robots.txt lookup failed: $error" }
+        }
+    }
     if response.is_ok() {
         return .Some(parse_robots(std.text.from_utf8_lossy(response.body), ROBOTS_AGENT))
     }
@@ -33,6 +37,7 @@ priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRul
 
 priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
 {
     let origin = http.origin(url)
     let now = std.sys.Clock.now()
@@ -40,7 +45,7 @@ priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<s
         let .Some(rules) = entry.rules else { return false }
         return robots_allowed(rules, url.target)
     }
-    let policy = read_policy(origin, config)
+    let policy = read_policy(origin, config)?
     let allowed = policy is .Some(rules) && robots_allowed(rules, url.target)
     cache.insert(origin, CachedRobots { fetched: now, rules: policy })
     allowed
@@ -92,7 +97,11 @@ priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: M
                 pages[i] = .Some(.Err(.HandlerFailed { message: "Invalid HTTP URL" }))
                 continue
             }
-            if check_policy(url, config, mut cache) { allowed.push((i, url)) }
+            match try check_policy(url, config, mut cache) {
+                .Ok(true) => allowed.push((i, url))
+                .Ok(false) => ()
+                .Err(error) => pages[i] = .Some(.Err(error.clone()))
+            }
         }
         if allowed.is_empty() { break }
         let replies = std.tasks.for_n_bounded<Result<PageHop, RouteError>>(allowed.len(), allowed.len()) { j =>

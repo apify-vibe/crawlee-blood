@@ -64,7 +64,8 @@ matching path rule wins, with `Allow` breaking ties. The cache lasts for
 one run, up to 24 hours per origin (scheme, host and port).
 
 If the robots file returns 404 or another 4xx except 429, the crawl proceeds.
-On 429, 5xx or a failed lookup, the crawler skips that origin. Skipped
+On 429 or 5xx, the crawler skips that origin. A network failure during the
+lookup uses the page's normal retries and failure callback. Skipped
 requests count toward `requests_skipped` and trigger no handlers or retries.
 The option defaults to off and applies only to `HttpCrawler`.
 

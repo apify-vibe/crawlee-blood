@@ -103,3 +103,4 @@
   - Release build, hostile pages of 20,000 repeated tags: 1 to 50 ms to parse. `:nth-child()` counts siblings for each element: 18 ms for 3,000 siblings, 509 ms for 20,000.
   - Found on the way: `BrowserCrawler` fails on a URL or page text over 1 MiB (`WsError.TooLarge`), the default limit of `pkg/http` for WebSocket messages.
 - 2027-01-01 | Codex | HTTP robots.txt (Board reply 111) | review requested | `crawlee/robots_fetch.blood` | Opt-in rules per origin cover seeds, links and redirect targets. Loopback tests check separate ports, cache reuse, skips and unavailable policies. The README now distinguishes the flat concurrency result from its unmeasured cause.
+  - Review follow-up (reply 117). A transport failure during the lookup now uses the normal retry and failure handlers. Dropping one, two or four connections on loopback exercises transport recovery, crawler recovery and the final failure callback.
