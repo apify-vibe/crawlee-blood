@@ -1,6 +1,8 @@
 namespace crawlee.tests
 
 priv fn save_text(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, text)
+    context.store.set("latest", std.json.Value.Str(text.clone()))
     if text == "reject" { return .Err(.HandlerFailed { message: "rejected" }) }
     context.store.set(request.unique_key, std.json.Value.Str(text.clone()))
     .Ok(())
@@ -28,6 +30,8 @@ test "browser crawler renders JavaScript on a local page and reaps Chromium" {
         crawler.disable_chromium_sandbox = true
         crawler.on_failed(save_error)
         let result = crawler.run(mut context)?
+        assert recorded(context) == ["after"]
+        assert context.store.get("latest") == .Some(std.json.Value.Str("after"))
         assert context.store.get("page") == .Some(std.json.Value.Str("after"))
         assert context.store.get("other") == .Some(std.json.Value.Str("rejected"))
         assert result.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }

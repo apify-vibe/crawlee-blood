@@ -68,7 +68,7 @@ test "a failing handler is retried, then the failed handler runs once" {
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
     let stats = crawler.run(mut context)
-    assert recorded(context) == ["try 0", "try 1", "try 2", "try 3", "a failed: broken"]
+    assert recorded(context) == ["a failed: broken"]
     assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 3 }
 }
 
@@ -87,7 +87,7 @@ test "without retries a request fails the first time" {
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a"), keyed("b")])
     let stats = crawler.run(mut context)
-    assert recorded(context) == ["try 0", "try 0"]
+    assert recorded(context).is_empty()
     assert stats == crawlee.CrawlStats { requests_failed: 2 }
 }
 
@@ -124,7 +124,7 @@ test "a permanent error isn't retried" {
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
     assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1 }
-    assert recorded(context) == ["try 0", "a failed: gone"]
+    assert recorded(context) == ["a failed: gone"]
 }
 
 test "the retry handler runs before each retry and can change the request" {
@@ -133,7 +133,7 @@ test "the retry handler runs before each retry and can change the request" {
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
     assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
-    assert recorded(context) == ["a no label 0", "a failed: no label", "a labeled 1"]
+    assert recorded(context) == ["a failed: no label", "a labeled 1"]
 }
 
 test "the retry handler doesn't run after the last attempt" {
@@ -144,7 +144,7 @@ test "the retry handler doesn't run after the last attempt" {
     let _ = context.add_requests([keyed("a")])
     assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
     // Once before the retry, and once from `on_failed`.
-    assert recorded(context) == ["try 0", "a failed: broken", "try 1", "a failed: broken"]
+    assert recorded(context) == ["a failed: broken", "a failed: broken"]
 }
 
 test "an error from the retry handler ends the request" {
@@ -154,7 +154,7 @@ test "an error from the retry handler ends the request" {
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
     assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
-    assert recorded(context) == ["try 0", "try 1", "a failed: no more"]
+    assert recorded(context) == ["a failed: no more"]
 }
 
 test "links added during handling are crawled, each once" {

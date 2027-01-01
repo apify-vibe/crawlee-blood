@@ -1,6 +1,7 @@
 namespace crawlee
 
-/// What a crawl reads and writes. Handlers get it with every request.
+/// What a crawl reads and writes. On error the crawler rolls back the handler's
+/// dataset appends, key-value writes and additions to the queue before callbacks run.
 pub struct Context {
     priv requests: RequestQueue
     /// External seeds start at zero. None blocks additions at the depth limit.
@@ -87,7 +88,7 @@ pub fn BasicCrawler.on_failed(mut crawler: BasicCrawler, handler: fn(Request, Ro
 
 /// Sets what runs before each retry, with the error of the last attempt. It can change the request,
 /// such as its URL or label, but not its `unique_key` and `retry_count`. An error that it returns
-/// ends the request: there is no retry, and `on_failed` gets that error.
+/// rolls back its own writes and ends the request. The final `on_failed` callback keeps its writes.
 pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
@@ -106,12 +107,16 @@ priv fn crawl(
     on_failure: FailureHandlers,
     handle: (Request, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats {
+    // A handler may enqueue children, but must return before this same queue can be drained.
+    if context.store.recording { return CrawlStats {} }
     let stats = CrawlStats {}
     let limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, options.max_depth)
+        let start = begin_writes(mut context)
         let outcome = handle(request, mut context)
+        end_writes(mut context, start, outcome)
         finish_attempt(mut context, mut stats, options, on_failure, request, outcome)
     }
     restore_pending(mut limits, mut context)
@@ -168,7 +173,10 @@ priv fn prepare_retry(
     let next = request.clone()
     if on_failure.retry is .Some(handler) {
         let run = handler.run
-        if run(mut next, error, mut context) is .Err(last_error) { return .Err(last_error.clone()) }
+        let start = begin_writes(mut context)
+        let outcome = run(mut next, error, mut context).clone()
+        end_writes(mut context, start, outcome)
+        if outcome is .Err(last_error) { return .Err(last_error.clone()) }
     }
     // The queue finds the request by its key.
     next.unique_key = request.unique_key.clone()

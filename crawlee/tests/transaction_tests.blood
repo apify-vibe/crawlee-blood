@@ -1,0 +1,88 @@
+namespace crawlee.tests
+
+priv fn write_then_retry(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.unique_key != "parent" { return visit(request, mut context) }
+    // Both attempts can read their own writes and add the child exactly once.
+    context.dataset.push_data(std.json.Value.Str("parent"))
+    context.store.set("value", std.json.Value.Str("intermediate"))
+    context.store.set("value", std.json.Value.from_u64(request.retry_count))
+    context.store.set("added", std.json.Value.Null)
+    assert context.store.get("value") == .Some(std.json.Value.from_u64(request.retry_count))
+    assert context.add_requests([keyed("child"), keyed("child"), keyed("parent")]) == 1
+    if request.retry_count == 0 { return .Err(.HandlerFailed { message: "retry" }) }
+    .Ok(())
+}
+
+priv fn check_rollback(mut _request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    assert recorded(context) == ["before"]
+    assert context.store.get("value") == .Some(std.json.Value.Null)
+    assert context.store.get("added") is .None
+    record(mut context, "retrying")
+    context.store.set("callback", std.json.Value.Str("kept"))
+    .Ok(())
+}
+
+test "a handler transaction keeps earlier data and commits only the successful attempt" {
+    let crawler = crawler_with(write_then_retry)
+    crawler.on_retry(check_rollback)
+    let context = crawlee.Context.new()
+    context.store.set("value", std.json.Value.Null)
+    let _ = context.add_requests([keyed("before"), keyed("parent"), keyed("sibling")])
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 4, retries: 1 }
+    assert recorded(context) == ["before", "retrying", "sibling", "parent", "child"]
+    assert context.store.get("value") == .Some(std.json.Value.from_u64(1))
+    assert context.store.get("added") == .Some(std.json.Value.Null)
+    assert context.store.get("callback") == .Some(std.json.Value.Str("kept"))
+}
+
+priv fn reject_retry(mut _request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, "discard")
+    context.store.set("value", std.json.Value.Null)
+    let _ = context.add_requests([keyed("unwanted")])
+    .Err(.Permanent { message: "stopped" })
+}
+
+test "the retry callback has its own transaction before the final failure callback" {
+    let crawler = crawler_with(always_fails)
+    crawler.on_retry(reject_retry)
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("parent")])
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1 }
+    assert recorded(context) == ["parent failed: stopped"]
+    assert context.store.get("value") is .None
+    assert context.add_requests([keyed("unwanted")]) == 1
+}
+
+priv fn provisional_page(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(std.json.Value.Str(context.page.body.clone()))
+    if request.url.ends_with("/page/0") {
+        let _ = context.enqueue_links()
+        context.crawl.store.set("refused", std.json.Value.Null)
+        return .Err(.RateLimited { message: "wait", retry_after_ms: .Some(60_000) })
+    }
+    if context.page.status == 404 && request.retry_count == 0 { return .Err(.HandlerFailed { message: "retry" }) }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "HTTP handler transactions roll back both retries and rate-limited link discovery" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(provisional_page)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_rate_limit_ms: 0
+        })
+        for concurrency in [1u64, 4] {
+            // A successful sibling in the same batch keeps its row while the 404 retries.
+            let retry = crawl_site(crawler, ["/data", "/missing"], concurrency)?
+            assert retry.stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+            assert recorded(retry.context) == [r#"{"html":"<title>No</title>"}"#, "<title>Nothing here</title>"]
+            let paused = crawl_site(crawler, ["/page/0"], concurrency)?
+            assert paused.hits == ["/page/0"]
+            assert paused.stats == crawlee.CrawlStats { requests_postponed: 1 }
+            assert recorded(paused.context).is_empty()
+            assert paused.context.store.get("refused") is .None
+        }
+    }
+}

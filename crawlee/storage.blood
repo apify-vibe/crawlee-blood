@@ -24,6 +24,8 @@ pub fn Dataset.get_data(dataset: Dataset, offset: u64 = 0, limit: u64 = u64.MAX)
 /// INPUT is an ordinary key. A stored JSON null is distinct from a missing key.
 pub struct KeyValueStore {
     priv values: std.Map<str, std.json.Value>,
+    priv recording: bool = false,
+    priv undo: Vec<(str, Option<std.json.Value>)> = [],
 }
 
 pub fn KeyValueStore.new() -> KeyValueStore {
@@ -31,9 +33,47 @@ pub fn KeyValueStore.new() -> KeyValueStore {
 }
 
 pub fn KeyValueStore.set(mut store: KeyValueStore, key: str, move value: std.json.Value) {
-    store.values.insert(key.clone(), move value)
+    let before = store.values.replace(key.clone(), move value)
+    if store.recording { store.undo.push((key.clone(), before)) }
 }
 
 pub fn KeyValueStore.get(store: KeyValueStore, key: str) -> Option<std.json.Value> {
     store.values.get_cloned_str(key)
+}
+
+/// Handlers append rows and requests. Only key-value writes can replace prior data.
+@derive(Copy)
+priv struct Checkpoint {
+    rows: u64
+    requests: u64
+}
+
+priv fn begin_writes(mut context: Context) -> Checkpoint {
+    context.store.recording = true
+    Checkpoint { rows: context.dataset.items.len(), requests: context.requests.entries.len() }
+}
+
+/// Keep writes visible during the callback, then undo only this callback's changes on error.
+priv fn end_writes(mut context: Context, start: Checkpoint, outcome: Result<(), RouteError>) {
+    context.store.recording = false
+    if outcome is .Ok(_) {
+        context.store.undo.clear()
+        return
+    }
+    context.dataset.items.truncate(start.rows)
+    let changes = std.mem.replace(mut context.store.undo, [])
+    changes.reverse()
+    for (key, before) in move changes {
+        match move before {
+            .Some(value) => context.store.values.insert(move key, move value)
+            .None => { let _ = context.store.values.remove(key) }
+        }
+    }
+    // Each new entry also added exactly one pending index and one deduplication key.
+    while context.requests.entries.len() > start.requests {
+        let last = context.requests.entries.len() - 1
+        let _ = context.requests.entry_by_key.remove(context.requests.entries[last].request.unique_key)
+        let _ = context.requests.pending.pop_back()
+        context.requests.entries.truncate(last)
+    }
 }

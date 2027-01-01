@@ -219,10 +219,12 @@ priv fn dispatch_page(
         .Err(error) => .Err(error)
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
+            let start = begin_writes(mut context)
             let visit = HttpContext { crawl: std.mem.replace(mut context, Context.new()), page }
             let outcome = try crawler.router.dispatch(request, mut visit)
             let HttpContext { crawl: used, .. } = move visit
             context = used
+            end_writes(mut context, start, outcome)
             outcome
         }
     }

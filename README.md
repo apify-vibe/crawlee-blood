@@ -63,6 +63,17 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
   `load` explicitly. Use a dedicated storage directory because saving replaces
   the previous dataset and queue files.
 
+### Keep retries from duplicating rows
+
+All three crawlers roll back a failed handler's in-memory dataset appends,
+key-value writes and newly queued requests. The handler can read its writes
+while it runs. A successful sibling in the same HTTP batch keeps its results.
+The `on_retry` callback has its own transaction. Writes from `on_failed` stay.
+
+Use the storage methods on the supplied context. Replacing the whole context
+or a storage object bypasses this protection. File writes, API calls and other
+external effects need their own safeguards against duplicates.
+
 ### Limit a crawl
 
 Set `max_requests` and `max_depth` in `HttpCrawlerOptions` or, for
