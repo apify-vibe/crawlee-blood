@@ -28,6 +28,12 @@ priv fn unpacked(text: str) -> Vec<u8> {
     bytes
 }
 
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(text)
+    bytes
+}
+
 /// What a page with these `Content-Encoding` lines decodes to.
 priv fn decode_lines(lines: [str], body: [u8], max_bytes: u64 = 1_000_000) -> Result<http.ClientResponse, RouteError> {
     let response = http.ClientResponse { status: 200, body: body.to_vec(), url: "http://a.example/" }
@@ -95,6 +101,39 @@ test "decompression refuses an unknown coding without trying the others" {
     for lines in [["zstd"], ["gzip, compress"], ["utf-8"], ["gzip gzip"]] {
         assert decode_lines(lines, unpacked(GZIP)) is .Err(.Permanent(_))
     }
+}
+
+test "decompression refuses a Content-Encoding that isn't a list of tokens, wherever the bad byte is" {
+    let gzip = unpacked(GZIP)
+    let lines: Vec<Vec<u8>> = []
+    for at in 0..5 {
+        let line = bytes_of("gzip")
+        line.insert(at, 0xe9)?
+        lines.push(line)
+    }
+    lines.push(bytes_of("gzip, caf\u{e9}"))
+    lines.push(bytes_of("gzip;q=1"))
+    lines.push(bytes_of("gzip x responded with status 404"))
+    for line in lines {
+        // Alone, and before and after a line that is fine.
+        for (before, after) in [(false, false), (false, true), (true, false)] {
+            let response = http.ClientResponse { status: 200, body: gzip.clone(), url: "http://a.example/" }
+            if before { response.headers.append("Content-Encoding", "gzip")? }
+            response.headers.append_bytes("content-encoding", line)?
+            if after { response.headers.append("Content-Encoding", "gzip")? }
+            assert (try decoded(move response, 1_000_000)) is .Err(error)
+                && error == .Permanent { message: "http://a.example/ has a malformed Content-Encoding" }
+        }
+    }
+}
+
+test "a raw deflate stream that begins almost like zlib is read, and one that begins just like it fails" {
+    // An empty stored block with padding, then the letter A. Its first byte would stand for a window of 8 MiB.
+    let raw: Vec<u8> = [0xf8, 0x00, 0x00, 0xff, 0xff, 0x73, 0x04, 0x00]
+    assert decode_one("deflate", raw) is .Ok(response) && response.body == [65u8]
+    // The letter A in a stored block. 0x7801 is also the header that zlib writes at its fastest level.
+    let ambiguous: Vec<u8> = [0x78, 0x01, 0x00, 0xfe, 0xff, 0x41, 0x03, 0x00]
+    assert decode_one("deflate", ambiguous) is .Err(.HandlerFailed(_))
 }
 
 test "decompression takes a page of exactly the limit and refuses one more byte for good" {

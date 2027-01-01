@@ -374,6 +374,53 @@ test "compressed pages and robots.txt are asked for and unpacked through a tunne
 }
 
 @timeout(ms: 20000)
+test "a cut-off compressed page in a tunnel counts with its status and against its session, not against its proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let packed = std.compress.gzip.compress("<title>Packed</title>")
+        for concurrency in [1u64, 2] {
+            for is_cut in [false, true] {
+                let end = if is_cut { packed.len() / 2 } else { packed.len() }
+                let answer = raw_bytes("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: $end\r\nConnection: close\r\n\r\n")
+                answer.push_bytes(packed[0..end])
+                let crawler = pooled_crawler(["http://user:secret@127.0.0.1:$port"], 1, false, save_title_and_proxy)?
+                let context = crawlee.Context.new()
+                let _ = context.add_requests(pages(["https://shop.example/"]))
+                scope {
+                    let proxy = fork { run_proxy(listener, .Bytes(answer.clone()))? }
+                    let stats = crawler.run_concurrent(mut context, concurrency)
+                    stop_proxy(port)
+                    let attempts: u64 = if is_cut { 2 } else { 1 }
+                    assert proxy.join()?.len() == 2 * attempts
+                    assert stats == (if is_cut { crawlee.CrawlStats { requests_failed: 1, retries: 1 } } else { crawlee.CrawlStats { requests_finished: 1 } })
+                    let statuses: Map<u16, u64> = Map.new()
+                    statuses.insert(200u16, attempts)
+                    assert context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code == statuses
+                    assert context.sessions.sessions.len() == 1
+                    assert context.sessions.sessions[0].error_score() == (if is_cut { 2.0 } else { 0.0 })
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a robots.txt with a malformed Content-Encoding allows nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let answer = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, ~\r\nContent-Length: 2\r\n\r\nok"
+        for concurrency in [1u64, 2] {
+            let crawl = crawl_through(.Raw(answer.clone()), pages(["http://shop.example/page"]), concurrency, "user:secret", true)?
+            assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 }
+            assert crawl.requests.len() == 1 && crawl.requests[0].starts_with("GET http://shop.example/robots.txt ")
+            assert crawl.context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 20000)
 test "a tunnel doesn't excuse a certificate that nobody vouches for" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let crawl = crawl_through(.Serve, pages(["https://shop.example/"]))?

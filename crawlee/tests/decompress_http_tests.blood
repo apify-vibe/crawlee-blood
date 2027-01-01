@@ -3,9 +3,11 @@ namespace crawlee
 
 priv const ON_LOOPBACK: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 
-priv fn packed_answer(status: str, headers: str, body: [u8]) -> std.bytes.Bytes {
+priv fn packed_answer(status: str, headers: [u8], body: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n")
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n")
+    out.push_bytes(headers)
+    out.push_str("\r\n")
     out.push_bytes(body)
     out
 }
@@ -16,6 +18,9 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
     let damaged = gzip.clone()
     damaged[100] = damaged[100] ^ 0x10
     let gzip_line = "Content-Encoding: gzip\r\n"
+    let malformed = bytes_of("Content-Encoding: gzip, ")
+    malformed.push(0xe9)
+    malformed.push_bytes("\r\n")
     match path {
         "/robots.txt" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress("User-agent: *\nDisallow: /hidden\n"))
         "/gzip" => packed_answer("200 OK", gzip_line, gzip)
@@ -27,6 +32,8 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
         "/cut" => packed_answer("200 OK", gzip_line, gzip[0..if is_first { 100u64 } else { gzip.len() }])
         "/damaged" => packed_answer("200 OK", gzip_line, if is_first { damaged } else { gzip })
         "/always-cut" => packed_answer("200 OK", gzip_line, gzip[0..100])
+        "/missing-cut" => packed_answer("404 Not Found", gzip_line, gzip[0..100])
+        "/malformed" => packed_answer("200 OK", malformed, gzip)
         "/bomb" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress(Vec.zeroed_u8(20_000_000)))
         "/brotli-bomb" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI_BOMB))
         "/unknown" => packed_answer("200 OK", "Content-Encoding: compress\r\n", gzip)
@@ -88,6 +95,15 @@ priv struct PackedCrawl {
     stats: CrawlStats
     rows: Vec<str>
     hits: Vec<str>
+    statuses: Map<u16, u64>
+}
+
+/// What the statistics should count for these numbers of answers with status 200 and 404.
+priv fn counted(ok: u64, missing: u64) -> Map<u16, u64> {
+    let statuses: Map<u16, u64> = Map.new()
+    if ok > 0 { statuses.insert(200u16, ok) }
+    if missing > 0 { statuses.insert(404u16, missing) }
+    statuses
 }
 
 priv fn own_proxy(url: str) -> ProxyConfiguration fails { InvalidProxy } {
@@ -134,7 +150,7 @@ priv fn crawl_packed(
         for item in context.dataset.get_data() { rows.push(item.as_str() ?? "") }
         rows.sort()
         hits.sort()
-        PackedCrawl { stats, rows, hits }
+        PackedCrawl { stats, rows, hits, statuses: context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code }
     }
 }
 
@@ -168,17 +184,21 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
 test "a cut-off or damaged compressed page is tried again, a bomb or an unknown coding isn't" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for concurrency in [1u64, 4] {
-            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/unknown"]
+            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/unknown", "/malformed", "/missing-cut"]
             let crawl = crawl_packed([Request.new(path) for path in paths], concurrency)?
-            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 4, retries: 3 }
+            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 6, retries: 4 }
             assert crawl.rows == [
                 "always-cut broken after 1 retries"
                 "bomb refused after 0 retries"
                 "brotli-bomb refused after 0 retries"
                 "cut 200 Compressed page, 10 links, decoded"
                 "damaged 200 Compressed page, 10 links, decoded"
+                "malformed refused after 0 retries"
+                "missing-cut broken after 1 retries"
                 "unknown refused after 0 retries"
             ]
+            // Every answer counts, whether its body could be unpacked or not.
+            assert crawl.statuses == counted(10, 2)
         }
     }
 }
@@ -217,6 +237,8 @@ test "gzipped robots.txt rules are obeyed" {
         let unread = crawl_packed([Request.new("/gzip")], 1, true, 10)?
         assert unread.rows == ["gzip refused after 0 retries"]
         assert unread.hits == ["/robots.txt: $ACCEPTED_CODINGS"]
+        // Nobody asked for the page, and the status of a robots.txt isn't counted.
+        assert unread.statuses.is_empty()
     }
 }
 

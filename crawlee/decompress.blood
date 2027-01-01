@@ -27,7 +27,7 @@ priv fn accept_compressed(mut wire: http.ClientRequest) {
 /// `max_bytes` is a hard limit for the output of each coding. Decoding stops there.
 priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.ClientResponse fails { RouteError } {
     if response.body.is_empty() { return response }
-    let codings = content_codings(response.headers)
+    let codings = content_codings(response.url, response.headers)?
     if codings.is_empty() { return response }
     let http.ClientResponse { status, headers, body, method, url } = move response
     if codings.len() > MAX_CODINGS {
@@ -51,13 +51,22 @@ priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.Clie
     http.ClientResponse { status, headers, body, method, url }
 }
 
-/// The codings of all `Content-Encoding` lines in lower case, without `identity`.
-priv fn content_codings(headers: http.ClientHeaders) -> Vec<str> {
+/// The codings of all `Content-Encoding` lines in lower case, without `identity`. `get_all` would leave out
+/// a line that isn't UTF-8, and the page would count as not compressed. Such a line is refused, and so is
+/// a coding that isn't an HTTP token, both without quoting them.
+priv fn content_codings(url: str, headers: http.ClientHeaders) -> Vec<str> fails { RouteError } {
     let found: Vec<str> = []
-    for line in headers.get_all("Content-Encoding") {
+    for header in headers.entries() {
+        if std.text.ascii_lower_str(header.name) != "content-encoding" { continue }
+        let line = std.text.from_utf8_slice(header.value.view_of()) catch {
+            _ => fail RouteError.Permanent { message: "$url has a malformed Content-Encoding" }
+        }
         for part in line.split(",") {
             let coding = std.text.ascii_lower_str(part.trim())
             if coding.is_empty() || coding == "identity" { continue }
+            if http.token_end(coding, 0, coding.len()) != coding.len() {
+                fail RouteError.Permanent { message: "$url has a malformed Content-Encoding" }
+            }
             found.push(if coding == "x-gzip" { "gzip" } else { coding })
         }
     }
@@ -82,11 +91,13 @@ priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails 
 }
 
 /// HTTP's `deflate` is a zlib stream, but some servers send the raw one without its header and checksum.
-/// A raw stream that looks like the header would start with a stored block whose padding isn't zero.
-/// The format allows that, but compressors write zeros.
+/// The first two bytes decide: method 8, a window of at most 32 KiB and a multiple of 31 make a header.
+/// A raw stream can begin like that too, with a stored block whose padding isn't zero. The format allows
+/// that, but compressors write zeros. Such a stream is taken for zlib and fails as broken.
 priv fn inflate_body(body: [u8], max_bytes: u64) -> Vec<u8> fails { std.compress.deflate.Error } {
     let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
-    let is_zlib = body.len() >= 2 && (body[0] & 0x0f) == 8 && std.bytes.load_u16_be(body, 0) % 31 == 0
+    let is_zlib = body.len() >= 2 && (body[0] & 0x0f) == 8 && body[0] >> 4 <= 7
+        && std.bytes.load_u16_be(body, 0) % 31 == 0
     if is_zlib { return std.compress.deflate.inflate_zlib(body, options)? }
     let raw = std.compress.deflate.inflate_consumed(body, options, std.compress.deflate.WINDOW)?
     // Nothing checks a raw stream, so bytes after its end are the only other sign of damage.

@@ -539,10 +539,21 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     if status >= 500 || status == 401 || status == 403 {
         fail RouteError.HandlerFailed { message: "$url responded with status $status" }
     }
-    let answer = decoded(move response, max_decoded_bytes)?
+    let answer = decoded(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
     let body = decode_body(answer)
     let document = crawlee.html.parse(if is_markup(answer) { body } else { "" })
     Page { url: answer.url.clone(), status, headers: answer.headers.clone(), body, document }
+}
+
+/// Adds the status to an error about the body of a page, in the words that `error_status_code` looks for, so
+/// that the statistics count the answer. A robots.txt lookup doesn't do this, because its status isn't counted.
+priv fn with_status(error: RouteError, status: u16) -> RouteError {
+    let note = "The server responded with status $status"
+    match error {
+        .HandlerFailed { message } => .HandlerFailed { message: "$message. $note" }
+        .Permanent { message } => .Permanent { message: "$message. $note" }
+        _ => error.clone()
+    }
 }
 
 /// The pause that the `Retry-After` header asks for, which is a number of seconds or a date.

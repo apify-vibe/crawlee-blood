@@ -127,11 +127,15 @@ which describe the compressed bytes. An answer without a body keeps both. An
 |---|---|
 | Cut off or damaged | The attempt fails and is retried |
 | Larger than `max_decoded_bytes` after unpacking | The request fails at once. Unpacking stops at the limit |
-| Another coding, such as `zstd`, or more than five at once | The request fails at once |
+| Another coding, such as `zstd`, more than five at once, or a malformed `Content-Encoding` | The request fails at once |
+
+The statistics count the status of these answers too.
 
 `max_decoded_bytes` is 8 MiB by default, which is also the limit for an answer
 on the wire. A `deflate` answer without the zlib header works too. Like `br`, it has
-no checksum, so damage in it can go unnoticed.
+no checksum, so damage in it can go unnoticed. If its first two bytes look like a zlib
+header, it's read as zlib and counts as damaged. The format allows such bytes, but
+compressors don't write them.
 
 ### Keep retries from duplicating rows
 
