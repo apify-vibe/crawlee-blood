@@ -177,6 +177,93 @@ test "a request that the retry handler added isn't lost when the retry is saved"
     }
 }
 
+/// `parent` fails for good.
+priv fn parent_fails(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.unique_key == "parent" { return .Err(.Permanent { message: "gone" }) }
+    if request.unique_key == "seed" { let _ = context.add_requests([keyed("parent"), keyed("sibling")]) }
+    visit(request, mut context)
+}
+
+/// Runs another crawler on the same context, which must do nothing, and then adds a request.
+priv fn runs_another_crawler(request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) {
+    record(mut context, request.unique_key)
+    assert crawler_with(visit).run(mut context) == crawlee.CrawlStats {}
+    let _ = context.add_requests([keyed("extra")])
+}
+
+test "a crawler in the failed handler neither takes the other requests nor changes the depth" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(parent_fails)
+        let plan = Plan {
+            crawler: crawlee.BasicCrawler.new(move router), seed: "seed", rows: ["seed", "parent", "sibling", "extra"]
+            links: [("seed", "parent"), ("seed", "sibling"), ("parent", "extra")]
+        }
+        plan.crawler.on_failed(runs_another_crawler)
+        let _ = most_rows(plan, EVERY_REQUEST)?
+        std.sys.Fs.remove_tree("storage")?
+        let _ = most_rows(plan, AT_THE_END)?
+        assert [entry.depth for entry in crawlee.Context.load("storage")?.requests.entries if entry.request.unique_key == "extra"] == [2u64]
+    }
+}
+
+priv fn links_back(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    match request.unique_key {
+        "x" => { let _ = context.add_requests([keyed("y")]) }
+        "y" => { let _ = context.add_requests([keyed("z")]) }
+        "z" => { let _ = context.add_requests([keyed("y"), keyed("x")]) }
+        _ => ()
+    }
+    visit(request, mut context)
+}
+
+test "a link to a request that another one added first is kept as well" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let plan = Plan {
+            crawler: crawler_with(links_back), seed: "x", rows: ["x", "y", "z"]
+            links: [("x", "y"), ("y", "z"), ("z", "y"), ("z", "x")]
+        }
+        let _ = most_rows(plan, EVERY_REQUEST)?
+        std.sys.Fs.remove_tree("storage")?
+        let _ = most_rows(plan, AT_THE_END)?
+    }
+}
+
+test "a queue from another program with no depths at all is copied without losing a child" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let keys = ["$n" for n in 0..12]
+        let queue = queue_of(keys)
+        let dataset = crawlee.Dataset.new()
+        for key in keys {
+            let _ = queue.fetch_next()
+            queue.mark_handled(request(key))?
+            dataset.push_data(.Str { value: key.clone() })
+        }
+        queue.save("storage")?
+        dataset.save("storage")?
+        // Any of them may have added any other one.
+        let links: Vec<(str, str)> = []
+        for parent in keys { for child in keys { links.push((parent.clone(), child.clone())) } }
+        assert cuts_of_a_copy(links)? > 24
+    }
+}
+
+/// Kills a copy of the saved crawl after every change. Returns how many there were.
+priv fn cuts_of_a_copy(links: [(str, str)]) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let loaded = crawlee.Context.load("storage")?
+    let cut: u64 = 0
+    loop {
+        let saved: Option<()> = provide { CutFs(cut) } { try loaded.save("copy") }
+        assert is_consistent(crawlee.Context.load("copy")?, links)
+        std.sys.Fs.remove_tree("copy") ?? ()
+        if saved is .Some(_) { return cut }
+        cut += 1
+    }
+}
+
 test "a loaded crawl is saved to another directory without a handled request whose child is missing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let links = [("$n", "${n + 1}") for n in 0..11]
@@ -187,16 +274,7 @@ test "a loaded crawl is saved to another directory without a handled request who
         let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 11 })
         let _ = crawler.run_with_checkpoints(mut context, AT_THE_END)?
         // A load gives the handled requests in the order of their file names.
-        let loaded = crawlee.Context.load("storage")?
-        let cut: u64 = 0
-        loop {
-            let saved: Option<()> = provide { CutFs(cut) } { try loaded.save("copy") }
-            assert is_consistent(crawlee.Context.load("copy")?, links)
-            std.sys.Fs.remove_tree("copy") ?? ()
-            if saved is .Some(_) { break }
-            cut += 1
-        }
-        assert cut > 24
+        assert cuts_of_a_copy(links)? > 24
     }
 }
 
@@ -279,22 +357,56 @@ test "a record that changes its type never makes the store unreadable, nor INPUT
     }
 }
 
-test "an INPUT.json that an older version left as plain text becomes JSON, wherever the save is killed" {
+test "an INPUT.json that an older version left as text or empty keeps its value until the new one is there" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        for cut in 0..6 {
-            provide { std.sys.MemFs } {
-                std.sys.Fs.make_dir_all(STORE)?
-                std.sys.write_text("$STORE/INPUT.json", "plain { text")?
-                std.sys.write_text("$STORE/INPUT.json.__metadata__.json", r#"{"key":"INPUT","content_type":"text/plain; charset=utf-8","size":12}"#)?
-                let store = crawlee.KeyValueStore.load("storage")?
-                assert store.get("INPUT") == .Some(.Str { value: "plain { text" })
-                let _: Option<()> = provide { CutFs(cut) } { try store.save("storage") }
-                assert crawlee.KeyValueStore.load("storage")?.get("INPUT") is .Some(_)
-                store.save("storage")?
-                assert json(std.sys.Fs.read_text("$STORE/INPUT.json")?)? == .Str { value: "plain { text" }
+        // Most of these texts are JSON too, which must not count.
+        let texts = ["plain { text", "1", "null", "{}", r#""quoted""#, ""]
+        let values = [std.json.Value.Str { value: text.clone() } for text in texts]
+        values.push(.Null)
+        for (i, old) in [(i, values[i].clone()) for i in 0..values.len()] {
+            let is_text = i < texts.len()
+            let content = if is_text { texts[i].clone() } else { "" }
+            let content_type = if is_text { "text/plain; charset=utf-8" } else { "application/x-none" }
+            let replacements = values.clone()
+            replacements.push(json("1")?)
+            replacements.push(json(r#"{"page":1}"#)?)
+            for new in replacements {
+                let cut: u64 = 0
+                while !(provide { std.sys.MemFs } {
+                    std.sys.Fs.make_dir_all(STORE)?
+                    std.sys.write_text("$STORE/INPUT.json", content)?
+                    std.sys.write_text("$STORE/INPUT.json.__metadata__.json", "{\"key\":\"INPUT\",\"content_type\":\"$content_type\",\"size\":${content.len()}}")?
+                    replaces_old_input(old, new, cut)?
+                }) { cut += 1 }
+                assert cut > 3
             }
         }
     }
+}
+
+/// Kills a save of a new `INPUT` after this many changes. Returns whether it got to its end.
+priv fn replaces_old_input(old: std.json.Value, new: std.json.Value, cut: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let store = crawlee.KeyValueStore.load("storage")?
+    assert store.get("INPUT") == .Some(old.clone())
+    store.set("INPUT", new.clone())
+    let saved: Option<()> = provide { CutFs(cut) } { try store.save("storage") }
+    let reloaded = crawlee.KeyValueStore.load("storage")?
+    let found = reloaded.get("INPUT")
+    assert found == .Some(old.clone()) || found == .Some(new.clone())
+    // The next program knows only what it loaded, and may be killed too.
+    for again in 0..6 {
+        let _: Option<()> = provide { CutFs(again) } { try reloaded.save("storage") }
+        assert crawlee.KeyValueStore.load("storage")?.get("INPUT") == found
+    }
+    reloaded.save("storage")?
+    assert crawlee.KeyValueStore.load("storage")?.get("INPUT") == found
+    // Now a file written by hand counts as JSON again.
+    std.sys.write_text("$STORE/INPUT.json", r#"{"by":"hand"}"#)?
+    assert crawlee.KeyValueStore.load("storage")?.get("INPUT") is .Some(.Object { .. })
+    saved is .Some(_)
 }
 
 /// Crawls the site until this many checkpoints are written, as if the program were killed then, and
@@ -453,6 +565,20 @@ test "a restart after a critical error sends no started POST or PATCH again, als
                 assert hits.count { path => path == "/data" } == 1
                 assert hits.count { path => path == "/page/1" } == 1
             }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a crawler in the failed handler of an HTTP crawl leaves the other requests alone" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 2] {
+            let crawler = local_crawler(save_url_and_status, 0)
+            crawler.on_failed(runs_another_crawler)
+            let crawl = crawl_site(crawler, ["/broken", "/data", "/missing", "/page/1"], concurrency)?
+            // The request that the callback adds isn't on this site and fails too, without adding more.
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 3, requests_failed: 2 }
+            assert crawl.hits.len() == 4
         }
     }
 }

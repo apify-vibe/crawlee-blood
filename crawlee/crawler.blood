@@ -169,7 +169,10 @@ priv fn finish_attempt(
                 .Err(last_error) => {
                     if on_failure.failed is .Some(handler) {
                         let run = handler.run
+                        // The writes stay, but no crawler can run on this context meanwhile.
+                        let start = begin_writes(mut context)
                         run(request, last_error, mut context)
+                        end_writes(mut context, start, .Ok(()))
                     }
                     finish(mut context, request)
                     stats.requests_failed += 1

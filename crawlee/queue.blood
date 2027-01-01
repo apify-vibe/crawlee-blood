@@ -17,6 +17,8 @@ priv struct QueuedRequest {
     request: Request
     state: RequestState
     depth: u64
+    /// The request as it was added, if a retry has changed it.
+    first: Option<Request> = .None
 }
 
 /// Requests in first-in, first-out order, each `unique_key` once. Handled requests stay known, so
@@ -64,7 +66,10 @@ pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fail
 /// Puts a fetched request back at the end, with its changes, such as a higher `retry_count`.
 pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fails { NotInProgress } {
     let entry = entry_in_progress(queue, request.unique_key)?
-    queue.entries[entry].request = request
+    let before = std.mem.replace(mut queue.entries[entry].request, request)
+    if queue.entries[entry].first is .None && before != queue.entries[entry].request {
+        queue.entries[entry].first = .Some(before)
+    }
     queue.entries[entry].state = .Pending
     queue.pending.push_back(entry)
 }

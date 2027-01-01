@@ -207,15 +207,37 @@ priv fn record_path(folder: str, key: str) -> str needs { std.sys.Fs } fails { s
 }
 
 /// If the type of a record changes, its old metadata goes first. After a crash in between the record
-/// is missing, and not text that is read as JSON. `INPUT.json` always holds JSON, so it needs no
-/// metadata to be read.
+/// is missing, and not text that is read as JSON.
+///
+/// `INPUT.json` always gets JSON, which is read the same without metadata. An older version could
+/// leave text in it. Then the value goes to a file of its own, which counts from the moment when
+/// `INPUT.json` is removed, so a crash leaves the old value or the new one.
 priv fn save_record(folder: str, key: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = record_path(folder, key)?
-    if path == std.path.join(folder, INPUT_FILE) {
-        write_record(path, key, Record { content_type: JSON_TYPE, content: std.json.encode_pretty(value) })?
+    let input = std.path.join(folder, INPUT_FILE)
+    let input_metadata = "$input$RECORD_METADATA_SUFFIX"
+    if record_path(folder, key)? == input {
+        if holds_json(input_metadata)? {
+            write_record(input, key, Record { content_type: JSON_TYPE, content: std.json.encode_pretty(value) })?
+            return
+        }
+        replace_record(std.path.join(folder, key), key, to_record(value))?
+        std.sys.Fs.remove(input)?
+        std.sys.Fs.remove(input_metadata)?
         return
     }
-    let record = to_record(value)
+    // Left by a crash between the two removals. It would call an `INPUT.json` written by hand text.
+    if key == "INPUT" && std.sys.Fs.exists(input_metadata)? { std.sys.Fs.remove(input_metadata)? }
+    replace_record(record_path(folder, key)?, key, to_record(value))?
+}
+
+/// Whether the metadata, if there is any, says that the record is JSON.
+priv fn holds_json(metadata: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(metadata)? { return true }
+    let known: Option<RecordMetadata> = try read_json<RecordMetadata>(metadata)
+    known is .Some(record) && record.content_type.contains("application/json")
+}
+
+priv fn replace_record(path: str, key: str, record: Record) needs { std.sys.Fs } fails { std.sys.IoError } {
     let metadata = "$path$RECORD_METADATA_SUFFIX"
     if std.sys.Fs.exists(metadata)? {
         let old: Option<RecordMetadata> = try read_json<RecordMetadata>(metadata)
@@ -267,9 +289,9 @@ priv fn read_record(path: str, content_type: str) -> Option<std.json.Value>
 // --- request queue ---
 
 /// Makes `request_queues/default` hold exactly these requests, one file each, and writes their order
-/// to the key-value store at the end. A crash in between loses no request, because the deepest ones
-/// come first: a file that says that a request was handled or tried again is never there before the
-/// files of the requests that it added. Their order in the queue doesn't tell, as a load changes it.
+/// to the key-value store at the end. First every request that has no file yet gets one that says that
+/// it waits, as it was when it was added. Only then do files say that a request was handled or tried
+/// again. So whichever request added which, a crash in between leaves none of them without a file.
 /// A request that the format can't hold fails before anything is written.
 pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
@@ -281,13 +303,23 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
     }
     let base = open_metadata(folder)?
     let saved: Set<str> = Set.new()
-    let deepest_first = [index for index in 0..queue.entries.len()]
-    deepest_first.sort_by_key { index => u64.MAX - queue.entries[index].depth }
-    for index in deepest_first {
+    let is_written: Vec<bool> = []
+    for entry in queue.entries {
+        let path = request_path(folder, entry.request.unique_key)
+        let is_new = !std.sys.Fs.exists(path)?
+        if is_new {
+            let first = entry.first.clone() ?? entry.request.clone()
+            // A retry may have repaired what the format can't hold.
+            write_json(path, stored_request(first, entry.depth, .None, path) ?? stored_entry(entry, .None, path)?)?
+        }
+        is_written.push(is_new && entry.state != .Handled && entry.first is .None)
+        let _ = saved.insert(path)
+    }
+    for index in 0..queue.entries.len() {
+        if is_written[index] { continue }
         let path = request_path(folder, queue.entries[index].request.unique_key)
         let handled_at: Option<str> = if queue.entries[index].state == .Handled { .Some(first_handled_at(path)?) } else { .None }
         write_json(path, stored_entry(queue.entries[index], move handled_at, path)?)?
-        let _ = saved.insert(path)
     }
     let is_waiting = Vec.filled<bool>(queue.entries.len(), false)
     for position in 0..queue.pending.len() {
@@ -406,8 +438,12 @@ priv fn first_handled_at(path: str) -> str needs { std.sys.Fs, std.sys.Clock } f
 }
 
 priv fn stored_entry(entry: QueuedRequest, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
-    let stored = to_stored(entry.request, move handled_at, path)?
-    put_depth(mut stored, entry.depth, path)?
+    stored_request(entry.request, entry.depth, move handled_at, path)?
+}
+
+priv fn stored_request(request: Request, depth: u64, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
+    let stored = to_stored(request, move handled_at, path)?
+    put_depth(mut stored, depth, path)?
     stored
 }
 

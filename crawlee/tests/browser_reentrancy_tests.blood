@@ -17,3 +17,20 @@ test "browser robots and unchecked runs refuse an active transaction before laun
         end_writes(mut context, start, .Ok(()))
     }
 }
+
+test "an HTTP crawler refuses a context with an active transaction" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let context = Context.new()
+        let _ = context.add_requests([Request.new("http://127.0.0.1:1/")])
+        let start = begin_writes(mut context)
+        for robots in [false, true] {
+            let crawler = HttpCrawler.new(Router.new<HttpContext>(), HttpCrawlerOptions { respect_robots_txt: robots })
+            let pool = AutoscaledPool.new()
+            assert crawler.run(mut context) == CrawlStats {}
+            assert crawler.run_concurrent(mut context, 4) == CrawlStats {}
+            assert crawler.run_autoscaled(mut context, mut pool) == CrawlStats {}
+        }
+        end_writes(mut context, start, .Ok(()))
+        assert context.requests.pending.len() == 1
+    }
+}

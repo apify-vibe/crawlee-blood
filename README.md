@@ -107,6 +107,9 @@ The `on_retry` callback has its own transaction. Returning `Skipped` or
 `Critical` also rolls back the handler or callback's writes, so resuming
 a stopped request won't duplicate a row. Writes from `on_failed` stay.
 
+A crawler can't run inside a handler or callback on the same context. Such a
+run returns at once without requests. Add the requests instead.
+
 Use the storage methods on the supplied context. Replacing the whole context
 or a storage object bypasses this protection. File writes, API calls and other
 external effects need their own safeguards against duplicates.
