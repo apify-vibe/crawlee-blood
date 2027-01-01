@@ -78,6 +78,19 @@ class ProductLinks(HTMLParser):
 
 
 class ThreadedFixtureTests(unittest.TestCase):
+    def test_only_delayed_product_requests_wait_before_returning_the_body(self):
+        baseline = Site(1)
+        shop = Site(1, response_delay_ms=2)
+        with patch("fixture.sleep") as wait:
+            with baseline.request("/p/0"), shop.request("/missing"):
+                wait.assert_not_called()
+            for _ in range(2):
+                shop.reset()
+                with shop.request("/p/0") as body:
+                    wait.assert_called_once_with(0.002)
+                    self.assertEqual(body, baseline.pages["/p/0"])
+                wait.reset_mock()
+
     def test_server_reuses_workers_and_joins_them_on_exit(self):
         shop = Site(1)
         threads = set()
@@ -133,7 +146,7 @@ class ThreadedFixtureTests(unittest.TestCase):
             shop.validate(ORIGIN, rows)
 
     def test_overlapping_gets_required_on_every_run(self):
-        shop = Site(5, concurrency=4)
+        shop = Site(5, concurrency=4, response_delay_ms=2)
         with serve(shop) as origin:
             def fetch(path):
                 with urlopen(origin + path, timeout=10) as response:

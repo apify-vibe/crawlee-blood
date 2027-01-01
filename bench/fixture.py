@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from random import Random
 from threading import Barrier, BrokenBarrierError, Lock, Thread
+from time import sleep
 
 SEED = 1729
 FIRST_CHILDREN = {"/p/1", "/p/2", "/p/3", "/p/4"}
@@ -91,13 +92,14 @@ def product_page(i, model, price, children):
 
 
 class Site:
-    def __init__(self, size, concurrency=1):
+    def __init__(self, size, concurrency=1, response_delay_ms=0):
         if concurrency not in (1, 4) or (concurrency == 4 and size < 5):
             raise ValueError("use concurrency 1, or 4 with at least five pages")
         rng = Random(SEED)
         self.pages = {}
         self.products = {}
         self.concurrency = concurrency
+        self.response_delay_ms = response_delay_ms
         self._lock = Lock()
         self.reset()
         for i in range(size):
@@ -131,7 +133,11 @@ class Site:
                     gate.wait()
                 except BrokenBarrierError:
                     pass
-            yield self.pages.get(path)
+            body = self.pages.get(path)
+            if body is not None and self.response_delay_ms:
+                # Count the wait as active, but let other requests wait in parallel.
+                sleep(self.response_delay_ms / 1000)
+            yield body
         finally:
             # Stop counting before the client can see the response and send another GET.
             with self._lock:

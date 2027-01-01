@@ -8,12 +8,20 @@ bench/run.sh --smoke
 bench/run.sh --smoke --concurrency 4
 bench/run.sh --concurrency 1
 bench/run.sh --concurrency 4
+bench/run.sh --delayed --concurrency 1
+bench/run.sh --delayed --concurrency 4
 ```
 
 The smoke tests check the validator and run each client on 31 pages. The
 default limit is one. At that limit the smoke test also runs the five-product
-HTTP example. Each full command measures five runs per client at two sizes
-for 30 samples. Keep other work off the VM while timing.
+HTTP example. By default, each full command measures five runs per client
+at 1,000 and 10,000 pages for 30 samples. Keep other work off the VM while timing.
+
+With `--delayed`, the shop waits 2 ms before sending the headers of each
+product page. Requests can wait in parallel. Each full command runs only
+the 1,000-page case for 15 samples. Compare it with the same 1,000 pages
+at the same request limit without the delay. The JSON records the requested
+wait in `response_delay_ms`. The operating system can wake a worker later.
 
 The runner uses Podman by default. Set `CONTAINER_ENGINE=docker` to use Docker.
 The build downloads the images and dependencies. The measurement container

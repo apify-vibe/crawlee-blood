@@ -84,6 +84,36 @@ test "concurrency four overlaps requests without exceeding four or duplicating l
 }
 
 @timeout(ms: 20000)
+test "concurrent validation keeps a failed slot in order and retries only the transient failure" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = local_crawler(save_and_follow, 1)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let bad = crawlee.Request.with_key("$site/invalid", "bad")
+        bad.method = "UNKNOWN"
+        let _ = context.add_requests([
+            crawlee.Request.new("$site/missing"), bad, crawlee.Request.new("$site/data"), crawlee.Request.new("$site/flaky"),
+        ])
+        scope {
+            let server = fork { slow_site(listener)? }
+            let stats = crawler.run_concurrent(mut context, 4)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let traffic = server.join()?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 3, requests_failed: 1, retries: 1 }
+            traffic.hits.sort()
+            assert traffic.hits == ["/data", "/flaky", "/flaky", "/missing"]
+            assert recorded(context) == [
+                "404 Nothing here", "bad failed: Unsupported HTTP method", "200 no title", "200 Up again",
+            ]
+        }
+    }
+}
+
+@timeout(ms: 20000)
 test "concurrent fetches retry only failures and call the failed handler once" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let (result, peak) = crawl_slow_site(["/flaky", "/broken", "/missing"], 2)?

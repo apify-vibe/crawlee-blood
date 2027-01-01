@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Usage: bench/run.sh [--smoke] [--concurrency 1|4] or bench/run.sh --example
+# Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4] or bench/run.sh --example
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
-    echo "Usage: bench/run.sh [--smoke] [--concurrency 1|4] or bench/run.sh --example" >&2
+    echo "Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4] or bench/run.sh --example" >&2
     exit 2
 }
 mode=full
 concurrency=
+delayed=
 while (( $# )); do
     case "$1" in
-        --example) [[ $# == 1 && $mode == full && -z $concurrency ]] || usage
+        --example) [[ $# == 1 && $mode == full && -z $concurrency && -z $delayed ]] || usage
             mode=example ;;
         --smoke) [[ $mode == full ]] || usage
             mode=smoke ;;
+        --delayed) [[ -z $delayed ]] || usage
+            delayed=--delayed ;;
         --concurrency) [[ -z $concurrency && ( ${2:-} == 1 || ${2:-} == 4 ) ]] || usage
             concurrency=$2
             shift ;;
@@ -38,6 +41,7 @@ run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
 # Only the client, meter and compiler version cross from the builder to the runner.
 # The two containers share neither a writable mount nor a network.
 measure() {
+    if [[ -n $delayed ]]; then set -- "$delayed" "$@"; fi
     "${run[@]}" -e BLOOD_OFFLINE=1 \
         -v "$PWD/workspace.blood:/work/workspace.blood:ro" \
         -v "$PWD/package.lock:/work/package.lock:ro" \

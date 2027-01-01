@@ -126,8 +126,11 @@ def summarize(runs):
     return summary
 
 
-def benchmark(revision, concurrency, smoke):
-    sizes, repeats = ([31], 1) if smoke else ([1000, 10000], 5)
+def benchmark(revision, concurrency, smoke, delayed=False):
+    sizes, repeats = ([1000], 5) if delayed else ([1000, 10000], 5)
+    if smoke:
+        sizes, repeats = [31], 1
+    response_delay_ms = 2 if delayed else 0
     check_meter()
     machine = metadata()
     installs = {
@@ -138,9 +141,9 @@ def benchmark(revision, concurrency, smoke):
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
                   machine=machine, seed=SEED, concurrency=concurrency,
                   fixture="daypack-v2", threaded=True, server_workers=SERVER_WORKERS,
-                  repetitions=repeats, results=[])
+                  response_delay_ms=response_delay_ms, repetitions=repeats, results=[])
     for size in sizes:
-        site = Site(size, concurrency=concurrency)
+        site = Site(size, concurrency=concurrency, response_delay_ms=response_delay_ms)
         digest = fixture_sha256(site.pages)
         lengths = [len(body) for body in site.pages.values()]
         html_bytes = dict(min=min(lengths), max=max(lengths), total=sum(lengths))
@@ -165,6 +168,9 @@ def markdown(report):
     print(f"{report['repetitions']} run(s) per cell at concurrency {report['concurrency']}. "
           "Values show the median followed by the minimum and maximum.\n")
     if report.get("threaded"):
+        if report.get("response_delay_ms"):
+            print(f"The shop waited {report['response_delay_ms']} ms before sending headers "
+                  "for each product page. Concurrent requests could wait in parallel.\n")
         if "server_workers" in report:
             print(f"The shop reused a pool of up to {report['server_workers']} threads. "
                   "CPU in the table covers the client only.\n")
@@ -210,7 +216,7 @@ if __name__ == "__main__":
         concurrency = int(sys.argv[2])
         if "--smoke" in sys.argv and concurrency == 1:
             http_example()
-        results = benchmark(sys.argv[1], concurrency, "--smoke" in sys.argv)
+        results = benchmark(sys.argv[1], concurrency, "--smoke" in sys.argv, delayed="--delayed" in sys.argv)
         if "--smoke" in sys.argv:
             markdown(results)
         else:

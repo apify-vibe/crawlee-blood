@@ -448,24 +448,38 @@ priv fn drive_with_handler(
 priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    // Only the caller can take sessions and proxies, and only requests that go out get them.
     let hop = hop_options(config)
+    // Each slot has exactly one job. Run the first on the caller and collect in queue order.
+    if config.session_pool is .None && !hop.has_proxies {
+        return std.tasks.run_workers<Attempt>(batch.len()) { i =>
+            match try wire_request(batch[i], hop) {
+                .Err(error) => Attempt { loaded: .Some(.Err(error)) }
+                .Ok(wire) => load_attempt(move wire, hop, Route {})
+            }
+        }
+    }
+
+    // Only the caller can take sessions and proxies, and only valid requests consume a turn.
     let wires = [try wire_request(request, hop) for request in batch]
     let routes: Vec<Route> = []
     for i in 0..batch.len() {
         routes.push(if wires[i] is .Ok(_) { take_route(mut context, config, batch[i].unique_key) } else { Route {} })
     }
-    std.tasks.for_n_bounded<Attempt>(batch.len(), batch.len()) { i =>
+    std.tasks.run_workers<Attempt>(batch.len()) { i =>
         match wires[i] {
             .Err(error) => Attempt { loaded: .Some(.Err(error.clone())) }
-            .Ok(wire) => {
-                let Route { session, proxy } = routes[i].clone()
-                let started = std.sys.Clock.now()
-                let loaded = try load_wire(wire.clone(), hop, proxy, mut session)
-                Attempt { started: .Some(started), session, proxy, loaded: .Some(loaded) }
-            }
+            .Ok(wire) => load_attempt(wire.clone(), hop, routes[i].clone())
         }
     }
+}
+
+priv fn load_attempt(move wire: http.ClientRequest, hop: HopOptions, move route: Route) -> Attempt
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let Route { session, proxy } = move route
+    let started = std.sys.Clock.now()
+    let loaded = try load_wire(move wire, hop, proxy, mut session)
+    Attempt { started: .Some(started), session, proxy, loaded: .Some(loaded) }
 }
 
 /// What came of one request in a batch.
