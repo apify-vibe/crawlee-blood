@@ -16,6 +16,8 @@ pub struct Attribute {
 pub struct Document {
     priv nodes: Vec<Node>
     priv explicit_body: bool
+    /// XML preserves tag and attribute case and uses no implied elements.
+    priv xml: bool = false
     /// Old pages, by their doctype. Class and id selectors ignore case there.
     priv quirks: bool
 }
@@ -41,7 +43,7 @@ pub fn parse(source: str) -> Document {
     Document { nodes: in_document_order(move tree), quirks, explicit_body }
 }
 
-/// The tag name, which is lowercase except for SVG names such as `linearGradient`.
+/// The tag name, as written in XML or lowercase in HTML except for SVG names such as `linearGradient`.
 pub fn Document.tag(document: Document, element: Element) -> str {
     document.nodes[element.node].tag.clone()
 }
@@ -58,7 +60,7 @@ pub fn Document.text(document: Document, element: Element) -> str {
     out
 }
 
-/// The value of an attribute. An attribute without a value gives `""`. Names are lowercase except
+/// The value of an attribute. An attribute without a value gives `""`. HTML names are lowercase except
 /// for SVG names such as `viewBox`.
 pub fn Document.attribute(document: Document, element: Element, name: str) -> Option<str> {
     match attribute_value(document.nodes[element.node].attributes, name) {

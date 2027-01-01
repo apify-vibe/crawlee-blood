@@ -1,0 +1,54 @@
+namespace crawlee.tests
+
+test "XML text keeps tag case and drops the first pre newline as in crawlee-rs" {
+    let page = crawlee.html.parse_xml("<root><body><pre>\n  x</pre><BR/>y</body></root>")
+    assert page.to_text() == "x\ny"
+    assert page.select("br")?.is_empty()
+    assert page.select("BR")?.len() == 1
+    let html = crawlee.html.parse("<body>a<BR/>b</body>")
+    assert html.to_text() == "a\nb" && html.select("BR")?.len() == 1
+}
+
+test "XML text distinguishes lowercase pre, br and cells from block and skipped tags" {
+    let page = crawlee.html.parse_xml("out<body>a<BR/>b<br/>c<pre>\r\n  d  e</pre><PRE>  F  G </PRE><ScRiPt>hidden</ScRiPt>N</body>out")
+    assert page.to_text() == "ab\nc\n  d  e\nF G \nN"
+    let pre = page.select("pre")?
+    assert page.text(pre[0]) == "\r\n  d  e"
+    assert crawlee.html.parse_xml("<BODY>A<td>x</td><TD>y</TD></BODY>Z").to_text() == "Ax\tyZ"
+    assert crawlee.html.parse_xml("x<body>one</body>y<body><p>two</p></body>z").to_text() == "one\ntwo"
+    assert crawlee.html.parse_xml("<root>a<br>hidden</br>b</root>").to_text() == "a\nb"
+}
+
+test "XML strips a newline only directly after the opening pre tag" {
+    for prefix in ["<!-- comment -->", "<?pi x?>"] {
+        let page = crawlee.html.parse_xml("<body>A<pre>$prefix\n B</pre></body>")
+        assert page.to_text() == "A\n\n B"
+    }
+    assert crawlee.html.parse_xml("<body>A<pre>\n B</pre></body>").to_text() == "A\n B"
+    assert crawlee.html.parse_xml("<body>A<body>B</body>C</body>").to_text() == "ABC"
+}
+
+test "XML feeds keep prefixes, attributes, CDATA and literal unknown entities" {
+    let page = crawlee.html.parse_xml("""
+        <?xml version='1.0'?>
+        <!DOCTYPE rss [<!ENTITY title 'secret'>]>
+        <rss xmlns:dc='urn:dc'><dc:creator xml:lang='en' Code='A &amp; B' Code='ignored'>Ann</dc:creator>
+        <link>https://a.test/</link><!--comment--><item><![CDATA[<xx>&amp;]]></item>
+        <p>&lt; &gt; &amp; &quot; &apos; &#65; &#x1F434; &title; &nbsp; &amp</p></rss>
+        """)
+    let creators = page.select("dc\\:creator[xml\\:lang]")?
+    assert creators.len() == 1 && page.tag(creators[0]) == "dc:creator"
+    assert page.attribute(creators[0], "Code") == .Some("A & B")
+    assert page.select("[code]")?.is_empty()
+    assert page.text(page.select("link")?[0]) == "https://a.test/"
+    assert page.to_text() == "Ann https://a.test/<xx>&amp; \n< > & \" ' A 🐴 &title; &nbsp; &amp"
+}
+
+test "XML text closes the nearest matching tag without HTML recovery or recursion" {
+    assert crawlee.html.parse_xml("<r>a<script><x>skip</script>b</unknown>c</r>").to_text() == "abc"
+    let source = ""
+    for _ in 0..5000 { source.push("<x>") }
+    source.push("inside")
+    for _ in 0..5000 { source.push("</absent></x>") }
+    assert crawlee.html.parse_xml(source).to_text() == "inside"
+}

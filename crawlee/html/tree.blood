@@ -6,6 +6,8 @@ namespace crawlee.html
 /// none, because node 0 is the document.
 priv struct Node {
     kind: Kind
+    /// An omitted XML comment or processing instruction preceded the first child.
+    leading_markup: bool = false
     tag: str = ""
     text: str = ""
     attributes: Vec<Attribute> = []

@@ -21,6 +21,10 @@ four for the scenarios that share a crawl, one for those that run alone (limits,
 By default both Crawlees use a session pool and BLOOD doesn't. BLOOD's sessions have tests of their own.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
+All three crawlers drop one trailing slash from the default request key. For example,
+`https://crawlee.dev/` and `https://crawlee.dev` share the key `https://crawlee.dev`.
+In the trailing slash scenario, each crawler fetched `b` once for the links `b` and `b/`.
+
 Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and a row with the title T was saved.
 `GET` lists what the server was asked for. `x2` means twice. Without `x`, in the crawls that run alone, it is in order.
 

@@ -110,7 +110,7 @@ priv fn next_element(nodes: [Node], id: u64) -> u64 {
 }
 
 priv fn matches_step(document: Document, id: u64, step: Step) -> bool {
-    if !step.tag.is_empty() && !std.text.eq_ignore_ascii_case(document.nodes[id].tag, step.tag) { return false }
+    if !step.tag.is_empty() && !is_equal(document.nodes[id].tag, step.tag, !document.xml) { return false }
     for condition in step.conditions {
         if !holds(document, id, condition) { return false }
     }
@@ -130,7 +130,7 @@ priv fn holds(document: Document, id: u64, condition: Condition) -> bool {
         }
         .Attribute { name, comparison, value, ignore_case } => {
             for attribute in nodes[id].attributes {
-                if std.text.eq_ignore_ascii_case(attribute.name, name) {
+                if is_equal(attribute.name, name, !document.xml) {
                     return compares(attribute.value, comparison, value, ignore_case)
                 }
             }

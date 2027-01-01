@@ -1,0 +1,39 @@
+namespace crawlee
+
+test "XML response mode depends on the media type including XHTML" {
+    let body = "<root><body>one<BR/>two</body></root>"
+    for mime in ["application/xml", "text/XML; charset=utf-8", "application/xhtml+xml"] {
+        let response = http.ClientResponse { status: 200, body: [] }
+        response.headers.append("Content-Type", mime)?
+        assert response_document(response, body).to_text() == "onetwo"
+    }
+    let html = http.ClientResponse { status: 200, body: [] }
+    assert response_document(html, body).to_text() == "one\ntwo"
+    html.headers.append("Content-Type", "text/html; profile=xml")?
+    assert response_document(html, body).to_text() == "one\ntwo"
+    let plain = http.ClientResponse { status: 200, body: [] }
+    plain.headers.append("Content-Type", "text/plain; profile=xml")?
+    assert response_document(plain, body).to_text() == ""
+}
+
+test "XML falls back to the file extension when the media type is missing or invalid" {
+    let body = "<body>one<BR/>two</body>"
+    for path in ["feed.XML?x=1", "index.xhtml/", "page.xht"] {
+        let response = http.ClientResponse { status: 200, body: [], url: "http://a.example/$path" }
+        assert response_document(response, body).to_text() == "onetwo"
+        response.headers.append("Content-Type", "text/html")?
+        assert response_document(response, body).to_text() == "one\ntwo"
+    }
+    for path in [".xml", "index?x=.xml", "dir.xml/page"] {
+        let response = http.ClientResponse { status: 200, body: [], url: "http://a.example/$path" }
+        assert response_document(response, body).to_text() == "one\ntwo"
+    }
+    for invalid in ["bogus", "bad type/xml", "application/xml/extra", "text/"] {
+        let xml = http.ClientResponse { status: 200, body: [], url: "http://a.example/feed.xml" }
+        let html = http.ClientResponse { status: 200, body: [], url: "http://a.example/page.html" }
+        xml.headers.append("Content-Type", invalid)?
+        html.headers.append("Content-Type", invalid)?
+        assert response_document(xml, body).to_text() == "onetwo"
+        assert response_document(html, body).to_text() == "one\ntwo"
+    }
+}

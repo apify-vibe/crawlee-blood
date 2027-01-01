@@ -1,8 +1,62 @@
 namespace crawlee.html
 
+/// Match a literal meta property and store it under output_name. Children use their own
+/// full meta names, even when those names have no prefix in common with the parent.
+pub struct OpenGraphProperty {
+    pub name: str
+    pub output_name: str
+    pub children: Vec<OpenGraphProperty> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpenGraphLimit {}
+
+@derive(Copy)
+priv struct GraphBudget {
+    remaining: u64 = 100_000
+    bytes: u64 = 16_777_216
+}
+
+// Keep the first insertion position when a later present field replaces the value.
+priv struct GraphObject {
+    keys: Vec<str> = []
+    fields: Map<str, std.json.Value> = Map.new()
+}
+
+priv fn GraphObject.put(mut object: GraphObject, key: str, move value: std.json.Value) {
+    if !object.fields.contains_str(key) { object.keys.push(key.clone()) }
+    object.fields.insert(key.clone(), move value)
+}
+
+priv fn GraphObject.finish(move object: GraphObject) -> std.json.Value {
+    let result = std.json.object()
+    for key in object.keys {
+        result.push(key, object.fields.remove(key) ?? .Null)
+    }
+    result.finish()
+}
+
 /// Read crawlee-rs's built-in Open Graph properties. Repeated values become arrays in
 /// document order. A property with children keeps its own value under e.g. image.imageValue.
 pub fn Document.parse_open_graph(document: Document) -> std.json.Value {
+    let values = graph_values(document)
+    graph_defaults(GraphObject {}, mut values)
+}
+
+/// Read additional properties first, followed by the built-ins. The last nonempty value
+/// for a key wins. Fail as a whole past 32 custom levels, 100,000 custom fields and matched
+/// values combined, or 16 MiB of custom field names, output keys and matched content.
+pub fn Document.parse_open_graph_with(
+    document: Document, additional_properties: [OpenGraphProperty],
+) -> std.json.Value fails { OpenGraphLimit } {
+    let values = graph_values(document)
+    let out = GraphObject {}
+    let budget = GraphBudget {}
+    custom_graph_fields(mut out, mut values, additional_properties, mut budget, 1)?
+    graph_defaults(move out, mut values)
+}
+
+priv fn graph_values(document: Document) -> Map<str, Vec<std.json.Value>> {
     let values: Map<str, Vec<std.json.Value>> = Map.new()
     for meta in document.select("meta[property]") ?? [] {
         let name = document.attribute(meta, "property") ?? ""
@@ -14,7 +68,44 @@ pub fn Document.parse_open_graph(document: Document) -> std.json.Value {
         group.push(move value)
         values.insert(move name, move group)
     }
-    let out = std.json.object()
+    values
+}
+
+priv fn custom_graph_fields(
+    mut out: GraphObject, mut values: Map<str, Vec<std.json.Value>>, fields: [OpenGraphProperty],
+    mut budget: GraphBudget, depth: u64,
+) fails { OpenGraphLimit } {
+    if depth > 32 { fail OpenGraphLimit {} }
+    for field in fields {
+        let group = values.remove(field.name) ?? []
+        if group.len() >= budget.remaining { fail OpenGraphLimit {} }
+        budget.remaining -= 1 + group.len()
+        let bytes = field.name.len() + field.output_name.len()
+        for item in group {
+            if item is .Str { value: text } { bytes += text.len() }
+        }
+        if bytes > budget.bytes { fail OpenGraphLimit {} }
+        budget.bytes -= bytes
+        // An alias or a built-in can still need the same group.
+        let content = one_or_many(group.clone())
+        if !group.is_empty() { values.insert(field.name.clone(), move group) }
+        if field.children.is_empty() {
+            if graph_present(content) { out.put(field.output_name, move content) }
+        } else {
+            let nested = GraphObject {}
+            if graph_present(content) {
+                let key_bytes = field.output_name.len() + 5
+                if key_bytes > budget.bytes { fail OpenGraphLimit {} }
+                budget.bytes -= key_bytes
+                nested.put("${field.output_name}Value", move content)
+            }
+            custom_graph_fields(mut nested, mut values, field.children, mut budget, depth + 1)?
+            if !nested.keys.is_empty() { out.put(field.output_name, nested.finish()) }
+        }
+    }
+}
+
+priv fn graph_defaults(move out: GraphObject, mut values: Map<str, Vec<std.json.Value>>) -> std.json.Value {
     graph_fields(mut out, mut values, "og:", [
         "title", "type", "image", "url", "audio", "description", "determiner", "locale", "site_name", "video"
     ])
@@ -23,7 +114,7 @@ pub fn Document.parse_open_graph(document: Document) -> std.json.Value {
 }
 
 priv fn graph_fields(
-    mut out: std.json.ObjectBuilder, mut values: Map<str, Vec<std.json.Value>>, prefix: str, fields: [str],
+    mut out: GraphObject, mut values: Map<str, Vec<std.json.Value>>, prefix: str, fields: [str],
 ) {
     for field in fields {
         let name = "$prefix$field"
@@ -32,13 +123,13 @@ priv fn graph_fields(
         let content = one_or_many(move group)
         let children = graph_children(name)
         if children.is_empty() {
-            if graph_present(content) { out.push(key, content) }
+            if graph_present(content) { out.put(key, move content) }
         } else {
-            let nested = std.json.object()
-            if graph_present(content) { nested.push("${key}Value", content) }
+            let nested = GraphObject {}
+            if graph_present(content) { nested.put("${key}Value", move content) }
             graph_fields(mut nested, mut values, "$name:", children)
             let value = nested.finish()
-            if value.len() > 0 { out.push(key, value) }
+            if value.len() > 0 { out.put(key, move value) }
         }
     }
 }

@@ -205,9 +205,22 @@ let blocks = context.page.document.extract_json_ld()
   table cells. It preserves whitespace inside `pre`, then trims both ends of
   the result. It skips scripts, styles, and templates. If the source omits
   `<body>`, it includes the title too.
+  For XML, use `crawlee.html.parse_xml(source).to_text()`. Tag names keep
+  their case, so `<br/>` adds a line break and `<BR/>` does not. The HTTP
+  crawler selects this mode for XML media types, including XHTML. If the
+  media type is missing or invalid, the crawler uses XML for `.xml`,
+  `.xhtml`, and `.xht` paths and HTML for `.html` and `.htm` paths.
+  BLOOD visits nested `body` elements once to bound the output size.
 - `parse_open_graph()` returns a JSON object with the built-in crawlee-rs
   fields. For example, `og:image` and `og:image:width` become
   `{"image":{"imageValue":"photo.jpg","width":"640"}}`.
+  To add fields, call `parse_open_graph_with` with a list of
+  `crawlee.html.OpenGraphProperty` values. Set `name` to the full metadata
+  name, such as `twitter:card`, and `output_name` to the JSON key you want.
+  Use `children` for nested fields. Built-in fields take precedence when
+  present. The helper raises `OpenGraphLimit` above 32 levels, 100,000
+  custom fields and matched values combined, or 16 MiB of custom keys,
+  names, and matched content.
 - `extract_microdata()` returns top-level JSON items with `properties` and
   optional `type` and `id`. It follows `itemref`, keeps nested items under their
   property names, and leaves relative URLs intact. Both Open Graph and microdata

@@ -1,0 +1,89 @@
+namespace crawlee.tests
+
+priv fn graph_field(
+    name: str, key: str, move children: Vec<crawlee.html.OpenGraphProperty> = [],
+) -> crawlee.html.OpenGraphProperty {
+    crawlee.html.OpenGraphProperty { name: name.clone(), output_name: key.clone(), children: move children }
+}
+
+test "Open Graph custom fields precede defaults and preserve aliases" {
+    let page = crawlee.html.parse("""
+        <meta property='twitter:card' content='summary'>
+        <meta property='og:description' content='D'><meta property='og:title' content='T'>
+        <meta property='og:type' content=''>
+        """)
+    let graph = page.parse_open_graph_with([
+        crawlee.html.OpenGraphProperty { name: "twitter:card", output_name: "twitterCard" },
+        graph_field("og:description", "title"),
+        graph_field("og:title", "type"),
+        graph_field("missing", "twitterCard")
+    ])?
+    assert graph.encode() == r#"{"twitterCard":"summary","title":"T","type":"T","description":"D"}"#
+    assert page.parse_open_graph_with([])?.encode() == page.parse_open_graph().encode()
+}
+
+test "Open Graph built-in children replace a custom fallback only when present" {
+    let field = graph_field("cover", "image")
+    let plain = crawlee.html.parse("<meta property='cover' content='fallback'>")
+    assert plain.parse_open_graph_with([field.clone()])?.encode() == r#"{"image":"fallback"}"#
+    let page = crawlee.html.parse("<meta property='cover' content='fallback'><meta property='og:image:alt' content='A'>")
+    assert page.parse_open_graph_with([move field])?.encode() == r#"{"image":{"alt":"A"}}"#
+}
+
+test "Open Graph children use literal full names at every level and retain repeated values" {
+    let page = crawlee.html.parse("""
+        <meta property='media' content='a'><meta property='media'><meta property='media' content=''>
+        <meta property='photo:alt' content='A &amp; B'>
+        <meta property='media:photo:alt' content='wrong'>
+        <template><meta property='photo:alt' content='hidden'></template>
+        """)
+    let graph = page.parse_open_graph_with([
+        graph_field("absent", "asset", [
+            graph_field("media", "photo", [graph_field("photo:alt", "alt")])
+        ]),
+        graph_field("media", "all"),
+        graph_field("absent", "empty", [graph_field("absent", "child")])
+    ])?
+    assert graph.encode() == r#"{"asset":{"photo":{"photoValue":["a",null,""],"alt":"A & B"}},"all":["a",null,""]}"#
+}
+
+test "Open Graph last present child wins including collisions with the parent value" {
+    let page = crawlee.html.parse("""
+        <meta property='id' content='original'><meta property='new' content='replacement'>
+        <meta property='a&quot;b' content='literal'><meta property='empty'>
+        """)
+    let graph = page.parse_open_graph_with([
+        graph_field("id", "item", [
+            graph_field("new", "itemValue"), graph_field("id", "key"),
+            graph_field("a\"b", "key"), graph_field("empty", "key")
+        ])
+    ])?
+    assert graph.encode() == r#"{"item":{"itemValue":"replacement","key":"literal"}}"#
+}
+
+test "Open Graph rejects custom trees deeper than 32 levels" {
+    let page = crawlee.html.parse("<meta property='x' content='y'>")
+    let fields: Vec<crawlee.html.OpenGraphProperty> = [graph_field("x", "key")]
+    for _ in 1..32 { fields = [graph_field("missing", "outer", move fields)] }
+    assert page.parse_open_graph_with(fields)?.len() == 1
+    fields = [graph_field("missing", "outer", move fields)]
+    assert (try page.parse_open_graph_with(fields)) is .Err(_)
+}
+
+test "Open Graph charges every alias for repeated matches and text" {
+    let fields: Vec<crawlee.html.OpenGraphProperty> = []
+    for _ in 0..100 { fields.push(graph_field("x", "key")) }
+    let many = crawlee.html.parse(std.text.repeat("<meta property='x'>", 1000))
+    assert (try many.parse_open_graph_with(fields)) is .Err(_)
+    let text = std.text.repeat("A", 170_000)
+    let large = crawlee.html.parse("<meta property='x' content='$text'>")
+    assert (try large.parse_open_graph_with(fields)) is .Err(_)
+}
+
+test "Open Graph counts generated parent keys in the byte limit" {
+    let page = crawlee.html.parse("<meta property='x' content='y'>")
+    let key = std.text.repeat("k", 90_000)
+    let fields: Vec<crawlee.html.OpenGraphProperty> = []
+    for _ in 0..100 { fields.push(graph_field("x", key, [graph_field("missing", "child")])) }
+    assert (try page.parse_open_graph_with(fields)) is .Err(_)
+}

@@ -6,44 +6,78 @@ namespace crawlee.html
 /// whitespace inside pre. Like crawlee-rs, this works without applying CSS or running scripts.
 pub fn Document.to_text(document: Document) -> str {
     let out = ""
-    let pre: u64 = 0
-    let id: u64 = 0
-    // Walk down and back up the tree without recursion, including on deeply nested pages.
-    while true {
-        let node = document.nodes[id]
-        let skip = match node.tag {
-            "head" => document.explicit_body
-            "script" | "style" | "canvas" | "svg" | "noscript" | "template"
-            | "iframe" | "noembed" | "noframes" => true
-            _ => false
+    if document.xml && document.explicit_body {
+        // XML may contain several bodies. Visit each subtree once, even for nested bodies.
+        let i: u64 = 1
+        while i < document.nodes.len() {
+            let body = i
+            i += 1
+            if document.nodes[body].tag != "body" { continue }
+            append_text_tree(document, body, mut out)
+            while i < document.nodes.len() && document.nodes[i].parent >= body { i += 1 }
         }
-        if node.kind is .Text {
-            if pre > 0 { out.push(node.text) } else { append_collapsed(mut out, node.text) }
-        } else if node.kind is .Br {
-            out.push("\n")
-        } else if text_block(node.tag) && !out.is_empty() && !out.ends_with("\n") {
-            out.push("\n")
-        }
-        if node.tag == "pre" { pre += 1 }
-        if !skip && node.first != 0 {
-            id = node.first
-            continue
-        }
-        while id != 0 {
-            let tag = document.nodes[id].tag
-            if tag == "pre" { pre -= 1 }
-            if tag == "td" || tag == "th" { out.push("\t") }
-            if text_block(tag) && !out.ends_with("\n") { out.push("\n") }
-            if document.nodes[id].next != 0 { break }
-            id = document.nodes[id].parent
-        }
-        if id == 0 { break }
-        id = document.nodes[id].next
+    } else {
+        append_text_tree(document, 0, mut out)
     }
     out.trim().clone()
 }
 
-priv fn text_block(tag: str) -> bool {
+priv fn append_text_tree(document: Document, root: u64, mut out: str) {
+    let pre: u64 = 0
+    let id = root
+    // Walk down and back up the tree without recursion, including on deeply nested pages.
+    while true {
+        let node = document.nodes[id]
+        let skip = if document.xml {
+            skip_text(std.text.ascii_lower_str(node.tag))
+        } else {
+            skip_text(node.tag) || (node.tag == "head" && document.explicit_body)
+        }
+        if node.kind is .Text {
+            if pre == 0 {
+                append_collapsed(mut out, node.text)
+            } else if document.xml && node.previous == 0 && document.nodes[node.parent].tag == "pre"
+                && !document.nodes[node.parent].leading_markup {
+                // The HTML tokenizer already drops one initial newline. XML keeps it in the tree.
+                let start = if node.text.starts_with("\r\n") { 2u64 } else if node.text.starts_with("\n") { 1u64 } else { 0u64 }
+                out.push(node.text[start..])
+            } else { out.push(node.text) }
+        } else if node.kind is .Br {
+            out.push("\n")
+        } else if text_block(node.tag, document.xml) && !out.is_empty() && !out.ends_with("\n") {
+            out.push("\n")
+        }
+        if node.tag == "pre" { pre += 1 }
+        if !skip && !(node.kind is .Br) && node.first != 0 {
+            id = node.first
+            continue
+        }
+        while id != root {
+            let tag = document.nodes[id].tag
+            if tag == "pre" { pre -= 1 }
+            if tag == "td" || tag == "th" { out.push("\t") }
+            if text_block(tag, document.xml) && !out.ends_with("\n") { out.push("\n") }
+            if document.nodes[id].next != 0 { break }
+            id = document.nodes[id].parent
+        }
+        if id == root { break }
+        id = document.nodes[id].next
+    }
+}
+
+priv fn skip_text(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "canvas" | "svg" | "noscript" | "template"
+        | "iframe" | "noembed" | "noframes" => true
+        _ => false
+    }
+}
+
+priv fn text_block(tag: str, xml: bool) -> bool {
+    if xml { block_name(std.text.ascii_lower_str(tag)) } else { block_name(tag) }
+}
+
+priv fn block_name(tag: str) -> bool {
     match tag {
         "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ol" | "ul" | "li" | "pre"
         | "address" | "blockquote" | "dl" | "dt" | "dd" | "div" | "fieldset" | "legend"
