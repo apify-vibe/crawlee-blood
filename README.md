@@ -308,8 +308,9 @@ session lasts for 50 uses or 50 minutes.
 - A `Cookie` header on a request replaces the session's cookies for its own origin.
 - **There is no public suffix list.** A site on `a.co.uk` can set a cookie for
   all of `co.uk`, and the crawler then sends it to other sites there.
-- Checkpoints don't save the pool. After a restart the crawl begins with new
-  sessions and no cookies.
+- Checkpoints save the pool only with `persist_enabled: true`, see
+  [Save the sessions too](#save-the-sessions-too). Otherwise a restarted crawl
+  begins with new sessions and no cookies.
 
 ### Use proxies
 
@@ -359,7 +360,8 @@ session can get another proxy than its lookup.
 - `crawlee.download` always uses the first proxy of the list.
 - **Sitemaps don't go through the proxies.** `discover_sitemaps`, `Sitemap.load` and
   `SitemapRequestLoader` always connect directly, so the site sees your own address.
-- Checkpoints don't save which session has which proxy.
+- Saved sessions keep their proxy only if its address tells it apart from the
+  others, see [Save the sessions too](#save-the-sessions-too).
 
 Use ordered tiers to reserve backup proxies for proxy failures.
 
@@ -417,14 +419,42 @@ It goes on from the last checkpoint and ignores start URLs that it already knows
 - `max_requests`, per-run `CrawlStats`, and the pauses of hosts start anew with
   each run, while `context.statistics` persists in the key-value store. A crash
   between saving the key-value store and saving the request queue can cause
-  replayed requests to be counted again in persisted statistics. Sessions,
-  their cookies and their proxies aren't saved either.
+  replayed requests to be counted again in persisted statistics.
 
 Use `run_with_checkpoints` on `BasicCrawler`, `HttpCrawler`, or `BrowserCrawler`.
 For HTTP, pass a fixed concurrency as the last argument or use
 `run_autoscaled_with_checkpoints` to adjust it between batches. For browser
 crawls, checkpoints work with and without robots.txt checks. Each new run
 starts Chromium with a fresh profile. The browser starts with fresh cookies and checks robots.txt again if enabled.
+
+#### Save the sessions too
+
+```blood
+session_pool: .Some(crawlee.SessionPoolOptions { persist_enabled: true })
+```
+
+Checkpoints then hold the [session pool](#keep-cookies-and-change-sessions) of an
+`HttpCrawler`. The next program goes on with the same session ids, error scores,
+uses, ages and cookies.
+
+- **The cookies are in the storage directory as plain text**, in
+  `key_value_stores/default/CRAWLEE_BLOOD_SESSION_POOL_STATE`. Whoever can read this
+  file can use them, so it's off by default. Handlers don't see the record. A save
+  fails if one of them stores a record under this key. On a disk that ignores case, as
+  Macs have by default, a key that differs only in case can still replace the record.
+- The limits of the new crawler count, not the saved ones. The time between the
+  programs counts toward the age. Expired sessions and cookies don't come back,
+  and neither do blocked and retired sessions.
+- Logins of proxies aren't saved, only the address. A session goes on if its
+  address belongs to exactly one proxy in the new list, and is dropped otherwise,
+  because a site can tie its cookies to the proxy. So if all your proxies have the same
+  address and only the logins differ, no session goes on. A proxy function gets
+  the same id and number again. If its answer has another address, the session is dropped.
+- If the record is damaged, `Context.load` fails with a `StorageError`. Delete the
+  file to start with new sessions.
+- To remove saved sessions, run a crawler whose `session_pool` doesn't have
+  `persist_enabled`. Its checkpoints delete the record. A program that is killed
+  while saving can leave a temporary file with cookies there, which nothing deletes.
 
 ### Limit a crawl
 
