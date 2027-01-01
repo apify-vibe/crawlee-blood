@@ -1,0 +1,143 @@
+namespace crawlee.tests
+
+test "social handles decode mailto recipients after splitting and deduplicate by exact spelling" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <A HREF="MAILTO:team+news%40example.org, Z%40example.org?cc=ignored@example.org">Mail</A>
+        <a href="mailto:%zz@example.org,invalid,team+news@example.org">More</a>
+        <a href="https://example.org/?to=ignored@example.org">Other</a>
+        <p>team+news@example.org, z@example.org.</p>
+        """)
+    assert handles.emails == ["%zz@example.org", "Z@example.org", "team+news@example.org", "z@example.org"]
+}
+
+test "social handles scan individual text nodes for emails and page text for uncertain phones" {
+    let parsed = crawlee.html.parse_handles_from_html_with_data("""
+        <body><script>let hidden = "script@example.org 212-555-0101"</script>
+        <p>prefix<b>one&#64;example.org</b> split<i>@example.org</i></p>
+        <p>Call<br>212-555-0100</p></body>
+        """)
+    assert parsed.handles.emails == ["one@example.org", "script@example.org"]
+    assert parsed.handles.phones.is_empty()
+    assert parsed.handles.phones_uncertain == ["212-555-0100"]
+    assert parsed.text == "prefixone@example.org split@example.org\nCall\n212-555-0100"
+    assert parsed.document.to_text() == parsed.text
+    assert crawlee.html.parse_handles_from_html("plain hello@example.org").emails == ["hello@example.org"]
+}
+
+test "social handles keep phone formatting, drop link parameters and filter dates and short text" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <a href="tel://%2B1-212-555-0100;ext=89">A</a>
+        <a href="phone:/212-555-0101">B</a>
+        <a href="callto:212-555-0101">C</a>
+        <a href="TELEPHONE:(212) 555-0102">D</a>
+        <a href="tel:123">E</a>
+        <p>212-555-0101, 2026-01-02, 12-34, 123456, 555 0100, 555 0100</p>
+        """)
+    assert handles.phones == ["(212) 555-0102", "+1-212-555-0100", "212-555-0101"]
+    assert handles.phones_uncertain == ["212-555-0101", "555 0100"]
+}
+
+test "social handles preserve base matches from raw markup for eight networks" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <!-- https://www.linkedin.com/in/test-user/details/ -->
+        <a href="https://www.linkedin.com/in/test-user/">Same profile</a>
+        <a href="x.com/@test_user/status/123">Post</a>
+        <script>let profiles = ["instagr.am/test.user", "fb.com/profile.php?id=12345"]</script>
+        <div data-video="https://www.youtube.com/watch?v=abc_123">Video</div>
+        <p>tiktok.com/@test.user/video/12345 https://www.pinterest.co.uk/pin/123456</p>
+        <p>https://discord.gg/example discord.com/channels/123/456</p>
+        """)
+    assert handles.linked_ins == ["https://www.linkedin.com/in/test-user/"]
+    assert handles.twitters == ["x.com/@test_user/"]
+    assert handles.instagrams == ["instagr.am/test.user"]
+    assert handles.facebooks == ["fb.com/profile.php?id=12345"]
+    assert handles.youtubes == ["https://www.youtube.com/watch?v=abc_123"]
+    assert handles.tiktoks == ["tiktok.com/@test.user/video/12345"]
+    assert handles.pinterests == ["https://www.pinterest.co.uk/pin/123456"]
+    assert handles.discords == ["discord.com/channels/123/456", "https://discord.gg/example"]
+}
+
+test "social handles reject embedded domains, reserved routes and invalid username lengths" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <a href="https://x.com/home">Home</a>
+        <p>help.x.com/example https://twitter.com/compose/post/ ax.com/example x.com/abcdefghijklmnop</p>
+        <p>instagram.com/explore/tags facebook.com/groups/example facebook.com/abc linkedin.com/in/a</p>
+        """)
+    assert handles.twitters.is_empty()
+    assert handles.instagrams.is_empty()
+    assert handles.facebooks.is_empty()
+    assert handles.linked_ins.is_empty()
+}
+
+test "social handles accept literal IPv4 domains and keep email escapes and case" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <p>Hi a..b@example.org, z@[192.0.2.1], bad@[256.0.0.1] and "a..b"@example.org.</p>
+        <a href="mailto:%20a%3Fb%40example.org%20,one%40example.org?subject=skip@example.org">Mail</a>
+        <a href="mailto:a..b@example.org,invalid@,b@invalid">More</a>
+        """)
+    assert handles.emails == ["\"a..b\"@example.org", "a?b@example.org", "b@example.org", "one@example.org", "z@[192.0.2.1]"]
+}
+
+test "social handles distinguish short linked phones from numbers in paragraphs" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <a href="tel:%2B420%20775">Call</a><a href="tel:123456">Again</a>
+        <p>+420 775 123 456, 1 (413) 555-0101, 413.555.0102, 00420775123456, 123456</p>
+        """)
+    assert handles.phones == ["+420 775", "123456"]
+    assert handles.phones_uncertain == ["+420 775 123 456", "00420775123456", "1 (413) 555-0101", "413.555.0102"]
+}
+
+test "social handles recognize alternate hosts and keep the original spelling" {
+    let handles = crawlee.html.parse_handles_from_html("""
+        <p>https://cz.LinkedIn.com/company/Example/jobs twitter.com/Example</p>
+        <p>www.instagram.com/test.user/ facebook.com/pages/Test-Page/123</p>
+        <p>youtu.be/abc123 youtube.com/@test https://m.youtube.com/channel/UCxyz</p>
+        <p>tiktok.com/embed/12345 https://m.tiktok.com/v/987</p>
+        <p>https://pinterest.com/user/board/ cz.pinterest.com/someone</p>
+        <p>https://ptb.discordapp.com/invite/abc</p>
+        """)
+    assert handles.linked_ins == ["https://cz.LinkedIn.com/company/Example/"]
+    assert handles.twitters == ["twitter.com/Example"]
+    assert handles.instagrams == ["www.instagram.com/test.user/"]
+    assert handles.facebooks == ["facebook.com/pages/Test-Page/123"]
+    assert handles.youtubes == ["https://m.youtube.com/channel/UCxyz", "youtu.be/abc123", "youtube.com/@test"]
+    assert handles.tiktoks == ["https://m.tiktok.com/v/987", "tiktok.com/embed/12345"]
+    assert handles.pinterests == ["cz.pinterest.com/someone", "https://pinterest.com/user/board/"]
+    assert handles.discords == ["https://ptb.discordapp.com/invite/abc"]
+}
+
+priv fn save_social_handles(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let handles = context.page.parse_handles()
+    for email in handles.emails { context.push_data(.Str(email.clone())) }
+    for phone in handles.phones { context.push_data(.Str(phone.clone())) }
+    for phone in handles.phones_uncertain { context.push_data(.Str(phone.clone())) }
+    for link in handles.linked_ins { context.push_data(.Str(link.clone())) }
+    .Ok(())
+}
+
+@timeout(ms: 10000)
+test "social handles in a loopback HTTP handler combine decoded nodes with the original markup" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let html = """
+            <p>Čaj <span>team&#64;example.org</span></p>
+            <a href="mailto:contact%40example.org">Email</a>
+            <a href="tel:+12125550100">Call</a><p>Or (212) 555-0101</p>
+            <!-- linkedin.com/company/example/jobs -->
+            """
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new(url)])
+        let crawler = local_crawler(save_social_handles, 0)
+        scope {
+            let server = fork { reply(listener, http_reply("200 OK", "text/html; charset=utf-8", html))? }
+            let stats = crawler.run(mut context)
+            server.join()?
+            assert stats.requests_finished == 1
+        }
+        assert recorded(context) == [
+            "contact@example.org", "team@example.org", "+12125550100", "(212) 555-0101", "linkedin.com/company/example/"
+        ]
+    }
+}

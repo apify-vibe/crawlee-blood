@@ -305,6 +305,42 @@ whitespace collapse. Each repeated visit counts, even when several items
 reference the same subtree. The example uses an empty list on failure.
 See the [loopback test](crawlee/tests/page_data_tests.blood) for how to save the results.
 
+### Extract contacts and social profiles
+
+In an HTTP handler, call `context.page.parse_handles()` to reuse the parsed
+document. For saved HTML, use `crawlee.html.parse_handles_from_html(source)`.
+If you also need the document and its plain text, use
+`crawlee.html.parse_handles_from_html_with_data(source)`.
+
+```blood
+let result = crawlee.html.parse_handles_from_html_with_data(
+    "<a href='mailto:team@example.org'>Email</a> <p>Call 212-555-0100</p>"
+)
+assert result.handles.emails == ["team@example.org"]
+assert result.handles.phones.is_empty()
+assert result.handles.phones_uncertain == ["212-555-0100"]
+```
+
+- `emails` includes recipients from `mailto:` links and addresses in individual
+  text nodes, including scripts. An address split across elements won't match.
+- `phones` comes from `tel:`, `telephone:`, `phone:`, and `callto:` links.
+  `phones_uncertain` contains possible numbers from `to_text()`. Check these
+  before using them. A long product ID can look like a phone number.
+- The [profile matcher](crawlee/html/profile_match.blood) scans the original
+  markup, including comments. It returns `linked_ins`, `twitters` (including X),
+  `instagrams`, `facebooks`, `youtubes`, `tiktoks`, `pinterests`, and `discords`.
+  Some matches include videos, boards, or invitations. A LinkedIn URL ending
+  in `/in/example/details/` stops at `/in/example/`.
+
+Each list keeps the original case and formatting, sorts the matches, and
+removes exact duplicates. The extractor makes no requests to verify matches.
+
+The [contact scanner](crawlee/html/contact_match.blood) limits quoted email
+names to 256 bytes and accepts only IPv4 addresses in brackets. It skips
+template contents when reading links and text. The profile scanner treats
+host dots literally, skips overlapping matches, and rejects overlong IDs.
+It looks for a YouTube video ID within the first 8,192 bytes of the query.
+
 ### Keep retries from duplicating rows
 
 All three crawlers roll back a failed handler's in-memory dataset appends,

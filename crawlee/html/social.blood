@@ -1,0 +1,76 @@
+namespace crawlee.html
+
+/// Each list is sorted and contains each spelling once.
+pub struct SocialHandles {
+    pub emails: Vec<str> = []
+    pub phones: Vec<str> = []
+    pub phones_uncertain: Vec<str> = []
+    pub linked_ins: Vec<str> = []
+    pub twitters: Vec<str> = []
+    pub instagrams: Vec<str> = []
+    pub facebooks: Vec<str> = []
+    pub youtubes: Vec<str> = []
+    pub tiktoks: Vec<str> = []
+    pub pinterests: Vec<str> = []
+    pub discords: Vec<str> = []
+}
+
+pub struct ParsedHandles {
+    pub handles: SocialHandles
+    pub document: Document
+    pub text: str
+}
+
+pub fn parse_handles_from_html(source: str) -> SocialHandles {
+    parse(source).parse_handles(source)
+}
+
+/// Keep the tree and the text used to find possible phone numbers.
+pub fn parse_handles_from_html_with_data(source: str) -> ParsedHandles {
+    let document = parse(source)
+    let text = document.to_text()
+    let handles = collect_handles(document, source, text)
+    ParsedHandles { handles, document, text }
+}
+
+/// Pass the original source for profile links, including links outside anchors.
+pub fn Document.parse_handles(document: Document, source: str) -> SocialHandles {
+    collect_handles(document, source, document.to_text())
+}
+
+priv fn collect_handles(document: Document, source: str, text: str) -> SocialHandles {
+    let found = SocialHandles {}
+    // Keep neighboring text nodes separate. Joining them can invent an email address.
+    let id = next_visible(document.nodes, 0)
+    while id < document.nodes.len() {
+        let node = document.nodes[id]
+        if node.kind is .Text && node.parent != 0 {
+            contact_emails(node.text.trim(), mut found)
+        } else if node.tag == "a" && attribute_value(node.attributes, "href") is .Some(href) {
+            contact_link(href, mut found)
+        }
+        id = next_visible(document.nodes, id)
+    }
+    contact_phones(text, mut found)
+    match_profiles(source, mut found)
+    sort_unique(mut found.emails)
+    sort_unique(mut found.phones)
+    sort_unique(mut found.phones_uncertain)
+    sort_unique(mut found.linked_ins)
+    sort_unique(mut found.twitters)
+    sort_unique(mut found.instagrams)
+    sort_unique(mut found.facebooks)
+    sort_unique(mut found.youtubes)
+    sort_unique(mut found.tiktoks)
+    sort_unique(mut found.pinterests)
+    sort_unique(mut found.discords)
+    found
+}
+
+priv fn sort_unique(mut values: Vec<str>) {
+    if values.len() < 2 { return }
+    values.sort()
+    for value in move std.mem.take(mut values) {
+        if values.is_empty() || values[values.len() - 1] != value { values.push(move value) }
+    }
+}

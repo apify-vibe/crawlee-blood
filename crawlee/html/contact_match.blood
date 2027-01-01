@@ -1,0 +1,225 @@
+/// Contact patterns from crawlee-rs, crates/crawlee-utils/src/social.rs.
+namespace crawlee.html
+
+/// Split before decoding so escaped delimiters remain part of the address.
+priv fn contact_link(href: str, mut handles: SocialHandles) {
+    if starts_with_at(href, 0, "mailto:") {
+        let end = href.find("?") ?? href.len()
+        for part in href[7..end].clone().split(",") {
+            let email = contact_decode(part)
+            let at = if byte_at(email, 0) == '"' { quoted_mail_end(email, 0) } else { email.find("@") ?? email.len() }
+            if byte_at(email, at) != '@' || at == 0 { continue }
+            if byte_at(email, 0) != '"' && mail_start(email, at, 0) != 0 { continue }
+            if mail_domain_end(email, at + 1) == email.len() { handles.emails.push(email) }
+        }
+        return
+    }
+    for scheme in ["tel:", "phone:", "telephone:", "callto:"] {
+        if !starts_with_at(href, 0, scheme) { continue }
+        let start = scheme.len()
+        for _ in 0..2 {
+            if byte_at(href, start) == '/' { start += 1 }
+        }
+        let end = href.find(";") ?? href.len()
+        let phone = contact_decode(href[start..end])
+        let bare = phone.replace("-", "").replace(".", "").replace("(", "").replace(")", "").replace(" ", "")
+        if whole_phone(phone) || whole_phone(bare) { handles.phones.push(phone) }
+        return
+    }
+}
+
+priv fn contact_decode(value: str) -> str {
+    let raw = value.trim().clone()
+    let decoded = ""
+    // Keep the entire original value on a bad escape, even after a valid prefix.
+    match try std.url.decode_segment(raw, mut decoded) {
+        .Ok(_) => decoded.trim().clone()
+        .Err(_) => raw
+    }
+}
+
+/// Scan around each @ rather than trying every possible starting character.
+priv fn contact_emails(text: str, mut handles: SocialHandles) {
+    let cursor: u64 = 0
+    let lower: u64 = 0
+    while cursor < text.len() {
+        let start = cursor
+        if byte_at(text, cursor) == '"' {
+            let end = quoted_mail_end(text, cursor)
+            if byte_at(text, end) != '@' { cursor += 1; continue }
+            cursor = end
+        } else if byte_at(text, cursor) == '@' {
+            start = mail_start(text, cursor, lower)
+            if start == cursor { cursor += 1; continue }
+        } else {
+            cursor += 1
+            continue
+        }
+        let end = mail_domain_end(text, cursor + 1)
+        if end == 0 {
+            if byte_at(text, start) == '"' { cursor = start }
+            cursor += 1
+            continue
+        }
+        handles.emails.push(text[start..end].clone())
+        cursor = end
+        lower = end
+    }
+}
+
+priv fn mail_atom(b: u8) -> bool {
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true
+        _ => std.text.is_ascii_alnum(b)
+    }
+}
+
+priv fn mail_start(text: str, at: u64, lower: u64) -> u64 {
+    let start = at
+    for _ in 0..33 {
+        let end = if start == at { at } else { start - 1 }
+        let pos = end
+        while pos > lower && end - pos < 64 && mail_atom(byte_at(text, pos - 1)) { pos -= 1 }
+        if pos == end { break }
+        start = pos
+        if start == lower || byte_at(text, start - 1) != '.' { break }
+    }
+    start
+}
+
+/// Bound the work on rows of escaped quotes that never close.
+priv fn quoted_mail_end(text: str, start: u64) -> u64 {
+    let at = start + 1
+    while at < text.len() && at - start <= 256 {
+        let b = byte_at(text, at)
+        if b == '"' { return at + 1 }
+        if b == '\\' { at += 1 } else if b == 9 || b == 32 { break }
+        let next = byte_at(text, at)
+        if next == 0 || next == 10 || next == 13 || next > 127 { break }
+        at += 1
+    }
+    text.len()
+}
+
+/// End of the longest valid domain prefix, or zero. Leave trailing punctuation out.
+priv fn mail_domain_end(text: str, start: u64) -> u64 {
+    let at = start
+    if byte_at(text, at) == '[' {
+        at += 1
+        for i in 0..4 {
+            let end = phone_digits(text, at, 3)
+            if end == at || (std.num.parse_u64_radix(text[at..end], 10) ?? 256) > 255 { return 0 }
+            let separator: u8 = if i == 3 { ']' } else { '.' }
+            if byte_at(text, end) != separator { return 0 }
+            at = end + 1
+        }
+        return at
+    }
+    let last: u64 = 0
+    while std.text.is_ascii_alnum(byte_at(text, at)) {
+        let label = at
+        while at - label < 64 {
+            let b = byte_at(text, at)
+            if std.text.is_ascii_alnum(b) {
+                if label != start { last = at + 1 }
+            } else if b != '-' { break }
+            at += 1
+        }
+        if byte_at(text, at) != '.' || byte_at(text, at - 1) == '-' { break }
+        at += 1
+    }
+    last
+}
+
+priv fn contact_phones(text: str, mut handles: SocialHandles) {
+    let at: u64 = 0
+    while at < text.len() {
+        let b = byte_at(text, at)
+        if !std.text.is_ascii_digit(b) && b != '+' && b != '(' { at += 1; continue }
+        let end = phone_end(text, at, false)
+        if end == 0 { at += 1; continue }
+        let digits: u64 = 0
+        for i in at..end {
+            if std.text.is_ascii_digit(byte_at(text, i)) { digits += 1 }
+        }
+        let date = digits == 8 && end - at == 10 && byte_at(text, at + 4) == '-' && byte_at(text, at + 7) == '-'
+        if digits >= 7 && !date { handles.phones_uncertain.push(text[at..end].clone()) }
+        at = end
+    }
+}
+
+priv fn whole_phone(text: str) -> bool {
+    !text.is_empty() && phone_end(text, 0, true) == text.len()
+}
+
+priv fn phone_digits(text: str, start: u64, limit: u64) -> u64 {
+    let at = start
+    while at - start < limit && std.text.is_ascii_digit(byte_at(text, at)) { at += 1 }
+    at
+}
+
+/// Try contiguous digits first, then an area code and finally separated blocks.
+/// Links require a whole match. Text can match just the first part of a run.
+priv fn phone_end(text: str, start: u64, whole: bool) -> u64 {
+    let plus = byte_at(text, start) == '+'
+    let prefix = if plus { 1u64 } else if starts_with_at(text, start, "00") { 2u64 } else { 0u64 }
+    let from = start + prefix
+    while true {
+        let end = phone_digits(text, from, 15)
+        if end - from >= 6 && (!whole || end == text.len()) { return end }
+        if prefix != 2 || from == start { break }
+        from = start
+    }
+    from = start + prefix
+    while true {
+        let first = phone_digits(text, from, 4)
+        let open = if first != from && byte_at(text, first) == ' ' { first + 1 } else { first }
+        if byte_at(text, open) == '(' {
+            let end = area_phone_end(text, open)
+            if end != 0 && (!whole || end == text.len()) { return end }
+        }
+        if first - from >= 2 {
+            let sep = byte_at(text, first)
+            if sep == '-' || sep == '.' || sep == ' ' {
+                let end = grouped_phone_end(text, first, sep)
+                if end != 0 && (!whole || end == text.len()) { return end }
+            }
+        }
+        if prefix != 2 || from == start { break }
+        from = start
+    }
+    0
+}
+
+priv fn area_phone_end(text: str, open: u64) -> u64 {
+    let close = phone_digits(text, open + 1, 4)
+    if close - open < 3 || byte_at(text, close) != ')' { return 0 }
+    let start = close + 1
+    if byte_at(text, start) == ' ' { start += 1 }
+    let middle = phone_digits(text, start, if close - open == 3 { 5 } else { 4 })
+    if middle - start < 2 { return 0 }
+    let tail = middle
+    if byte_at(text, tail) == ' ' { tail += 1 }
+    if byte_at(text, tail) == '-' || byte_at(text, tail) == '.' {
+        tail += 1
+        if byte_at(text, tail) == ' ' { tail += 1 }
+    }
+    let end = phone_digits(text, tail, 6)
+    if end - tail >= 2 { return end }
+    if middle - start >= 4 { return middle }
+    0
+}
+
+priv fn grouped_phone_end(text: str, first: u64, sep: u8) -> u64 {
+    let at = first
+    let last: u64 = 0
+    for group in 2..5 {
+        let start = at + 1
+        let spaced_pair = sep == ' ' && group == 2
+        at = phone_digits(text, start, if spaced_pair { 8 } else { 6 })
+        if at - start < 2 { break }
+        if !spaced_pair || at - start >= 3 { last = at }
+        if at - start > 4 || byte_at(text, at) != sep { break }
+    }
+    last
+}

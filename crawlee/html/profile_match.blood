@@ -1,0 +1,243 @@
+/// Match the original spelling, including the optional scheme and subdomain, in raw HTML.
+namespace crawlee.html
+
+priv fn match_profiles(source: str, mut handles: SocialHandles) {
+    let bytes: [u8] = source
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at
+        at += 1
+        if !std.text.is_ascii_alpha(bytes[start]) { continue }
+        if start > 0 && profile_word(bytes[start - 1]) { continue }
+        let end = match_profile_at(source, start, mut handles)
+        if end > start { at = end }
+    }
+}
+
+priv fn profile_word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Return the offset following a literal prefix, or the input position for no match.
+priv fn profile_prefix(bytes: [u8], at: u64, choices: [str]) -> u64 {
+    for choice in choices {
+        if starts_with_at(bytes, at, choice) { return at + choice.len() }
+    }
+    at
+}
+
+/// Hosts use literal dots. Check the first label only, so even long runs of dots
+/// or malformed names take linear time. Path helpers return zero for no match.
+priv fn match_profile_at(source: str, start: u64, mut handles: SocialHandles) -> u64 {
+    let bytes: [u8] = source
+    let host = start
+    if starts_with_at(bytes, start, "https://") { host += 8 }
+    else if starts_with_at(bytes, start, "http://") { host += 7 }
+    let dot = host
+    while dot < bytes.len() && std.text.is_ascii_alpha(bytes[dot]) { dot += 1 }
+    if dot == host || !starts_with_at(bytes, dot, ".") { return 0 }
+    let www = if starts_with_at(bytes, host, "www.") { dot + 1 } else { host }
+    let mobile = if starts_with_at(bytes, host, "m.") { dot + 1 } else { www }
+    let linkedin = if starts_with_at(bytes, host, "linkedin.com/") { host } else { dot + 1 }
+    if starts_with_at(bytes, linkedin, "linkedin.com/") {
+        let path = linkedin + "linkedin.com/".len()
+        let name = profile_prefix(bytes, path, ["in/", "company/"])
+        if name == path { return 0 }
+        let end = profile_slash(bytes, profile_name(bytes, name, "_-%=", 2, 60))
+        if end > 0 { handles.linked_ins.push(source[start..end].clone()) }
+        return end
+    }
+    let twitter = profile_prefix(bytes, www, ["twitter.com/", "x.com/"])
+    if twitter > www {
+        for subdomain in ["business.", "help.", "about.", "blog.", "careers.", "developer.", "ads."] {
+            if www >= subdomain.len() && starts_with_at(bytes, www - subdomain.len(), subdomain) { return 0 }
+        }
+        if profile_reserved(bytes, twitter, [
+            "oauth", "account", "tos", "privacy", "signup", "home", "hashtag", "search", "login",
+            "widgets", "i", "settings", "start", "share", "intent", "oct", "messages", "explore",
+            "notifications", "jobs", "compose/post"
+        ]) { return 0 }
+        let name = profile_prefix(bytes, twitter, ["@"])
+        let end = profile_slash(bytes, profile_name(bytes, name, "_", 1, 15))
+        if end > 0 { handles.twitters.push(source[start..end].clone()) }
+        return end
+    }
+    let instagram = profile_prefix(bytes, www, ["instagram.com/", "instagr.am/"])
+    if instagram > www {
+        if profile_prefix(bytes, instagram, ["explore", "_n", "_u"]) > instagram { return 0 }
+        let end = profile_slash(bytes, profile_name(bytes, instagram, "_.", 2, 30))
+        if end > 0 { handles.instagrams.push(source[start..end].clone()) }
+        return end
+    }
+    let facebook = profile_prefix(bytes, www, ["facebook.com/", "fb.com/"])
+    if facebook > www {
+        let end = profile_slash(bytes, facebook_path(bytes, facebook))
+        if end > 0 { handles.facebooks.push(source[start..end].clone()) }
+        return end
+    }
+    if starts_with_at(bytes, host, "youtu.be/") || starts_with_at(bytes, mobile, "youtube.com") {
+        let end = if starts_with_at(bytes, host, "youtu.be/") {
+            profile_name(bytes, host + "youtu.be/".len(), "_-", 2, 100)
+        } else { youtube_path(bytes, mobile + "youtube.com".len()) }
+        if end > 0 { handles.youtubes.push(source[start..end].clone()) }
+        return end
+    }
+    if starts_with_at(bytes, mobile, "tiktok.com/") {
+        let end = profile_slash(bytes, tiktok_path(bytes, mobile + "tiktok.com/".len()))
+        if end > 0 { handles.tiktoks.push(source[start..end].clone()) }
+        return end
+    }
+    let pinterest = if dot == host + 2 && starts_with_at(bytes, dot + 1, "pinterest.com/") { dot + 1 } else { www }
+    if starts_with_at(bytes, pinterest, "pinterest.") {
+        let end = profile_slash(bytes, pinterest_path(bytes, pinterest + "pinterest.".len()))
+        if end > 0 { handles.pinterests.push(source[start..end].clone()) }
+        return end
+    }
+    let discord = profile_prefix(bytes, www, ["canary.", "ptb."])
+    if starts_with_at(bytes, discord, "discord") {
+        let end = profile_slash(bytes, discord_path(bytes, discord))
+        if end > 0 { handles.discords.push(source[start..end].clone()) }
+        return end
+    }
+    0
+}
+
+priv fn profile_reserved(bytes: [u8], at: u64, paths: [str]) -> bool {
+    for path in paths {
+        if !starts_with_at(bytes, at, path) { continue }
+        let end = at + path.len()
+        if end == bytes.len() { return true }
+        let b = bytes[end]
+        if b == '\'' || b == '"' || b == '?' || b == '.' || b == '/' { return true }
+    }
+    false
+}
+
+priv fn profile_slash(bytes: [u8], at: u64) -> u64 {
+    if at > 0 && starts_with_at(bytes, at, "/") { at + 1 } else { at }
+}
+
+priv fn profile_name(bytes: [u8], at: u64, extra: str, least: u64, most: u64) -> u64 {
+    let end = at
+    while end < bytes.len() {
+        let b = bytes[end]
+        if !std.text.is_ascii_alnum(b) && !contains_byte(extra, b) { break }
+        if end - at == most { return 0 }
+        end += 1
+    }
+    if end - at < least { 0 } else { end }
+}
+
+priv fn profile_digits(bytes: [u8], at: u64, least: u64, most: u64) -> u64 {
+    let end = at
+    while end < bytes.len() && std.text.is_ascii_digit(bytes[end]) {
+        if end - at == most { return 0 }
+        end += 1
+    }
+    if end - at < least { 0 } else { end }
+}
+
+priv fn facebook_path(bytes: [u8], at: u64) -> u64 {
+    if profile_reserved(bytes, at, [
+        "rsrc.php", "apps", "groups", "events", "l.php", "friends", "images", "photo.php",
+        "chat", "ajax", "dyi", "common", "policies", "login", "recover", "reg", "help",
+        "security", "messages", "marketplace", "pages/create", "pages/merge", "pages/search",
+        "live", "bookmarks", "games", "fundraisers", "saved", "gaming", "salesgroups", "jobs",
+        "people", "ads", "ad_campaign", "weather", "offers", "recommendations", "crisisresponse",
+        "onthisday", "developers", "settings", "connect", "business", "plugins", "intern", "sharer"
+    ]) { return 0 }
+    if starts_with_at(bytes, at, "profile.php?id=") {
+        return profile_digits(bytes, at + "profile.php?id=".len(), 3, 20)
+    }
+    if starts_with_at(bytes, at, "pages/") {
+        let page = at + "pages/".len()
+        if page == bytes.len() || (!profile_word(bytes[page]) && bytes[page] != '-') { return 0 }
+        return profile_name(bytes, page, "-_./", 1, 151)
+    }
+    if starts_with_at(bytes, at, "pages") || starts_with_at(bytes, at, "profile.php") { return 0 }
+    profile_name(bytes, at, "-.", 5, 51)
+}
+
+priv fn youtube_path(bytes: [u8], at: u64) -> u64 {
+    let handle = profile_prefix(bytes, at, ["/@", "/c/@"])
+    if handle > at { return profile_name(bytes, handle, "_-", 2, 100) }
+    let part = profile_prefix(bytes, at, ["/watch", "/v", "/embed", "/user", "/channel", "/c"])
+    let tail = if part == at { at } else { profile_prefix(bytes, part, [".php"]) }
+    if starts_with_at(bytes, tail, "?") {
+        // Stop at the next HTML delimiter rather than swallowing another link.
+        let query = tail + 1
+        while query < bytes.len() && query - tail <= 8192 {
+            let b = bytes[query]
+            if is_html_space(b) || b == '"' || b == '\'' || b == '<' || b == '>' { break }
+            if starts_with_at(bytes, query, "v=") {
+                return profile_name(bytes, query + 2, "_-", 2, 100)
+            }
+            query += 1
+        }
+        return 0
+    }
+    if starts_with_at(bytes, tail, "/") {
+        let end = profile_name(bytes, tail + 1, "_-", 2, 100)
+        if end > 0 { return end }
+    }
+    if part > at { return profile_name(bytes, at + 1, "_-", 2, 100) }
+    0
+}
+
+priv fn tiktok_path(bytes: [u8], at: u64) -> u64 {
+    if starts_with_at(bytes, at, "@") {
+        let name = profile_name(bytes, at + 1, "_-.", 1, bytes.len())
+        if name > 0 && starts_with_at(bytes, name, "/video/") {
+            let video = profile_digits(bytes, name + "/video/".len(), 2, 50)
+            if video > 0 { return video }
+        }
+        return name
+    }
+    let kind = profile_prefix(bytes, at, ["v", "embed", "trending"])
+    if kind == at { return 0 }
+    let id = profile_prefix(bytes, kind, ["/", "?shareId="])
+    if id == kind { return 0 }
+    profile_digits(bytes, id, 2, 50)
+}
+
+priv fn pinterest_path(bytes: [u8], at: u64) -> u64 {
+    let path = at
+    if starts_with_at(bytes, at, "com/") {
+        path += 4
+    } else {
+        // One or two two-letter suffixes such as fr or co.uk.
+        while path < at + 6 {
+            if path + 2 >= bytes.len() || !std.text.is_ascii_alpha(bytes[path])
+                || !std.text.is_ascii_alpha(bytes[path + 1]) { return 0 }
+            if bytes[path + 2] == '/' { path += 3; break }
+            if bytes[path + 2] != '.' || path != at { return 0 }
+            path += 3
+        }
+    }
+    if starts_with_at(bytes, path, "pin/") { return profile_digits(bytes, path + 4, 2, 50) }
+    if starts_with_at(bytes, path, "pin") { return 0 }
+    let name = profile_name(bytes, path, "_-.", 1, bytes.len())
+    if name > 0 && starts_with_at(bytes, name, "/") {
+        let board = profile_name(bytes, name + 1, "_-.", 1, bytes.len())
+        if board > 0 { return board }
+    }
+    name
+}
+
+priv fn discord_path(bytes: [u8], host: u64) -> u64 {
+    let path = profile_prefix(bytes, host, ["discord.com/", "discordapp.com/"])
+    if path > host && starts_with_at(bytes, path, "channels/") {
+        let end = profile_digits(bytes, path + "channels/".len(), 2, 50)
+        while end > 0 && starts_with_at(bytes, end, "/") {
+            let next = profile_digits(bytes, end + 1, 2, 50)
+            if next == 0 { break }
+            end = next
+        }
+        return end
+    }
+    if path == host { path = profile_prefix(bytes, host, ["discord.me/", "discord.li/", "discord.gg/", "discord.io/"]) }
+    if path == host { return 0 }
+    let code = profile_prefix(bytes, path, ["invite/"])
+    if starts_with_at(bytes, code, "channels") { return 0 }
+    profile_name(bytes, code, "_-", 2, 50)
+}

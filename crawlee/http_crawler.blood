@@ -16,6 +16,11 @@ pub struct Page {
     pub proxy: Option<str> = .None
 }
 
+/// Reuse the parsed document and look for social profiles in the decoded response body.
+pub fn Page.parse_handles(page: Page) -> crawlee.html.SocialHandles {
+    page.document.parse_handles(page.body)
+}
+
 /// What a handler of an `HttpCrawler` works with.
 pub struct HttpContext {
     pub crawl: Context
