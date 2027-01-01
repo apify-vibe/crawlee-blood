@@ -139,6 +139,105 @@ test "a block retires the session, and a late success doesn't bring it back" {
     }
 }
 
+test "a session stays in the pool while an attempt holds it, whoever returns it first" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for unsent_first in [false, true] {
+            let context = Context.new()
+            let sent = start(mut context, pool_of(1, 2))?
+            let unsent = start(mut context, pool_of(1, 2))?
+            let id = sent.session.id()
+            receive(mut sent, "a=1")
+            unsent.was_sent = false
+            if unsent_first {
+                assert finish_use(mut context, move unsent, true)? == .Usable
+                assert finish_use(mut context, move sent, true)? == .Usable
+            } else {
+                assert finish_use(mut context, move sent, true)? == .Retired
+                assert finish_use(mut context, move unsent, true)? == .Usable
+            }
+            let next = start(mut context, pool_of(1, 2))?
+            assert next.session.id() == id && next.session.usage_count() == 2
+            assert next.session.cookie_header("http://a.test/") == .Some("a=1")
+        }
+    }
+}
+
+test "a held session that is blocked isn't given out, and doesn't take the place of another" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let context = Context.new()
+        let blocked = start(mut context, pool_of(1))?
+        let held = start(mut context, pool_of(1))?
+        let id = held.session.id()
+        blocked.is_blocked = true
+        assert finish_use(mut context, move blocked, false)? == .Retired
+        let replacement = start(mut context, pool_of(1))?.session.id()
+        assert replacement != id
+        for _ in 0..20 { assert start(mut context, pool_of(1))?.session.id() == replacement }
+        assert context.sessions.sessions.len() == 2
+        assert finish_use(mut context, move held, true)? == .Retired
+        assert context.sessions.sessions.len() == 1
+    }
+}
+
+/// Every session in the pool with its cookies, sorted, because neither order matters.
+priv fn pool_content(context: Context) -> Vec<str> {
+    let out: Vec<str> = []
+    for session in context.sessions.sessions {
+        let cookies = (session.cookie_header("http://a.test/") ?? "").split("; ")
+        cookies.sort()
+        out.push("${session.id} ${session.state()} ${session.in_use} ${session.usage_count} ${session.error_score} ${std.text.join(cookies, " ")}")
+    }
+    out.sort()
+    out
+}
+
+/// Takes a batch of sessions and returns them starting from `shift`. By position, an attempt stores a
+/// cookie, sends nothing, is blocked, or is interrupted by a critical error.
+priv fn return_from(shift: u64, backwards: bool, batch: u64, options: HttpCrawlerOptions, kinds: u64) -> Vec<str>
+    needs { std.test.Asserts, std.sys.Clock, std.sys.Random }
+    fails { std.NotFound }
+{
+    let context = Context.new()
+    let attempts: Vec<SessionUse> = []
+    for _ in 0..batch { attempts.push(start(mut context, options)?) }
+    for step in 0..batch {
+        let position = (shift + step) % batch
+        let i = if backwards { batch - 1 - position } else { position }
+        let attempt = attempts[i].clone()
+        let kind = (i + kinds) % 4
+        if kind == 1 { attempt.was_sent = false } else { receive(mut attempt, "c$i=1") }
+        if kind == 2 { attempt.is_blocked = true }
+        let outcome: Result<(), RouteError> = if kind == 3 { .Err(.Critical { message: "stop" }) } else { .Ok(()) }
+        let session = return_session(mut context, .Some(attempt))
+        keep_session(mut context, move session, outcome)
+    }
+    pool_content(context)
+}
+
+test "the order in which a batch returns its sessions makes no difference" {
+    // The fixed bytes give every context the same ids and picks.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let compared: u64 = 0
+        for batch in 1u64..7 {
+            for max_pool_size in 1u64..4 {
+                for max_usage_count in 1u64..5 {
+                    for kinds in 0u64..4 {
+                        let options = pool_of(max_pool_size, max_usage_count)
+                        let expected = return_from(0, false, batch, options, kinds)?
+                        for content in expected { assert content.contains(" SessionState.Usable 0 ") }
+                        for shift in 0..batch {
+                            assert return_from(shift, false, batch, options, kinds)? == expected
+                            assert return_from(shift, true, batch, options, kinds)? == expected
+                            compared += 2
+                        }
+                    }
+                }
+            }
+        }
+        assert compared == 2016
+    }
+}
+
 test "an attempt that sent nothing leaves the session as it was" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
         let context = Context.new()
@@ -296,6 +395,9 @@ priv fn note_session(request: crawlee.Request, mut context: crawlee.HttpContext)
         context.mark_session_good()
         return .Err(.Permanent { message: "not the session's fault" })
     }
+    if name == "skip" { return .Err(.Skipped { message: "unwanted" }) }
+    if name == "critical" { return .Err(.Critical { message: "stop now" }) }
+    if name == "session" && request.retry_count == 0 { return .Err(.Session { message: "logged out" }) }
     if name == "fail" && request.retry_count == 0 { return .Err(.HandlerFailed { message: "again" }) }
     if name == "b" {
         let root = request.url.replace("/set/b", "")
@@ -306,15 +408,15 @@ priv fn note_session(request: crawlee.Request, mut context: crawlee.HttpContext)
 
 /// Crawls `paths` with a pool of `pool_size` sessions, or none. The second list is from a server on
 /// another loopback host.
-priv fn crawl_with_sessions(paths: [str], pool_size: u64, concurrency: u64 = 1, robots: bool = false, retries: u64 = 3) -> (SiteCrawl, Vec<str>)
+priv fn crawl_with_sessions(paths: [str], pool_size: u64, concurrency: u64 = 1, robots: bool = false, retries: u64 = 3, max_usage_count: u64 = 50) -> (SiteCrawl, Vec<str>)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.ClientError }
 {
-    crawl_requests([crawlee.Request.new(path) for path in paths], pool_size, concurrency, robots, retries)?
+    crawl_requests([crawlee.Request.new(path) for path in paths], pool_size, concurrency, robots, retries, max_usage_count)?
 }
 
 /// The same for requests whose URL is only a path.
-priv fn crawl_requests(requests: [crawlee.Request], pool_size: u64, concurrency: u64 = 1, robots: bool = false, retries: u64 = 3) -> (SiteCrawl, Vec<str>)
+priv fn crawl_requests(requests: [crawlee.Request], pool_size: u64, concurrency: u64 = 1, robots: bool = false, retries: u64 = 3, max_usage_count: u64 = 50) -> (SiteCrawl, Vec<str>)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.ClientError }
 {
@@ -328,7 +430,7 @@ priv fn crawl_requests(requests: [crawlee.Request], pool_size: u64, concurrency:
     router.add_default_handler(note_session)
     let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
         client: LOCAL, timeout_ms: 2000, max_request_retries: retries, respect_robots_txt: robots
-        session_pool: if pool_size > 0 { .Some(crawlee.SessionPoolOptions { max_pool_size: pool_size }) } else { .None }
+        session_pool: if pool_size > 0 { .Some(crawlee.SessionPoolOptions { max_pool_size: pool_size, max_usage_count }) } else { .None }
     })
     let context = crawlee.Context.new()
     for request in requests {
@@ -556,5 +658,125 @@ test "a handler can fail without blaming its session" {
         let (crawl, _) = crawl_with_sessions(["/bad", "/forgiven"], 1)?
         assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
         assert crawl.context.sessions.sessions[0].error_score() == 0.5
+    }
+}
+
+@timeout(ms: 20000)
+test "a session at its last use keeps its cookies in either order of the seeds" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for paths in [["/private", "/set/b"], ["/set/b", "/private"]] {
+            let (crawl, _) = crawl_with_sessions(paths, 1, 2, true, 3, 2)?
+            assert pages_in(crawl.hits) == ["/set/b", "/show b=1"]
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 1 }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a session error retires the session, and a skipped page doesn't change its score" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let (crawl, _) = crawl_with_sessions(["/set/a", "/session"], 1)?
+        assert crawl.hits == ["/set/a", "/session a=1", "/session"]
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+        let rows = recorded(crawl.context)
+        assert id_in(rows[0]) != id_in(rows[1])
+        let (skipped, _) = crawl_with_sessions(["/bad", "/skip"], 1)?
+        assert skipped.stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+        assert skipped.context.sessions.sessions[0].error_score() == 1.0
+    }
+}
+
+@timeout(ms: 20000)
+test "a critical error in a batch keeps the score and the cookies of all its pages" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for robots in [false, true] {
+            // With three uses the session is used up, and still held when the first page returns it.
+            for (max_usage_count, left) in [(4u64, 1u64), (3, 0)] {
+                let (crawl, _) = crawl_with_sessions(["/bad", "/critical", "/set/c"], 1, 3, robots, 3, max_usage_count)?
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, critical_error: .Some("stop now") }
+                assert crawl.context.sessions.sessions.len() == left
+                if left == 0 { continue }
+                let session = crawl.context.sessions.sessions[0]
+                assert session.in_use == 0 && session.usage_count() == 3 && session.error_score() == 1.0
+                assert session.cookie_header("http://127.0.0.1/") == .Some("c=1")
+            }
+            // A block counts, although the handler of its page never runs.
+            let (blocked, _) = crawl_with_sessions(["/critical", "/denied"], 1, 2, robots)?
+            assert blocked.context.sessions.sessions.is_empty()
+        }
+    }
+}
+
+/// Crawls two pages at once with one session: with checkpoints, autoscaled, or both.
+priv fn crawl_with_session_as(mode: str) -> (crawlee.Context, Option<crawlee.CrawlStats>, Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(note_session)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+    })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("$site/set/$name") for name in ["a", "b"]])
+    let saved = crawlee.CheckpointOptions { storage_dir: mode.clone() }
+    let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+    scope {
+        let server = fork { serve_cookies(listener, "")? }
+        let stats: Option<crawlee.CrawlStats> = match mode {
+            "checkpoints" => try crawler.run_with_checkpoints(mut context, saved, 2)
+            "both" => try crawler.run_autoscaled_with_checkpoints(mut context, mut pool, saved)
+            _ => .Some(crawler.run_autoscaled(mut context, mut pool))
+        }
+        let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stop?
+        (context, stats, hits)
+    }
+}
+
+@timeout(ms: 20000)
+test "sessions work with checkpoints and autoscaling, but aren't saved" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in ["checkpoints", "both", "autoscaled"] {
+            let (context, stats, hits) = crawl_with_session_as(mode)?
+            assert stats == .Some(crawlee.CrawlStats { requests_finished: 3 })
+            assert hits.len() == 3 && hits[2] == "/show a=1; b=1"
+            assert context.sessions.sessions.len() == 1
+            if mode == "autoscaled" { continue }
+            let loaded = crawlee.Context.load(mode)?
+            assert loaded.requests.is_finished() && loaded.sessions.sessions.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "batch size, pool size, use limit and the order of the seeds don't change what is crawled" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for paths in [["/private/1", "/set/a", "/private/2", "/set/c"], ["/set/c", "/private/2", "/set/a", "/private/1"], ["/set/a", "/set/c", "/private/1", "/private/2"]] {
+            for concurrency in [1u64, 2, 3, 8] {
+                for pool_size in [1u64, 2] {
+                    for max_usage_count in [1u64, 2, 3, 50] {
+                        let (crawl, _) = crawl_with_sessions(paths, pool_size, concurrency, true, 3, max_usage_count)?
+                        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 2 }
+                        assert pages_in(crawl.hits).len() == 2
+                        let uses: u64 = 0
+                        for session in crawl.context.sessions.sessions {
+                            assert session.in_use == 0 && session.usage_count() < max_usage_count
+                            uses += session.usage_count()
+                        }
+                        if max_usage_count < 3 { continue }
+                        // Forbidden pages cost no use, and each page's cookie is in some session.
+                        assert uses == 2
+                        let cookies = ""
+                        for session in crawl.context.sessions.sessions { cookies.push(session.cookie_header("http://127.0.0.1/") ?? "") }
+                        assert cookies.contains("a=1") && cookies.contains("c=1")
+                    }
+                }
+            }
+        }
     }
 }
