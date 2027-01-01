@@ -15,6 +15,9 @@ You need Bash and a running Podman or Docker engine with at least 6 GB of memory
 downloads and compiles the tools, then the render runs without network. It continues where it
 stopped if you start it again with the same image. To look at single frames, run `video/render.sh still 72 380`.
 
+The full render took 5,221 seconds (about 87 minutes) with 4 CPUs of an Apple Silicon Mac, in Podman on
+Linux arm64. It writes `video/crawlee-in-blood.mp4`, about 40 MB. Other processors haven't been tested.
+
 Everything is pinned in the [Containerfile](Containerfile): Debian by digest, its packages by snapshot,
 BLOOD 0.0.29, bloodshot at `b3410cf`, and `wgpu-native` 29.0.1.1. Assets and licenses are listed in
 [SOURCES.md](SOURCES.md).
