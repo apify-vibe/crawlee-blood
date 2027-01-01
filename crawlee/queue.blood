@@ -21,6 +21,8 @@ priv struct QueuedRequest {
     first: Option<Request> = .None
     /// Waiting after a 429. A fresh seed may pass it on restart.
     postponed: bool = false
+    /// Added to the front of the queue while still waiting. Cleared once fetched or reclaimed.
+    forefront: bool = false
 }
 
 /// Requests in first-in, first-out order, each `unique_key` once. Handled requests stay known, so
@@ -62,21 +64,31 @@ priv fn restore_postponed(mut queue: RequestQueue, keys: [str]) {
 
 /// Adds a request to the end. Returns `false` if its `unique_key` is already known.
 pub fn RequestQueue.add(mut queue: RequestQueue, move request: Request) -> bool {
-    add_at_depth(mut queue, move request, 0)
+    add_at_depth(mut queue, move request, 0, false)
 }
 
-priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64) -> bool {
+/// Adds a request to the front of the queue. Later calls go ahead of earlier ones. Returns `false`
+/// if its `unique_key` is already known.
+pub fn RequestQueue.add_forefront(mut queue: RequestQueue, move request: Request) -> bool {
+    add_at_depth(mut queue, move request, 0, true)
+}
+
+priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64, forefront: bool = false) -> bool {
     if queue.entry_by_key.contains_str(request.unique_key) { return false }
     // During a tandem run the list will supply this key at its own position.
     if queue.handoff is .Some(_) && queue.seeds.contains_str(request.unique_key) { return false }
     // Keep the reservation through handler rollback. The list releases it on transfer.
     if depth > 0 && queue.seeds.get_cloned_str(request.unique_key) is .Some(seed) {
-        return add_at_depth(mut queue, move seed, 0)
+        return add_at_depth(mut queue, move seed, 0, forefront)
     }
     let entry = queue.entries.len()
     queue.entry_by_key.insert(request.unique_key.clone(), entry)
-    queue.entries.push(QueuedRequest { request, state: .Pending, depth })
-    queue.pending.push_back(entry)
+    queue.entries.push(QueuedRequest { request, state: .Pending, depth, forefront })
+    if forefront {
+        queue.pending.push_front(entry)
+    } else {
+        queue.pending.push_back(entry)
+    }
     true
 }
 
@@ -86,6 +98,7 @@ pub fn RequestQueue.fetch_next(mut queue: RequestQueue) -> Option<Request> {
     let .Some(entry) = queue.pending.pop_front() else { return .None }
     queue.entries[entry].state = .InProgress
     queue.entries[entry].postponed = false
+    queue.entries[entry].forefront = false
     .Some(queue.entries[entry].request.clone())
 }
 
@@ -104,6 +117,7 @@ pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fail
         queue.entries[entry].first = .Some(before)
     }
     queue.entries[entry].state = .Pending
+    queue.entries[entry].forefront = false
     if front { queue.pending.push_front(entry) } else { queue.pending.push_back(entry) }
 }
 

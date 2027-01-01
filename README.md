@@ -70,9 +70,11 @@ for link discovery, JavaScript rendering, and queue receipts with optional event
   persisted queue can revisit a URL once if its old raw key differs from the normalized key,
   while explicit keys stay unchanged), label routing,
   retries, failure callbacks, and crawl statistics.
-- `HttpCrawler` supports custom HTTP requests, redirects, and same-host link discovery. It runs
-  sequentially by default. `run_concurrent` fetches and parses in batches of
-  up to 64 pages, then runs handlers in queue order.
+- `HttpCrawler` supports custom HTTP requests, redirects, configurable link
+  discovery (`enqueue_links` and `enqueue_links_with`), and forefront queue
+  placement (`add_forefront` / `add_requests_forefront`). It runs sequentially
+  by default. `run_concurrent` fetches and parses in batches of up to 64 pages,
+  then runs handlers in queue order.
 - Handlers return `RouteError.Permanent` for a failure that no retry can fix.
   `on_retry` runs before each retry and can change the request or stop it.
   `HttpCrawler` doesn't retry an invalid URL, a refused address or a bad certificate.
@@ -82,6 +84,46 @@ for link discovery, JavaScript rendering, and queue receipts with optional event
 - Datasets, key-value stores, and request queues run in memory. Call `save` and
   `load` explicitly, or [crawl with checkpoints](#continue-after-a-crash). Use a
   dedicated storage directory because saving replaces the previous dataset and queue files.
+
+### Discover and filter links
+
+`context.enqueue_links(label)` queues every `a[href]` on the host of
+`context.request_url`. For more control, use `context.enqueue_links_with`
+with `EnqueueLinksOptions`:
+
+```blood
+let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+    strategy: .SameDomain
+    selector: "nav a[href]"
+    include: ["https://shop.example/products/*"]
+    exclude: ["*/reviews"]
+    limit: .Some(20)
+    label: .Some("PRODUCT")
+    user_data: .Some(std.json.Value.parse(r#"{"source":"nav"}"#)?)
+    transform: .Some(rewrite_request)
+    forefront: true
+})
+```
+
+- `strategy` accepts `.SameOrigin`, `.SameHostname` (default), `.SameDomain`
+  (using the built-in table of common two-part ICANN public suffixes), and
+  `.All`. Non-HTTP(S) links (`mailto:`, `javascript:`, `data:`, `ftp:`) and
+  missing, empty, or malformed `href` values are always skipped.
+- Relative links resolve against `base_url` when set, or `context.page.url`
+  (respecting the first `<base href>` element). `strategy` always compares
+  against `context.request_url` (before redirects). An invalid CSS `selector`
+  returns `0`.
+- `include` and `exclude` match whole resolved URLs with `*` globs; `exclude`
+  wins when both match. `transform` (`fn(Request) -> Option<Request>`) runs
+  after `label` and `user_data` are applied and can modify or drop (`.None`)
+  each candidate before deduplication. `limit` counts newly queued requests.
+- `forefront: true` (and `RequestQueue.add_forefront` /
+  `Context.add_requests_forefront` / `HttpContext.add_requests_forefront`)
+  places new requests at the front of the queue, preserving batch order while
+  putting later calls ahead of earlier ones. Forefront additions honor
+  `max_depth`, roll back cleanly on handler failure, and persist in
+  `QueueState.forefront_requests` across `RequestQueue.save`/`load` and
+  checkpoints.
 
 ### Send a request or stream a download
 

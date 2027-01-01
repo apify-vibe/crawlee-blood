@@ -69,11 +69,16 @@ priv fn end_writes(mut context: Context, start: Checkpoint, outcome: Result<(), 
             .None => { let _ = context.store.values.remove(key) }
         }
     }
-    // Each new entry also added exactly one pending index and one deduplication key.
+    // Each new entry also added exactly one pending index (front or back) and one deduplication key.
     while context.requests.entries.len() > start.requests {
         let last = context.requests.entries.len() - 1
         let _ = context.requests.entry_by_key.remove(context.requests.entries[last].request.unique_key)
-        let _ = context.requests.pending.pop_back()
+        let removed = if context.requests.entries[last].forefront {
+            context.requests.pending.pop_front()
+        } else {
+            context.requests.pending.pop_back()
+        }
+        assert removed == .Some(last)
         context.requests.entries.truncate(last)
     }
 }

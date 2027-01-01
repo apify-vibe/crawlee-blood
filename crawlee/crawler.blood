@@ -82,12 +82,32 @@ pub fn Context.new() -> Context {
     }
 }
 
-/// Queues requests and returns how many were new. Known keys are skipped, handled ones too.
+/// Queues requests at the end and returns how many were new. Known keys are skipped, handled ones too.
 pub fn Context.add_requests(mut context: Context, move requests: Vec<Request>) -> u64 {
     let .Some(depth) = context.child_depth else { return 0 }
     let added: u64 = 0
     for request in move requests {
-        if add_at_depth(mut context.requests, move request, depth) { added += 1 }
+        if add_at_depth(mut context.requests, move request, depth, false) { added += 1 }
+    }
+    added
+}
+
+/// Queues requests at the front of the queue and returns how many were new. Requests keep their
+/// order within the batch while later calls precede earlier ones. Known keys are skipped, and
+/// duplicate keys within the batch keep the first occurrence.
+pub fn Context.add_requests_forefront(mut context: Context, move requests: Vec<Request>) -> u64 {
+    let .Some(depth) = context.child_depth else { return 0 }
+    let unique: Vec<Request> = []
+    let batch_seen: Set<str> = Set.new()
+    for request in move requests {
+        if context.requests.entry_by_key.contains_str(request.unique_key) { continue }
+        if !batch_seen.insert(request.unique_key.clone()) { continue }
+        unique.push(move request)
+    }
+    unique.reverse()
+    let added: u64 = 0
+    for request in move unique {
+        if add_at_depth(mut context.requests, move request, depth, true) { added += 1 }
     }
     added
 }

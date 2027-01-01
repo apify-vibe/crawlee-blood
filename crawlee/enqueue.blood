@@ -1,0 +1,111 @@
+/// Configurable link discovery for `HttpCrawler` handlers.
+namespace crawlee
+
+/// Options for discovering and queueing links from an HTML page with `HttpContext.enqueue_links_with`.
+pub struct EnqueueLinksOptions {
+    /// Which target hosts are allowed relative to `context.request_url` (before redirects).
+    pub strategy: EnqueueStrategy = .SameHostname
+    /// CSS selector for candidate elements whose `href` attribute is read. Invalid selectors return 0.
+    pub selector: str = "a[href]"
+    /// Glob patterns (`*` wildcard) that a resolved URL must match (at least one when non-empty).
+    pub include: Vec<str> = []
+    /// Glob patterns (`*` wildcard) that drop a resolved URL when matched (takes precedence over `include`).
+    pub exclude: Vec<str> = []
+    /// Maximum number of newly queued requests added by this call.
+    pub limit: Option<u64> = .None
+    /// Label assigned to each candidate request before `transform`.
+    pub label: Option<str> = .None
+    /// JSON value cloned into `request.user_data` on each candidate before `transform`.
+    pub user_data: Option<std.json.Value> = .None
+    /// Optional function to modify or drop (`.None`) each candidate request before queueing.
+    pub transform: Option<fn(Request) -> Option<Request>> = .None
+    /// Place newly queued requests at the front of the queue instead of the back.
+    pub forefront: bool = false
+    /// Override the base URL used to resolve relative `href` values. Defaults to `context.page.url`
+    /// (respecting the first `<base href>` element). Strategy checks still compare against `context.request_url`.
+    pub base_url: Option<str> = .None
+}
+
+/// Queues the page's links that stay on the host of the request, as Crawlee does by default, and
+/// returns how many were new. If a redirect left that host, relative links lead to the other one and
+/// are dropped. The requests get `label`.
+pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = .None) -> u64 {
+    context.enqueue_links_with(EnqueueLinksOptions { label: label.clone() })
+}
+
+/// Discovers links matching `options` on the loaded page, builds requests, and queues the new ones.
+/// Returns the number of newly queued requests.
+///
+/// Relative `href` values resolve against `options.base_url`, or `context.page.url` (respecting the
+/// first `<base href>` element) when omitted. Missing, empty, unparseable, and non-HTTP(S) links are
+/// ignored. `options.strategy` compares each resolved URL against `context.request_url` (before
+/// redirects). An invalid CSS selector returns `0`. Respects `max_depth` and handler transaction
+/// rollback, including when `options.forefront` is `true`.
+pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: EnqueueLinksOptions) -> u64 {
+    if context.crawl.child_depth is .None { return 0 }
+    if options.limit == .Some(0) { return 0 }
+    let .Some(root) = resolve_base_url(context.page.document, context.page.url, options.base_url) else { return 0 }
+    let elements = context.page.document.select(options.selector) ?? []
+    if elements.is_empty() { return 0 }
+
+    let accepted: Vec<Request> = []
+    let batch_seen: Set<str> = Set.new()
+    for element in elements {
+        if options.limit is .Some(max_new) && accepted.len() >= max_new { break }
+        let .Some(raw_href) = context.page.document.attribute(element, "href") else { continue }
+        let trimmed = raw_href.trim()
+        if trimmed.is_empty() { continue }
+        let .Ok(resolved_url) = try std.url.resolve(root, trimmed) else { continue }
+        let resolved = resolved_url.href()
+        if !url_matches_strategy(resolved, context.request_url, options.strategy) { continue }
+        if !url_matches_filters(resolved, options.include, options.exclude) { continue }
+
+        let candidate = build_candidate(resolved, options)
+        match move candidate {
+            .None => continue
+            .Some(request) => {
+                if context.crawl.requests.entry_by_key.contains_str(request.unique_key) { continue }
+                if !batch_seen.insert(request.unique_key.clone()) { continue }
+                accepted.push(move request)
+            }
+        }
+    }
+
+    if options.forefront {
+        context.add_requests_forefront(move accepted)
+    } else {
+        context.add_requests(move accepted)
+    }
+}
+
+priv fn build_candidate(resolved: str, options: EnqueueLinksOptions) -> Option<Request> {
+    let request = Request.new(resolved)
+    if options.label is .Some(label) { request.label = .Some(label.clone()) }
+    if options.user_data is .Some(data) { request.user_data = data.clone() }
+    if options.transform is .Some(transform) {
+        return transform(request).clone()
+    }
+    .Some(request)
+}
+
+priv fn resolve_base_url(document: crawlee.html.Document, page_url: str, base_url: Option<str>) -> Option<str> {
+    if base_url is .Some(override_url) {
+        return match try std.url.parse(override_url) {
+            .Ok(parsed) => .Some(parsed.href())
+            .Err(_) => .None
+        }
+    }
+    let root = match try std.url.parse(page_url) {
+        .Ok(parsed) => parsed.href()
+        .Err(_) => return .None
+    }
+    let bases = document.select("base[href]") ?? []
+    for base in bases {
+        let href = document.attribute(base, "href") ?? ""
+        if (try std.url.resolve(root, href)) is .Ok(resolved) {
+            root = resolved.href()
+        }
+        break
+    }
+    .Some(root)
+}

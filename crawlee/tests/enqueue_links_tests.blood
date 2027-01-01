@@ -1,0 +1,709 @@
+/// Unit and loopback HTTP tests for `EnqueueLinksOptions`, `enqueue_links_with`, and forefront queueing.
+namespace crawlee.tests
+
+priv fn el_ctx(request_url: str, page_url: str, html: str) -> crawlee.HttpContext {
+    let page = crawlee.Page {
+        url: page_url.clone()
+        status: 200
+        headers: http.ClientHeaders.new()
+        body: html.clone()
+        document: crawlee.html.parse(html)
+    }
+    crawlee.HttpContext {
+        crawl: crawlee.Context.new()
+        request_url: request_url.clone()
+        page
+    }
+}
+
+priv fn el_drain_requests(context: crawlee.Context) -> Vec<crawlee.Request> {
+    let queue = context.requests.clone()
+    let out: Vec<crawlee.Request> = []
+    while queue.fetch_next() is .Some(req) {
+        out.push(req)
+    }
+    out
+}
+
+priv fn el_drain_urls(context: crawlee.Context) -> Vec<str> {
+    [req.url.clone() for req in el_drain_requests(context)]
+}
+
+priv fn el_drain_keys(mut queue: crawlee.RequestQueue) -> Vec<str> {
+    let out: Vec<str> = []
+    while queue.fetch_next() is .Some(req) {
+        out.push(req.unique_key.clone())
+    }
+    out
+}
+
+// --- Strategies, schemes, and base URL / redirect anchor ---
+
+test "enqueue_links_with honors all four strategies including two-part public suffixes and drops non-HTTP(S)" {
+    let html = r#"
+        <a href="https://shop.example.co.uk/a">same origin</a>
+        <a href="http://shop.example.co.uk/b">diff scheme</a>
+        <a href="https://shop.example.co.uk:8443/c">diff port</a>
+        <a href="https://blog.example.co.uk/d">subdomain same domain</a>
+        <a href="https://other.co.uk/e">different registrable domain under co.uk</a>
+        <a href="https://external.org/f">other host</a>
+        <a href="mailto:hi@example.co.uk">mail</a>
+        <a href="javascript:void(0)">js</a>
+        <a href="data:text/plain,hi">data</a>
+        <a href="ftp://shop.example.co.uk/file">ftp</a>
+        <a href="tel:+1234567890">tel</a>
+        <a href="">empty</a>
+        <a href="   ">spaces</a>
+        <a href="http://[bad">malformed</a>
+        <a>missing href</a>
+    "#
+    let anchor = "https://shop.example.co.uk/start"
+
+    let same_origin = el_ctx(anchor, anchor, html)
+    assert same_origin.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy: .SameOrigin }) == 1
+    assert el_drain_urls(same_origin.crawl) == ["https://shop.example.co.uk/a"]
+
+    let same_hostname = el_ctx(anchor, anchor, html)
+    assert same_hostname.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy: .SameHostname }) == 3
+    assert el_drain_urls(same_hostname.crawl) == [
+        "https://shop.example.co.uk/a",
+        "http://shop.example.co.uk/b",
+        "https://shop.example.co.uk:8443/c",
+    ]
+
+    let same_domain = el_ctx(anchor, anchor, html)
+    assert same_domain.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy: .SameDomain }) == 4
+    assert el_drain_urls(same_domain.crawl) == [
+        "https://shop.example.co.uk/a",
+        "http://shop.example.co.uk/b",
+        "https://shop.example.co.uk:8443/c",
+        "https://blog.example.co.uk/d",
+    ]
+
+    let all = el_ctx(anchor, anchor, html)
+    assert all.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy: .All }) == 6
+    assert el_drain_urls(all.crawl) == [
+        "https://shop.example.co.uk/a",
+        "http://shop.example.co.uk/b",
+        "https://shop.example.co.uk:8443/c",
+        "https://blog.example.co.uk/d",
+        "https://other.co.uk/e",
+        "https://external.org/f",
+    ]
+}
+
+test "enqueue_links_with resolves relative hrefs against base_url or page.url while anchoring strategy on request_url" {
+    let html = r#"
+        <base href="/ignored-when-overridden/">
+        <a href="rel">rel</a>
+        <a href="https://first.example/back">back</a>
+    "#
+    // Redirected from first.example to second.example.
+    let redirected = el_ctx("https://first.example/start", "https://second.example/dir/page", html)
+    // Default SameHostname keeps only links back to request_url's host; relative link resolves to second.example and drops.
+    assert redirected.enqueue_links_with(crawlee.EnqueueLinksOptions {}) == 1
+    assert el_drain_urls(redirected.crawl) == ["https://first.example/back"]
+
+    // Strategy All keeps the relative link resolved via <base href> on page.url.
+    let redirected_all = el_ctx("https://first.example/start", "https://second.example/dir/page", html)
+    assert redirected_all.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy: .All }) == 2
+    assert el_drain_urls(redirected_all.crawl) == [
+        "https://second.example/ignored-when-overridden/rel",
+        "https://first.example/back",
+    ]
+
+    // Explicit base_url overrides page.url and <base href>, while strategy still checks request_url.
+    let overridden = el_ctx("https://first.example/start", "https://second.example/dir/page", html)
+    assert overridden.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        strategy: .SameHostname
+        base_url: .Some("https://first.example/docs/v2/")
+    }) == 2
+    assert el_drain_urls(overridden.crawl) == [
+        "https://first.example/docs/v2/rel",
+        "https://first.example/back",
+    ]
+
+    // Invalid base_url returns 0 cleanly without panicking.
+    let bad_base = el_ctx("https://first.example/start", "https://first.example/start", html)
+    assert bad_base.enqueue_links_with(crawlee.EnqueueLinksOptions { base_url: .Some("not a url") }) == 0
+    assert el_drain_urls(bad_base.crawl).is_empty()
+}
+
+// --- Custom CSS selectors ---
+
+test "enqueue_links_with supports custom CSS selectors and returns 0 for invalid selectors" {
+    let html = r#"
+        <nav><a href="/nav-1">N1</a><a href="/nav-2">N2</a></nav>
+        <section class="product">
+            <a href="/prod-1">P1</a>
+            <div><a href="/nested">Nested</a></div>
+            <span>No href</span>
+        </section>
+        <section class="product">
+            <a href="/prod-2">P2</a>
+        </section>
+        <footer><a href="/footer">F</a></footer>
+    "#
+    let url = "https://shop.example/"
+
+    let nav = el_ctx(url, url, html)
+    assert nav.enqueue_links_with(crawlee.EnqueueLinksOptions { selector: "nav a[href]" }) == 2
+    assert el_drain_urls(nav.crawl) == ["https://shop.example/nav-1", "https://shop.example/nav-2"]
+
+    let direct = el_ctx(url, url, html)
+    assert direct.enqueue_links_with(crawlee.EnqueueLinksOptions { selector: ".product > a[href]" }) == 2
+    assert el_drain_urls(direct.crawl) == ["https://shop.example/prod-1", "https://shop.example/prod-2"]
+
+    // Selector matching elements without href skips them cleanly.
+    let mixed = el_ctx(url, url, html)
+    assert mixed.enqueue_links_with(crawlee.EnqueueLinksOptions { selector: ".product > *" }) == 2
+    assert el_drain_urls(mixed.crawl) == ["https://shop.example/prod-1", "https://shop.example/prod-2"]
+
+    // Invalid CSS selectors return 0 without panicking.
+    for bad in ["", "   ", "a >", "[href", "a:hover", "p::before"] {
+        let invalid = el_ctx(url, url, html)
+        assert invalid.enqueue_links_with(crawlee.EnqueueLinksOptions { selector: bad.clone() }) == 0
+        assert el_drain_urls(invalid.crawl).is_empty()
+    }
+}
+
+// --- Include / exclude globs ---
+
+test "enqueue_links_with applies include and exclude glob filters with exclude precedence" {
+    let html = r#"
+        <a href="/products/tea">1</a>
+        <a href="/products/coffee">2</a>
+        <a href="/products/tea/reviews">3</a>
+        <a href="/blog/news">4</a>
+        <a href="/admin/users">5</a>
+    "#
+    let url = "https://shop.example/"
+
+    let inc_exc = el_ctx(url, url, html)
+    assert inc_exc.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        include: ["https://shop.example/products/*", "https://shop.example/blog/*"]
+        exclude: ["*/reviews", "*/coffee"]
+    }) == 2
+    assert el_drain_urls(inc_exc.crawl) == [
+        "https://shop.example/products/tea",
+        "https://shop.example/blog/news",
+    ]
+
+    let only_exc = el_ctx(url, url, html)
+    assert only_exc.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        exclude: ["*/admin/*", "*/reviews"]
+    }) == 3
+    assert el_drain_urls(only_exc.crawl) == [
+        "https://shop.example/products/tea",
+        "https://shop.example/products/coffee",
+        "https://shop.example/blog/news",
+    ]
+
+    let none_match = el_ctx(url, url, html)
+    assert none_match.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        include: ["*/does-not-exist/*"]
+    }) == 0
+}
+
+// --- Limit with duplicates and already-known keys ---
+
+priv fn el_drop_skip(request: crawlee.Request) -> Option<crawlee.Request> {
+    if request.url.ends_with("/skip") { return .None }
+    .Some(request.clone())
+}
+
+test "enqueue_links_with respects limit counting only newly enqueued unique requests" {
+    let html = r#"
+        <a href="/known">known</a>
+        <a href="/skip">skip</a>
+        <a href="/a#one">a1</a>
+        <a href="/a#two">a2</a>
+        <a href="/b">b</a>
+        <a href="/b">b dup</a>
+        <a href="/c">c</a>
+        <a href="/d">d</a>
+    "#
+    let url = "https://shop.example/"
+
+    // limit = 0 enqueues nothing.
+    let zero = el_ctx(url, url, html)
+    assert zero.enqueue_links_with(crawlee.EnqueueLinksOptions { limit: .Some(0) }) == 0
+    assert el_drain_urls(zero.crawl).is_empty()
+
+    // limit = 1 skips already-known and transform-dropped links.
+    let one = el_ctx(url, url, html)
+    let _ = one.add_requests([crawlee.Request.new("https://shop.example/known")])
+    assert one.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        limit: .Some(1)
+        transform: .Some(el_drop_skip)
+    }) == 1
+    assert el_drain_urls(one.crawl) == ["https://shop.example/known", "https://shop.example/a#one"]
+
+    // limit = 2 skips fragment duplicate (/a#two) and exact duplicate (/b) so /a#one and /b both enter.
+    let two = el_ctx(url, url, html)
+    let _ = two.add_requests([crawlee.Request.new("https://shop.example/known")])
+    assert two.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        limit: .Some(2)
+        transform: .Some(el_drop_skip)
+    }) == 2
+    assert el_drain_urls(two.crawl) == [
+        "https://shop.example/known",
+        "https://shop.example/a#one",
+        "https://shop.example/b",
+    ]
+
+    // limit larger than available enqueues all remaining unique links.
+    let many = el_ctx(url, url, html)
+    let _ = many.add_requests([crawlee.Request.new("https://shop.example/known")])
+    assert many.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        limit: .Some(50)
+        transform: .Some(el_drop_skip)
+    }) == 4
+    assert el_drain_urls(many.crawl) == [
+        "https://shop.example/known",
+        "https://shop.example/a#one",
+        "https://shop.example/b",
+        "https://shop.example/c",
+        "https://shop.example/d",
+    ]
+}
+
+// --- label, user_data, and transform ---
+
+priv fn el_custom_transform(request: crawlee.Request) -> Option<crawlee.Request> {
+    if request.url.ends_with("/drop") { return .None }
+    let next = request.clone()
+    if next.url.ends_with("/alias-2") {
+        // Collapse onto the same custom unique_key as /alias-1.
+        next.unique_key = "shared-key"
+    } else if next.url.ends_with("/alias-1") {
+        next.unique_key = "shared-key"
+    }
+    next.method = "POST"
+    next.headers.insert("X-Source", "enqueue")
+    next.label = .Some("TRANSFORMED")
+    .Some(next)
+}
+
+test "enqueue_links_with applies label, user_data, and transform including key rewriting and drops" {
+    let html = r#"
+        <a href="/alias-1">1</a>
+        <a href="/drop">drop</a>
+        <a href="/alias-2">2</a>
+        <a href="/keep">3</a>
+    "#
+    let url = "https://shop.example/"
+    let data = std.json.Value.parse(r#"{"from":"category","page":3}"#)?
+
+    // Without transform: label and cloned user_data land on every queued request.
+    let plain = el_ctx(url, url, html)
+    assert plain.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        label: .Some("DETAIL")
+        user_data: .Some(data.clone())
+    }) == 4
+    for req in el_drain_requests(plain.crawl) {
+        assert req.label == .Some("DETAIL")
+        assert req.user_data == data
+        assert req.method == "GET"
+    }
+
+    // With transform: sees label + user_data, mutates method/headers/label/unique_key, drops /drop,
+    // and deduplicates the collapsed unique_key before counting toward limit.
+    let transformed = el_ctx(url, url, html)
+    assert transformed.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        label: .Some("INITIAL")
+        user_data: .Some(data.clone())
+        transform: .Some(el_custom_transform)
+        limit: .Some(2)
+    }) == 2
+    let reqs = el_drain_requests(transformed.crawl)
+    assert reqs.len() == 2
+    assert reqs[0].url == "https://shop.example/alias-1"
+    assert reqs[0].unique_key == "shared-key"
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get_cloned_str("X-Source") == .Some("enqueue")
+    assert reqs[0].label == .Some("TRANSFORMED")
+    assert reqs[0].user_data == data
+    assert reqs[1].url == "https://shop.example/keep"
+    assert reqs[1].unique_key == "https://shop.example/keep"
+    assert reqs[1].label == .Some("TRANSFORMED")
+    assert reqs[1].user_data == data
+}
+
+// --- Queue forefront unit, rollback, and save/load persistence ---
+
+test "RequestQueue.add_forefront and Context.add_requests_forefront preserve order and deduplicate" {
+    let queue = crawlee.RequestQueue.new()
+    assert queue.add(request("r1"))
+    assert queue.add(request("r2"))
+    assert queue.add_forefront(request("f1"))
+    assert queue.add_forefront(request("f2"))
+    assert !queue.add_forefront(request("r1"))
+    assert !queue.add_forefront(request("f1"))
+    assert el_drain_keys(mut queue) == ["f2", "f1", "r1", "r2"]
+
+    let ctx = crawlee.Context.new()
+    assert ctx.add_requests([keyed("old1"), keyed("old2")]) == 2
+    let first_a = keyed("a")
+    first_a.label = .Some("FIRST")
+    let dup_a = keyed("a")
+    dup_a.label = .Some("SECOND")
+    assert ctx.add_requests_forefront([first_a, keyed("b"), dup_a, keyed("old1")]) == 2
+    assert ctx.add_requests_forefront([keyed("top")]) == 1
+    let drained = el_drain_requests(ctx)
+    assert [r.unique_key.clone() for r in drained] == ["top", "a", "b", "old1", "old2"]
+    assert drained[1].label == .Some("FIRST")
+}
+
+test "RequestQueue save and load persist forefront_requests, order, InProgress, and reclaim" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let queue = crawlee.RequestQueue.new()
+        assert queue.add(request("handled"))
+        assert queue.add(request("in_progress"))
+        assert queue.add(request("reg1"))
+        assert queue.add(request("reg2"))
+        assert next_key(mut queue) == "handled"
+        queue.mark_handled(request("handled"))?
+        assert next_key(mut queue) == "in_progress"
+        assert queue.add_forefront(request("first"))
+        assert queue.add_forefront(request("newest"))
+        queue.save("storage")?
+
+        let metadata = json(std.sys.Fs.read_text("$QUEUE/__metadata__.json")?)?
+        let id = metadata.get("id")?.as_str() ?? ""
+        let state = json(std.sys.Fs.read_text("$STORE/__RQ_STATE_$id")?)?
+        assert state == json(r#"{
+            "sequence_counter": 3,
+            "forefront_sequence_counter": 2,
+            "forefront_requests": { "first": 0, "newest": 1 },
+            "regular_requests": { "in_progress": 0, "reg1": 1, "reg2": 2 },
+            "in_progress_requests": ["in_progress"],
+            "handled_requests": ["handled"]
+        }"#)?
+
+        // Reload preserves forefront order and forefront flags across a second save/load round trip.
+        let loaded = crawlee.RequestQueue.load("storage")?
+        loaded.save("storage")?
+        let state_again = json(std.sys.Fs.read_text("$STORE/__RQ_STATE_$id")?)?
+        assert state_again == json(r#"{
+            "sequence_counter": 3,
+            "forefront_sequence_counter": 2,
+            "forefront_requests": { "first": 0, "newest": 1 },
+            "regular_requests": { "in_progress": 0, "reg1": 1, "reg2": 2 },
+            "in_progress_requests": [],
+            "handled_requests": ["handled"]
+        }"#)?
+
+        // Adding another forefront request after reload goes ahead of earlier forefront entries.
+        let reloaded = crawlee.RequestQueue.load("storage")?
+        assert reloaded.add_forefront(request("brand_new"))
+        // Fetching and reclaiming a forefront request moves it to the back as a regular request.
+        let assert .Some(top) = reloaded.fetch_next()
+        assert top.unique_key == "brand_new"
+        top.retry_count = 1
+        reloaded.reclaim(move top)?
+        reloaded.save("storage")?
+
+        let after_reclaim = crawlee.RequestQueue.load("storage")?
+        assert el_drain_keys(mut after_reclaim) == ["newest", "first", "in_progress", "reg1", "reg2", "brand_new"]
+    }
+}
+
+priv fn el_mixed_rollback_handler(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, "${request.unique_key}:${request.retry_count}")
+    if request.unique_key == "parent" {
+        if request.retry_count == 0 {
+            // Interleave regular and forefront additions, then fail so ALL of them must roll back.
+            assert context.add_requests([keyed("reg_bad_1")]) == 1
+            assert context.add_requests_forefront([keyed("front_bad_1"), keyed("front_bad_2")]) == 2
+            assert context.add_requests([keyed("reg_bad_2")]) == 1
+            assert context.add_requests_forefront([keyed("front_bad_3")]) == 1
+            return .Err(.HandlerFailed { message: "boom" })
+        }
+        // On retry, the rolled-back keys must be free again and only these additions commit.
+        assert context.add_requests_forefront([keyed("front_bad_1"), keyed("front_ok")]) == 2
+        assert context.add_requests([keyed("reg_ok")]) == 1
+    }
+    .Ok(())
+}
+
+test "handler rollback cleanly undoes mixed forefront and regular queue additions" {
+    let crawler = crawler_with(el_mixed_rollback_handler)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("parent"), keyed("sibling")])
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 5, retries: 1 }
+    // Attempt 0 of parent failed and rolled back all 5 entries; sibling runs before retried parent.
+    // On parent attempt 1, front_bad_1 and front_ok jump ahead of reg_ok; front_bad_2/3 and reg_bad_1/2 never ran.
+    assert recorded(context) == ["sibling:0", "parent:1", "front_bad_1:0", "front_ok:0", "reg_ok:0"]
+    assert context.add_requests([keyed("front_bad_2"), keyed("front_bad_3"), keyed("reg_bad_1"), keyed("reg_bad_2")]) == 4
+}
+
+// --- Loopback HTTP tests: forefront order, rollback, max_depth, and checkpoints ---
+
+priv fn el_site_response(path: str) -> str {
+    match path {
+        "/root" => http_reply(
+            "200 OK",
+            "text/html",
+            "<nav><a href='/branch-a'>A</a><a href='/branch-b'>B</a></nav><div class='other'><a href='/ignored'>I</a></div>",
+        )
+        "/branch-a" => http_reply("200 OK", "text/html", "<nav><a href='/leaf-a1'>A1</a><a href='/leaf-a2'>A2</a></nav>")
+        "/branch-b" => http_reply("200 OK", "text/html", "<nav><a href='/leaf-b1'>B1</a></nav>")
+        "/sibling" => http_reply("200 OK", "text/html", "<title>Sibling</title>")
+        "/leaf-a1" | "/leaf-a2" | "/leaf-b1" | "/ignored" => http_reply("200 OK", "text/html", "<title>$path</title>")
+        "/fail-once" => http_reply("200 OK", "text/html", "<a href='/front-child'>FC</a><a href='/reg-child'>RC</a>")
+        "/front-child" | "/reg-child" | "/other-seed" => http_reply("200 OK", "text/html", "<title>$path</title>")
+        _ => http_reply("404 Not Found", "text/html", "missing")
+    }
+}
+
+priv fn el_serve(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    let is_stopped = false
+    while !is_stopped {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        is_stopped = path == "/stop"
+        std.sys.Net.send(peer, el_site_response(path))?
+        if !is_stopped { hits.push(path) }
+    }
+    hits
+}
+
+priv fn el_enqueue_forefront(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        selector: "nav a[href]"
+        forefront: true
+    })
+    .Ok(())
+}
+
+priv fn el_enqueue_regular(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+        selector: "nav a[href]"
+        forefront: false
+    })
+    .Ok(())
+}
+
+priv fn el_run_loopback(
+    handler: fn(crawlee.Request, mut crawlee.HttpContext) -> Result<(), crawlee.RouteError>,
+    paths: [str],
+    max_depth: u64 = u64.MAX,
+    max_requests: u64 = u64.MAX,
+    max_request_retries: u64 = 1,
+) -> SiteCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(handler)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        max_request_retries
+        max_depth
+        max_requests
+        timeout_ms: 2000
+        client: LOCAL
+    })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("$site$path") for path in paths])
+    scope {
+        let server = fork { el_serve(listener)? }
+        let stats = crawler.run(mut context)
+        let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stopped?
+        SiteCrawl { context, stats, hits }
+    }
+}
+
+@timeout(ms: 20000)
+test "loopback HTTP crawl compares regular BFS and forefront DFS order" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let bfs = el_run_loopback(el_enqueue_regular, ["/root", "/sibling"])?
+        assert bfs.stats == crawlee.CrawlStats { requests_finished: 7 }
+        assert bfs.hits == ["/root", "/sibling", "/branch-a", "/branch-b", "/leaf-a1", "/leaf-a2", "/leaf-b1"]
+
+        let dfs = el_run_loopback(el_enqueue_forefront, ["/root", "/sibling"])?
+        assert dfs.stats == crawlee.CrawlStats { requests_finished: 7 }
+        // Forefront explores /root's full subtree in document order before /sibling.
+        assert dfs.hits == ["/root", "/branch-a", "/leaf-a1", "/leaf-a2", "/branch-b", "/leaf-b1", "/sibling"]
+    }
+}
+
+@timeout(ms: 20000)
+test "max_depth is honored for both regular and forefront enqueue_links_with" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let reg_d0 = el_run_loopback(el_enqueue_regular, ["/root", "/sibling"], 0)?
+        assert reg_d0.hits == ["/root", "/sibling"]
+
+        let front_d0 = el_run_loopback(el_enqueue_forefront, ["/root", "/sibling"], 0)?
+        assert front_d0.hits == ["/root", "/sibling"]
+
+        let reg_d1 = el_run_loopback(el_enqueue_regular, ["/root", "/sibling"], 1)?
+        assert reg_d1.hits == ["/root", "/sibling", "/branch-a", "/branch-b"]
+
+        let front_d1 = el_run_loopback(el_enqueue_forefront, ["/root", "/sibling"], 1)?
+        assert front_d1.hits == ["/root", "/branch-a", "/branch-b", "/sibling"]
+    }
+}
+
+priv fn el_fail_then_succeed_forefront(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/fail-once") {
+        if request.retry_count == 0 {
+            // Enqueue /front-child at front and /reg-child at back, then fail so BOTH roll back!
+            assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+                include: ["*/front-child"]
+                forefront: true
+            }) == 1
+            assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+                include: ["*/reg-child"]
+                forefront: false
+            }) == 1
+            return .Err(.HandlerFailed { message: "transient" })
+        }
+        // On retry, only enqueue /front-child (forefront); /reg-child must NOT have leaked!
+        assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+            include: ["*/front-child"]
+            forefront: true
+        }) == 1
+    }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "loopback HTTP handler failure rolls back forefront enqueue_links_with with no leaked entries" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = el_run_loopback(el_fail_then_succeed_forefront, ["/fail-once", "/other-seed"], u64.MAX, u64.MAX, 1)?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 3, retries: 1 }
+        // Attempt 0 of /fail-once rolled back both /front-child and /reg-child, so /other-seed runs next,
+        // then /fail-once retries and enqueues only /front-child. /reg-child was never requested.
+        assert crawl.hits == ["/fail-once", "/other-seed", "/fail-once", "/front-child"]
+    }
+}
+
+@timeout(ms: 20000)
+test "checkpoint save and load preserve forefront enqueue_links_with order across restarts" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        let router1 = crawlee.Router.new<crawlee.HttpContext>()
+        router1.add_default_handler(el_enqueue_forefront)
+        let crawler1 = crawlee.HttpCrawler.new(move router1, crawlee.HttpCrawlerOptions {
+            max_requests: 1
+            timeout_ms: 2000
+            client: LOCAL
+        })
+        let router2 = crawlee.Router.new<crawlee.HttpContext>()
+        router2.add_default_handler(el_enqueue_forefront)
+        let crawler2 = crawlee.HttpCrawler.new(move router2, crawlee.HttpCrawlerOptions {
+            timeout_ms: 2000
+            client: LOCAL
+        })
+
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/root"), crawlee.Request.new("$site/sibling")])
+        scope {
+            let server = fork { el_serve(listener)? }
+            // Run 1 processes only /root, enqueuing /branch-a and /branch-b at forefront, and checkpoints.
+            let run1: Option<crawlee.CrawlStats> = try crawler1.run_with_checkpoints(mut context, crawlee.CheckpointOptions { storage_dir: "el-ckpt", interval_ms: 0 })
+            let loaded: Option<crawlee.Context> = try crawlee.Context.load("el-ckpt")
+            let stats2: Option<crawlee.CrawlStats> = match move loaded {
+                .Some(resumed) => .Some(crawler2.run(mut resumed))
+                .None => .None
+            }
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert run1 == .Some(crawlee.CrawlStats { requests_finished: 1 })
+            assert stats2 == .Some(crawlee.CrawlStats { requests_finished: 6 })
+            assert hits == ["/root", "/branch-a", "/leaf-a1", "/leaf-a2", "/branch-b", "/leaf-b1", "/sibling"]
+        }
+    }
+}
+
+priv fn el_follow_all(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy: .All })
+    .Ok(())
+}
+
+priv fn el_rate_limited_forefront(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/fail-once") {
+        let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { forefront: true })
+        return .Err(.RateLimited { message: "wait", retry_after_ms: .Some(60_000) })
+    }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "enqueue_links keeps backwards-compatible label behavior, cross-host strategy All follows redirects, and 429 rolls back forefront links" {
+    let html = r#"<a href="/x">x</a><a href="https://other.example/y">y</a>"#
+    let compat = el_ctx("https://shop.example/start", "https://shop.example/start", html)
+    assert compat.enqueue_links(.Some("CAT")) == 1
+    let compat_reqs = el_drain_requests(compat.crawl)
+    assert compat_reqs.len() == 1
+    assert compat_reqs[0].url == "https://shop.example/x"
+    assert compat_reqs[0].label == .Some("CAT")
+
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // Cross-host redirect: strategy .All follows the relative link on the second host too.
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port: 0 }, std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move second)
+        let a = "http://127.0.0.1:${std.sys.Net.local_port(first)?}"
+        let b = "http://127.0.0.2:${std.sys.Net.local_port(second)?}"
+        let moved = "HTTP/1.1 302 Found\r\nLocation: $b/moved\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let links = "<title>Moved</title><a href='/home'>rel</a> <a href='$a/home'>back</a>"
+        let ctx = crawlee.Context.new()
+        let _ = ctx.add_requests([crawlee.Request.new("$a/start")])
+        scope {
+            let server = fork { serve_answer(first, moved)? }
+            let other = fork { serve_answer(second, http_reply("200 OK", "text/html", links))? }
+            let stats = local_crawler(el_follow_all, 0).run(mut ctx)
+            let stop_a = try crawlee.fetch("$a/stop", 2000, LOCAL)
+            let stop_b = try crawlee.fetch("$b/stop", 2000, LOCAL)
+            let hits_a = server.join()
+            let hits_b = other.join()?
+            let _ = stop_a?
+            let _ = stop_b?
+            assert hits_a? == ["/start", "/home"]
+            assert hits_b == ["/moved", "/home"]
+            assert stats == crawlee.CrawlStats { requests_finished: 3 }
+        }
+
+        // RateLimited handler error rolls back forefront enqueue_links_with additions cleanly.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(el_rate_limited_forefront)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            max_rate_limit_ms: 0
+            timeout_ms: 2000
+            client: LOCAL
+        })
+        let rl_ctx = crawlee.Context.new()
+        let _ = rl_ctx.add_requests([crawlee.Request.new("$site/fail-once")])
+        scope {
+            let server = fork { el_serve(listener)? }
+            let stats = crawler.run(mut rl_ctx)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert hits == ["/fail-once"]
+            assert stats == crawlee.CrawlStats { requests_postponed: 1 }
+            // Only the postponed /fail-once request remains; forefront children were rolled back.
+            assert el_drain_urls(rl_ctx) == ["$site/fail-once"]
+        }
+    }
+}

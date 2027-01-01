@@ -101,24 +101,12 @@ pub fn HttpContext.add_requests(mut context: HttpContext, move requests: Vec<Req
     context.crawl.add_requests(move requests)
 }
 
-pub fn HttpContext.push_data(mut context: HttpContext, move item: std.json.Value) {
-    context.crawl.push_data(move item)
+pub fn HttpContext.add_requests_forefront(mut context: HttpContext, move requests: Vec<Request>) -> u64 {
+    context.crawl.add_requests_forefront(move requests)
 }
 
-/// Queues the page's links that stay on the host of the request, as Crawlee does by default, and
-/// returns how many were new. If a redirect left that host, relative links lead to the other one and
-/// are dropped. The requests get `label`.
-pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = .None) -> u64 {
-    if context.crawl.child_depth is .None { return 0 }
-    let requests: Vec<Request> = []
-    let links = context.page.document.links(context.page.url) ?? []
-    for link in links {
-        if !is_same_host(link, context.request_url) { continue }
-        let request = Request.new(link)
-        request.label = label.clone()
-        requests.push(move request)
-    }
-    context.add_requests(move requests)
+pub fn HttpContext.push_data(mut context: HttpContext, move item: std.json.Value) {
+    context.crawl.push_data(move item)
 }
 
 pub fn HttpCrawler.new(move router: Router<HttpContext>, options: HttpCrawlerOptions = HttpCrawlerOptions {}) -> HttpCrawler {
@@ -650,12 +638,4 @@ priv fn markup_from_path(url: str) -> Option<str> {
         return .Some("application/xml")
     }
     .None
-}
-
-/// Whether `link` is an HTTP URL on the host of `request_url`. The port doesn't matter, as in Crawlee.
-priv fn is_same_host(link: str, request_url: str) -> bool {
-    match (try std.url.parse(link), try std.url.parse(request_url)) {
-        (.Ok(a), .Ok(b)) => (a.scheme == "http" || a.scheme == "https") && a.host == b.host
-        _ => false
-    }
 }
