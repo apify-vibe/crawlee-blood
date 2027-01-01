@@ -1,9 +1,15 @@
-"""The soak has to notice every kind of defect that it claims to rule out."""
+"""The soak and parity checks have to notice every kind of defect that they claim to rule out."""
+import contextlib
 import copy
+import io
+import json
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import parity
+import parity_doc
 import soak
 from faults import FaultSite, Hit, random_site
 
@@ -137,6 +143,121 @@ class ProblemTests(unittest.TestCase):
     def test_same_seed_same_site(self):
         self.assertEqual(random_site(7, 80, soak.MAX_FAULTS), random_site(7, 80, soak.MAX_FAULTS))
         self.assertEqual(soak.options_for(7), soak.options_for(7))
+
+
+class ParityTests(unittest.TestCase):
+    """Verify parity.compare, CLI filtering/strict checks, and parity_doc.render."""
+
+    @staticmethod
+    def _seen(tag):
+        return {"result": [f"a 200 \"{tag}\""], "gets": "a"}
+
+    def _entry(self, blood, python, js, **extra):
+        row = {"blood": self._seen(blood), "python": self._seen(python), "js": self._seen(js)}
+        row.update(extra)
+        return row
+
+    def test_compare_identical_and_drift(self):
+        same = {"s": self._entry("T", "T", "T")}
+        self.assertEqual(parity.compare(same, same, strict=True), [])
+
+        stale = {"s": self._entry("T", "T", "T", verdict="choice", why="old")}
+        self.assertTrue(any("no longer differs" in p for p in parity.compare(same, stale)))
+
+        stale_matches = {"s": self._entry("T", "T", "T", matches="js")}
+        self.assertTrue(any("must not carry" in p for p in parity.compare(same, stale_matches)))
+
+        only_recorded = {"s": self._entry("T", "T", "T"), "gone": self._entry("T", "T", "T")}
+        self.assertTrue(any("gone: in parity.json only" in p for p in parity.compare(same, only_recorded)))
+
+        changed = {"s": self._entry("B", "T", "T")}
+        self.assertTrue(any("blood now does" in p for p in parity.compare(changed, same)))
+
+    def test_compare_split_matches_enforcement(self):
+        found_js = {"s": self._entry("J", "P", "J")}
+        ok_js = {"s": self._entry("J", "P", "J", verdict="split", matches="js", why="matches JS")}
+        self.assertEqual(parity.compare(found_js, ok_js, strict=True), [])
+
+        found_py = {"s": self._entry("P", "P", "J")}
+        ok_py = {"s": self._entry("P", "P", "J", verdict="split", matches="python", why="matches Python")}
+        self.assertEqual(parity.compare(found_py, ok_py, strict=True), [])
+
+        missing_matches = {"s": self._entry("J", "P", "J", verdict="split", why="matches JS")}
+        self.assertTrue(any("requires matches" in p for p in parity.compare(found_js, missing_matches)))
+
+        bad_matches = {"s": self._entry("J", "P", "J", verdict="split", matches="rust", why="matches JS")}
+        self.assertTrue(any("requires matches" in p for p in parity.compare(found_js, bad_matches)))
+
+        wrong_side = {"s": self._entry("J", "P", "J", verdict="split", matches="python", why="wrong")}
+        self.assertTrue(any("blood does not match python" in p for p in parity.compare(found_js, wrong_side)))
+
+        same_upstreams = {"s": self._entry("B", "U", "U")}
+        fake_split = {"s": self._entry("B", "U", "U", verdict="split", matches="js", why="fake")}
+        problems = parity.compare(same_upstreams, fake_split)
+        self.assertTrue(any("requires python and js to differ" in p for p in problems))
+        self.assertTrue(any("blood does not match js" in p for p in problems))
+
+    def test_compare_strict_and_non_split_rules(self):
+        found = {"s": self._entry("B", "U", "U")}
+        for verdict in ("choice", "fix", "missing"):
+            rec = {"s": self._entry("B", "U", "U", verdict=verdict, why="reason")}
+            self.assertEqual(parity.compare(found, rec, strict=False), [])
+            problems = parity.compare(found, rec, strict=True)
+            self.assertTrue(any(f"open {verdict} difference under --strict" in p for p in problems), problems)
+
+        with_matches = {"s": self._entry("B", "U", "U", verdict="choice", matches="js", why="reason")}
+        self.assertTrue(any("only allowed for split" in p for p in parity.compare(found, with_matches)))
+
+        blank_why = {"s": self._entry("B", "U", "U", verdict="choice", why="   ")}
+        self.assertTrue(any("needs a verdict and a reason" in p for p in parity.compare(found, blank_why)))
+
+    def test_select_scenarios_parse_args_and_summary(self):
+        names = ["status 400", "429 once", "POST with bytes"]
+        self.assertEqual(parity.select_scenarios(names, []), names)
+        self.assertEqual(parity.select_scenarios(names, ["429"]), ["429 once"])
+        self.assertEqual(parity.select_scenarios(names, ["post", "STATUS"]), ["status 400", "POST with bytes"])
+
+        args = parity.parse_args(["--strict", "--scenario", "429", "--scenario", "status"])
+        self.assertTrue(args.strict)
+        self.assertFalse(args.record)
+        self.assertEqual(args.scenario, ["429", "status"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parity.parse_args(["--strict", "--record"])
+
+        recorded = {
+            "a": self._entry("T", "T", "T"),
+            "b": self._entry("J", "P", "J", verdict="split", matches="js", why="js"),
+            "c": self._entry("P", "P", "J", verdict="split", matches="python", why="py"),
+            "d": self._entry("B", "U", "U", verdict="choice", why="c"),
+            "e": self._entry("B", "U", "U", verdict="fix", why="f"),
+        }
+        self.assertEqual(
+            parity.summary_line(recorded),
+            "OK parity: 4 known differences (1 identical, 2 split [1 JS, 1 Python], 1 open choice, 1 open fix), nothing new",
+        )
+
+    def test_render_includes_matches_column_and_validates(self):
+        recorded = {
+            "same": self._entry("T", "T", "T"),
+            "open": self._entry("B", "U", "U", verdict="choice", why="intentional"),
+            "split_js": self._entry("J", "P", "J", verdict="split", matches="js", why="js reason"),
+            "split_py": self._entry("P", "P", "J", verdict="split", matches="python", why="py reason"),
+        }
+        rendered = parity_doc.render(recorded)
+        self.assertIn("| Scenario | Matches | BLOOD | Python | JavaScript | Why |", rendered)
+        self.assertIn("2 scenarios (1 JavaScript, 1 Python).", rendered)
+        self.assertIn("| split_js | JavaScript |", rendered)
+        self.assertIn("| split_py | Python |", rendered)
+        self.assertIn("## Different on purpose\n\nBLOOD differs from at least one Crawlee, and there is a reason for it. 1 scenario.\n", rendered)
+
+        bad = {"split_bad": self._entry("J", "P", "J", verdict="split", why="missing matches")}
+        with self.assertRaises(ValueError):
+            parity_doc.render(bad)
+
+    def test_recorded_parity_json_is_internally_consistent(self):
+        recorded = json.loads(Path(__file__).with_name("parity.json").read_text())
+        observed = {name: {c: seen[c] for c in parity.CLIENTS} for name, seen in recorded.items()}
+        self.assertEqual(parity.compare(observed, recorded, strict=False), [])
 
 
 if __name__ == "__main__":

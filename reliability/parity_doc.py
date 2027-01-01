@@ -11,6 +11,7 @@ VERDICTS = {
     "choice": ("Different on purpose", "BLOOD differs from at least one Crawlee, and there is a reason for it."),
     "split": ("The two Crawlees disagree", "BLOOD does the same as one of them."),
 }
+MATCHES = {"js": "JavaScript", "python": "Python"}
 INTRO = """# Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
@@ -53,11 +54,27 @@ def render(recorded):
         rows = {name: seen for name, seen in different.items() if seen["verdict"] == verdict}
         if not rows:
             continue
-        # No number in the heading, because gaps.md links to it.
-        parts.append(f"## {title}\n\n{text} {len(rows)} scenario{'s' if len(rows) > 1 else ''}.\n")
-        parts.append("| Scenario | BLOOD | Python | JavaScript | Why |\n|---|---|---|---|---|")
-        for name, seen in rows.items():
-            parts.append(f"| {name} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |")
+        count = f"{len(rows)} scenario{'s' if len(rows) != 1 else ''}"
+        if verdict == "split":
+            for name, seen in rows.items():
+                if seen.get("matches") not in MATCHES:
+                    raise ValueError(f"{name}: split row requires matches in {tuple(MATCHES)}")
+            js_count = sum(1 for seen in rows.values() if seen["matches"] == "js")
+            py_count = sum(1 for seen in rows.values() if seen["matches"] == "python")
+            # No number in the heading, because gaps.md links to it.
+            parts.append(f"## {title}\n\n{text} {count} ({js_count} JavaScript, {py_count} Python).\n")
+            parts.append("| Scenario | Matches | BLOOD | Python | JavaScript | Why |\n|---|---|---|---|---|---|")
+            for name, seen in rows.items():
+                matched = MATCHES[seen["matches"]]
+                parts.append(
+                    f"| {name} | {matched} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |"
+                )
+        else:
+            # No number in the heading, because gaps.md links to it.
+            parts.append(f"## {title}\n\n{text} {count}.\n")
+            parts.append("| Scenario | BLOOD | Python | JavaScript | Why |\n|---|---|---|---|---|")
+            for name, seen in rows.items():
+                parts.append(f"| {name} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |")
         parts.append("")
     return "\n".join(parts)
 

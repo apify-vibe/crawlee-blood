@@ -39,6 +39,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 401": {
@@ -61,6 +62,7 @@
    "gets": "a x2"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python changes the session up to 10 times and doesn't count that as a retry. BLOOD and JavaScript use the normal retries."
  },
  "status 403": {
@@ -83,6 +85,7 @@
    "gets": "a x2"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python changes the session up to 10 times and doesn't count that as a retry. BLOOD and JavaScript use the normal retries."
  },
  "status 404": {
@@ -105,6 +108,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 410": {
@@ -127,6 +131,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 418": {
@@ -149,6 +154,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 500": {
@@ -233,6 +239,7 @@
    "gets": "a, b"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "empty 200": {
@@ -1052,6 +1059,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "JavaScript refuses a page without a content type. BLOOD and Python read it as HTML."
  },
  "charset in the header": {
@@ -1174,6 +1182,7 @@
    "gets": "a x2"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "JavaScript fails the page and tries it again in vain. BLOOD and Python read it."
  },
  "charset: euc-kr in the header": {
@@ -1416,6 +1425,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "The page starts with the byte order mark of UTF-8, and the header says `iso-8859-1`. BLOOD and Python follow the mark, as browsers do. JavaScript follows the header."
  },
  "charset: UTF-16 mark without a header": {
@@ -1438,6 +1448,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "Only the byte order mark says that this is UTF-16. BLOOD and Python follow it. JavaScript finds neither the title nor the end of the page."
  },
  "charset: quotes around the label": {
@@ -1500,6 +1511,7 @@
    "gets": "a x2"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "JavaScript fails a page whose header names an encoding that doesn't exist, and tries it again. BLOOD and Python read it as UTF-8, which it is here."
  },
  "charset: euro sign as iso-8859-1": {
@@ -1522,6 +1534,7 @@
    "gets": "a"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "Browsers read `iso-8859-1` as `windows-1252`, which has the euro sign at this byte. So do BLOOD and Python. JavaScript saves a control character."
  },
  "gzip body": {
@@ -2016,6 +2029,7 @@
    "gets": "B, a, b"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python ignores upper and lower case in the whole URL and loses the second page. BLOOD and JavaScript fetch both."
  },
  "link: dot segments": {
@@ -2135,6 +2149,7 @@
    "gets": "%62, a, b"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python treats `%62` and `b` as one URL. BLOOD and JavaScript fetch both."
  },
  "link: backslash": {
@@ -2160,6 +2175,7 @@
    "gets": "a, b"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "Python escapes the backslash. BLOOD and JavaScript read it as a slash, as browsers do."
  },
  "link: other schemes": {
@@ -2484,6 +2500,7 @@
    "gets": "a, b"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "JavaScript follows links inside a `template`. BLOOD and Python don't, and a browser doesn't show them."
  },
  "seeds with two fragments": {
@@ -2826,6 +2843,7 @@
    "gets": ""
   },
   "verdict": "split",
+  "matches": "python",
   "why": "The types of Crawlee for JavaScript allow only text as the payload of a queued request. Given bytes, it sent no POST and called no failure handler. BLOOD and Python send the bytes unchanged. From a handler, all three can send bytes."
  },
  "PUT with bytes": {
@@ -2846,6 +2864,7 @@
    "gets": ""
   },
   "verdict": "split",
+  "matches": "python",
   "why": "The types of Crawlee for JavaScript allow only text as the payload of a queued request. Given bytes, it sent no PUT and called no failure handler. BLOOD and Python send the bytes unchanged. From a handler, all three can send bytes."
  },
  "POST answered with 500 once": {
@@ -3085,6 +3104,7 @@
    "gets": "a c0 c1 c1 c2 c3 c4 c5"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "JavaScript tries `c1` again at once. BLOOD and Python fetch the other pages first."
  },
  "handler waits past its time limit": {
@@ -3113,6 +3133,7 @@
    "gets": "slow-first/a slow-first/a slow-always/c slow-always/c b"
   },
   "verdict": "split",
+  "matches": "python",
   "why": "JavaScript tries a request again at once. BLOOD and Python go on with the next one first. The rows are the same."
  },
  "handler blocks past its time limit": {
@@ -3163,6 +3184,7 @@
    "gets": "a a b"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "BLOOD pauses the host, so `a` is asked again before `b` goes out. JavaScript also retries `a` before `b`. Python fetches `b` first."
  },
  "429 with Retry-After: 1": {
@@ -3188,6 +3210,7 @@
    "gets": "a a b"
   },
   "verdict": "split",
+  "matches": "js",
   "why": "BLOOD pauses the host for the second that the site asks for. JavaScript also retries `a` before `b`. Python fetches `b` first."
  },
  "429 with Retry-After: 3600": {

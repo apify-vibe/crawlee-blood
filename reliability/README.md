@@ -5,10 +5,12 @@ The full suite runs short versions of both. Run them alone with
 
 ```sh
 scripts/test.sh reliability                                  # all of it, as in the full suite
-scripts/test.sh reliability checks                           # only the tests of the soak's own checks
+scripts/test.sh reliability checks                           # only the tests of the soak and parity checks
 scripts/test.sh reliability soak --seconds 600 --seed 1000   # a long soak
 scripts/test.sh reliability soak --seconds 0 --seed 1003     # repeat one round
 scripts/test.sh reliability parity                           # only the comparison
+scripts/test.sh reliability parity --strict                  # fail if any choice, fix or missing row remains
+scripts/test.sh reliability parity --scenario 429 --record   # inspect observed output for matching scenarios
 ```
 
 ## Soak
@@ -42,7 +44,13 @@ Status 429 isn't part of the soak, because each one pauses the whole crawl. The 
 
 The [scenarios](scenarios.py) run with BLOOD, Crawlee for Python 1.11.9 and Crawlee for JavaScript 4.0.2.
 [parity.json](parity.json) records what each of them does, so the test fails when any of them changes.
+Every `"split"` row (where Python and JavaScript disagree) also names `"matches": "python"` or `"matches": "js"`,
+and the runner verifies that BLOOD matches that upstream and the two upstreams still disagree.
 [docs/parity.md](../docs/parity.md) lists the differences and is generated from it.
+
+To inspect observed output for a subset of scenarios without editing shared files, run
+`scripts/test.sh reliability parity --scenario <substr> --record` (`--scenario` is case-insensitive and repeatable).
+To check whether any non-`split` differences remain, pass `--strict`.
 
 After a wanted change, run `scripts/test.sh reliability parity --record`, update `parity.json` from its output,
 explain new differences there, and run `python3 reliability/parity_doc.py > docs/parity.md`.

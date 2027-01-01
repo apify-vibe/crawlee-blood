@@ -1,10 +1,13 @@
 """Crawl the same pages with BLOOD, Crawlee for Python and Crawlee for JavaScript and compare.
 
-  parity.py            run all scenarios and compare them with parity.json and docs/parity.md
-  parity.py --record   print the new parity.json, with the explanations of the old one
+  parity.py                      run all scenarios and compare with parity.json and docs/parity.md
+  parity.py --strict             also fail if any open choice, fix or missing row remains
+  parity.py --scenario SUBSTR    run only scenarios whose name contains SUBSTR (repeatable)
+  parity.py --record             print observed JSON, preserving explanations from parity.json
 
 What each client does is recorded in parity.json, so a change in any of them fails the test.
 """
+import argparse
 import json
 import re
 import shutil
@@ -107,18 +110,31 @@ def folder_of(name):
     return "/s/" + re.sub(r"[^a-z0-9]", "-", name.lower()) + "/"
 
 
-def measure():
+def select_scenarios(names, patterns):
+    """Return scenario names matching any case-insensitive substring in patterns."""
+    if not patterns:
+        return list(names)
+    lowered = [pattern.lower() for pattern in patterns]
+    return [name for name in names if any(pattern in name.lower() for pattern in lowered)]
+
+
+def measure(patterns=None):
     """Scenario -> client -> outcome."""
     found = {}
+    all_main = main_site(0)
+    all_apart = separate_runs(0)
+    chosen_main = set(select_scenarios(all_main, patterns))
+    names = {name: starts for name, (_, starts) in all_main.items() if name in chosen_main}
+    apart = select_scenarios(all_apart, patterns)
+    if patterns and not names and not apart:
+        raise SystemExit(f"no scenarios matched: {', '.join(patterns)}")
 
     def site_pages(port):
         return {folder_of(name) + path: page for name, (pages, _) in main_site(port).items()
-                for path, page in pages.items()}
+                if name in names for path, page in pages.items()}
 
-    names = {name: starts for name, (_, starts) in main_site(0).items()}
     if len({folder_of(name) for name in names}) != len(names):
         raise SystemExit("two scenarios share a folder")
-    apart = list(separate_runs(0))
 
     def all_together(client):
         starts = [start.below(folder_of(name)) if isinstance(start, Ask) else folder_of(name) + start
@@ -144,7 +160,7 @@ def measure():
         return name, seen
 
     with ThreadPoolExecutor(3) as pool:
-        together = {client: pool.submit(lambda c=client: list(all_together(c))) for client in CLIENTS}
+        together = {client: pool.submit(lambda c=client: list(all_together(c))) for client in CLIENTS} if names else {}
         singles = {(client, name): pool.submit(alone, client, name) for name in apart for client in CLIENTS}
         for client, future in together.items():
             for name, seen in future.result():
@@ -158,7 +174,7 @@ def differs(seen):
     return any(seen[client] != seen["blood"] for client in CLIENTS)
 
 
-def compare(found, recorded):
+def compare(found, recorded, strict=False):
     """What to fix before the recorded differences are right again."""
     wrong = [f"{name}: in parity.json only" for name in recorded.keys() - found.keys()]
     for name, seen in found.items():
@@ -167,25 +183,82 @@ def compare(found, recorded):
             if seen[client] != known.get(client):
                 wrong.append(f"{name}: {client} now does {json.dumps(seen[client], ensure_ascii=False)}, "
                              f"recorded is {json.dumps(known.get(client), ensure_ascii=False)}")
-        explained = "why" in known and known.get("verdict") in parity_doc.VERDICTS
-        if differs(seen) != explained:
+        verdict = known.get("verdict")
+        why = known.get("why")
+        explained = isinstance(why, str) and bool(why.strip()) and verdict in parity_doc.VERDICTS
+        is_diff = differs(seen)
+        if is_diff != explained:
             wrong.append(f"{name}: " + ("no longer differs, drop the reason" if explained else "needs a verdict and a reason"))
+        elif not is_diff and any(key in known for key in ("verdict", "matches", "why")):
+            wrong.append(f"{name}: identical scenario must not carry verdict, matches, or why")
+        elif is_diff and explained:
+            if verdict == "split":
+                matched = known.get("matches")
+                if seen["python"] == seen["js"]:
+                    wrong.append(f"{name}: split verdict requires python and js to differ")
+                if matched not in parity_doc.MATCHES:
+                    wrong.append(f"{name}: split verdict requires matches in ('python', 'js')")
+                elif seen["blood"] != seen[matched]:
+                    wrong.append(f"{name}: blood does not match {matched}")
+            else:
+                if "matches" in known:
+                    wrong.append(f"{name}: matches is only allowed for split verdicts")
+                if strict:
+                    wrong.append(f"{name}: open {verdict} difference under --strict")
     return wrong
 
 
+def summary_line(recorded):
+    """Concise summary of identical, split (JS/Python), and open rows."""
+    different = [seen for seen in recorded.values() if "why" in seen]
+    identical = len(recorded) - len(different)
+    split_js = sum(1 for seen in different if seen.get("verdict") == "split" and seen.get("matches") == "js")
+    split_py = sum(1 for seen in different if seen.get("verdict") == "split" and seen.get("matches") == "python")
+    open_choice = sum(1 for seen in different if seen.get("verdict") == "choice")
+    open_fix = sum(1 for seen in different if seen.get("verdict") == "fix")
+    open_missing = sum(1 for seen in different if seen.get("verdict") == "missing")
+    parts = [
+        f"{identical} identical",
+        f"{split_js + split_py} split [{split_js} JS, {split_py} Python]",
+        f"{open_choice} open choice",
+    ]
+    if open_fix:
+        parts.append(f"{open_fix} open fix")
+    if open_missing:
+        parts.append(f"{open_missing} open missing")
+    return f"OK parity: {len(different)} known differences ({', '.join(parts)}), nothing new"
+
+
+def parse_args(arguments):
+    parser = argparse.ArgumentParser(prog="parity.py", add_help=True)
+    parser.add_argument("--record", action="store_true",
+                        help="print observed JSON to stdout, preserving verdict, matches and why")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail if any choice, fix or missing row remains")
+    parser.add_argument("--scenario", action="append", default=[], metavar="SUBSTR",
+                        help="run only scenarios whose name contains SUBSTR (case-insensitive, repeatable)")
+    args = parser.parse_args(arguments)
+    if args.record and args.strict:
+        parser.error("--strict cannot be combined with --record")
+    return args
+
+
 def main(arguments):
+    args = parse_args(arguments)
     prepare()
     started = time.monotonic()
-    found = measure()
+    found = measure(args.scenario)
     print(f"{len(found)} scenarios, three clients, {time.monotonic() - started:.0f} s", flush=True)
     recorded = json.loads((HERE / "parity.json").read_text())
-    if arguments == ["--record"]:
+    if args.record:
         for name, seen in found.items():
             if differs(seen):
-                seen.update({key: recorded[name][key] for key in ("verdict", "why") if key in recorded.get(name, {})})
+                seen.update({key: recorded[name][key] for key in ("verdict", "matches", "why")
+                             if key in recorded.get(name, {})})
         print(json.dumps(found, indent=1, ensure_ascii=False))
         return 0
-    wrong = compare(found, recorded)
+    expected = {name: recorded[name] for name in found if name in recorded} if args.scenario else recorded
+    wrong = compare(found, expected, strict=args.strict)
     if Path("/parity.md").read_text() != parity_doc.render(recorded):
         wrong.append("docs/parity.md is out of date, run python3 reliability/parity_doc.py > docs/parity.md")
     for line in wrong:
@@ -193,5 +266,5 @@ def main(arguments):
     if wrong:
         print("FAILED parity. If the change is wanted, see reliability/README.md for how to record it.")
         return 1
-    print(f"OK parity: {sum('why' in seen for seen in recorded.values())} known differences, nothing new")
+    print(summary_line(expected))
     return 0
