@@ -168,6 +168,37 @@ session lasts for 50 uses or 50 minutes.
 - Checkpoints don't save the pool. After a restart the crawl begins with new
   sessions and no cookies.
 
+### Use proxies
+
+```blood
+let proxies = crawlee.ProxyConfiguration.new(["http://user:password@proxy.example:8000"])?
+let options = crawlee.HttpCrawlerOptions { proxies: .Some(proxies) }
+```
+
+Each attempt uses one proxy for the page and its redirects. Without a session pool
+the proxies take turns. With one, a session keeps its proxy for life. The robots.txt
+lookup before a page uses the proxy whose turn is next. The crawler never connects
+directly when a proxy is set. `page.proxy` names the proxy without its login.
+
+`ProxyConfiguration.from_function` takes a function instead of a list. It gets the
+id of the session, if there is one, and a number that goes up.
+
+- If a proxy refuses the request or can't be reached, its session is retired and the
+  retry takes another proxy, within `max_request_retries`. POST and PATCH aren't
+  retried. An invalid proxy URL or a bad certificate fails the request at once.
+- If all sessions of a full pool have a proxy that failed for the request, a new
+  one replaces the session with the highest error score.
+- **Only `http://` proxy URLs work.** HTTPS pages go through a CONNECT tunnel.
+  Percent-encode special characters in the user name and password.
+- A proxy on a private address needs `proxies.allow_private_ips = true`. The proxy
+  looks up host names, so the crawler refuses private pages only if the URL has an
+  IP address or localhost.
+- `crawlee.download` always uses the first proxy of the list.
+- **One Apify Proxy URL per session needs a bridge that doesn't exist yet.** The
+  function can't hold state, such as the password or the `ProxyConfiguration` of
+  the Apify SDK. A list of finished URLs works.
+- Checkpoints don't save which session has which proxy.
+
 ### Continue after a crash
 
 ```blood
@@ -193,8 +224,8 @@ It goes on from the last checkpoint and ignores start URLs that it already knows
 - `max_requests`, per-run `CrawlStats`, and the pauses of hosts start anew with
   each run, while `context.statistics` persists in the key-value store. A crash
   between saving the key-value store and saving the request queue can cause
-  replayed requests to be counted again in persisted statistics. Sessions and
-  their cookies aren't saved either.
+  replayed requests to be counted again in persisted statistics. Sessions,
+  their cookies and their proxies aren't saved either.
 
 Use `run_with_checkpoints` on `BasicCrawler`, `HttpCrawler`, or `BrowserCrawler`.
 For HTTP, pass a fixed concurrency as the last argument or use
@@ -505,7 +536,7 @@ Chromium tab and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
-This port lacks proxies and adaptive crawling. Links that differ only in
+This port lacks adaptive crawling. Links that differ only in
 query order, `utm_` parameters or a trailing slash are fetched more than once.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates,
 and [how the behavior differs](docs/parity.md) from Crawlee for Python and JavaScript.
