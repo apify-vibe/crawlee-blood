@@ -35,8 +35,9 @@ if [[ ${1:-} == example ]]; then
     set -- run --offline examples.browser.main
 fi
 
-image=localhost/crawlee-blood-toolchain
-"$engine" build -t "$image" -f Containerfile . >&2
+# Different worktrees can build different dependency pins under the same tag.
+# Keep using this build's immutable image ID for every step in the suite.
+image=$("$engine" build -q -t localhost/crawlee-blood-toolchain -f Containerfile .)
 
 run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
