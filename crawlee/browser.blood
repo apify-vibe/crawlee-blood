@@ -154,11 +154,13 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         policies.proxy_failed = false
         // Same-document navigations need not emit a network event.
         let page: Result<Option<str>, RouteError> = match try document_allowed(request.url, mut policies) {
-            .Ok(true) => {
-                let Route { session: taken, proxy } = take_route(mut context, config, key)
-                session = taken
-                policies.proxy = proxy
-                try checked_text(port, request.url, mut policies, mut session)
+            .Ok(true) => match try route_for(mut context, config, request) {
+                .Ok(Route { session: taken, proxy }) => {
+                    session = taken
+                    policies.proxy = proxy
+                    try checked_text(port, request.url, mut policies, mut session)
+                }
+                .Err(error) => .Err(error.clone())
             }
             .Ok(false) => .Ok(.None)
             .Err(error) => {

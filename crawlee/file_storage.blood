@@ -23,9 +23,10 @@ priv const QUEUE_STATE_PREFIX: str = "__RQ_STATE_"
 priv const JSON_TYPE: str = "application/json; charset=utf-8"
 priv const TEXT_TYPE: str = "text/plain; charset=utf-8"
 priv const NULL_TYPE: str = "application/x-none"
-/// Crawlee's own part of `user_data`, and the field in it for the depth of a request.
+/// Crawlee's own part of `user_data`, and the fields in it for the depth and the session of a request.
 priv const CRAWLEE_DATA: str = "__crawlee"
 priv const CRAWL_DEPTH: str = "crawlDepth"
+priv const SESSION_ID: str = "sessionId"
 
 /// What the metadata files of all storages share. A key-value store has nothing else.
 @derive(std.Json)
@@ -497,7 +498,13 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
     for path in request_files(folder)? {
         let stored = read_json<StoredRequest>(path)?
         let depth = take_depth(mut stored, path)?
+        let session = take_own(mut stored, SESSION_ID)
         let request = from_stored(stored, path)?
+        // Crawlee for Python writes null if there is none.
+        if session is .Some(value) && !value.is_null() {
+            request.session_id = value.as_str()
+            if request.session_id is .None { fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$SESSION_ID isn't text" } }
+        }
         if stored.handled_at is .None {
             waiting.push((request, depth))
         } else if add_at_depth(mut queue, request.clone(), depth) {
@@ -594,6 +601,7 @@ priv fn stored_entry(entry: QueuedRequest, move handled_at: Option<str>, path: s
 priv fn stored_request(request: Request, depth: u64, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
     let stored = to_stored(request, move handled_at, path)?
     put_depth(mut stored, depth, path)?
+    put_own(mut stored, SESSION_ID, if request.session_id is .Some(id) { .Some(std.json.Value.Str(id.clone())) } else { .None }, path)?
     stored
 }
 
@@ -683,41 +691,50 @@ priv fn from_stored(stored: StoredRequest, path: str) -> Request fails { Storage
 /// Adds the depth to `user_data.__crawlee`, where Crawlee keeps it. Like Crawlee, it leaves out zero.
 /// A request that has its own value there would come back changed, so it is refused.
 priv fn put_depth(mut stored: StoredRequest, depth: u64, path: str) fails { StorageError } {
+    put_own(mut stored, CRAWL_DEPTH, if depth == 0 { .None } else { .Some(std.json.Value.from_u64(depth)) }, path)?
+}
+
+/// Adds a field to `user_data.__crawlee`. If the request has one of that name there itself, it would come back changed.
+priv fn put_own(mut stored: StoredRequest, name: str, value: Option<std.json.Value>, path: str) fails { StorageError } {
     let crawlee_data = std.json.object()
     if stored.user_data.get_view(CRAWLEE_DATA) is .Some(data) {
         let .Object { keys, values } = data else {
             fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${stored.unique_key} isn't a JSON object" }
         }
+        // Loading takes the field out again, which would leave nothing of an empty one.
+        if value is .Some(_) && keys.len() == 0 {
+            fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${stored.unique_key} is empty, leave it out" }
+        }
         for index in 0..keys.len() {
-            if keys[index] == CRAWL_DEPTH {
-                fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${stored.unique_key} has a $CRAWL_DEPTH of its own" }
+            if keys[index] == name {
+                fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${stored.unique_key} has a $name of its own" }
             }
             crawlee_data.push(keys[index], values[index])
         }
     }
-    if depth == 0 { return }
-    crawlee_data.push(CRAWL_DEPTH, std.json.Value.from_u64(depth))
+    let .Some(field) = value else { return }
+    crawlee_data.push(name, field)
     stored.user_data = with_crawlee_data(stored.user_data, crawlee_data.finish())
 }
 
 /// Takes the depth out again, so that a loaded request is the one that was saved.
 priv fn take_depth(mut stored: StoredRequest, path: str) -> u64 fails { StorageError } {
+    let .Some(value) = take_own(mut stored, CRAWL_DEPTH) else { return 0 }
+    let .Some(depth) = value.as_u64() else {
+        fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$CRAWL_DEPTH isn't a whole number" }
+    }
+    depth
+}
+
+priv fn take_own(mut stored: StoredRequest, name: str) -> Option<std.json.Value> {
     let crawlee_data = std.json.object()
-    let depth: Option<u64> = .None
+    let found: Option<std.json.Value> = .None
     if stored.user_data.get_view(CRAWLEE_DATA) is .Some(data) && data is .Object { keys, values } {
         for index in 0..keys.len() {
-            if keys[index] != CRAWL_DEPTH {
-                crawlee_data.push(keys[index], values[index])
-                continue
-            }
-            depth = values[index].as_u64()
-            if depth is .None {
-                fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$CRAWL_DEPTH isn't a whole number" }
-            }
+            if keys[index] == name { found = .Some(values[index].clone()) } else { crawlee_data.push(keys[index], values[index]) }
         }
     }
-    let .Some(found) = depth else { return 0 }
-    stored.user_data = with_crawlee_data(stored.user_data, crawlee_data.finish())
+    if found is .Some(_) { stored.user_data = with_crawlee_data(stored.user_data, crawlee_data.finish()) }
     found
 }
 

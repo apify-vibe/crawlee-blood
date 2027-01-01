@@ -18,6 +18,18 @@ priv fn has_pacing_rule(rule: str) -> bool {
     false
 }
 
+/// Whether everyone can register names right below this domain, such as `co.uk` or `github.io`. A domain of
+/// one label always counts, as in browsers.
+priv fn is_public_suffix(domain: str) -> bool {
+    // The dot of the DNS root names the same domain.
+    if domain.ends_with(".") { return is_public_suffix(domain[0..domain.len() - 1]) }
+    if !domain.contains(".") { return true }
+    if has_pacing_rule("!$domain") { return false }
+    let bytes: [u8] = domain
+    let dot = std.bytes.find_byte(bytes, 0, bytes.len(), '.')
+    has_pacing_rule(domain) || has_pacing_rule("*.${domain[dot + 1..domain.len()]}")
+}
+
 /// Input is a normalized DNS host. Match the longest suffix, keeping one
 /// additional label. An exception names the registrable domain itself.
 priv fn pacing_registrable_domain(host: str) -> str {

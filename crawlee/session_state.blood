@@ -22,6 +22,11 @@ priv struct SavedSession {
     id: str
     /// Older version 1 records have no fingerprint.
     fingerprint: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    user_data: Option<std.json.Value> = .None
+    /// Only of a session that doesn't follow the pool.
+    @std.Json(omit_empty)
+    limits: Option<SavedLimits> = .None
     error_score: f64
     usage_count: u64
     /// Unix time. `Clock.now` starts anew with each boot.
@@ -29,6 +34,15 @@ priv struct SavedSession {
     /// `None` if the last attempt went out without a proxy.
     proxy: Option<SavedProxy>
     cookies: Vec<SavedCookie>
+}
+
+@derive(Copy, std.Json)
+priv struct SavedLimits {
+    /// `None` for infinity, which JSON doesn't have.
+    max_error_score: Option<f64>
+    error_score_decrement: Option<f64>
+    max_usage_count: u64
+    max_age_ms: u64
 }
 
 /// What may be known about a proxy on disk: its URL can hold a login.
@@ -80,7 +94,10 @@ priv fn save_sessions(context: Context, storage_dir: str)
 priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.Clock } {
     let saved = pool.saved.clone()
     let now_ms = wall_ms()
-    for pooled in pool.sessions {
+    // A resumed pool takes its turns in the same order.
+    let in_order = pool.sessions.clone()
+    in_order.sort_by_key { session => session.order }
+    for pooled in in_order {
         let session = pooled.clone()
         update_age(mut session)
         // JSON has no place for an infinite score.
@@ -88,6 +105,8 @@ priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.C
         saved.push(SavedSession {
             id: session.id()
             fingerprint: if session.fingerprint is .Some(hints) { .Some(hints.to_json()) } else { .None }
+            user_data: if session.user_data == empty_user_data() { .None } else { .Some(session.user_data.clone()) }
+            limits: saved_limits(session)
             error_score: session.error_score
             usage_count: session.usage_count
             created_at_ms: now_ms - std.num.min(now_ms, session.age_ms())
@@ -97,6 +116,17 @@ priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.C
         })
     }
     saved
+}
+
+priv fn saved_limits(session: Session) -> Option<SavedLimits> {
+    if !session.has_own_limits { return .None }
+    let limits = session.limits
+    .Some(SavedLimits {
+        max_error_score: if std.f64.is_finite(limits.max_error_score) { .Some(limits.max_error_score) } else { .None }
+        error_score_decrement: if std.f64.is_finite(limits.error_score_decrement) { .Some(limits.error_score_decrement) } else { .None }
+        max_usage_count: limits.max_usage_count
+        max_age_ms: limits.max_age_ms
+    })
 }
 
 priv fn saved_cookies(session: Session) -> Vec<SavedCookie> {
@@ -212,12 +242,12 @@ priv fn fault_in(session: SavedSession) -> Option<str> {
     if session.fingerprint is .Some(value) && SessionFingerprint.from_json(value) is .None {
         return .Some("an invalid fingerprint")
     }
-    let id: [u8] = session.id
-    if id.is_empty() || id.len() > 50 { return .Some("an invalid id") }
-    for b in id {
-        // Proxy functions put the id into a user name.
-        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && b != '_' { return .Some("an invalid id") }
+    if session.limits is .Some(own) {
+        for limit in [own.max_error_score, own.error_score_decrement] {
+            if !std.f64.is_finite(limit ?? 0.0) { return .Some("an invalid limit") }
+        }
     }
+    if !is_session_id(session.id) { return .Some("an invalid id") }
     if !std.f64.is_finite(session.error_score) || session.error_score < 0.0 { return .Some("an invalid error score") }
     // The turns of the proxies go on from there.
     if session.proxy is .Some(proxy) && proxy.number > u64.MAX / 2 { return .Some("an invalid proxy number") }
@@ -253,6 +283,8 @@ priv fn restore_cookie(mut jar: http.CookieJar, cookie: SavedCookie, now_secs: i
 }
 
 priv fn put_cookie(mut session: Session, cookie: SavedCookie, now_secs: i64) {
+    // Older versions took these.
+    if !cookie.host_only && is_public_suffix(cookie.domain) { return }
     if restore_cookie(mut session.cookies, cookie, now_secs) { note_place(mut session, "${cookie.domain}${cookie.path}") }
 }
 
@@ -287,7 +319,15 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         let session = Session {
             id: old.id.clone()
             fingerprint
-            limits
+            limits: match old.limits {
+                .Some(own) => SessionPoolOptions {
+                    max_error_score: own.max_error_score ?? std.f64.INFINITY, error_score_decrement: own.error_score_decrement ?? std.f64.INFINITY
+                    max_usage_count: own.max_usage_count, max_age_ms: own.max_age_ms, ..limits
+                }
+                .None => limits
+            }
+            has_own_limits: old.limits is .Some(_)
+            user_data: old.user_data.clone() ?? empty_user_data()
             cookies: http.CookieJar.with_key(source.jar_key)
             error_score: old.error_score
             usage_count: old.usage_count
@@ -308,13 +348,17 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
             put_cookie(mut session, cookie, session.wall_secs)
         }
         if proxy_number is .Some(number) { context.proxies.next = std.num.max(context.proxies.next, number + 1) }
+        session.order = sessions.len() + 1
         sessions.push(session)
     }
-    let most = std.num.max(limits.max_pool_size, 1)
+    // The program can add sessions beyond the size of the pool, so those don't count here.
+    let most = sat_add(std.num.max(limits.max_pool_size, 1), sessions.filter { session => session.has_own_limits }.len())
     if sessions.len() > most {
         // The same order as in `least_useful`.
         sessions.sort_by { a, b =>
-            if a.error_score < b.error_score || (a.error_score == b.error_score && a.usage_count < b.usage_count) {
+            if a.has_own_limits != b.has_own_limits {
+                if a.has_own_limits { Ordering.Less } else { Ordering.Greater }
+            } else if a.error_score < b.error_score || (a.error_score == b.error_score && a.usage_count < b.usage_count) {
                 Ordering.Less
             } else if a.error_score == b.error_score && a.usage_count == b.usage_count {
                 Ordering.Equal
@@ -323,8 +367,18 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
             }
         }
         sessions.truncate(most)
+        sessions.sort_by_key { session => session.order }
     }
     context.sessions.source = .Some(source)
+    // Sessions that the program added after loading come after those of the checkpoint.
+    let added = std.mem.replace(mut context.sessions.sessions, [])
+    added.sort_by_key { session => session.order }
+    for session in move added { sessions.push(session) }
+    context.sessions.made = 0
+    for session in mut sessions {
+        context.sessions.made += 1
+        session.order = context.sessions.made
+    }
     context.sessions.sessions = sessions
 }
 
@@ -352,7 +406,8 @@ priv fn number_of_proxy(old: SavedSession, proxies: Option<ProxyConfiguration>, 
     fails { std.NotFound }
 {
     let .Some(proxy) = old.proxy else {
-        if proxies is .Some(_) { fail std.NotFound {} }
+        // An added session that no request has used gets its proxy with the first one.
+        if proxies is .Some(_) && old.usage_count > 0 { fail std.NotFound {} }
         return .None
     }
     let .Some(config) = proxies else { fail std.NotFound {} }

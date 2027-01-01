@@ -389,6 +389,30 @@ test "browser document 429 keeps the longer pause after a script navigates to a 
 }
 
 @tag("chromium")
+@timeout(ms: 90000)
+test "a browser page gets the session that its request names, or fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let before = visit_with(mut context, ["/js"], pool_with(1), robots)?
+            let ann = Session.new("ann")?
+            assert ann.set_cookie("http://127.0.0.1/", "user=ann; Path=/")
+            context.add_session(move ann)?
+            for (path, id) in [("/show", "ann"), ("/end", "nobody")] {
+                let request = Request.new("http://127.0.0.1:${before.port}$path")
+                request.session_id = .Some(id.clone())
+                let _ = context.add_requests([request])
+            }
+            let visit = visit_with(mut context, [], pool_with(1), robots, 0, "", before.port)?
+            assert visit.hits == ["/show user=ann"]
+            assert visit.stats == .Some(CrawlStats { requests_finished: 1, requests_failed: 1 })
+            let .Some(used) = context.session("ann") else { assert false; return }
+            assert used.usage_count() == 1
+        }
+    }
+}
+
+@tag("chromium")
 @timeout(ms: 120000)
 test "a refused page retires its browser session wherever its script goes next" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
@@ -544,14 +568,14 @@ test "a visit that changes no cookie gives all of them back as they were" {
             ("https://www.shop.example/a/b", "wide=1; Domain=shop.example; Path=/a; Secure; HttpOnly"), ("https://www.shop.example/a/b", "here=x=y")
             ("https://www.shop.example/", "__Host-id=2; Path=/; Secure; SameSite=None"), ("http://127.0.0.1/", "long=1; Max-Age=86400; SameSite=Lax")
             ("http://[::1]/", "six=6"), ("http://localhost/", "local=\"quoted value\"; Path=/"), ("http://127.0.0.1/deep/x", "empty=; SameSite=Strict")
-            // Chromium keeps the first for the host co.uk only, and refuses the last.
-            ("https://a.co.uk/", "suffix=1; Domain=co.uk; Path=/"), ("https://www.shop.example/", "twice=1; Secure"), ("https://www.shop.example/deep/x", "twice=2")
+            // Chromium refuses the last.
+            ("https://www.shop.example/", "twice=1; Secure"), ("https://www.shop.example/deep/x", "twice=2")
             ("http://127.0.0.1/", "accent=\u{e9}"), ("http://127.0.0.1/", "__Http-a=1")
             // Chromium keeps cookies for 400 days at most.
             ("http://127.0.0.1/", "years=1; Max-Age=94608000")
         ] { assert session.set_cookie(url, header) }
         let before = cookies_of(session)
-        assert before.len() == 13
+        assert before.len() == 12
         context.sessions.sessions[0] = session
         let visit = visit_with(mut context, ["/show"], pool_with(1), false)?
         assert visit.hits == ["/show accent=\u{e9} long=1 years=1"]

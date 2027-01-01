@@ -178,9 +178,16 @@ priv fn allow_page_hop(
     match verdict {
         .Ok(true) => {
             if hops == 0 {
-                let Route { session, proxy: taken } = take_route(mut context, options, key)
-                attempt.session = session
-                attempt.proxy = taken
+                match try route_for(mut context, options, request) {
+                    .Ok(Route { session, proxy: taken }) => {
+                        attempt.session = session
+                        attempt.proxy = taken
+                    }
+                    .Err(error) => {
+                        attempt.loaded = .Some(.Err(error.clone()))
+                        return false
+                    }
+                }
             }
             true
         }

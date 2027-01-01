@@ -35,9 +35,11 @@ priv fn maybe_checkpoint_statistics(mut context: Context, now_ns: u64) -> bool {
 
 priv fn begin_crawl(mut context: Context, now_ns: u64) {
     context.statistics.start(now_ns)
+    context.sessions.is_in_use = true
 }
 
 priv fn end_crawl(mut context: Context, now_ns: u64, postponed: u64 = 0) {
+    context.sessions.is_in_use = false
     if postponed > 0 { context.statistics.record_postponed(postponed) }
     context.statistics.finish(now_ns)
     checkpoint_statistics(mut context, now_ns)

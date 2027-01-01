@@ -75,9 +75,17 @@ priv fn admit_hop(
             return
         }
     } else if slot.hops == 0 {
-        let Route { session, proxy } = take_route(mut context, options, slot.request.unique_key)
-        slot.attempt.session = session
-        slot.attempt.proxy = proxy
+        match try route_for(mut context, options, slot.request) {
+            .Ok(Route { session, proxy }) => {
+                slot.attempt.session = session
+                slot.attempt.proxy = proxy
+            }
+            .Err(error) => {
+                slot.attempt.loaded = .Some(.Err(error.clone()))
+                window.ready.insert(slot.number, move slot)
+                return
+            }
+        }
     }
     let sent = jobs.send(FetchJob { slot, wire })
     assert sent is .Ok(_)

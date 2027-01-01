@@ -76,7 +76,7 @@ priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, co
             let _ = try cdp_call(mut socket, http.read_deadline(std.sys.Clock.now(), 5000), 4, "Target.disposeBrowserContext", in_context, mut unchecked)
         }
         send_cookies(mut socket, deadline, in_context, cookies)
-        // Not what the jar holds: Chromium changes some, such as one for all of `co.uk`, which it keeps for that host only.
+        // Not what the jar holds: Chromium changes some, such as a long lifetime, which it cuts to 400 days.
         let before = chromium_cookies(cdp_call(mut socket, deadline, 5, "Storage.getCookies", in_context, mut unchecked)?)
         let tab = "${in_context[0..in_context.len() - 1]},\"url\":\"about:blank\"}"
         let target = cdp_call(mut socket, deadline, 2, "Target.createTarget", tab, mut unchecked)?

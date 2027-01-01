@@ -20,6 +20,10 @@ pub struct Request {
     pub label: Option<str> = .None,
     pub user_data: std.json.Value = empty_user_data(),
     pub retry_count: u64 = 0,
+    /// Load the page with this session of the pool, see `Session.new`. If the pool doesn't have it or it
+    /// can't be used any more, the attempt fails.
+    @std.Json(omit_empty)
+    pub session_id: Option<str> = .None,
 }
 
 priv fn empty_user_data() -> std.json.Value {

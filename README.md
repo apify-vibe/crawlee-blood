@@ -517,11 +517,37 @@ session lasts for 50 uses or 50 minutes.
 - `Skipped` and `Critical` don't change the score. Session changes stay when a
   failed handler's writes are rolled back.
 - A `Cookie` header on a request replaces the session's cookies for its own origin.
-- **The cookie store skips public suffix checks.** A site on `a.co.uk` can set a cookie for
-  all of `co.uk`, and the crawler then sends it to other sites there.
+- A site can't set a cookie for a whole public suffix, such as `co.uk` or `github.io`.
+  If its host is the suffix itself, the cookie stays with that host, as in a browser.
 - Checkpoints save the pool only with `persist_enabled: true`, see
   [Save the sessions too](#save-the-sessions-too). Otherwise a restarted crawl
   begins with new sessions and no cookies.
+
+`reuse` in the pool's options decides which session an attempt gets. `.Random` and
+`.RoundRobin` fill the pool up to `max_pool_size` first, then pick at random or in turn.
+`.UseUntilFailure` stays with the oldest usable session and makes a new one only when
+there is none. After a proxy failed, a retry passes over the sessions with that proxy.
+
+Add a session of your own before the crawl, such as one with the cookies of a login,
+and name it in the requests that need it:
+
+```blood
+let ann = crawlee.Session.new("ann")?
+let _ = ann.set_cookie("https://shop.example/", "login=...; Path=/")
+context.add_session(move ann)?
+let request = crawlee.Request.new("https://shop.example/orders")
+request.session_id = .Some("ann")
+```
+
+If the pool doesn't have that session, or it's blocked or used up, the attempt fails
+before the page is asked for. The robots.txt check comes first, so a forbidden page is
+skipped even then. Add sessions between crawls, not in a handler. No other session takes its place. Requests without a
+`session_id` can get your session too.
+
+A session from `Session.new` can have limits of its own: pass `SessionPoolOptions` as
+the second argument. `session.set_user_data` keeps a JSON value with it. In a handler
+read `context.session` and change the value with `context.set_session_user_data`.
+Checkpoints save both **as plain text** if the pool has `persist_enabled`.
 
 `BrowserCrawler` has the same pool:
 
@@ -547,8 +573,6 @@ empty cache and `localStorage`, even in the same session.
   A session keeps up to 50 cookies per domain, fewer than Chromium.
 - A cookie whose path has a semicolon or more than 1,024 bytes stays in the session,
   but the browser doesn't get it for later pages and can't delete it.
-- Chromium knows the public suffixes, so a session's cookie for all of `co.uk` doesn't
-  reach other sites there.
 - In the same `Context` it goes on with the sessions of an `HttpCrawler` and their cookies.
   **Give both crawlers the same [proxies](#use-proxies-in-the-browser).** Without them
   `BrowserCrawler` connects directly, and the site sees your own address. After a restart
@@ -727,7 +751,8 @@ or load an older checkpoint without them, the pool assigns a new fingerprint.
   file can use them, so it's off by default. Handlers don't see the record. A save
   fails if one of them stores a record under this key. On a disk that ignores case, as
   Macs have by default, a key that differs only in case can still replace the record.
-- The limits of the new crawler count, not the saved ones. The time between the
+- The limits of the new crawler count, not the saved ones, except for sessions from
+  `Session.new`. Those keep their own and stay even if the pool is full. The time between the
   programs counts toward the age. Expired sessions and cookies don't come back,
   and neither do blocked and retired sessions.
 - Logins of proxies aren't saved, only the scheme, host and port. A session goes on

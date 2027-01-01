@@ -1,0 +1,127 @@
+/// Sessions of your own, and requests that name the session they need.
+namespace crawlee.tests
+
+priv struct NamedCrawl {
+    context: crawlee.Context
+    stats: crawlee.CrawlStats
+    hits: Vec<str>
+}
+
+/// Crawls paths, each with the name of its session or "". The pool starts with the sessions "ann", with a
+/// cookie, and "once", which has one use.
+priv fn crawl_named(requests: [(str, str)], concurrency: u64, robots: bool, has_pool: bool = true) -> NamedCrawl
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, crawlee.SessionError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(note_session)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, max_request_retries: 1, respect_robots_txt: robots
+        session_pool: if has_pool { .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }) } else { .None }
+    })
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let ann = crawlee.Session.new("ann")?
+    assert ann.set_cookie("$site/", "user=ann; Path=/")
+    context.add_session(move ann)?
+    context.add_session(crawlee.Session.new("once", crawlee.SessionPoolOptions { max_usage_count: 1 })?)?
+    for (path, session) in requests {
+        let request = crawlee.Request.new("$site$path")
+        if session != "" { request.session_id = .Some(session.clone()) }
+        let _ = context.add_requests([request])
+    }
+    scope {
+        let server = fork { serve_cookies(listener, site)? }
+        // Zero stands for autoscaling.
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { max_concurrency: 4 })
+        let stats = if concurrency == 0 { crawler.run_autoscaled(mut context, mut pool) } else { crawler.run_concurrent(mut context, concurrency) }
+        let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stop?
+        NamedCrawl { context, stats, hits: [hit.clone() for hit in hits if hit != "/robots.txt"] }
+    }
+}
+
+@timeout(ms: 30000)
+test "a request gets the session that it names, or fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for (concurrency, robots) in [(1u64, false), (1, true), (4, false), (4, true), (0, false), (0, true)] {
+            let crawl = crawl_named([("/a", "ann"), ("/one", "once"), ("/c", "ann"), ("/d", "nobody")], concurrency, robots)?
+            crawl.hits.sort()
+            // "once" doesn't have the cookie, and nothing goes out for a session that isn't there.
+            assert crawl.hits == ["/a user=ann", "/c user=ann", "/one"]
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 3, requests_failed: 1, retries: 1 }
+            let rows = recorded(crawl.context)
+            assert rows.len() == 4 && std.text.join(rows, "\n").contains("Session nobody isn't in the pool")
+            for row in rows { assert !row.starts_with("a ") || row.starts_with("a ann ") }
+        }
+        // After its last use, and after a block, a session is gone for the requests that name it.
+        let used_up = crawl_named([("/a", "once"), ("/one", "once"), ("/blocked", "ann")], 1, false)?
+        assert used_up.hits == ["/a", "/blocked user=ann"]
+        assert used_up.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 2, retries: 2 }
+        // Without a pool nothing goes out for them, from the first place of a batch or a later one, and there is
+        // no point in trying again. Other requests in the batch still get their page.
+        for (concurrency, robots) in [(1u64, false), (1, true), (2, false), (4, false), (4, true), (0, false), (0, true)] {
+            let poolless = crawl_named([("/a", "ann"), ("/plain", ""), ("/c", "once"), ("/plain2", ""), ("/e", "ann")], concurrency, robots, false)?
+            poolless.hits.sort()
+            assert poolless.hits == ["/plain", "/plain2"]
+            assert poolless.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 3 }
+        }
+    }
+}
+
+test "a pool takes sessions of your own, once for each id" {
+    provide { std.sys.Host } {
+        let context = crawlee.Context.new()
+        for id in ["", "with space", "a:b", std.text.repeat("x", 51)] { assert (try crawlee.Session.new(id)) is .Err(.InvalidId) }
+        context.add_session(crawlee.Session.new("mine")?)?
+        assert (try context.add_session(crawlee.Session.new("mine")?)) == .Err(crawlee.SessionError.AlreadyExists { id: "mine" })
+        let gone = crawlee.Session.new("old")?
+        gone.retire()
+        context.add_session(move gone)?
+        assert context.session("old") is .None && context.session("other") is .None
+        // One that can't be used any more makes way.
+        context.add_session(crawlee.Session.new("old")?)?
+        let .Some(old) = context.session("old") else { assert false; return }
+        assert old.id() == "old" && old.usage_count() == 0
+    }
+}
+
+test "the session of a request is saved where Crawlee keeps it" {
+    provide { std.sys.Host } {
+        let (owner, nonce) = std.sys.Fs.temp_seed("session-requests")
+        let dir = "/tmp/crawlee-named-$owner-$nonce"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let context = crawlee.Context.new()
+        let named = crawlee.Request.new("http://a.test/1")
+        named.session_id = .Some("ann")
+        let data = std.json.object()
+        data.push("page", std.json.Value.from_u64(7))
+        named.user_data = data.finish()
+        let _ = context.add_requests([named.clone(), crawlee.Request.new("http://a.test/2")])
+        context.save(dir)?
+        let loaded = crawlee.RequestQueue.load(dir)?
+        assert loaded.fetch_next() == .Some(named.clone())
+        let .Some(plain) = loaded.fetch_next() else { assert false; return }
+        assert plain.session_id is .None && plain == crawlee.Request.new("http://a.test/2")
+        assert crawlee.Request.decode(named.encode())? == named && named.encode().contains("\"sessionId\":\"ann\"")
+        assert !plain.encode().contains("session")
+        // An empty object would be gone after loading, so it's refused instead of changed.
+        let emptied = std.json.object()
+        emptied.push("__crawlee", empty_object())
+        named.user_data = emptied.finish()
+        let other = crawlee.Context.new()
+        let _ = other.add_requests([named])
+        let refused: Option<()> = try other.save(dir)
+        assert refused is .None
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let out = std.json.object()
+    out.finish()
+}

@@ -174,13 +174,15 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
         let session: Option<SessionUse> = .None
         let through: Option<Proxy> = .None
         let loaded: Result<Page, RouteError> = match try wire_request(request, hop) {
-            .Ok(wire) => {
-                let Route { session: taken, proxy } = take_route(mut context, crawler.options, request.unique_key)
-                session = taken
-                let result = try load_wire(wire, hop, proxy, mut session)
-                note_proxy(mut context, crawler.options, request.unique_key, proxy, result)
-                through = proxy
-                result
+            .Ok(wire) => match try route_for(mut context, crawler.options, request) {
+                .Ok(Route { session: taken, proxy }) => {
+                    session = taken
+                    let result = try load_wire(wire, hop, proxy, mut session)
+                    note_proxy(mut context, crawler.options, request.unique_key, proxy, result)
+                    through = proxy
+                    result
+                }
+                .Err(error) => .Err(error.clone())
             }
             .Err(error) => .Err(error.clone())
         }
@@ -557,7 +559,7 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
     let pending = 0u64
     let launching = std.sys.Clock.now()
     for index in 1..batch.len() {
-        match try wire_request(batch[index], hop) {
+        match try poolless_wire(batch[index], hop) {
             .Err(error) => attempts[index].loaded = .Some(.Err(error))
             .Ok(wire) => {
                 let sent = jobs.send(BatchJob { index, wire })
@@ -570,7 +572,7 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
             }
         }
     }
-    attempts[0] = match try wire_request(batch[0], hop) {
+    attempts[0] = match try poolless_wire(batch[0], hop) {
         .Err(error) => Attempt { loaded: .Some(.Err(error)) }
         .Ok(wire) => load_attempt(move wire, hop, Route {})
     }
@@ -589,7 +591,7 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
     // Each slot has exactly one job. Run the first on the caller and collect in queue order.
     if config.session_pool is .None && !hop.has_proxies {
         return std.tasks.run_workers<Attempt>(batch.len()) { i =>
-            match try wire_request(batch[i], hop) {
+            match try poolless_wire(batch[i], hop) {
                 .Err(error) => Attempt { loaded: .Some(.Err(error)) }
                 .Ok(wire) => load_attempt(move wire, hop, Route {})
             }
@@ -600,7 +602,14 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
     let wires = [try wire_request(request, hop) for request in batch]
     let routes: Vec<Route> = []
     for i in 0..batch.len() {
-        routes.push(if wires[i] is .Ok(_) { take_route(mut context, config, batch[i].unique_key) } else { Route {} })
+        let route = Route {}
+        if wires[i] is .Ok(_) {
+            match try route_for(mut context, config, batch[i]) {
+                .Ok(taken) => route = taken.clone()
+                .Err(error) => wires[i] = .Err(error.clone())
+            }
+        }
+        routes.push(route)
     }
     std.tasks.run_workers<Attempt>(batch.len()) { i =>
         match wires[i] {
@@ -608,6 +617,13 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
             .Ok(wire) => load_attempt(wire.clone(), hop, routes[i].clone())
         }
     }
+}
+
+/// For the paths that take no route, because the crawler has neither sessions nor proxies.
+priv fn poolless_wire(request: Request, hop: HopOptions) -> http.ClientRequest fails { RouteError } {
+    let wire = wire_request(request, hop)?
+    if request.session_id is .Some(id) { fail needs_pool(id) }
+    wire
 }
 
 priv fn load_attempt(move wire: http.ClientRequest, hop: HopOptions, move route: Route) -> Attempt
