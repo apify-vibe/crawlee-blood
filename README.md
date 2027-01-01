@@ -137,6 +137,33 @@ no checksum, so damage in it can go unnoticed. If its first two bytes look like 
 header, it's read as zlib and counts as damaged. The format allows such bytes, but
 compressors don't write them.
 
+### Send an extra request from a handler
+
+Use [`run_with_handler`](crawlee/send_request.blood) when a page needs a second
+HTTP call. Pass the same services as for `run_concurrent`. The inline handler
+replaces the router for this run because stored BLOOD functions can't use
+network services. Set concurrency to 1 to fetch one page at a time.
+
+```blood
+let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
+    let result = try visit.send_request(crawlee.Request.new("https://example.org/details"))
+    let details = result?
+    visit.push_data(std.json.Value.Str(details.body.clone()))
+    .Ok(())
+}
+```
+
+Supply the URL, method, headers, and body in a new `Request`. The call uses
+the page's proxy and session cookies, including cookies set by earlier calls.
+It returns a separate `Page` and applies the same address rules, redirect
+checks, robots rules, per-hop timeout, and HTTP status handling as a page fetch.
+
+Extra calls run immediately, outside queue limits, pacing, and statistics.
+They have no separate retries. Returning the error from the handler applies
+the parent request's retry rules, including a pause on the parent's host for
+`RateLimited`. Once you send a POST or PATCH, the crawler won't retry the
+parent. Rolling back handler writes can't undo HTTP calls or cookie changes.
+
 ### Keep retries from duplicating rows
 
 All three crawlers roll back a failed handler's in-memory dataset appends,
@@ -185,8 +212,8 @@ key-value writes and new requests are undone. The request is then retried within
 its budget and goes to `on_failed` after that. `HttpCrawler` doesn't retry POST
 and PATCH.
 
-- Only the handler's own time counts. Fetching, parsing, rendering and waiting
-  for the rest of a batch don't.
+- The limit includes extra requests made inside the handler. Fetching, parsing
+  and rendering the initial page and waiting for the rest of a batch don't count.
 - An error that comes late keeps its meaning. `Critical` still stops the run,
   `Skipped` still skips the request, and `Permanent` isn't retried.
 - `on_retry` and `on_failed` have no limit. Crawlee for JavaScript and Python
