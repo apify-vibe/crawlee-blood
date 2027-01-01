@@ -41,12 +41,19 @@ Only the builds need network access for dependencies.
 {"startUrls":[{"url":"https://example.com/"}],"maxRequests":5}
 ```
 
-The crawler visits public HTTPS pages, follows links on the same host as
-each fetched page, and saves the final URL, title, and first heading. Set
+The crawler visits public HTTPS pages and saves the final URL, title,
+and first heading. It follows links only on the host of the original
+request, even after a redirect to another host. Set
 `maxRequests` from 1 to 100. It counts distinct requests across all seeds
 and discovered links, including failed and skipped pages. Redirects and
 retries stay within a request. The crawler checks robots.txt and waits
 at least 500 ms between request starts on the same host.
+
+The Actor reports failed and postponed requests. A broken discovered
+link leaves successful rows intact and doesn't fail the run. A failed
+start URL makes the Actor exit with an error after saving successful
+rows. A 404 goes straight to the failure handler. Crawlee handles 401,
+403, and 429 before the page handler runs.
 
 ### [Browser cart](../actors/browser/.actor/main.blood)
 

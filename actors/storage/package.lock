@@ -24,8 +24,8 @@ Lock {
       name: "crawlee"
       url: "https://github.com/apify-vibe/crawlee-blood.git"
       version: "0.0.1"
-      commit: "854f02cfbcf1b57b9ae8a011f7331ae260108ebb"
-      hash: "blake3:bd252971a9f1ea292c450b8fcdaae3571657d7a943bebc0e66188d15edef376a"
+      commit: "0b22f8fccf3ac7760f84592ccb8d19d41f03dedc"
+      hash: "blake3:1e9233bb21b444c5cdb546126a6cc5dd9ea2b6e05af1b2a6d0649462ab135bd5"
       path: "crawlee"
       deps: ["html", "http", "jsonrpc", "tls"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]

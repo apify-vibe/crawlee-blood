@@ -3,6 +3,7 @@
 #
 #   scripts/test.sh                  check, lint, test, examples, Actor and benchmark smoke
 #   scripts/test.sh actor            offline Actor and API integration tests only
+#   scripts/test-actors.sh           separate standalone Actor builds and tests (builds need network)
 #   scripts/test.sh reliability      soak crawls with injected faults, see reliability/README.md
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page

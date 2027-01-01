@@ -14,16 +14,8 @@ from fixture import Site, serve
 
 
 class HttpTests(unittest.TestCase):
-    def crawl(self, maximum, *, loopback=True):
-        site = Site(5)
-        site.pages["/p/0"] = (
-            b"<title>One &amp; two</title><h1>Root</h1>"
-            b'<a href="http://localhost/skip">Off host</a>'
-            b'<a href="/p/0#again">Same page</a><a href="/p/1">One</a>'
-            b'<a href="/p/2">Two</a>'
-        )
-        with serve(site) as origin, tempfile.TemporaryDirectory() as root:
-            data = {"startUrls": [{"url": f"{origin}/p/0"}], "maxRequests": maximum}
+    def run_actor(self, data, loopback=True):
+        with tempfile.TemporaryDirectory() as root:
             source = Path(root) / "key_value_stores/default/INPUT.json"
             source.parent.mkdir(parents=True)
             source.write_text(json.dumps(data))
@@ -32,8 +24,68 @@ class HttpTests(unittest.TestCase):
                 env["APIFY_TEST_LOOPBACK"] = "1"
             result = subprocess.run(["/tmp/actor"], env=env, timeout=15, capture_output=True)
             files = sorted((Path(root) / "datasets/default").glob("[0-9]*.json"))
-            rows = [json.loads(path.read_text()) for path in files]
+            return result, [json.loads(path.read_text()) for path in files]
+
+    def crawl(self, maximum, *, loopback=True):
+        site = Site(5)
+        site.pages["/p/0"] = (
+            b"<title>One &amp; two</title><h1>Root</h1>"
+            b'<a href="http://localhost/skip">Off host</a>'
+            b'<a href="/p/0#again">Same page</a><a href="/p/1">One</a>'
+            b'<a href="/p/2">Two</a>'
+        )
+        with serve(site) as origin:
+            data = {"startUrls": [{"url": f"{origin}/p/0"}], "maxRequests": maximum}
+            result, rows = self.run_actor(data, loopback)
         return result, site, origin, rows
+
+    def test_dead_link_is_permanent_and_only_failed_seeds_fail_the_run(self):
+        for start_bad in (False, True):
+            site = Site(1)
+            site.pages["/p/0"] = b'<a href="/missing">dead</a>'
+            with serve(site) as origin:
+                starts = [{"url": origin + "/p/0"}]
+                if start_bad:
+                    starts.append({"url": origin + "/missing"})
+                result, rows = self.run_actor({"startUrls": starts, "maxRequests": 3})
+            self.assertEqual(result.returncode, int(start_bad), result.stderr)
+            self.assertEqual(site.hits, Counter(["/p/0", "/missing"]))
+            self.assertIn(b"Pages failed: 1", result.stdout)
+            self.assertEqual([row["url"] for row in rows], [origin + "/p/0"])
+
+    def test_redirect_keeps_original_host_for_links(self):
+        hits = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(302 if self.path == "/start" else 200)
+                if self.path == "/start":
+                    self.send_header("Location", other + "/landing")
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                if self.path == "/landing":
+                    self.wfile.write(f'<a href="/offsite">Other</a><a href="{origin}/back">Back</a>'.encode())
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as first, HTTPServer(("127.0.0.2", 0), Handler) as second:
+            origin = f"http://127.0.0.1:{first.server_port}"
+            other = f"http://127.0.0.2:{second.server_port}"
+            threads = [Thread(target=s.serve_forever, args=(0.02,), daemon=True) for s in (first, second)]
+            for thread in threads:
+                thread.start()
+            try:
+                result, rows = self.run_actor({"startUrls": [{"url": origin + "/start"}], "maxRequests": 4})
+            finally:
+                first.shutdown()
+                second.shutdown()
+                for thread in threads:
+                    thread.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(hits, ["/start", "/landing", "/back"])
+        self.assertEqual([row["url"] for row in rows], [other + "/landing", origin + "/back"])
 
     def test_limit_counts_seeds_and_new_pages(self):
         for limit in (1, 2, 3):

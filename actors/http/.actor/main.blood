@@ -12,8 +12,23 @@ priv struct Input {
     max_requests: u64
 }
 
+// Test redirects must never inherit unrestricted private network access.
+priv layer LoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" || host == "127.0.0.2" { return [host.clone()] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+priv fn note_failure(request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) {
+    if request.label is .None { context.store.set("failedStart", .Bool(true)) }
+}
+
 priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
     let page = context.page
+    if page.status >= 400 && page.status < 500 {
+        return .Err(crawlee.RouteError.Permanent { message: "Page returned HTTP ${page.status}" })
+    }
     if page.status < 200 || page.status >= 300 {
         return .Err(crawlee.RouteError.HandlerFailed { message: "Page returned HTTP ${page.status}" })
     }
@@ -26,7 +41,7 @@ priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> 
     row.push("title", .Str(title))
     row.push("heading", .Str(heading))
     context.push_data(row.finish())
-    let _ = context.enqueue_links()
+    let _ = context.enqueue_links(.Some("link"))
     .Ok(())
 }
 
@@ -59,13 +74,11 @@ priv fn run(actor: apify_sdk.Actor, local_test: bool)
     }
     let router = crawlee.Router.new<crawlee.HttpContext>()
     router.add_default_handler(collect)
-    // The test opt-in applies only to explicit loopback URLs. Never follow a redirect from one.
     let options = if local_test {
         crawlee.HttpCrawlerOptions {
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
             max_requests: input.max_requests
-            max_redirects: 0
-            max_request_retries: 0
+            max_rate_limit_ms: 0
         }
     } else {
         crawlee.HttpCrawlerOptions {
@@ -76,11 +89,19 @@ priv fn run(actor: apify_sdk.Actor, local_test: bool)
         }
     }
     let crawler = crawlee.HttpCrawler.new(move router, options)
-    let stats = crawler.run(mut context)
+    crawler.on_failed(note_failure)
+    let stats = if local_test {
+        provide { LoopbackLookup } { crawler.run(mut context) }
+    } else { crawler.run(mut context) }
     let rows = context.dataset.get_data()
     for row in rows { actor.push_data(row)? }
     std.sys.Stdio.write_out("Items saved: ${rows.len()}\n") ?? ()
-    if stats.requests_failed != 0 || stats.requests_postponed != 0 { fail apify_client.ActorError { message: "Some pages failed" } }
+    if stats.requests_failed != 0 || stats.requests_postponed != 0 {
+        std.sys.Stdio.write_out("Pages failed: ${stats.requests_failed}. Postponed: ${stats.requests_postponed}\n") ?? ()
+    }
+    if context.store.get("failedStart") is .Some(_) || (rows.is_empty() && stats.requests_postponed > 0) {
+        fail apify_client.ActorError { message: "Could not crawl a start URL" }
+    }
 }
 
 pub fn main() -> u8 {

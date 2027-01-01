@@ -13,6 +13,9 @@ priv struct Input {
 
 priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
     let page = context.page
+    if page.status >= 400 && page.status < 500 {
+        return .Err(crawlee.RouteError.Permanent { message: "Page returned HTTP ${page.status}" })
+    }
     if page.status < 200 || page.status >= 300 {
         return .Err(crawlee.RouteError.HandlerFailed { message: "Page returned HTTP ${page.status}" })
     }
