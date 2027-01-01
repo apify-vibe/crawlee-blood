@@ -3,19 +3,27 @@
 Everything that the job doesn't name keeps Crawlee's default, the session pool included.
 """
 import asyncio
+import base64
 import json
 import logging
 import sys
 import time
 from datetime import timedelta
 
-from crawlee import ConcurrencySettings
+from crawlee import ConcurrencySettings, Request
 from crawlee.crawlers import BasicCrawlingContext, BeautifulSoupCrawler, BeautifulSoupCrawlingContext
+from crawlee.proxy_configuration import ProxyConfiguration
+from crawlee.sessions import SessionPool
 from crawlee.storage_clients import MemoryStorageClient
 
 
 def emit(**row) -> None:
     sys.stdout.write(json.dumps(row) + "\n")
+
+
+def request_of(ask) -> Request:
+    payload = base64.b64decode(ask["payloadBase64"]) if "payloadBase64" in ask else ask.get("payload")
+    return Request.from_url(ask["url"], method=ask["method"], headers=ask["headers"], payload=payload)
 
 
 def first_text(soup, selector):
@@ -33,6 +41,8 @@ async def main(job) -> None:
         max_request_retries=job.get("maxRetries", 3),
         navigation_timeout=timedelta(milliseconds=job.get("timeoutMs", 1000)),
         **({"request_handler_timeout": timedelta(milliseconds=job["handlerTimeoutMs"])} if "handlerTimeoutMs" in job else {}),
+        **({"session_pool": SessionPool(max_pool_size=job["sessions"])} if "sessions" in job else {}),
+        proxy_configuration=ProxyConfiguration(proxy_urls=job["proxies"]) if job["proxies"] else None,
         max_requests_per_crawl=job.get("maxRequests"),
         max_crawl_depth=job.get("maxDepth"),
         respect_robots_txt_file=job.get("respectRobots", False),
@@ -44,6 +54,11 @@ async def main(job) -> None:
         request = context.request
         if "/fail-first/" in request.url and request.retry_count == 0:
             raise RuntimeError("first attempt")
+        if "extra" in job:
+            extra = f"{request.url}-extra"
+            binary = {"payload": b"\x00\xffA\x80", "headers": {"Content-Type": "application/octet-stream"}}
+            reply = await context.send_request(extra, method=job["extra"], **(binary if job["extra"] == "POST" else {}))
+            await context.push_data(dict(event="extra", url=extra, status=reply.status_code))
         await context.push_data(dict(
             event="page", url=request.url, loadedUrl=request.loaded_url, status=context.http_response.status_code,
             title=first_text(context.soup, "title"), end=first_text(context.soup, "#end"), retries=request.retry_count))
@@ -61,7 +76,7 @@ async def main(job) -> None:
         emit(event="failed", url=context.request.url, retries=context.request.retry_count,
              error=f"{type(error).__name__}: {error}"[:300])
 
-    stats = await crawler.run(job["urls"])
+    stats = await crawler.run([*job["urls"], *map(request_of, job["requests"])])
     async for row in (await crawler.get_dataset()).iterate_items():
         emit(**row)
     emit(event="stats", finished=stats.requests_finished, failed=stats.requests_failed,

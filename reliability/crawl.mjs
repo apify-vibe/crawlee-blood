@@ -2,27 +2,36 @@
 // Everything that the job doesn't name keeps Crawlee's default, the session pool included.
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { CheerioCrawler } from '@crawlee/cheerio';
-import { log, LogLevel, MemoryStorageBackend } from '@crawlee/core';
+import { CheerioCrawler, SessionPool } from '@crawlee/cheerio';
+import { log, LogLevel, MemoryStorageBackend, ProxyConfiguration, serviceLocator } from '@crawlee/core';
 
 const job = { concurrency: 1, maxRetries: 3, timeoutMs: 1000, respectRobots: false, ...JSON.parse(process.argv[2]) };
 const print = (row) => process.stdout.write(`${JSON.stringify(row)}\n`);
 const firstText = ($, selector) => ($ && $(selector).length ? $(selector).first().text() : null);
 
 log.setLevel(LogLevel.OFF);
+// For everything, because a session pool of our own would save its cookies to the shared /tmp.
+serviceLocator.setStorageBackend(new MemoryStorageBackend());
 
 const crawler = new CheerioCrawler({
-    storageBackend: new MemoryStorageBackend(),
     minConcurrency: job.concurrency,
     maxConcurrency: job.concurrency,
     maxRequestRetries: job.maxRetries,
     navigationTimeoutSecs: job.timeoutMs / 1000,
     respectRobotsTxtFile: job.respectRobots,
     ...(job.handlerTimeoutMs === undefined ? {} : { requestHandlerTimeoutSecs: job.handlerTimeoutMs / 1000 }),
+    ...(job.sessions === undefined ? {} : { sessionPool: new SessionPool({ maxPoolSize: job.sessions }) }),
+    ...(job.proxies.length ? { proxyConfiguration: new ProxyConfiguration({ proxyUrls: job.proxies }) } : {}),
     ...(job.maxRequests === undefined ? {} : { maxRequestsPerCrawl: job.maxRequests }),
     ...(job.maxDepth === undefined ? {} : { maxCrawlDepth: job.maxDepth }),
-    async requestHandler({ request, response, $, enqueueLinks, pushData }) {
+    async requestHandler({ request, response, $, enqueueLinks, pushData, sendRequest }) {
         if (request.url.includes('/fail-first/') && request.retryCount === 0) throw new Error('first attempt');
+        if (job.extra) {
+            const url = `${request.url}-extra`;
+            const binary = { body: Buffer.from([0x00, 0xff, 0x41, 0x80]), headers: { 'Content-Type': 'application/octet-stream' } };
+            const reply = await sendRequest({ url, method: job.extra, ...(job.extra === 'POST' ? binary : {}) });
+            await pushData({ event: 'extra', url, status: reply.status });
+        }
         await pushData({
             event: 'page',
             url: request.url,
@@ -46,7 +55,9 @@ const crawler = new CheerioCrawler({
     },
 });
 
-const stats = await crawler.run(job.urls);
+const requests = job.requests.map(({ payloadBase64, ...request }) =>
+    payloadBase64 === undefined ? request : { ...request, payload: Buffer.from(payloadBase64, 'base64') });
+const stats = await crawler.run([...job.urls, ...requests]);
 (await crawler.getData()).items.forEach(print);
 const retries = stats.retryHistogram.reduce((sum, requests, count) => sum + requests * count, 0);
 print({ event: 'stats', finished: stats.requestsSucceeded, failed: stats.requestsFailed, retries });

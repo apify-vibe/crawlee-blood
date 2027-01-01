@@ -1,5 +1,6 @@
 """Renders parity.json as docs/parity.md: python3 reliability/parity_doc.py > docs/parity.md"""
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -17,8 +18,9 @@ and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In {same} of {total} scenar
 The other {different} are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
-four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
-By default both Crawlees use a session pool and BLOOD doesn't. BLOOD's sessions have tests of their own.
+four for the scenarios that share a crawl, one for those that run alone (limits, order, 429, robots.txt, cookies,
+extra requests and proxies). By default both Crawlees use a session pool and BLOOD doesn't. In the scenarios about cookies
+and extra requests all three have a pool of one session.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
 All three crawlers drop one trailing slash from the default request key. For example,
@@ -27,6 +29,9 @@ In the trailing slash scenario, each crawler fetched `b` once for the links `b` 
 
 Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and a row with the title T was saved.
 `GET` lists what the server was asked for. `x2` means twice. Without `x`, in the crawls that run alone, it is in order.
+It says `Requests` if there are other methods, and those are named. The parentheses hold the body and the headers
+`Content-Type`, `Cookie` and `X-Test`. `extra b 200` is a request that the handler for another page sent itself, with
+`send_request` or `sendRequest`.
 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
@@ -36,7 +41,8 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 
 def cell(seen):
     done = "<br>".join(f"`{line}`" for line in seen["result"]) or "no row, no failure"
-    return f"{done}<br>GET `{seen['gets']}`".replace("|", "\\|")
+    asked = "Requests" if re.search(r"\b(POST|PUT) ", seen["gets"]) else "GET"
+    return f"{done}<br>{asked} `{seen['gets']}`".replace("|", "\\|")
 
 
 def render(recorded):

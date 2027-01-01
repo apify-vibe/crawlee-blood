@@ -2,10 +2,23 @@
 /// saw, for each request that was given up, and for the statistics of each run.
 namespace examples.fault_probe
 
+/// A start that is more than a GET of a URL.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Ask {
+    url: str
+    method: str
+    headers: Map<str, str>
+    payload: Option<str> = .None
+    /// Instead of `payload`, for a body that isn't text.
+    payload_base64: Option<str> = .None
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Job {
     urls: Vec<str>
+    requests: Vec<Ask> = []
     concurrency: u64 = 1
     max_retries: u64 = 3
     timeout_ms: u64 = 1000
@@ -16,6 +29,12 @@ priv struct Job {
     max_depth: Option<u64> = .None
     delay_ms: u64 = 0
     respect_robots: bool = false
+    /// How many sessions share the cookies. Without it there are none.
+    sessions: Option<u64> = .None
+    /// The method of a second request that the handler sends before it saves the page, to the URL of
+    /// the page with "-extra" at the end.
+    extra: Option<str> = .None
+    proxies: Vec<str> = []
     /// Start at `concurrency` and let the load decide, instead of keeping it.
     autoscaled: bool = false
     /// 0 repeats until a run does nothing.
@@ -86,6 +105,36 @@ priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Resu
     .Ok(())
 }
 
+priv fn extra_request(method: str, page_url: str) -> crawlee.Request {
+    let request = crawlee.Request.new("$page_url-extra")
+    request.method = method.clone()
+    if method == "POST" {
+        request.headers.insert("Content-Type", "application/octet-stream")
+        request.payload_bytes = .Some([0x00, 0xff, 0x41, 0x80])
+    }
+    request
+}
+
+priv fn extra_row(request: crawlee.Request, reply: crawlee.Page) -> std.json.Value {
+    let row = std.json.object()
+    row.push("event", .Str("extra"))
+    row.push("url", .Str(request.url.clone()))
+    row.push("status", std.json.Value.from_u64(reply.status.to_u64()))
+    row.finish()
+}
+
+/// Only an inline handler can use the network.
+priv fn run_with_extra(crawler: crawlee.HttpCrawler, mut context: crawlee.Context, concurrency: u64, method: str) -> crawlee.CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    crawler.run_with_handler(mut context, concurrency) { request, visit =>
+        let extra = extra_request(method, request.url)
+        let reply = try visit.send_request(extra)
+        visit.push_data(extra_row(extra, reply?))
+        save(request, mut visit)
+    }
+}
+
 priv fn note_failed(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
     let row = std.json.object()
     row.push("event", .Str("failed"))
@@ -93,6 +142,14 @@ priv fn note_failed(request: crawlee.Request, error: crawlee.RouteError, mut con
     row.push("retries", std.json.Value.from_u64(request.retry_count))
     row.push("error", .Str("$error"))
     context.push_data(row.finish())
+}
+
+/// `None` without URLs, and if one of them isn't on a literal loopback address.
+priv fn loopback_proxies(urls: Vec<str>) -> Option<crawlee.ProxyConfiguration> {
+    for url in urls { if !url.starts_with("http://127.0.0.") { return .None } }
+    let .Ok(proxies) = try crawlee.ProxyConfiguration.new(urls) else { return .None }
+    proxies.allow_private_ips = true
+    .Some(proxies)
 }
 
 priv fn stats_row(stats: crawlee.CrawlStats) -> std.json.Value {
@@ -117,9 +174,23 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if !address.starts_with("http://127.0.0.1:") { return 2 }
             let _ = context.add_requests([crawlee.Request.new(address)])
         }
+        for ask in job.requests {
+            if !ask.url.starts_with("http://127.0.0.1:") { return 2 }
+            let request = crawlee.Request.new(ask.url)
+            request.method = ask.method.clone()
+            request.headers = ask.headers.clone()
+            request.payload = ask.payload.clone()
+            if ask.payload_base64 is .Some(text) {
+                let .Ok(bytes) = try std.enc.base64_decode_vec(text, .Standard) else { return 2 }
+                request.payload_bytes = .Some(bytes)
+            }
+            let _ = context.add_requests([request])
+        }
         if job.handler_timeout_ms is .Some(limit) {
             context.store.set("rounds", std.json.Value.from_u64(rounds_for(limit * 5 / 2)))
         }
+        let proxies = loopback_proxies(job.proxies)
+        if proxies is .None && !job.proxies.is_empty() { return 2 }
         let router = crawlee.Router.new<crawlee.HttpContext>()
         router.add_default_handler(save)
         let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
@@ -130,6 +201,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             request_handler_timeout_ms: job.handler_timeout_ms ?? 60_000
             respect_robots_txt: job.respect_robots
             same_domain_delay_ms: job.delay_ms
+            session_pool: if job.sessions is .Some(count) { .Some(crawlee.SessionPoolOptions { max_pool_size: count }) } else { .None }
+            proxies
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         })
         crawler.on_failed(note_failed)
@@ -141,7 +214,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             max_client_error_percent: 70
         })
         loop {
-            let stats = if job.autoscaled {
+            let stats = if job.extra is .Some(method) {
+                run_with_extra(crawler, mut context, job.concurrency, method)
+            } else if job.autoscaled {
                 crawler.run_autoscaled(mut context, mut pool)
             } else {
                 crawler.run_concurrent(mut context, job.concurrency)

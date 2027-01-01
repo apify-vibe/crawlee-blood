@@ -2748,6 +2748,212 @@
    "gets": "a"
   }
  },
+ "POST": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  }
+ },
+ "POST without a content type": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: text/plain; charset=utf-8, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (\"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (\"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "verdict": "choice",
+  "why": "BLOOD names a text payload `text/plain; charset=utf-8` if the request has no content type. Both Crawlees send the same body without the header."
+ },
+ "PUT": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "PUT a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "PUT a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "PUT a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  }
+ },
+ "POST with bytes": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "js": {
+   "result": [],
+   "gets": ""
+  },
+  "verdict": "split",
+  "why": "The types of Crawlee for JavaScript allow only text as the payload of a queued request. Given bytes, it sent no POST and called no failure handler. BLOOD and Python send the bytes unchanged. From a handler, all three can send bytes."
+ },
+ "PUT with bytes": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "js": {
+   "result": [],
+   "gets": ""
+  },
+  "verdict": "split",
+  "why": "The types of Crawlee for JavaScript allow only text as the payload of a queued request. Given bytes, it sent no PUT and called no failure handler. BLOOD and Python send the bytes unchanged. From a handler, all three can send bytes."
+ },
+ "POST answered with 500 once": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\") x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\") x2"
+  },
+  "verdict": "choice",
+  "why": "BLOOD never retries a POST, because the server may have acted on it before it failed. Both Crawlees send it again like a GET."
+ },
+ "POST through a redirect 303": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), b"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), b"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), b"
+  }
+ },
+ "POST through a redirect 307": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), POST b (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), POST b (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), POST b (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  }
+ },
+ "custom header and a redirect": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b (X-Test: 1)"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b (X-Test: 1)"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b (X-Test: 1)"
+  }
+ },
+ "custom header and a redirect to another host": {
+  "blood": {
+   "result": [
+    "a -> other:b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b"
+  },
+  "python": {
+   "result": [
+    "a -> other:b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b (X-Test: 1)"
+  },
+  "js": {
+   "result": [
+    "a -> other:b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b (X-Test: 1)"
+  },
+  "verdict": "choice",
+  "why": "BLOOD drops all headers of the request when a redirect leaves the origin, because one of them can be a key for the first site. Both Crawlees pass `X-Test` on to the other host."
+ },
  "handler fails first": {
   "blood": {
    "result": [
@@ -3104,5 +3310,191 @@
    "result": [],
    "gets": "/robots.txt"
   }
+ },
+ "cookie for the next page": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b (Cookie: c=1)"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b (Cookie: c=1)"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\""
+   ],
+   "gets": "a, b (Cookie: c=1)"
+  }
+ },
+ "cookie from a redirect": {
+  "blood": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b (Cookie: c=1)"
+  },
+  "python": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b (Cookie: c=1)"
+  },
+  "js": {
+   "result": [
+    "a -> b 200 \"B\""
+   ],
+   "gets": "a, b (Cookie: c=1)"
+  }
+ },
+ "cookies and a redirect to another host": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> other:elsewhere 200 \"E\""
+   ],
+   "gets": "a, hop (Cookie: c=1), elsewhere"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> other:elsewhere 200 \"E\""
+   ],
+   "gets": "a, hop (Cookie: c=1), elsewhere"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> other:elsewhere 200 \"E\""
+   ],
+   "gets": "a, hop (Cookie: c=1), elsewhere"
+  }
+ },
+ "extra GET and cookies": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\"",
+    "extra a-extra 200",
+    "extra b-extra 200"
+   ],
+   "gets": "a, a-extra (Cookie: c=1), b (Cookie: c=1; d=2), b-extra (Cookie: c=1; d=2)"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\"",
+    "extra a-extra 200",
+    "extra b-extra 200"
+   ],
+   "gets": "a, a-extra (Cookie: c=1), b (Cookie: c=1; d=2), b-extra (Cookie: c=1; d=2)"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b 200 \"B\"",
+    "extra a-extra 200",
+    "extra b-extra 200"
+   ],
+   "gets": "a, a-extra (Cookie: c=1), b (Cookie: c=1; d=2), b-extra (Cookie: c=1; d=2)"
+  }
+ },
+ "extra GET answered with 500 once": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "extra a-extra 200"
+   ],
+   "gets": "a a-extra a a-extra"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "extra a-extra 500"
+   ],
+   "gets": "a a-extra"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "extra a-extra 500"
+   ],
+   "gets": "a a-extra"
+  },
+  "verdict": "choice",
+  "why": "In both Crawlees the handler gets the answer with its status 500 and has to check it. This handler doesn't, so the page counts as done. In BLOOD `send_request` fails as a page would. The handler passes that on, and the retry asks for both again."
+ },
+ "extra POST before the handler fails": {
+  "blood": {
+   "result": [
+    "fail-last/a failed"
+   ],
+   "gets": "fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "python": {
+   "result": [
+    "extra fail-last/a-extra 200",
+    "fail-last/a 200 \"A\""
+   ],
+   "gets": "fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "js": {
+   "result": [
+    "extra fail-last/a-extra 200",
+    "fail-last/a 200 \"A\""
+   ],
+   "gets": "fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "verdict": "choice",
+  "why": "The handler sends a POST and then fails once. BLOOD doesn't retry the page after that, because the POST would go out twice. Both Crawlees retry it and send the POST again."
+ },
+ "page through a proxy": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a (through the proxy)"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a (through the proxy)"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a (through the proxy)"
+  }
+ },
+ "proxy refuses with 407": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a (refused by the proxy), a (refused by the proxy)"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a (refused by the proxy)"
+  },
+  "js": {
+   "result": [
+    "a 407 \"Proxy login needed\" end=None"
+   ],
+   "gets": "a (refused by the proxy)"
+  },
+  "verdict": "choice",
+  "why": "BLOOD takes a 407 as a proxy that refuses, and retries. With more proxies the retry would use another one. Python fails the request at once, like every 4xx. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page."
  }
 }

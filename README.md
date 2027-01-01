@@ -21,7 +21,7 @@ test stays off.
 
 The suite also runs the [reliability tests](reliability/README.md): soak crawls
 against a server that times out, resets connections and cuts pages off, and a
-[comparison with both Crawlees](docs/parity.md) on 143 scenarios.
+[comparison with both Crawlees](docs/parity.md) on 161 scenarios.
 `scripts/test.sh reliability` runs only these.
 
 To run either example on its own, use

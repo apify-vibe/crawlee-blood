@@ -16,8 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import parity_doc
-from faults import FaultSite, serve
-from scenarios import OTHER_HOST, main_site, separate_runs
+from faults import PROXY, REFUSING_PROXY, FaultSite, serve
+from scenarios import OTHER_HOST, Ask, main_site, separate_runs
 
 HERE = Path(__file__).parent
 VERSIONS = {"python": "1.11.9", "js": "4.0.2"}
@@ -53,7 +53,9 @@ def run(client, pages, starts, job):
         if callable(pages):
             site.pages = pages = pages(port)
         job = {"concurrency": 4, "maxRetries": 1, "timeoutMs": TIMEOUT_MS, "runs": 1, **job,
-               "urls": [origin + path for path in starts]}
+               "urls": [origin + start for start in starts if isinstance(start, str)],
+               "proxies": [f"http://{address}:{port}" for address in job.get("proxies", ())],
+               "requests": [start.encode(origin) for start in starts if isinstance(start, Ask)]}
         try:
             done = subprocess.run([*CLIENTS[client], json.dumps(job)], capture_output=True, text=True,
                                   timeout=DEADLINE_S, cwd="/tmp")
@@ -70,6 +72,18 @@ def short(url, port, folder):
     return url.replace(folder, "", 1) or "/"
 
 
+def asked_for(hit, folder):
+    """The path, and in front and behind it whatever makes the request more than a plain GET."""
+    sent = {None: [], PROXY: ["through the proxy"], REFUSING_PROXY: ["refused by the proxy"]}[hit.proxy]
+    sent += [f"{name}: {hit.headers[name]}" for name in ("Content-Type", "Cookie", "X-Test") if name in hit.headers]
+    if hit.body:
+        text = hit.body.decode(errors="replace")
+        sent.append(json.dumps(text, ensure_ascii=False) if text.isprintable() and "\ufffd" not in text
+                    else f"bytes {hit.body.hex(' ')}")
+    return ("" if hit.method == "GET" else f"{hit.method} ") + hit.path.replace(folder, "", 1) + (
+        f" ({', '.join(sent)})" if sent else "")
+
+
 def outcome(rows, hits, port, folder):
     """What a crawl did with one scenario, in one line that can be compared."""
     parts = []
@@ -80,9 +94,11 @@ def outcome(rows, hits, port, folder):
             text = f"{at} {row['status']}" if loaded == at else f"{at} -> {loaded} {row['status']}"
             parts.append(f"{text} {json.dumps(row['title'], ensure_ascii=False)}"
                          + ("" if row["end"] == "END" or row["end"] == "END 1" else f" end={row['end']!r}"))
+        elif row["event"] == "extra":
+            parts.append(f"extra {short(row['url'], port, folder)} {row['status']}")
         elif row["event"] == "failed":
             parts.append(f"{short(row['url'], port, folder)} failed")
-    asked = Counter(hit.path.replace(folder, "", 1) for hit in hits)
+    asked = Counter(asked_for(hit, folder) for hit in hits)
     gets = ", ".join(path if n == 1 else f"{path} x{n}" for path, n in sorted(asked.items()))
     return {"result": sorted(parts), "gets": gets}
 
@@ -105,7 +121,8 @@ def measure():
     apart = list(separate_runs(0))
 
     def all_together(client):
-        starts = [folder_of(name) + start for name, paths in names.items() for start in paths]
+        starts = [start.below(folder_of(name)) if isinstance(start, Ask) else folder_of(name) + start
+                  for name, paths in names.items() for start in paths]
         rows, hits, port = run(client, site_pages, starts, {})
         if rows[0]["event"] == "stuck":
             raise SystemExit(f"{client} didn't finish")
@@ -122,7 +139,8 @@ def measure():
         seen = outcome(rows, hits, port, "/s/")
         if job.get("concurrency") == 1:
             # One at a time, so the order means something too.
-            seen["gets"] = " ".join(hit.path.replace("/s/", "", 1) for hit in hits)
+            asked = [asked_for(hit, "/s/") for hit in hits]
+            seen["gets"] = (", " if any(" " in one for one in asked) else " ").join(asked)
         return name, seen
 
     with ThreadPoolExecutor(3) as pool:

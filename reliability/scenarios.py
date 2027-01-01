@@ -2,12 +2,33 @@
 import base64
 import gzip
 import zlib
+from dataclasses import dataclass, field, replace
 
-from faults import BROKEN_MARKUP, CUTS, Page, page_body
+from faults import BROKEN_MARKUP, CUTS, PROXY, REFUSING_PROXY, Page, page_body
 
 OTHER_HOST = "127.0.0.2"
 # `html()` as Node 22.24 compresses it. Python's standard library has no brotli.
 BROTLI = base64.b64decode("CxCAPHRpdGxlPlQ8L3RpdGxlPjxwIGlkPWVuZD5FTkQ8L3A+Aw==")
+
+
+@dataclass
+class Ask:
+    """A start that is more than a GET of a path."""
+    path: str
+    method: str = "GET"
+    headers: dict = field(default_factory=dict)
+    payload: str | bytes | None = None
+
+    def below(self, folder):
+        return replace(self, path=folder + self.path)
+
+    def encode(self, origin):
+        body = {}
+        if isinstance(self.payload, bytes):
+            body = {"payloadBase64": base64.b64encode(self.payload).decode()}
+        elif self.payload is not None:
+            body = {"payload": self.payload}
+        return {"url": origin + self.path, "method": self.method, "headers": self.headers, **body}
 
 
 def html(title="T", links=(), rest=""):
@@ -148,6 +169,26 @@ def main_site(port):
     add("two titles", {"a": html("First", rest="<title>Second</title>")})
     add("title in an SVG only", {"a": b"<svg><title>Icon</title></svg><p id=end>END</p>"})
 
+    def send(name, *asks, **pages):
+        """Requests to `a`, which answers as `pages` says."""
+        add(name, {"a": html(), **pages}, asks)
+
+    json_type = {"Content-Type": "application/json"}
+    question = '{"q":"café"}'
+    post = Ask("a", "POST", json_type, question)
+    send("POST", post)
+    send("POST without a content type", Ask("a", "POST", payload=question))
+    send("PUT", Ask("a", "PUT", json_type, question))
+    for method in ("POST", "PUT"):
+        send(f"{method} with bytes", Ask("a", method, {"Content-Type": "application/octet-stream"}, b"\x00\xffA\x80"))
+    send("POST answered with 500 once", post, a=Page(html(), faults=("500",)))
+    for status in (303, 307):
+        send(f"POST through a redirect {status}", post, a=moved("b", status), b=html("B"))
+    marked = Ask("a", headers={"X-Test": "1"})
+    send("custom header and a redirect", marked, a=moved("b"), b=html("B"))
+    send("custom header and a redirect to another host", marked, b=html("B"),
+         a=moved(f"http://{OTHER_HOST}:{port}/s/custom-header-and-a-redirect-to-another-host/b"))
+
     add("handler fails first", {"fail-first/a": html()}, ("fail-first/a",))
     add("handler fails after saving", {"fail-last/a": html(links=["../b"]), "b": html("B")}, ("fail-last/a",))
     return found
@@ -162,6 +203,13 @@ def separate_runs(port):
                "/s/no/but-this": html("C"), "/s/hop": moved("/s/no/b")}
     plain = {"Content-Type": "text/plain"}
     one = {"concurrency": 1}
+    # Every page gets the same session.
+    shared = {**one, "sessions": 1}
+
+    def cookie(page, pair):
+        return replace(page, headers={**page.headers, "Set-Cookie": f"{pair}; Path=/"})
+
+    first = cookie(Page(html("A")), "c=1")
     # The handler saves the page and its links, and then takes 2.5 times as long as it may.
     limited = {**one, "handlerTimeoutMs": 1000}
 
@@ -192,4 +240,22 @@ def separate_runs(port):
         "robots.txt is missing": (at_root(checked), ["/s/a"], {**one, "respectRobots": True}),
         "robots.txt fails with 500": (at_root({"/robots.txt": Page(b"", 500), **checked}),
                                       ["/s/a"], {**one, "respectRobots": True}),
+        "cookie for the next page": (at_root({"/s/a": first, "/s/b": html("B")}), ["/s/a", "/s/b"], shared),
+        "cookie from a redirect": (
+            at_root({"/s/a": cookie(moved("b"), "c=1"), "/s/b": html("B")}), ["/s/a"], shared),
+        "cookies and a redirect to another host": (
+            at_root({"/s/a": first, "/s/hop": cookie(moved(f"http://{OTHER_HOST}:{port}/s/elsewhere"), "d=2"),
+                     "/s/elsewhere": html("E")}), ["/s/a", "/s/hop"], shared),
+        # Before it saves anything, the handler sends a request for its own URL with "-extra" at the end. A POST
+        # has the bytes 00 ff 41 80 as its body, which aren't UTF-8.
+        "extra GET and cookies": (
+            at_root({"/s/a": first, "/s/a-extra": cookie(Page(html()), "d=2"), "/s/b": html("B"), "/s/b-extra": html()}),
+            ["/s/a", "/s/b"], {**shared, "extra": "GET"}),
+        "extra GET answered with 500 once": (
+            at_root({"/s/a": html("A"), "/s/a-extra": Page(html(), faults=("500",))}), ["/s/a"], {**shared, "extra": "GET"}),
+        "extra POST before the handler fails": (
+            at_root({"/s/fail-last/a": html("A"), "/s/fail-last/a-extra": html()}),
+            ["/s/fail-last/a"], {**shared, "extra": "POST"}),
+        "page through a proxy": (at_root({"/s/a": html()}), ["/s/a"], {**one, "proxies": [PROXY]}),
+        "proxy refuses with 407": (at_root({"/s/a": html()}), ["/s/a"], {**one, "proxies": [REFUSING_PROXY]}),
     }

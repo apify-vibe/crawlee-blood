@@ -4,6 +4,7 @@ import socket
 import struct
 import time
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,8 @@ STATUS_FAULTS = {"500": 500, "502": 502, "503": 503, "504": 504, "401": 401, "40
 STALLS = ("stall", "stall_headers", "stall_body")
 CUTS = ("close", "reset", "reset_body", "short_body", "short_chunked")
 FAULTS = (*STATUS_FAULTS, *STALLS, *CUTS)
+# With `serve(site, "0.0.0.0")` the site is also an HTTP proxy for itself on these. The second refuses everyone.
+PROXY, REFUSING_PROXY = "127.0.0.3", "127.0.0.4"
 
 
 @dataclass
@@ -41,6 +44,12 @@ class Hit:
     ended: float | None = None
     # The whole answer was handed to the kernel. The client may still have given up on it.
     complete: bool = False
+    method: str = "GET"
+    # By name, in any case.
+    headers: Mapping = field(default_factory=dict)
+    body: bytes = b""
+    # The address of the proxy that the request came to.
+    proxy: str | None = None
 
 
 class FaultSite:
@@ -56,7 +65,7 @@ class FaultSite:
         # The most requests at the same time.
         self.peak = 0
 
-    def begin(self, path):
+    def begin(self, path, **request):
         page = self.pages.get(path)
         with self.lock:
             turn = self._asked[path]
@@ -64,7 +73,7 @@ class FaultSite:
             fault = None
             if page:
                 fault = page.always or (page.faults[turn] if turn < len(page.faults) else None)
-            hit = Hit(path, fault, time.monotonic())
+            hit = Hit(path, fault, time.monotonic(), **request)
             self.hits.append(hit)
             self._open += 1
             self.peak = max(self.peak, self._open)
@@ -117,9 +126,17 @@ def serve(site, address="127.0.0.1"):
 
         def do_GET(self):
             self.close_connection = True
-            page, hit = site.begin(self.path)
+            # Read it first: closing with unread bytes resets the connection.
+            body = self.sent_body()
+            # A proxy gets the whole URL.
+            path, proxy = self.path, None
+            if path.startswith("http://"):
+                path, proxy = "/" + path.split("/", 3)[3], self.connection.getsockname()[0]
+            page, hit = site.begin(path, method=self.command, headers=self.headers, body=body, proxy=proxy)
             try:
-                if page is None:
+                if proxy == REFUSING_PROXY:
+                    self.answer(Page(b"<title>Proxy login needed</title>", 407, {"Proxy-Authenticate": "Basic"}))
+                elif page is None:
                     self.answer(Page(b"<title>Unknown page</title>", 404))
                 elif hit.fault:
                     self.fail(page, hit.fault)
@@ -131,6 +148,19 @@ def serve(site, address="127.0.0.1"):
                 pass  # The client left first.
             finally:
                 site.end(hit)
+
+        do_POST = do_PUT = do_GET
+
+        def sent_body(self):
+            if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
+                return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = b""
+            while size := int(self.rfile.readline().split(b";")[0], 16):
+                body += self.rfile.read(size)
+                self.rfile.readline()
+            while self.rfile.readline().strip():
+                pass  # Trailers.
+            return body
 
         def head(self, page, **framing):
             headers = {"Content-Type": "text/html; charset=utf-8", **page.headers, **framing}
