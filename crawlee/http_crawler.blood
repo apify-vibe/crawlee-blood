@@ -165,9 +165,23 @@ pub fn HttpCrawler.run_concurrent(crawler: HttpCrawler, mut context: Context, co
 priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
+    let limit = std.num.min(64, concurrency)
+    drive_batches(crawler, mut context, limit, false) { _batch => limit }
+}
+
+/// Both scheduling modes use the same queue, pacing, policy checks and dispatch order.
+priv fn drive_batches(
+    crawler: HttpCrawler,
+    mut context: Context,
+    initial: u64,
+    measure: bool,
+    next_limit: (BatchLoad) -> u64,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
     let config = crawler.options
     let policies: Map<str, CachedRobots> = Map.new()
-    let limit = if concurrency > 64 { 64u64 } else { concurrency }
+    let limit = initial
     let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     let stats = CrawlStats {}
@@ -183,6 +197,8 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
             unchecked_pages(batch, config)
         }
         let i: u64 = 0
+        let activity = BatchLoad {}
+        let dispatch_start = if measure { std.sys.Clock.now() } else { 0u64 }
         let refused: Vec<(u64, Option<u64>)> = []
         for attempt in move attempts {
             let Attempt { started, loaded } = move attempt
@@ -199,6 +215,12 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
             note_start(mut pacer, batch[i].url, started ?? 0)
             match move loaded {
                 .Some(page) => {
+                    if measure {
+                        activity.requests += 1
+                        if page is .Err(.HandlerFailed(_)) || page is .Err(.RateLimited { .. }) {
+                            activity.errors += 1
+                        }
+                    }
                     prepare_children(mut context, batch[i], config.max_depth)
                     let outcome = dispatch_page(crawler, batch[i], mut context, move page)
                     if replayable(batch[i]) && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
@@ -218,6 +240,10 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
         refused.reverse()
         for (position, retry_after_ms) in refused { refuse(mut pacer, batch[position].clone(), retry_after_ms) }
         if stats.critical_error is .Some(_) { break }
+        if measure {
+            activity.dispatch_ns = std.sys.Clock.now() - dispatch_start
+            limit = next_limit(activity)
+        }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
     stats

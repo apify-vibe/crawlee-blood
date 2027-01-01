@@ -1,0 +1,39 @@
+namespace crawlee
+
+@derive(Copy)
+priv struct BatchLoad {
+    requests: u64 = 0
+    errors: u64 = 0
+    dispatch_ns: u64 = 0
+}
+
+/// Fetch bounded batches, changing the width only after handlers have finished.
+/// The calling thread owns the pool. Use a fresh pool to start with empty history.
+pub fn HttpCrawler.run_autoscaled(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+{
+    let monitor = ResourceMonitor.new()
+    let _ = monitor.sample(std.sys.Clock.now())
+    let pending = LoadSnapshot {}
+    let initial = pool.concurrency()
+    drive_batches(crawler, mut context, initial, true) { batch =>
+        pending.client_requests += batch.requests
+        pending.client_errors += batch.errors
+        // Handler dispatch runs synchronously. A timer due during that span
+        // waits for the dispatcher, but slow HTTP responses don't count as lag.
+        pending.event_loop_delay_ms = std.num.max(pending.event_loop_delay_ms, batch.dispatch_ns / 1_000_000)
+        let now = std.sys.Clock.now()
+        if due(pool.snapshots, now) {
+            pending.resources = monitor.sample(now)
+            // Measure scheduler delay beyond a one-millisecond timer as well.
+            let start = std.sys.Clock.now()
+            std.time.sleep(std.time.millis(1))
+            let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+            let lag = std.num.max(1, elapsed) - 1
+            pending.event_loop_delay_ms = std.num.max(pending.event_loop_delay_ms, lag)
+            pool.observe(pending, batch.requests)
+            pending = LoadSnapshot {}
+        }
+        pool.concurrency()
+    }
+}

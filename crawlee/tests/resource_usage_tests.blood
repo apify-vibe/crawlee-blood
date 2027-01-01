@@ -1,0 +1,80 @@
+namespace crawlee.tests
+
+priv const CGROUP: str = "/sys/fs/cgroup"
+
+test "resource monitor measures CPU against fractional quotas and memory against its limit" {
+    provide { std.sys.MemFs } {
+        let monitor = crawlee.ResourceMonitor.new()
+        std.sys.Fs.make_dir_all(CGROUP)?
+        std.sys.write_text("$CGROUP/cpu.max", "50000 100000\n")?
+        std.sys.write_text("$CGROUP/cpu.stat", "user_usec 123\nusage_usec 700000\nsystem_usec 10\n")?
+        std.sys.write_text("$CGROUP/memory.current", "3145728\n")?
+        std.sys.write_text("$CGROUP/memory.max", "4194304\n")?
+        assert monitor.sample(0) == crawlee.ResourceUsage { memory_percent: .Some(75) }
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec 950000\n")?
+        assert monitor.sample(1_000_000_000) == crawlee.ResourceUsage { cpu_percent: .Some(50), memory_percent: .Some(75) }
+        std.sys.write_text("$CGROUP/memory.current", "5000000")?
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec 1100000")?
+        assert monitor.sample(1_100_000_000) == crawlee.ResourceUsage { cpu_percent: .Some(100), memory_percent: .Some(100) }
+    }
+}
+
+test "resource monitor ignores missing data, stale clocks, counter resets and quota changes" {
+    provide { std.sys.MemFs } {
+        let monitor = crawlee.ResourceMonitor.new()
+        assert monitor.sample(0) == crawlee.ResourceUsage {}
+        std.sys.Fs.make_dir_all(CGROUP)?
+        std.sys.write_text("$CGROUP/cpu.max", "200000 100000")?
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec 100\n")?
+        assert monitor.sample(10) == crawlee.ResourceUsage {}
+        assert monitor.sample(10) == crawlee.ResourceUsage {}
+        assert monitor.sample(5) == crawlee.ResourceUsage {}
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec 10")?
+        assert monitor.sample(1000) == crawlee.ResourceUsage {}
+        std.sys.write_text("$CGROUP/cpu.max", "400000 100000")?
+        assert monitor.sample(2000) == crawlee.ResourceUsage {}
+        assert monitor.sample(3000).cpu_percent == .Some(0)
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec ?")?
+        std.sys.write_text("$CGROUP/memory.max", "2048")?
+        std.sys.write_text("$CGROUP/memory.current", "256")?
+        assert monitor.sample(4000) == crawlee.ResourceUsage { memory_percent: .Some(12) }
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec 20")?
+        std.sys.write_text("$CGROUP/memory.current", "bad")?
+        assert monitor.sample(5000) == crawlee.ResourceUsage {}
+        std.sys.write_text("$CGROUP/cpu.max", "10000 0")?
+        std.sys.write_text("$CGROUP/memory.max", "0")?
+        assert monitor.sample(6000) == crawlee.ResourceUsage {}
+    }
+}
+
+test "resource monitor uses process affinity and total memory with unlimited cgroup quotas" {
+    provide { std.sys.MemFs } {
+        let monitor = crawlee.ResourceMonitor.new()
+        let dir = "$CGROUP/crawler"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "0::/crawler\n")?
+        std.sys.write_text("/proc/self/status", "Cpus_allowed:\t00000001,0000000e\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal:       2048 kB\n")?
+        std.sys.write_text("$dir/cpu.max", "max 100000\n")?
+        std.sys.write_text("$dir/cpu.stat", "usage_usec 0")?
+        std.sys.write_text("$dir/memory.max", "max\n")?
+        std.sys.write_text("$dir/memory.current", "524288")?
+        assert monitor.sample(0).memory_percent == .Some(25)
+        std.sys.write_text("$dir/cpu.stat", "usage_usec 3000000")?
+        assert monitor.sample(1_000_000_000).cpu_percent == .Some(75)
+    }
+}
+
+test "resource monitor reads live cgroup v2 counters in the Linux test container" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        if !std.sys.Fs.exists("$CGROUP/cpu.max")? || !std.sys.Fs.exists("$CGROUP/memory.max")? { return }
+        let monitor = crawlee.ResourceMonitor.new()
+        let initial = monitor.sample(std.sys.Clock.now())
+        assert initial.cpu_percent is .None
+        assert initial.memory_percent is .Some(usage) && usage <= 100
+        let sample = monitor.sample(std.sys.Clock.now())
+        assert sample.cpu_percent is .Some(cpu) && cpu <= 100
+        assert sample.memory_percent is .Some(memory) && memory <= 100
+    }
+}

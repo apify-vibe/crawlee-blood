@@ -139,6 +139,31 @@ visits up to 50 distinct request keys across the seeds and their direct links.
   `enqueue_links`, is one level deeper. At the limit the handler still runs,
   but additions return zero. Set `max_depth: 0` to visit only seeds.
 
+### Adjust HTTP concurrency to load
+
+Use `run_autoscaled` to change the number of simultaneous fetches between
+batches. You can still use `run_concurrent` for a fixed limit.
+
+```blood
+let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
+    min_concurrency: 2, max_concurrency: 16, initial_concurrency: 4
+})
+let stats = crawler.run_autoscaled(mut context, mut pool)
+```
+
+The pool clamps concurrency to 1 through 64. By default it samples at batch
+boundaries at least 1 second apart. It reads CPU and memory use from Linux
+cgroup v2 through `std.sys.Fs`. Missing readings prevent growth. The pool
+estimates event-loop lag from synchronous dispatch time and timer overshoot.
+It counts transient fetch failures and rate limits against client attempts.
+Handler errors and robots exclusions don't count as client errors.
+
+Recent overload cuts the next batch to the minimum. Every 10 seconds, the
+pool checks up to 30 seconds of samples and adjusts its target by 5%, rounded
+up. Growth requires at least 90% of the target in use. Inspect
+`pool.current_status()` and `pool.historical_status()` to see which signals
+crossed their thresholds. A slow response still holds up its batch.
+
 ### Respect robots.txt
 
 Set `respect_robots_txt: true` in `HttpCrawlerOptions` or set
@@ -188,7 +213,7 @@ connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
 This port lacks session pools, proxies, sitemaps,
-autoscaling, adaptive crawling, and automatic crawl recovery.
+adaptive crawling, and automatic crawl recovery.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
 ## Local crawl benchmarks
