@@ -1,0 +1,24 @@
+{
+    "actorSpecification": 1,
+    "fields": {
+        "type": "object",
+        "properties": {
+            "url": { "type": "string", "description": "Final URL after redirects." },
+            "title": { "type": "string", "description": "Page title or an empty string if the page has no title." }
+        },
+        "required": ["url", "title"]
+    },
+    "views": {
+        "overview": {
+            "title": "Pages",
+            "transformation": { "fields": ["url", "title"] },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "url": { "label": "Final URL", "format": "link" },
+                    "title": { "label": "Page title", "format": "text" }
+                }
+            }
+        }
+    }
+}

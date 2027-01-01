@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the pinned BLOOD image and runs the suite in it, without network.
 #
-#   scripts/test.sh                  check, lint, test, both examples and benchmark smoke
+#   scripts/test.sh                  check, lint, test, examples, Actor and benchmark smoke
+#   scripts/test.sh actor            offline Actor and API integration tests only
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page
 #   scripts/test.sh test -k NAME     any single blood command instead
@@ -42,9 +43,27 @@ run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
 suite=(-e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash scripts/in-container.sh)
 
+if [[ ${1:-test} == test || ${1:-} == actor ]]; then
+    fixture=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
+fi
+
+if [[ $# == 0 || ${1:-} == actor ]]; then
+    echo "== Actor and API on loopback"
+    "${run[@]}" -e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash -ec '
+        export HOME=/tmp/home
+        install -d -m 700 "$HOME" "$HOME/.cache" "$HOME/.cache/blood"
+        blood build --release --offline examples.actor.main -o /tmp/actor >&2
+        blood build --release --offline examples.api_probe.main -o /tmp/probe >&2
+        tar -C /tmp -cf - actor probe
+    ' | "${run[@]}" -i -v "$PWD/scripts/test_actor.py:/test_actor.py:ro" --entrypoint sh "$fixture" -ec '
+        tar -C /tmp -xf -
+        exec python /test_actor.py
+    '
+    if [[ $# != 0 ]]; then exit 0; fi
+fi
+
 if [[ ${1:-test} == test ]]; then
     # Transfer the unmodified queue between offline containers. Neither writes to the checkout.
-    fixture=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
     "${run[@]}" -v "$PWD/scripts/python_queue.py:/python_queue.py:ro" \
         --entrypoint sh "$fixture" -ec '
             /venv/bin/python /python_queue.py >&2

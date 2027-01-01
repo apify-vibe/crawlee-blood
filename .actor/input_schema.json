@@ -1,0 +1,29 @@
+{
+    "title": "Pages to crawl",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "startUrls": {
+            "title": "Start URLs",
+            "type": "array",
+            "description": "Enter 1 to 100 public HTTPS URLs. Use individual URLs only. The Actor doesn't support remote URL lists.",
+            "editor": "requestListSources",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "title": "Page URL",
+                        "description": "A public HTTPS page to visit.",
+                        "type": "string",
+                        "pattern": "^https://"
+                    }
+                },
+                "required": ["url"]
+            },
+            "prefill": [{ "url": "https://example.com/" }]
+        }
+    },
+    "required": ["startUrls"]
+}

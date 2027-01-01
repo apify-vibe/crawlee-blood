@@ -34,6 +34,16 @@ scripts/test.sh example browser
   saves the rendered text and prints it. Keep this example on trusted fixtures.
   It disables Chromium's sandbox inside the isolated container.
 
+## Run the example Actor offline
+
+The [page-title Actor](examples/actor.blood) takes 1 to 100 start URLs,
+visits each distinct page and saves its final URL and title. It uses public
+HTTPS by default. A page without a title gets an empty string.
+
+Run `scripts/test.sh actor` for the [local shop and API stub tests](scripts/test_actor.py).
+The full suite also runs them. Both use loopback without credentials.
+See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
+
 ## What works
 
 - `BasicCrawler` processes a FIFO queue with duplicate filtering, label routing,
@@ -54,6 +64,7 @@ and passes rendered body text to the handler.
 
 This port lacks session pools, proxies, robots.txt handling, sitemaps,
 throttling, autoscaling, adaptive crawling, and automatic crawl recovery.
+See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
 ## Local crawl benchmarks
 

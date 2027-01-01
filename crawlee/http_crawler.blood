@@ -24,6 +24,7 @@ pub struct HttpCrawlerOptions {
     pub max_request_retries: u64 = 3
     /// Counts for each redirect hop, see `fetch`.
     pub timeout_ms: u64 = 30_000
+    pub max_redirects: u32 = 10
     /// Plain HTTP and private addresses are refused unless this allows them.
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
 }
@@ -130,7 +131,7 @@ priv fn load_page(url: str, options: HttpCrawlerOptions) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let response = fetch(url, options.timeout_ms, options.client) catch {
+    let response = fetch(url, options.timeout_ms, options.client, options.max_redirects) catch {
         error => fail RouteError.HandlerFailed { message: "$error" }
     }
     let status = response.status

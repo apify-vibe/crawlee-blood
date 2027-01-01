@@ -1,0 +1,79 @@
+namespace examples.actor
+
+@derive(std.Json)
+priv struct Start {
+    url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Input {
+    start_urls: Vec<Start>
+}
+
+priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let page = context.page
+    if page.status < 200 || page.status >= 300 {
+        return .Err(crawlee.RouteError.HandlerFailed { message: "Page returned HTTP ${page.status}" })
+    }
+    let titles = page.document.select("title") ?? []
+    let title = if titles.is_empty() { "" } else { page.document.text(titles[0]) }
+    let row = std.json.object()
+    row.push("url", .Str(page.url.clone()))
+    row.push("title", .Str(title))
+    context.push_data(row.finish())
+    .Ok(())
+}
+
+priv fn run(actor: crawlee.Actor, local_test: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { crawlee.ActorError }
+{
+    let raw = actor.get_input()?
+    let input = std.json.decode<Input>(raw.encode()) catch {
+        _ => fail crawlee.ActorError { message: "Expected startUrls with a url per entry" }
+    }
+    if input.start_urls.is_empty() || input.start_urls.len() > 100 {
+        fail crawlee.ActorError { message: "Expected 1 to 100 start URLs" }
+    }
+    let context = crawlee.Context.new()
+    for start in input.start_urls {
+        let url = std.url.parse(start.url) catch {
+            _ => fail crawlee.ActorError { message: "Invalid start URL" }
+        }
+        let allowed = if local_test { url.scheme == "http" && url.host == "127.0.0.1" } else { url.scheme == "https" }
+        if !allowed || !url.userinfo.is_empty() { fail crawlee.ActorError { message: "Disallowed start URL" } }
+        let _ = context.add_requests([crawlee.Request.new(url.text)])
+    }
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(collect)
+    // The test opt-in applies only to explicit loopback URLs. Never follow a redirect from one.
+    let options = if local_test {
+        crawlee.HttpCrawlerOptions {
+            client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            max_redirects: 0
+            max_request_retries: 0
+        }
+    } else { crawlee.HttpCrawlerOptions {} }
+    let crawler = crawlee.HttpCrawler.new(move router, options)
+    let stats = crawler.run(mut context)
+    for row in context.dataset.get_data() { actor.push_data(row)? }
+    if stats.requests_failed != 0 { fail crawlee.ActorError { message: "Some pages failed" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let .Ok(actor) = try crawlee.Actor.init() else {
+            std.sys.Stdio.eprintln("Invalid Actor environment")
+            return 1
+        }
+        let local_test = !actor.is_at_home() && (std.os.env("APIFY_TEST_LOOPBACK") ?? "") == "1"
+        let outcome = try run(actor, local_test)
+        actor.exit()
+        if outcome is .Err(error) {
+            std.sys.Stdio.eprintln(error.message)
+            return 1
+        }
+        0
+    }
+}

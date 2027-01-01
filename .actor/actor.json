@@ -1,0 +1,16 @@
+{
+    "actorSpecification": 1,
+    "name": "crawlee-blood",
+    "title": "Crawlee BLOOD Page Titles",
+    "description": "Extract page titles and final URLs from up to 100 public HTTPS pages with this experimental BLOOD port of Crawlee.",
+    "version": "0.1",
+    "meta": {
+        "generatedBy": "Codex GPT-6"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "./Dockerfile"
+}

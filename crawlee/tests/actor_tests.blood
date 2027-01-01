@@ -1,0 +1,38 @@
+namespace crawlee.tests
+
+test "Actor uses the local default, preserves gaps, and refuses writes after exit" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+              std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let actor = crawlee.Actor.init()?
+        assert !actor.is_at_home()
+        assert (try actor.get_input()) is .Err(_)
+        let store = "storage/key_value_stores/default"
+        let dataset = "storage/datasets/default"
+        std.sys.Fs.make_dir_all(store)?
+        std.sys.Fs.make_dir_all(dataset)?
+        std.sys.Fs.write_atomic("$store/INPUT.json", r#"{"title":"one"}"#)?
+        std.sys.Fs.write_atomic("$dataset/000000003.json", "{}")?
+        let input = actor.get_input()?
+        assert (try actor.push_data(std.json.Value.Null)) is .Err(_)
+        actor.push_data(input)?
+        assert std.sys.Fs.read_text("$dataset/000000003.json")? == "{}"
+        assert std.sys.Fs.exists("$dataset/000000004.json")?
+        assert crawlee.Dataset.load("storage")?.get_data()[1] == input
+        actor.exit()
+        assert (try actor.get_input()) is .Err(_)
+        assert (try actor.push_data(input)) is .Err(_)
+        assert !std.sys.Fs.exists("$dataset/000000005.json")?
+    }
+}
+
+test "the API client rejects missing platform storage IDs and invalid record keys" {
+    provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
+              std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        assert (try crawlee.ApifyClient.platform()) is .Err(_)
+        let client = crawlee.ApifyClient.loopback(1)
+        for key in ["../other", "x?y", "x#y", "x%2Fy"] {
+            let .Err(error) = try client.get_record(key) else { assert false; return }
+            assert error.message == "Invalid storage ID or key"
+        }
+    }
+}

@@ -10,3 +10,16 @@ Copyright 2018 Apify Technologies s.r.o.
 Crawlee for Python (apify/crawlee-python)
 https://github.com/apify/crawlee-python
 Copyright 2023 Apify Technologies s.r.o.
+
+The feature comparison and Actor interface also draw on these Apify projects:
+
+Crawlee for Rust (feature comparison)
+https://github.com/apify/crawlee-rs
+
+Apify SDK for Rust (Actor lifecycle and default storage concepts only)
+https://github.com/apify/apify-sdk-rs
+
+Apify API client for Rust (storage client organization)
+https://github.com/apify/apify-client-rust
+
+The BLOOD implementation uses the published Apify API. It includes no Rust source code.

@@ -1,6 +1,10 @@
-# Only the package manifests and lockfile are needed during the build.
+# The toolchain needs the manifests and lockfile. The Actor also needs the library and its entry point.
 *
+!.actor/Dockerfile
+!.actor/*.json
 !workspace.blood
-!crawlee/package.blood
-!examples/package.blood
 !package.lock
+!crawlee/*.blood
+!crawlee/html/*.blood
+!examples/package.blood
+!examples/actor.blood
