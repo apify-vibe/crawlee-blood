@@ -143,8 +143,13 @@ it ends, also after a critical error. After a crash, run the same program again.
 It goes on from the last checkpoint and ignores start URLs that it already knows.
 
 - Requests handled since that checkpoint run again, including POST and PATCH.
-- If the program stopped while saving, some rows can appear twice. None are lost.
-  A power cut or a crash of the operating system isn't covered.
+- If the program stopped while saving, some rows can appear twice. Saved rows and
+  queued requests stay. A power cut or a crash of the operating system isn't covered.
+- **Make handlers safe to repeat.** After a stop while saving, a handler can run
+  again and already find what its first run put in the key-value store. If it
+  keeps a cursor there and skips earlier links, it can skip one that was never
+  queued, and that page is lost. Add every link each time. The queue ignores
+  the ones it knows.
 - Each checkpoint rewrites all files. Choose a longer interval for large crawls.
 - `max_requests`, the statistics and the pauses of hosts start anew with each run.
 
