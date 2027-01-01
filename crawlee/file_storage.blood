@@ -118,20 +118,6 @@ pub fn Dataset.load(storage_dir: str) -> Dataset needs { std.sys.Fs } fails { st
     dataset
 }
 
-/// Append without rewriting previous runs or deleting files after a gap.
-priv fn append_item(storage_dir: str, item: std.json.Value)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, StorageError }
-{
-    let folder = dataset_folder(storage_dir)
-    let base = open_metadata(folder)?
-    let files = item_files(folder)?
-    let last = if files.is_empty() { 0u64 } else { files[files.len() - 1].number }
-    if last == u64.MAX { fail StorageError { path: folder, reason: "Dataset index exhausted" } }
-    write_json(item_path(folder, last + 1), item)?
-    write_json(std.path.join(folder, METADATA), DatasetMetadata { base, item_count: files.len() + 1 })?
-}
-
 priv fn dataset_folder(storage_dir: str) -> str {
     std.path.join(storage_dir, "datasets/default")
 }

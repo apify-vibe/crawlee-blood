@@ -2,6 +2,8 @@ Package {
     name: "examples"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "apify_sdk", source: .Git { url: "https://github.com/apify-vibe/apify-sdk-blood.git", rev: "e022dd352e68c72926f2892db1f782a5c4d6016b", path: "sdk" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "apify_client", source: .Git { url: "https://github.com/apify-vibe/apify-client-blood.git", rev: "353c33f53846e4e15a3ae2a77bf49d91ba4457b3", path: "client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "crawlee", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

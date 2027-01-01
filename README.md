@@ -43,6 +43,10 @@ HTTPS by default. A page without a title gets an empty string.
 Run `scripts/test.sh actor` for the [local shop and API stub tests](scripts/test_actor.py).
 The full suite also runs them. Both use loopback without credentials.
 See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
+The [example package](examples/package.blood) pins the separate
+[Actor SDK](https://github.com/apify-vibe/apify-sdk-blood) and
+[API client](https://github.com/apify-vibe/apify-client-blood) to Git commits.
+The crawler library itself needs neither package.
 
 ## What works
 

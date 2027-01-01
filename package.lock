@@ -1,6 +1,26 @@
 Lock {
   deps: [
     LockedDep {
+      name: "apify_client"
+      url: "https://github.com/apify-vibe/apify-client-blood.git"
+      version: "0.0.1"
+      commit: "353c33f53846e4e15a3ae2a77bf49d91ba4457b3"
+      hash: "blake3:3af7bf09d3d59d1a93428f51c00ce71a721262ab1ead9d14664c71bf14ef2863"
+      path: "client"
+      deps: ["html", "http", "tls"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "apify_sdk"
+      url: "https://github.com/apify-vibe/apify-sdk-blood.git"
+      version: "0.0.1"
+      commit: "e022dd352e68c72926f2892db1f782a5c4d6016b"
+      hash: "blake3:2a13825da5995413fbdb67f0184ef627a442117eab9eda704d303fbcc5425927"
+      path: "sdk"
+      deps: ["apify_client", "html", "http", "tls"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

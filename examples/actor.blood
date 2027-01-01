@@ -25,24 +25,24 @@ priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> 
     .Ok(())
 }
 
-priv fn run(actor: crawlee.Actor, local_test: bool)
+priv fn run(actor: apify_sdk.Actor, local_test: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
-    fails { crawlee.ActorError }
+    fails { apify_client.ActorError }
 {
     let raw = actor.get_input()?
     let input = std.json.decode<Input>(raw.encode()) catch {
-        _ => fail crawlee.ActorError { message: "Expected startUrls with a url per entry" }
+        _ => fail apify_client.ActorError { message: "Expected startUrls with a url per entry" }
     }
     if input.start_urls.is_empty() || input.start_urls.len() > 100 {
-        fail crawlee.ActorError { message: "Expected 1 to 100 start URLs" }
+        fail apify_client.ActorError { message: "Expected 1 to 100 start URLs" }
     }
     let context = crawlee.Context.new()
     for start in input.start_urls {
         let url = std.url.parse(start.url) catch {
-            _ => fail crawlee.ActorError { message: "Invalid start URL" }
+            _ => fail apify_client.ActorError { message: "Invalid start URL" }
         }
         let allowed = if local_test { url.scheme == "http" && url.host == "127.0.0.1" } else { url.scheme == "https" }
-        if !allowed || !url.userinfo.is_empty() { fail crawlee.ActorError { message: "Disallowed start URL" } }
+        if !allowed || !url.userinfo.is_empty() { fail apify_client.ActorError { message: "Disallowed start URL" } }
         let _ = context.add_requests([crawlee.Request.new(url.text)])
     }
     let router = crawlee.Router.new<crawlee.HttpContext>()
@@ -58,12 +58,12 @@ priv fn run(actor: crawlee.Actor, local_test: bool)
     let crawler = crawlee.HttpCrawler.new(move router, options)
     let stats = crawler.run(mut context)
     for row in context.dataset.get_data() { actor.push_data(row)? }
-    if stats.requests_failed != 0 || stats.requests_postponed != 0 { fail crawlee.ActorError { message: "Some pages failed" } }
+    if stats.requests_failed != 0 || stats.requests_postponed != 0 { fail apify_client.ActorError { message: "Some pages failed" } }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, http.DnsLookup } {
-        let .Ok(actor) = try crawlee.Actor.init() else {
+        let .Ok(actor) = try apify_sdk.Actor.init() else {
             std.sys.Stdio.eprintln("Invalid Actor environment")
             return 1
         }

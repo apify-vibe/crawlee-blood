@@ -39,16 +39,24 @@ The image runs the BLOOD executable as UID 1000. The Apify CLI's local
 runner expects a JavaScript or Python entry point. Use the test script
 for the standalone BLOOD example.
 
+## Dependencies
+
+The [example manifest](../examples/package.blood) pins the SDK and client to
+Git commits. Crawlee itself needs neither package. Existing Actors can switch
+from `crawlee.Actor` to `apify_sdk.Actor`, and from `crawlee.ApifyClient` and
+`crawlee.ActorError` to their equivalents in `apify_client`. To queue a URL,
+call `client.add_request(request.url, request.unique_key)`.
+
 ## What the runtime does
 
-- [Actor.init](../crawlee/actor.blood) reads the run environment. Local runs
+- [Actor.init](https://github.com/apify-vibe/apify-sdk-blood/blob/e022dd352e68c72926f2892db1f782a5c4d6016b/sdk/actor.blood) reads the run environment. Local runs
   use `APIFY_LOCAL_STORAGE_DIR` or `./storage`. `get_input` reads the default
   key-value store. `ACTOR_INPUT_KEY` or `APIFY_INPUT_KEY` can override `INPUT`.
 - `push_data` writes one JSON object at a time. Local files start at
   `datasets/default/000000001.json`. Use one writer per directory.
   The item and dataset metadata are separate atomic writes.
   `exit` closes the Actor and releases the client.
-- On the platform, `APIFY_IS_AT_HOME=1` selects the [API client](../crawlee/apify.blood).
+- On the platform, `APIFY_IS_AT_HOME=1` selects the [API client](https://github.com/apify-vibe/apify-client-blood/blob/353c33f53846e4e15a3ae2a77bf49d91ba4457b3/client/client.blood).
   It requires the run's `APIFY_TOKEN` and the default dataset, key-value
   store and request queue IDs. It reads `ACTOR_DEFAULT_DATASET_ID`,
   `ACTOR_DEFAULT_KEY_VALUE_STORE_ID` and `ACTOR_DEFAULT_REQUEST_QUEUE_ID`

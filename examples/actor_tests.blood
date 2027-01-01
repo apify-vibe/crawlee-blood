@@ -1,9 +1,9 @@
-namespace crawlee.tests
+namespace examples.actor_tests
 
 test "Actor uses the local default, preserves gaps, and refuses writes after exit" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
               std.sys.Net.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        let actor = crawlee.Actor.init()?
+        let actor = apify_sdk.Actor.init()?
         assert !actor.is_at_home()
         assert (try actor.get_input()) is .Err(_)
         let store = "storage/key_value_stores/default"
@@ -28,8 +28,8 @@ test "Actor uses the local default, preserves gaps, and refuses writes after exi
 test "the API client rejects missing platform storage IDs and invalid record keys" {
     provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed,
               std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        assert (try crawlee.ApifyClient.platform()) is .Err(_)
-        let client = crawlee.ApifyClient.loopback(1)
+        assert (try apify_client.ApifyClient.platform()) is .Err(_)
+        let client = apify_client.ApifyClient.loopback(1)
         for key in ["../other", "x?y", "x#y", "x%2Fy"] {
             let .Err(error) = try client.get_record(key) else { assert false; return }
             assert error.message == "Invalid storage ID or key"
