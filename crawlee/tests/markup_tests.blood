@@ -24,7 +24,7 @@ const results = sources.map(source => tree(new DOMParser().parseFromString(sourc
 
 /// Runs `script` in Chromium with the strings of each group in `sources`. It has to set `results`.
 priv fn ask_chromium(groups: [Vec<str>], script: str) -> Vec<Vec<str>>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, crawlee.CdpError, std.json.Bad }
 {
     let context = crawlee.Context.new()
