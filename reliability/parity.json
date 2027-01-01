@@ -913,7 +913,7 @@
    "gets": "a, b"
   },
   "verdict": "choice",
-  "why": "Both Crawlees parse every body as HTML here, so they find a title and a link in JSON. BLOOD gives the handler the body without a parsed document."
+  "why": "Both Crawlees extract the title and the link from HTML served as `application/json`. BLOOD gives the handler the body without a parsed document."
  },
  "content type text/plain": {
   "blood": {
@@ -1586,7 +1586,7 @@
    "gets": "a"
   },
   "verdict": "choice",
-  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. Both Crawlees save unreadable text."
+  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. BLOOD unpacks it. Neither Crawlee finds the title or the end of the page."
  },
  "deflate body": {
   "blood": {
@@ -1650,7 +1650,7 @@
    "gets": "a"
   },
   "verdict": "choice",
-  "why": "BLOOD undoes several codings in reverse order, as RFC 9110 says. Both Crawlees save unreadable text."
+  "why": "BLOOD undoes several codings in reverse order, as RFC 9110 says. Neither Crawlee finds the title or the end of the page."
  },
  "br body": {
   "blood": {
@@ -2959,7 +2959,7 @@
    "gets": "a a b"
   },
   "verdict": "split",
-  "why": "BLOOD pauses the host, so `a` is asked again before `b` goes out. JavaScript tries `a` again at once with another session. Python goes on with `b` first."
+  "why": "BLOOD pauses the host, so `a` is asked again before `b` goes out. JavaScript also retries `a` before `b`. Python fetches `b` first."
  },
  "429 with Retry-After: 1": {
   "blood": {
@@ -2984,7 +2984,7 @@
    "gets": "a a b"
   },
   "verdict": "split",
-  "why": "BLOOD pauses the host for the second that the site asks for. JavaScript tries `a` again at once with another session. Python goes on with `b` first."
+  "why": "BLOOD pauses the host for the second that the site asks for. JavaScript also retries `a` before `b`. Python fetches `b` first."
  },
  "429 with Retry-After: 3600": {
   "blood": {
@@ -3006,7 +3006,7 @@
    "gets": "a a b"
   },
   "verdict": "choice",
-  "why": "BLOOD waits for as long as the site asks. An hour is over its limit, so both requests stay in the queue and count as postponed. By default both Crawlees ignore the header and give up on `a`."
+  "why": "The hour that the site asks for is over BLOOD's limit, so both requests stay in the queue and count as postponed. By default both Crawlees ignore the header and give up on `a`."
  },
  "robots.txt": {
   "blood": {
