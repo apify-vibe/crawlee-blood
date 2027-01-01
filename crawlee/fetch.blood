@@ -57,10 +57,9 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
     }
 }
 
-/// Empty without a `Location`. Two of them are refused, as in pkg/http, because a client and a proxy
-/// could choose different ones.
+/// Empty without a `Location`. Two of them are refused.
 priv fn redirect_location(request: http.ClientRequest, headers: http.ClientHeaders) -> str fails { http.ClientError } {
-    let locations = headers.entries().to_vec().filter { header => std.text.ascii_lower_str(header.name) == "location" }
+    let locations = raw_locations(headers)
     if locations.len() > 1 { fail hop_error(request, .InvalidUrl { detail: "multiple Location headers" }) }
     if locations.is_empty() { return "" }
     std.text.from_utf8_slice(locations[0].value.view_of()) catch {

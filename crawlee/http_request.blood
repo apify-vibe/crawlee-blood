@@ -50,20 +50,30 @@ priv fn wire_request(request: Request, config: HopOptions) -> http.ClientRequest
     wire
 }
 
+/// Every `Location` of an answer. `get_all` would leave out a value that isn't UTF-8 and hide that there
+/// are two, which are refused, as in pkg/http, because a client and a proxy could choose different ones.
+priv fn raw_locations(headers: http.ClientHeaders) -> Vec<http.ClientHeader> {
+    headers.entries().to_vec().filter { header => std.text.ascii_lower_str(header.name) == "location" }
+}
+
 /// Let the transport apply redirect semantics, then remove custom headers too.
 /// A body-preserving redirect must stay on the original origin.
 priv fn next_hop(
     request: http.ClientRequest, status: u16, headers: http.ClientHeaders, hops: u32, config: HopOptions,
 ) -> Option<http.ClientRequest> fails { RouteError } {
-    if !http.is_redirect(status) || !headers.contains("Location") { return .None }
-    let locations = headers.get_all("Location")
+    if !http.is_redirect(status) { return .None }
+    let locations = raw_locations(headers)
+    if locations.is_empty() { return .None }
     if locations.len() != 1 || hops >= config.max_redirects {
         fail RouteError.Permanent { message: "Invalid redirect or redirect limit reached" }
+    }
+    let location = std.text.from_utf8_slice(locations[0].value.view_of()) catch {
+        _ => fail RouteError.Permanent { message: "Invalid redirect target" }
     }
     let .Ok(url) = try http.parse_url(request.url) else {
         fail RouteError.Permanent { message: "Invalid HTTP URL" }
     }
-    let next = http.redirect_next_request(status, url.scheme, url.host, url.port, locations[0], request.clone()) catch {
+    let next = http.redirect_next_request(status, url.scheme, url.host, url.port, location, request.clone()) catch {
         _ => fail RouteError.Permanent { message: "Invalid redirect target" }
     }
     let .Some(target) = move next else { return .None }

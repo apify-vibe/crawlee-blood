@@ -873,8 +873,9 @@ test "a request with Expect is refused before anything goes to a proxy" {
     }
 }
 
-/// Fetches a page and crawls one with a robots lookup, while every answer names two addresses.
-priv fn refuse_two_locations(second: str, proxied: bool)
+/// Fetches, crawls and downloads a page, while every answer names two addresses. A ~ in one of them
+/// stands for a byte that isn't UTF-8.
+priv fn refuse_two_locations(first: str, second: str, robots: bool, proxied: bool)
     needs { std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, crawlee.InvalidProxy }
 {
@@ -891,21 +892,24 @@ priv fn refuse_two_locations(second: str, proxied: bool)
     }
     let router = crawlee.Router.new<crawlee.HttpContext>()
     router.add_default_handler(save_title_and_proxy)
-    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, respect_robots_txt: true, proxies })
+    let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, respect_robots_txt: robots, proxies }
+    let crawler = crawlee.HttpCrawler.new(move router, options.clone())
     let site = if proxied { "http://shop.example" } else { "http://127.0.0.1:$port" }
     let context = crawlee.Context.new()
     let _ = context.add_requests(pages(["$site/page"]))
-    let answer = "HTTP/1.1 302 Found\r\nLocation: /a\r\nlocation: $second\r\nContent-Length: 0\r\n\r\n"
+    let answer = "HTTP/1.1 302 Found\r\nLocation: $first\r\nlocation: $second\r\nContent-Length: 0\r\n\r\n"
     scope {
-        let server = fork { run_proxy(listener, .Answer(answer.clone()))? }
+        let server = fork { run_proxy(listener, .Raw(answer.clone()))? }
         let fetched = try crawlee.fetch("$site/start", 2000, LOCAL, 3, proxy)
         let stats = crawler.run(mut context)
+        let download = try crawlee.download(crawlee.Request.new("$site/file"), options, 10) { _ => true }
         stop_proxy(port)
         let requests = server.join()?
-        assert requests.len() == 2
+        assert requests.len() == 3
         assert fetched is .Err(.Request { kind: .InvalidUrl { .. }, .. })
-        // The robots.txt lookup fails for good, and nothing follows either address.
+        // With or without a robots.txt lookup it fails for good, and nothing follows either address.
         assert stats == crawlee.CrawlStats { requests_failed: 1 }
+        assert download is .Err(.Permanent(_))
     }
 }
 
@@ -913,7 +917,12 @@ priv fn refuse_two_locations(second: str, proxied: bool)
 test "a redirect with two Location headers is refused, with and without a proxy" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for proxied in [false, true] {
-            for second in ["/b", "/a"] { refuse_two_locations(second, proxied)? }
+            for robots in [false, true] {
+                refuse_two_locations("/a", "/b", robots, proxied)?
+                refuse_two_locations("/a", "/a", robots, proxied)?
+                refuse_two_locations("/a", "/bad~", robots, proxied)?
+                refuse_two_locations("/bad~", "/a", robots, proxied)?
+            }
         }
     }
 }
@@ -992,7 +1001,11 @@ test "an answer means the same through a proxy and through a tunnel as without a
             "$hints$hint$ok",
             "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n$ok",
             "HTTP/1.1 103 Early Hints\r\nConnection: x, Upgrade\r\n\r\n$ok",
+            "HTTP/1.1 103 Early Hints\r\nConnection: close, ~\r\n\r\n$ok",
+            "HTTP/1.1 103 Early Hints\r\nConnection: ~\r\n\r\n$ok",
             "HTTP/1.1 103 Early Hints\r\nContent-Length: 2\r\n\r\n$ok",
+            "HTTP/1.1 200 OK\r\nConnection: ~\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 302 Found\r\nLocation: /bad~\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nX-Name: caf~\r\nContent-Length: 2\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nX-Folded: a\r\n b\r\nContent-Length: 2\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nX-Empty:\r\nX-Spaces:  a b  \r\nContent-Length: 2\r\n\r\nok",
