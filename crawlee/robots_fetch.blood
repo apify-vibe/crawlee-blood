@@ -16,17 +16,15 @@ priv fn identified_get(url: str, timeout_ms: u64) -> http.ClientRequest fails { 
 
 /// RFC 9309 section 2.3. Apply a redirected policy to the original origin.
 /// Status 429 pauses the host as it does for a page, and the lookup runs again after that.
-priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRules>
+priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Option<RobotsRules>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
     let request = identified_get("$origin/robots.txt", config.timeout_ms) catch {
         _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
     }
-    let response = provide { tls.Unaudited, http.ClientFetch(config.client) } {
-        http.execute_with_redirects(request, http.RedirectConfig { max_redirects: config.max_redirects }) catch {
-            error => fail fetch_error(error, "$origin/robots.txt lookup failed: $error")
-        }
+    let response = send_with_redirects(move request, config.client, config.max_redirects, proxy) catch {
+        error => fail hop_failure(error, "$origin/robots.txt lookup failed: $error", proxy)
     }
     if response.status == 429 {
         fail RouteError.RateLimited { message: "$origin/robots.txt responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
@@ -38,7 +36,7 @@ priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRul
     .None
 }
 
-priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>) -> bool
+priv fn check_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, mut cache: Map<str, CachedRobots>) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
@@ -48,7 +46,7 @@ priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<s
         let .Some(rules) = entry.rules else { return false }
         return robots_allowed(rules, url.target)
     }
-    let policy = read_policy(origin, config)?
+    let policy = read_policy(origin, config, proxy)?
     let allowed = policy is .Some(rules) && robots_allowed(rules, url.target)
     cache.insert(origin, CachedRobots { fetched: now, rules: policy })
     allowed
@@ -66,24 +64,29 @@ priv struct HopReply {
 }
 
 /// Fetch one hop so the next URL goes back through the same policy check.
-priv fn page_hop(request: http.ClientRequest, config: HttpCrawlerOptions, hops: u32, mut session: Option<SessionUse>) -> PageHop
+priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<Proxy>, hops: u32, mut session: Option<SessionUse>) -> PageHop
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let response = send_with_session(request, config.client, mut session) catch { error => fail fetch_error(error, "$error") }
+    let response = send_with_session(request, config.client, proxy, mut session) catch {
+        error => fail hop_failure(error, "$error", proxy)
+    }
     if next_hop(request, response.status, response.headers, hops, config)? is .Some(target) {
         return .Redirect(target)
     }
-    .Page(page_from_response(request.url, response)?)
+    let page = page_from_response(request.url, response)?
+    page.proxy = proxy_label(proxy)
+    .Page(page)
 }
 
 /// Resolve policies on the caller before releasing workers. Only redirects
-/// re-enter the loop, with the session of their first hop. A page that is forbidden at once takes no
+/// re-enter the loop, with the session and proxy of their first hop. A page that is forbidden at once takes no
 /// session. Each result keeps its original position for dispatch.
-priv fn checked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
+priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
     -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
+    let config = hop_options(options)
     let attempts: Vec<Attempt> = [Attempt {} for _ in 0..batch.len()]
     let pending: Vec<(u64, http.ClientRequest)> = []
     for i in 0..batch.len() {
@@ -93,7 +96,7 @@ priv fn checked_pages(mut context: Context, batch: [Request], config: HttpCrawle
         }
     }
     let hops: u32 = 0
-    // A failed lookup isn't cached, but it counts for everything in this batch.
+    // A failed lookup isn't cached, but it counts for everything in this batch with the same proxy.
     let failures: Map<str, RouteError> = Map.new()
     while !pending.is_empty() {
         let allowed: Vec<(u64, http.ClientRequest)> = []
@@ -103,28 +106,40 @@ priv fn checked_pages(mut context: Context, batch: [Request], config: HttpCrawle
                 continue
             }
             let origin = http.origin(url)
-            if failures.get_cloned_str(origin) is .Some(error) {
-                attempts[i].loaded = .Some(.Err(error))
-                attempts[i].reused_robots_error = true
-                continue
+            let key = batch[i].unique_key.clone()
+            let proxy = if hops > 0 { attempts[i].proxy.clone() } else { lookup_proxy(context, options, key) }
+            // Two logins at one address are two proxies. This key never leaves the function.
+            let route = "$origin ${proxy_key(proxy)}"
+            let verdict = match failures.get_cloned_str(route) {
+                .Some(error) => {
+                    attempts[i].reused_robots_error = true
+                    Result<bool, RouteError>.Err(error)
+                }
+                .None => try check_policy(url, config, proxy, mut cache)
             }
-            match try check_policy(url, config, mut cache) {
-                .Ok(true) => allowed.push((i, wire))
+            match verdict {
+                .Ok(true) => {
+                    if hops == 0 {
+                        let Route { session, proxy: taken } = take_route(mut context, options, key)
+                        attempts[i].session = session
+                        attempts[i].proxy = taken
+                    }
+                    allowed.push((i, wire))
+                }
                 .Ok(false) => ()
                 .Err(error) => {
-                    attempts[i].loaded = .Some(.Err(error.clone()))
-                    failures.insert(origin, error.clone())
+                    let loaded = Result<Page, RouteError>.Err(error.clone())
+                    if hops == 0 { note_proxy(mut context, options, key, proxy, loaded) }
+                    attempts[i].loaded = .Some(loaded)
+                    failures.insert(route, error.clone())
                 }
             }
         }
         if allowed.is_empty() { break }
-        if hops == 0 {
-            for entry in allowed { attempts[entry.0].session = take_session(mut context, config) }
-        }
         let replies = std.tasks.for_n_bounded<HopReply>(allowed.len(), allowed.len()) { j =>
             let session = attempts[allowed[j].0].session.clone()
             let started = std.sys.Clock.now()
-            let hop = try page_hop(allowed[j].1, config, hops, mut session)
+            let hop = try page_hop(allowed[j].1, config, attempts[allowed[j].0].proxy, hops, mut session)
             HopReply { started, session, hop }
         }
         pending = []

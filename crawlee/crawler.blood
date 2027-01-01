@@ -11,6 +11,8 @@ pub struct Context {
     /// Stays empty unless an `HttpCrawler` has a `session_pool`. Later runs go on with it, and a
     /// failed handler's rollback leaves it alone.
     priv sessions: SessionPool = SessionPool {}
+    /// The turns of an `HttpCrawler`'s proxies. Like the sessions, checkpoints leave it out.
+    priv proxies: ProxyRotation = ProxyRotation.new()
     pub dataset: Dataset
     pub store: KeyValueStore
     pub statistics: Statistics
@@ -310,6 +312,7 @@ priv fn prepare_retry(
 
 /// Handlers can't reach the queue, so a fetched request is always still in progress here.
 priv fn finish(mut context: Context, request: Request) {
+    let _ = context.proxies.failed.remove(request.unique_key)
     let handled = try context.requests.mark_handled(request)
     assert handled is .Ok(_)
 }

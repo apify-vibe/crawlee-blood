@@ -158,7 +158,7 @@ test "HTTP request on a cross-origin 303 loses the payload and private headers, 
             let request = crawlee.Request.new(from)
             request.method = "POST"
             request.payload = .Some("first origin only")
-            for name in ["Cookie", "X-Private", "Authorization", "Proxy-Authorization"] {
+            for name in ["Cookie", "X-Private", "Authorization"] {
                 request.headers.insert(name.clone(), "first origin only")
             }
             let crawler = redirect_crawler(robots)

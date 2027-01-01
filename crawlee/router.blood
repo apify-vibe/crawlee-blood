@@ -7,6 +7,7 @@ pub enum RouteError {
     /// Another attempt may work, so the request is retried.
     HandlerFailed { message: str }
     /// Retry within the normal request budget. A session owner can rotate it in `on_retry`.
+    /// `HttpCrawler` makes it when a proxy refuses or can't be reached.
     Session { message: str }
     /// Mark this request handled without retrying it or calling the failed handler.
     Skipped { message: str }

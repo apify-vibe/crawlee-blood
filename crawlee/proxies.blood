@@ -1,0 +1,205 @@
+/// Which proxy a request goes through. The rules follow `ProxyConfiguration` of Crawlee for Python:
+/// without a session the proxies take turns, and a session keeps the proxy it got first. Different
+/// here: a proxy is never optional, so nothing falls back to a direct connection, and a retry after a
+/// proxy failed doesn't get the same one again while there are others.
+namespace crawlee
+
+/// Why a proxy URL can't be used. The reason never quotes the URL, which may hold a password.
+@derive(Eq, Show)
+pub struct InvalidProxy {
+    pub reason: str
+}
+
+/// The URL of a proxy, `http://user:password@host:port`. Printing it shows only
+/// `http://host:port`, so it can go into messages.
+pub struct Proxy {
+    priv url: str
+    /// See `ProxyConfiguration.allow_private_ips`.
+    priv allow_private_ips: bool = false
+}
+
+impl Show for Proxy {
+    fn show(x: Proxy, mut s: str) {
+        match try proxy_endpoint(x) {
+            .Ok(endpoint) => s.push("http://${endpoint.host}:${endpoint.port}")
+            .Err(_) => s.push("with an invalid URL")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ProxyFunction {
+    run: fn(Option<str>, u64) -> str
+}
+
+/// The proxies of a crawl, from a list or from a function.
+pub struct ProxyConfiguration {
+    priv urls: Vec<str> = []
+    priv choose: Option<ProxyFunction> = .None
+    /// Whether a proxy may have a private address, such as one on this machine. It's refused by
+    /// default. `HttpCrawlerOptions.client` has a setting of its own for the pages.
+    pub allow_private_ips: bool = false
+}
+
+/// Whose turn it is. A `Context` holds one, so that the next run goes on from there.
+pub struct ProxyRotation {
+    priv next: u64 = 0
+    /// The URLs that failed for a request that isn't finished yet, by its unique key.
+    priv failed: Map<str, Vec<str>> = Map.new()
+}
+
+/// Proxies that take turns in the order of `urls`, which can't be empty. They have to start with
+/// `http://`. Percent-encode special characters in the user name and password.
+pub fn ProxyConfiguration.new(urls: [str]) -> ProxyConfiguration fails { InvalidProxy } {
+    if urls.is_empty() { fail InvalidProxy { reason: "the list of proxies is empty" } }
+    for i in 0..urls.len() {
+        let _ = proxy_endpoint(Proxy { url: urls[i].clone() }) catch {
+            InvalidProxy { reason } => fail InvalidProxy { reason: "proxy ${i + 1} in the list $reason" }
+        }
+    }
+    ProxyConfiguration { urls: urls.to_vec() }
+}
+
+/// Asks `choose` for the URL of each proxy. It gets the session id and a number. Each session has one
+/// number for life, and without a session pool each attempt gets the next one. The function has to
+/// give the same answer for the same arguments. An invalid URL fails the request for good.
+pub fn ProxyConfiguration.from_function(choose: fn(Option<str>, u64) -> str) -> ProxyConfiguration {
+    ProxyConfiguration { choose: .Some(ProxyFunction { run: choose }) }
+}
+
+pub fn ProxyRotation.new() -> ProxyRotation {
+    ProxyRotation {}
+}
+
+/// The next proxy in turn.
+pub fn ProxyRotation.pick(mut rotation: ProxyRotation, config: ProxyConfiguration) -> Proxy {
+    let number = next_number(mut rotation, config, .None, [])
+    proxy_at(config, .None, number)
+}
+
+priv fn proxy_at(config: ProxyConfiguration, session_id: Option<str>, number: u64) -> Proxy {
+    let url = if config.choose is .Some(function) {
+        let run = function.run
+        run(session_id, number).clone()
+    } else {
+        config.urls[number % config.urls.len()].clone()
+    }
+    Proxy { url, allow_private_ips: config.allow_private_ips }
+}
+
+/// The next number whose proxy isn't among the failed ones. If there is none, the next one.
+priv fn peek_number(rotation: ProxyRotation, config: ProxyConfiguration, session_id: Option<str>, failed: Vec<str>) -> u64 {
+    let first = rotation.next
+    let tries = if config.choose is .Some(_) { failed.len() + 1 } else { config.urls.len() }
+    for number in first..first + tries {
+        if !failed.contains(proxy_at(config, session_id, number).url) { return number }
+    }
+    first
+}
+
+priv fn next_number(mut rotation: ProxyRotation, config: ProxyConfiguration, session_id: Option<str>, failed: Vec<str>) -> u64 {
+    let number = peek_number(rotation, config, session_id, failed)
+    rotation.next = number + 1
+    number
+}
+
+/// What one attempt goes out with.
+priv struct Route {
+    session: Option<SessionUse> = .None
+    proxy: Option<Proxy> = .None
+}
+
+/// Takes the session of an attempt and with it the proxy, or without a session pool the next proxy in
+/// turn. This is the only place where either is taken.
+priv fn take_route(mut context: Context, options: HttpCrawlerOptions, unique_key: str) -> Route needs { std.sys.Clock, std.sys.Random } {
+    let session = take_session(mut context, options, unique_key)
+    let proxy = next_proxy(mut context, options, session, unique_key)
+    Route { session, proxy }
+}
+
+priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: Option<SessionUse>, unique_key: str) -> Option<Proxy> {
+    let .Some(config) = options.proxies else { return .None }
+    if session is .Some(used) && used.session.proxy_number is .Some(number) {
+        return .Some(proxy_at(config, .Some(used.session.id()), number))
+    }
+    let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
+    let number = next_number(mut context.proxies, config, .None, failed)
+    .Some(proxy_at(config, .None, number))
+}
+
+/// The proxy for the robots.txt lookup before the first hop, when the attempt has no session yet: the
+/// one whose turn is next, without taking the turn. So a new session, or an attempt without a session
+/// pool, goes on with the same proxy. Lookups after a redirect use the proxy of the attempt.
+priv fn lookup_proxy(context: Context, options: HttpCrawlerOptions, unique_key: str) -> Option<Proxy> {
+    let .Some(config) = options.proxies else { return .None }
+    let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
+    .Some(proxy_at(config, .None, peek_number(context.proxies, config, .None, failed)))
+}
+
+/// Remembers a proxy that failed, so that the next attempt at the request takes another one. After
+/// all in the list have failed it starts again, but not with the last one.
+priv fn note_proxy(mut context: Context, options: HttpCrawlerOptions, unique_key: str, proxy: Option<Proxy>, loaded: Result<Page, RouteError>) {
+    let .Some(config) = options.proxies else { return }
+    let .Some(used) = proxy else { return }
+    // Before the handler runs only a proxy makes this error.
+    if !(loaded is .Err(.Session(_))) { return }
+    let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
+    if !failed.contains(used.url) { failed.push(used.url.clone()) }
+    if config.choose is .None {
+        let untried = config.urls.filter { url => !failed.contains(url) }
+        let others = config.urls.filter { url => url != used.url }
+        if untried.is_empty() { failed = if others.is_empty() { [] } else { [used.url.clone()] } }
+    }
+    context.proxies.failed.insert(unique_key.clone(), failed)
+    // A lookup doesn't take the turn, so the others would get the same one.
+    if proxy_at(config, .None, context.proxies.next).url == used.url { context.proxies.next += 1 }
+}
+
+/// Like `fetch_error`, but a proxy that refuses or can't be reached is a fault of the session, which
+/// would use the same one again. `send_through` reports it, and nothing else, as `Connect` or `Dns`.
+priv fn hop_failure(error: http.ClientError, message: str, proxy: Option<Proxy>) -> RouteError {
+    let is_proxy = match error {
+        .Request { kind, .. } => kind is .Connect(_) || kind is .Dns { .. }
+        .Response { .. } => false
+    }
+    if proxy is .Some(_) && is_proxy { .Session { message: message.clone() } } else { fetch_error(error, message) }
+}
+
+priv fn proxy_label(proxy: Option<Proxy>) -> Option<str> {
+    let .Some(used) = proxy else { return .None }
+    .Some("$used")
+}
+
+/// Tells proxies apart by their whole URL. It holds the login, so keep it out of messages.
+priv fn proxy_key(proxy: Option<Proxy>) -> str {
+    let .Some(used) = proxy else { return "" }
+    used.url.clone()
+}
+
+/// Where a proxy listens, and the value of `Proxy-Authorization` if its URL has a user.
+priv struct ProxyEndpoint {
+    host: str
+    port: u16
+    authorization: Option<str> = .None
+}
+
+priv fn proxy_endpoint(proxy: Proxy) -> ProxyEndpoint fails { InvalidProxy } {
+    let url = std.url.parse(proxy.url) catch { _ => fail InvalidProxy { reason: "isn't a valid URL" } }
+    if url.scheme != "http" { fail InvalidProxy { reason: "doesn't start with http://" } }
+    // An unescaped # or / in a password cuts the URL there, and the user name becomes the host.
+    if url.path != "/" || url.query is .Some(_) || url.fragment is .Some(_) {
+        fail InvalidProxy { reason: "has something after the port" }
+    }
+    let port = url.port ?? 80
+    if url.host.is_empty() || port == 0 { fail InvalidProxy { reason: "has no host or port" } }
+    if url.userinfo.is_empty() { return ProxyEndpoint { host: url.host.clone(), port } }
+    let login = ""
+    try {
+        std.url.decode_segment(url.username(), mut login)?
+        login.push(":")
+        std.url.decode_segment(url.password(), mut login)?
+    } catch {
+        _ => fail InvalidProxy { reason: "has a user name or password with a wrong percent escape" }
+    }
+    ProxyEndpoint { host: url.host.clone(), port, authorization: .Some("Basic ${std.enc.base64_str(login, .Standard)}") }
+}

@@ -11,7 +11,7 @@ pub struct DownloadInfo {
 /// Stream a successful response in chunks up to 16 KiB, without decoding it.
 /// The sink returns false to cancel. Discard its partial output on any error.
 /// Uses the crawler's transport, timeout, redirect and robots policies. A single
-/// download has no queue, pacing or automatic retries.
+/// download has no queue, pacing or automatic retries. It uses the first of `options.proxies`.
 @inline
 pub fn download(
     request: Request,
@@ -27,7 +27,13 @@ pub fn download(
         allow_private_ips: options.client.allow_private_ips
         max_stream_body_bytes: .Some(max_bytes)
     }
-    let wire = wire_request(request, options)?
+    let hop = hop_options(options)
+    let wire = wire_request(request, hop)?
+    if options.proxies is .Some(proxies) {
+        let rotation = ProxyRotation.new()
+        wire.max_response_bytes = max_bytes
+        return download_through(move wire, hop, rotation.pick(proxies), sink)?
+    }
     let policies: Map<str, CachedRobots> = Map.new()
     let hops: u32 = 0
     provide { tls.Unaudited, http.Client.Reactor(config) } {
@@ -36,24 +42,19 @@ pub fn download(
                 let .Ok(url) = try http.parse_url(wire.url) else {
                     fail RouteError.Permanent { message: "Invalid HTTP URL" }
                 }
-                if !check_policy(url, options, mut policies)? {
+                if !check_policy(url, hop, .None, mut policies)? {
                     fail RouteError.Permanent { message: "Download denied by robots.txt" }
                 }
             }
             let opened = http.Client.open(wire) catch { error => fail fetch_error(error, "$error") }
             let (status, headers, body) = opened.into_parts()
             defer http.Client.close_body_quiet(move body)
-            if next_hop(wire, status, headers, hops, options)? is .Some(next) {
+            if next_hop(wire, status, headers, hops, hop)? is .Some(next) {
                 wire = next
                 hops += 1
                 continue
             }
-            if status == 429 {
-                fail RouteError.RateLimited { message: "Download rate limited", retry_after_ms: retry_after_ms(headers) }
-            }
-            if status < 200 || status >= 300 {
-                fail RouteError.Permanent { message: "Download failed with status $status" }
-            }
+            check_download(status, headers)?
             let bytes_written: u64 = 0
             loop {
                 let chunk = http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) catch {
@@ -67,5 +68,58 @@ pub fn download(
             }
             return DownloadInfo { url: wire.url.clone(), status, headers, bytes_written }
         }
+    }
+}
+
+/// The same download with every connection made to `proxy`.
+@inline
+priv fn download_through(move wire: http.ClientRequest, options: HopOptions, proxy: Proxy, sink: ([u8]) -> bool) -> DownloadInfo
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let through = Option.Some(proxy.clone())
+    let policies: Map<str, CachedRobots> = Map.new()
+    let hops: u32 = 0
+    provide { tls.Unaudited } {
+        loop {
+            if options.respect_robots_txt {
+                let .Ok(url) = try http.parse_url(wire.url) else {
+                    fail RouteError.Permanent { message: "Invalid HTTP URL" }
+                }
+                let is_allowed = check_policy(url, options, through, mut policies) catch {
+                    // Only a crawler has a session to retire.
+                    RouteError.Session { message } => fail RouteError.HandlerFailed { message: message.clone() }
+                    error => fail error
+                }
+                if !is_allowed {
+                    fail RouteError.Permanent { message: "Download denied by robots.txt" }
+                }
+            }
+            let reply = open_through(wire, options.client, proxy) catch { error => fail fetch_error(error, "$error") }
+            defer close_reply(move reply)
+            if next_hop(wire, reply.status, reply.headers, hops, options)? is .Some(next) {
+                wire = next
+                hops += 1
+                continue
+            }
+            check_download(reply.status, reply.headers)?
+            loop {
+                let part = next_chunk(mut reply, wire, proxy) catch {
+                    error => fail RouteError.Permanent { message: "Download interrupted: $error" }
+                }
+                let .Some(chunk) = part else { break }
+                if !sink(chunk.view_of()) { fail RouteError.Permanent { message: "Download cancelled by sink" } }
+            }
+            return DownloadInfo { url: wire.url.clone(), status: reply.status, headers: reply.headers.clone(), bytes_written: reply.taken }
+        }
+    }
+}
+
+priv fn check_download(status: u16, headers: http.ClientHeaders) needs { std.sys.Clock } fails { RouteError } {
+    if status == 429 {
+        fail RouteError.RateLimited { message: "Download rate limited", retry_after_ms: retry_after_ms(headers) }
+    }
+    if status < 200 || status >= 300 {
+        fail RouteError.Permanent { message: "Download failed with status $status" }
     }
 }

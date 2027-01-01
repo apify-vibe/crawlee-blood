@@ -19,7 +19,7 @@ priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
         _ => fail RouteError.Permanent { message: "Invalid HTTP URL" }
     }
     provide { http.DnsLookup } {
-        check_policy(url, policies.config, mut policies.cache)?
+        check_policy(url, hop_options(policies.config), .None, mut policies.cache)?
     }
 }
 

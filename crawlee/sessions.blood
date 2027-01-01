@@ -38,6 +38,8 @@ pub struct Session {
     priv is_judged: bool = false
     /// A reading of `Clock.now`.
     priv created_at: u64
+    /// Which of the crawler's proxies it uses, by `proxy_at`.
+    priv proxy_number: Option<u64> = .None
     /// The age and the Unix time in seconds when the crawler last looked. Handlers have no clock.
     priv age_ns: u64 = 0
     priv wall_secs: i64
@@ -178,18 +180,27 @@ priv struct SessionUse {
     is_blocked: bool = false
 }
 
-/// Takes a session for one attempt, or `None` if the crawler has no session pool.
-priv fn take_session(mut context: Context, options: HttpCrawlerOptions) -> Option<SessionUse>
+/// Takes a session for one attempt, or `None` if the crawler has no session pool. After a proxy failed
+/// for the request with this key, the session is one with another proxy. Crawlers use `take_route`.
+priv fn take_session(mut context: Context, options: HttpCrawlerOptions, unique_key: str = "") -> Option<SessionUse>
     needs { std.sys.Clock, std.sys.Random }
 {
     let .Some(limits) = options.session_pool else { return .None }
-    let i = choose_session(mut context.sessions, limits)
+    let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
+    let i = choose_session(mut context.sessions, limits, options.proxies, failed)
+    if options.proxies is .Some(config) && context.sessions.sessions[i].proxy_number is .None {
+        let id = context.sessions.sessions[i].id()
+        context.sessions.sessions[i].proxy_number = .Some(next_number(mut context.proxies, config, .Some(id), failed))
+    }
     context.sessions.sessions[i].usage_count += 1
     .Some(SessionUse { session: context.sessions.sessions[i].clone() })
 }
 
-/// The position of a usable session: a new one until the pool is full, then a random one.
-priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions) -> u64 needs { std.sys.Clock, std.sys.Random } {
+/// The position of a usable session: a new one until the pool is full, then a random one. If all have a
+/// proxy that failed for the request, a new one takes the place of the least useful.
+priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxies: Option<ProxyConfiguration>, failed: Vec<str>) -> u64
+    needs { std.sys.Clock, std.sys.Random }
+{
     let source = pool.source ?? new_source()
     source.draws += 1
     pool.source = .Some(source)
@@ -198,9 +209,16 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions) -> u64
     if count > 0 && count >= limits.max_pool_size {
         let i = random % count
         update_age(mut pool.sessions[i])
-        if pool.sessions[i].state() == .Usable { return i }
+        if pool.sessions[i].state() == .Usable && !has_failed_proxy(pool.sessions[i], proxies, failed) { return i }
         for session in mut pool.sessions { update_age(mut session) }
         pool.sessions.retain { session => session.state() == .Usable }
+        if !pool.sessions.is_empty() && pool.sessions.len() >= limits.max_pool_size {
+            let others: Vec<u64> = []
+            for j in 0..pool.sessions.len() { if !has_failed_proxy(pool.sessions[j], proxies, failed) { others.push(j) } }
+            if !others.is_empty() { return others[random % others.len()] }
+            let replaced = pool.sessions[least_useful(pool)].id()
+            pool.sessions.retain { session => session.id != replaced }
+        }
     }
     pool.sessions.push(Session {
         id: "session_$random"
@@ -210,6 +228,23 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions) -> u64
         wall_secs: unix_secs()
     })
     pool.sessions.len() - 1
+}
+
+/// The session with the highest error score, and among equals the one with the fewest uses left.
+priv fn least_useful(pool: SessionPool) -> u64 {
+    let worst: u64 = 0
+    for i in 1..pool.sessions.len() {
+        let (score, other) = (pool.sessions[i].error_score, pool.sessions[worst].error_score)
+        if score > other || (score == other && pool.sessions[i].usage_count > pool.sessions[worst].usage_count) { worst = i }
+    }
+    worst
+}
+
+priv fn has_failed_proxy(session: Session, proxies: Option<ProxyConfiguration>, failed: Vec<str>) -> bool {
+    if failed.is_empty() { return false }
+    let .Some(config) = proxies else { return false }
+    let .Some(number) = session.proxy_number else { return false }
+    failed.contains(proxy_at(config, .Some(session.id()), number).url)
 }
 
 /// If the system has no random bytes, the clock picks the sessions. Their ids aren't secrets.
@@ -235,7 +270,7 @@ priv fn return_session(mut context: Context, move used: Option<SessionUse>) -> O
             session = pooled
             for cookie in received { let _ = store_cookie(mut session, cookie) }
         }
-        // Another attempt with the same session blocked it or used it up.
+        // Another attempt with the same session blocked it or used it up, or a new one replaced it.
         .Err(_) => session.is_retired = true
     }
     update_age(mut session)
@@ -264,11 +299,12 @@ priv fn position_of(pool: SessionPool, id: str) -> u64 {
 /// Sends one hop, with the cookies of the session that belong to its URL, and keeps those that the
 /// answer sets. A `Cookie` header of the queued request goes before them. `request` itself stays
 /// without the session's cookies, so that `next_hop` can't pass them on.
-priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchConfig, mut used: Option<SessionUse>) -> http.ClientResponse
+priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>, mut used: Option<SessionUse>)
+    -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    let .Some(attempt) = std.mem.replace(mut used, .None) else { return send_hop(request, config)? }
+    let .Some(attempt) = std.mem.replace(mut used, .None) else { return send_hop(request, config, proxy)? }
     defer used = .Some(attempt)
     attempt.session.wall_secs = unix_secs()
     let wire = request.clone()
@@ -277,7 +313,7 @@ priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchC
         let added = try wire.headers.set("Cookie", cookies)
         assert added is .Ok(_)
     }
-    let response = send_hop(wire, config)?
+    let response = send_hop(wire, config, proxy)?
     attempt.is_blocked = response.status == 401 || response.status == 403 || response.status == 429
     let parsed = try http.parse_url(wire.url)
     if parsed is .Ok(url) {

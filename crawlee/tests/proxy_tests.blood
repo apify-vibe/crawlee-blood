@@ -1,0 +1,777 @@
+/// Proxies on loopback that record each request they get, as text, and answer for the page.
+namespace crawlee.tests
+
+/// user:secret in Base64. No page, error or request inside a tunnel may contain it.
+priv const LOGIN: str = "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ="
+
+/// What a test proxy does with the requests that it gets.
+priv enum ProxyMode {
+    /// Answers for the page, and ends a tunnel at a TLS server of its own.
+    Serve
+    /// The same, but only for the login user:secret. Others get status 407.
+    OnlyUser
+    /// Sends this text instead.
+    Answer(str)
+    /// Agrees to a tunnel and closes the connection.
+    Cut
+    /// Closes the connection without an answer.
+    Hang
+}
+
+/// Reads a request with its body.
+priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let received = std.bytes.Bytes.new()
+    while std.sys.Net.recv(peer, mut received)? > 0 {
+        if is_complete(received.to_str() ?? "") { break }
+    }
+    received.to_str() ?? ""
+}
+
+priv fn is_complete(text: str) -> bool {
+    let end = std.bytes.find(text, 0, text.len(), "\r\n\r\n")
+    if end == text.len() { return false }
+    let length: u64 = 0
+    for line in text[0..end].clone().split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("content-length:") {
+            length = std.num.parse_u64(line[15..].trim()) ?? 0
+        }
+    }
+    text.len() >= end + 4 + length
+}
+
+/// Answers one connection at a time until `stop_proxy`, and returns the requests before it. Those
+/// from inside a tunnel start with "tunnel: ".
+priv fn run_proxy(listener: std.os.Fd, mode: ProxyMode) -> Vec<str>
+    needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError }
+{
+    let requests: Vec<str> = []
+    let paths: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_request(peer) ?? ""
+        if request.is_empty() { continue }
+        if request.starts_with("STOP") { break }
+        requests.push(request.clone())
+        if mode is .OnlyUser && !request.contains(LOGIN) {
+            std.sys.Net.send(peer, http_reply("407 Proxy Authentication Required", "text/plain", ""))?
+            continue
+        }
+        match mode {
+            .Hang => ()
+            .Answer(text) => std.sys.Net.send(peer, text)?
+            .Cut => std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n\r\n")?
+            .Serve | .OnlyUser => if request.starts_with("CONNECT ") {
+                std.sys.Net.send(peer, "HTTP/1.1 200 Connection established\r\n\r\n")?
+                let inner = serve_tls(peer) ?? ""
+                if !inner.is_empty() { requests.push("tunnel: $inner") }
+            } else {
+                let path = path_of(request)
+                std.sys.Net.send(peer, site_response(path, paths))?
+                paths.push(path)
+            }
+        }
+    }
+    requests
+}
+
+/// The path in "GET http://host/path HTTP/1.1".
+priv fn path_of(request: str) -> str {
+    let words = request.split(" ")
+    if words.len() < 2 { return "" }
+    match try http.parse_url(words[1]) {
+        .Ok(url) => url.target.clone()
+        .Err(_) => "not a full URL"
+    }
+}
+
+priv fn stop_proxy(port: u16) needs { std.sys.Net } {
+    let sent = try send_stop(port)
+    assert sent is .Ok(_)
+}
+
+priv fn send_stop(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, "STOP / HTTP/1.1\r\n\r\n")?
+}
+
+priv fn valid_dates() -> tls.CertValidity {
+    tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 7_000_000_000_000_000_000 } }
+}
+
+priv fn test_authority() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Test CA", key: [7u8; 32], serial: [1u8; 16], validity: valid_dates() })?
+}
+
+priv fn test_identity() -> tls.ServerIdentity fails { tls.CertWriteError, tls.ServerConfigError } {
+    let ca = test_authority()?
+    let leaf = tls.cert_leaf_p256("shop.example", valid_dates(), ca.view_of(), [7u8; 32], [9u8; 32], [2u8; 16])?
+    let key = tls.p256_pkcs8_pem([9u8; 32])?
+    tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()), key.view_of(), ["shop.example"])?
+}
+
+/// Plays the site at the other end of the tunnel: reads one request and sends one page.
+priv fn serve_tls(peer: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    provide { tls.Unaudited } {
+        let server = tls.Tls.open_server(tls.ServerConfig { identities: [test_identity()?], fallback: .Some(0), alpn: ["http/1.1"] })?
+        defer tls.Tls.close_server(move server)
+        let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
+        defer tls.Tls.close(move conn)
+        let sealed: Vec<u8> = []
+        while true {
+            let tx: Vec<u8> = []
+            let step = tls.Tls.step(conn, mut sealed, mut tx)?
+            std.sys.Net.send(peer, tx)?
+            if !(step is .NeedMore) { break }
+            receive_sealed(peer, mut sealed)?
+        }
+        let plain: Vec<u8> = []
+        while !is_complete(std.text.from_utf8_lossy(plain)) {
+            let tx: Vec<u8> = []
+            if tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)? is .NeedMore { receive_sealed(peer, mut sealed)? }
+        }
+        let tx: Vec<u8> = []
+        tls.Tls.seal(conn, http_reply("200 OK", "text/html", "<title>Behind TLS</title>"), mut tx)?
+        std.sys.Net.send(peer, tx)?
+        std.text.from_utf8_lossy(plain)
+    }
+}
+
+priv fn receive_sealed(peer: std.os.Fd, mut sealed: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError, tls.Error } {
+    let chunk = std.bytes.Bytes.new()
+    if std.sys.Net.recv(peer, mut chunk)? == 0 { fail tls.Error.Truncated { at: .Connected } }
+    sealed.push_bytes(chunk.view_of())
+}
+
+/// Keeps what each page says about its proxy.
+priv fn save_title_and_proxy(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let titles = context.page.document.select("title") ?? []
+    let title = if titles.is_empty() { "no title" } else { context.page.document.text(titles[0]) }
+    let proxy = context.page.proxy.clone() ?? "nothing"
+    context.push_data(std.json.Value.Str("$title via $proxy"))
+    .Ok(())
+}
+
+priv fn local_proxies(urls: [str]) -> crawlee.ProxyConfiguration fails { crawlee.InvalidProxy } {
+    let proxies = crawlee.ProxyConfiguration.new(urls)?
+    proxies.allow_private_ips = true
+    proxies
+}
+
+/// Retries once, and allows no private addresses for pages.
+priv fn proxy_crawler(proxies: crawlee.ProxyConfiguration, robots: bool = false) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        proxies: .Some(proxies.clone()), timeout_ms: 2000, max_request_retries: 1, respect_robots_txt: robots,
+        client: http.ClientFetchConfig { allow_http: true }
+    })
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+priv struct ProxyCrawl {
+    context: crawlee.Context
+    stats: crawlee.CrawlStats
+    requests: Vec<str>
+    /// The proxy without its login.
+    label: str
+}
+
+/// Crawls through one proxy with `login` in its URL.
+priv fn crawl_through(mode: ProxyMode, requests: [crawlee.Request], concurrency: u64 = 1, login: str = "user:secret") -> ProxyCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let crawler = proxy_crawler(local_proxies(["http://$login@127.0.0.1:$port"])?)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(requests.to_vec())
+    scope {
+        let proxy = fork { run_proxy(listener, mode)? }
+        let stats = crawler.run_concurrent(mut context, concurrency)
+        stop_proxy(port)
+        ProxyCrawl { context, stats, requests: proxy.join()?, label: "http://127.0.0.1:$port" }
+    }
+}
+
+priv fn pages(urls: [str]) -> Vec<crawlee.Request> { [crawlee.Request.new(url) for url in urls] }
+
+priv fn has_login(text: str) -> bool {
+    text.contains("secret") || text.contains("user:") || text.contains("dXNlcjpzZWNyZXQ")
+}
+
+priv fn label(proxy: crawlee.Proxy) -> str { "$proxy" }
+
+priv fn broken_proxy_function(_session_id: Option<str>, _number: u64) -> str { "socks5://user:secret@proxy.example" }
+
+test "proxies take turns" {
+    let config = crawlee.ProxyConfiguration.new(["http://a.example:1", "http://b.example:2", "http://c.example"])?
+    let rotation = crawlee.ProxyRotation.new()
+    let labels = [label(rotation.pick(config)) for _ in 0..4]
+    assert labels == ["http://a.example:1", "http://b.example:2", "http://c.example:80", "http://a.example:1"]
+}
+
+test "an invalid proxy URL is refused without quoting it" {
+    assert (try crawlee.ProxyConfiguration.new([])) is .Err(_)
+    let invalid = [
+        "user:secret@proxy.example", "https://user:secret@proxy.example", "socks5://user:secret@proxy.example",
+        "http://user:sec/secret@proxy.example", "http://user:1#secret@proxy.example", "http://user:secret@proxy.example/path",
+        "http://user:secret%zz@proxy.example", "http://user:secret@proxy.example:0", "http://user:secret@"
+    ]
+    for url in invalid {
+        let .Err(error) = try crawlee.ProxyConfiguration.new(["http://fine.example", url.clone()]) else { assert false; continue }
+        assert error.reason.starts_with("proxy 2 in the list ")
+        assert !has_login("$error")
+    }
+}
+
+@timeout(ms: 20000)
+test "pages and redirects go through the proxy, which looks up the host names" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            // LiteralLookup knows no names, so a lookup here would fail the crawl.
+            let crawl = crawl_through(.Serve, pages(["http://shop.example/page/1", "http://shop.example:8080/old"]), concurrency)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert recorded(crawl.context) == ["Page 1 via ${crawl.label}", "Page 7 via ${crawl.label}"]
+            assert crawl.requests.len() == 3
+            for request in crawl.requests { assert request.contains("\r\n$LOGIN\r\n") }
+            crawl.requests.sort()
+            assert crawl.requests[0].starts_with("GET http://shop.example/page/1 HTTP/1.1\r\n")
+            assert crawl.requests[0].contains("\r\nHost: shop.example\r\n")
+            assert crawl.requests[1].starts_with("GET http://shop.example:8080/old HTTP/1.1\r\n")
+            assert crawl.requests[2].starts_with("GET http://shop.example:8080/page/7 HTTP/1.1\r\n")
+        }
+    }
+}
+
+/// What two proxies were asked for when a crawl with robots rules took turns between them.
+priv fn crawl_through_two(parallel: bool) -> (ProxyCrawl, Vec<str>, str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move second)
+    let a = std.sys.Net.local_port(first)?
+    let b = std.sys.Net.local_port(second)?
+    let crawler = proxy_crawler(local_proxies(["http://127.0.0.1:$a", "http://127.0.0.1:$b"])?, true)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["http://one.example/old", "http://two.example/page/2"]))
+    scope {
+        let one = fork { run_proxy(first, .Serve)? }
+        let two = fork { run_proxy(second, .Serve)? }
+        let stats = if parallel { crawler.run_concurrent(mut context, 2) } else { crawler.run(mut context) }
+        stop_proxy(a)
+        stop_proxy(b)
+        let left = one.join()
+        let right = two.join()?
+        (ProxyCrawl { context, stats, requests: left?, label: "http://127.0.0.1:$a" }, right, "http://127.0.0.1:$b")
+    }
+}
+
+@timeout(ms: 20000)
+test "robots.txt, redirect and page of one request use the same proxy, the next request another" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for parallel in [false, true] {
+            let (crawl, others, other_label) = crawl_through_two(parallel)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert [path_of(request) for request in crawl.requests] == ["/robots.txt", "/old", "/page/7"]
+            assert [path_of(request) for request in others] == ["/robots.txt", "/page/2"]
+            assert recorded(crawl.context) == ["Page 7 via ${crawl.label}", "Page 2 via $other_label"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "an https page goes through a tunnel, and the login of the proxy stays outside" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let page = crawlee.Request.new("https://shop.example/page/1")
+        let post = crawlee.Request.new("https://shop.example/form")
+        post.method = "POST"
+        post.payload = .Some("color=blue")
+        let crawl = crawl_through(.Serve, [page, post])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(crawl.context) == ["Behind TLS via ${crawl.label}", "Behind TLS via ${crawl.label}"]
+        assert crawl.requests.len() == 4
+        for i in [0u64, 2] {
+            assert crawl.requests[i] == "CONNECT shop.example:443 HTTP/1.1\r\nHost: shop.example:443\r\n$LOGIN\r\n\r\n"
+        }
+        assert crawl.requests[1].starts_with("tunnel: GET /page/1 HTTP/1.1\r\n")
+        assert crawl.requests[3].starts_with("tunnel: POST /form HTTP/1.1\r\n")
+        assert crawl.requests[3].ends_with("\r\n\r\ncolor=blue")
+        for i in [1u64, 3] {
+            assert !has_login(crawl.requests[i])
+            assert !std.text.ascii_lower_str(crawl.requests[i]).contains("proxy-")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a tunnel doesn't excuse a certificate that nobody vouches for" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawl = crawl_through(.Serve, pages(["https://shop.example/"]))?
+        assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 }
+        assert crawl.requests.len() == 1
+        assert !has_login(recorded(crawl.context)[0])
+    }
+}
+
+@timeout(ms: 20000)
+test "a login with commas, a plus and escapes reaches the proxy decoded" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let login = "groups-DEMO+OTHER,session-a.b_c~1,country-US:made%20up%40pass%2Fword%3A1%25%2B"
+        // groups-DEMO+OTHER,session-a.b_c~1,country-US:made up@pass/word:1%+
+        let header = "\r\nProxy-Authorization: Basic Z3JvdXBzLURFTU8rT1RIRVIsc2Vzc2lvbi1hLmJfY34xLGNvdW50cnktVVM6bWFkZSB1cEBwYXNzL3dvcmQ6MSUr\r\n"
+        let crawl = crawl_through(.Serve, pages(["http://shop.example/page/1", "https://shop.example/"]), 1, login)?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+        assert crawl.requests.len() == 3
+        assert crawl.requests[0].contains(header)
+        assert crawl.requests[1].contains(header)
+        assert !crawl.requests[2].contains("Proxy-Authorization")
+        assert recorded(crawl.context) == ["Page 1 via ${crawl.label}", "Behind TLS via ${crawl.label}"]
+    }
+}
+
+/// One page with one retry allowed: how often the proxy was asked, and the error.
+priv fn failure_through(mode: ProxyMode, url: str) -> (u64, crawlee.CrawlStats, str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let crawl = crawl_through(mode, pages([url.clone()]))?
+    let errors = recorded(crawl.context)
+    assert errors.len() == 1
+    assert errors[0].contains(crawl.label)
+    assert !has_login(errors[0])
+    (crawl.requests.len(), crawl.stats, errors[0].clone())
+}
+
+@timeout(ms: 30000)
+test "a request is tried again after any failure of its proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let again = crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+        for url in ["http://shop.example/", "https://shop.example/"] {
+            for status in ["407 Proxy Authentication Required", "502 Bad Gateway", "504 Gateway Timeout"] {
+                let (asked, stats, error) = failure_through(.Answer(http_reply(status, "text/plain", "user:secret")), url)?
+                assert asked == 2 && stats == again
+                assert error.contains(status[0..3])
+            }
+            let (dropped, dropped_stats, _) = failure_through(.Hang, url)?
+            assert dropped == 2 && dropped_stats == again
+        }
+        let (forbidden, forbidden_stats, _) = failure_through(.Answer(http_reply("403 Forbidden", "text/plain", "")), "https://shop.example/")?
+        assert forbidden == 2 && forbidden_stats == again
+        let (cut, cut_stats, _) = failure_through(.Cut, "https://shop.example/")?
+        assert cut == 2 && cut_stats == again
+        // An incomplete page isn't handed on as a whole one.
+        let (short, short_stats, _) = failure_through(.Answer("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"), "http://shop.example/")?
+        assert short == 2 && short_stats == again
+    }
+}
+
+/// A port that refuses connections, because nobody listens there any more.
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+@timeout(ms: 20000)
+test "a dead proxy is never bypassed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move site)
+        let port = std.sys.Net.local_port(site)?
+        let dead = closed_port()?
+        for robots in [false, true] {
+            let options = crawlee.HttpCrawlerOptions {
+                client: LOCAL, timeout_ms: 2000, max_request_retries: 1, respect_robots_txt: robots,
+                proxies: .Some(local_proxies(["http://user:secret@127.0.0.1:$dead"])?)
+            }
+            for scheme in ["http", "https"] {
+                let url = "$scheme://127.0.0.1:$port/page/1"
+                for concurrency in [1u64, 3] {
+                    let router = crawlee.Router.new<crawlee.HttpContext>()
+                    router.add_default_handler(save_title_and_proxy)
+                    let crawler = crawlee.HttpCrawler.new(move router, options)
+                    crawler.on_failed(note_failure)
+                    let context = crawlee.Context.new()
+                    let _ = context.add_requests(pages([url.clone()]))
+                    let stats = crawler.run_concurrent(mut context, concurrency)
+                    assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+                    assert recorded(context)[0].contains("http://127.0.0.1:$dead")
+                    assert !has_login(recorded(context)[0])
+                }
+                let .Err(error) = try crawlee.download(crawlee.Request.new(url), options, 1024) { _ => true } else { assert false; continue }
+                assert !has_login("$error")
+            }
+        }
+        std.sys.Net.set_nonblocking(site, true)?
+        match try std.sys.Net.accept(site) {
+            .Err(error) => assert error.kind is .WouldBlock
+            .Ok(peer) => {
+                std.sys.Net.close_quiet(move peer)
+                assert false
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a proxy function with an invalid URL fails the request for good and without its login" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let crawler = proxy_crawler(crawlee.ProxyConfiguration.from_function(broken_proxy_function))
+        let context = crawlee.Context.new()
+        let _ = context.add_requests(pages(["http://shop.example/"]))
+        assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1 }
+        assert recorded(context)[0].contains("doesn't start with http://")
+        assert !has_login(recorded(context)[0])
+    }
+}
+
+@timeout(ms: 20000)
+test "the address rules for proxies and for pages are separate" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // A proxy on loopback needs its own permission, whatever the pages may do.
+        let rotation = crawlee.ProxyRotation.new()
+        let strict = rotation.pick(crawlee.ProxyConfiguration.new(["http://user:secret@127.0.0.1:9"])?)
+        let .Err(refused) = try crawlee.fetch("http://shop.example/", 1000, LOCAL, 10, .Some(strict)) else { assert false; return }
+        assert refused is .Request { kind: .PrivateAddress { .. }, .. }
+        assert !has_login("$refused")
+        // And that permission doesn't open private pages, which the proxy might reach.
+        let allowed = Option.Some(rotation.pick(local_proxies(["http://127.0.0.1:9"])?))
+        let plain = http.ClientFetchConfig { allow_http: true }
+        for host in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "[::1]", "localhost", "LOCALHOST.", "a.localhost"] {
+            assert (try crawlee.fetch("http://$host/", 1000, plain, 10, allowed)) is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+        }
+        let strict_pages = http.ClientFetchConfig {}
+        assert (try crawlee.fetch("http://shop.example/", 1000, strict_pages, 10, allowed)) is .Err(.Request { kind: .Insecure, .. })
+    }
+}
+
+@timeout(ms: 20000)
+test "a POST through the proxy keeps its headers and payload and is never sent twice" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let request = crawlee.Request.new("http://shop.example/page/3")
+        request.method = "POST"
+        request.headers.insert("X-Test", "kept")
+        request.headers.insert("Content-Type", "application/json")
+        request.payload = .Some(r#"{"text":"čaj"}"#)
+        let crawl = crawl_through(.Serve, [request.clone()])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert crawl.requests.len() == 1
+        assert crawl.requests[0].starts_with("POST http://shop.example/page/3 HTTP/1.1\r\n")
+        assert crawl.requests[0].contains("\r\nX-Test: kept\r\n") && crawl.requests[0].contains("\r\nContent-Type: application/json\r\n")
+        assert crawl.requests[0].ends_with(r#"{"text":"čaj"}"#)
+        for mode in [ProxyMode.Hang, ProxyMode.Answer(http_reply("502 Bad Gateway", "text/plain", ""))] {
+            let failed = crawl_through(mode, [request.clone()])?
+            assert failed.requests.len() == 1
+            assert failed.stats == crawlee.CrawlStats { requests_failed: 1 }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a request can't bring a proxy login of its own, with or without a proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let request = crawlee.Request.new("http://127.0.0.1:$port/data")
+        request.headers.insert("proxy-AUTHORIZATION", "Basic dXNlcjpzZWNyZXQ=")
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+        let crawler = local_crawler(save_and_follow)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([request.clone()])
+        scope {
+            let site = fork { run_proxy(listener, .Serve)? }
+            let stats = crawler.run(mut context)
+            let download = try crawlee.download(request, options, 10) { _ => true }
+            stop_proxy(port)
+            let direct = site.join()?
+            assert direct.is_empty()
+            assert stats == crawlee.CrawlStats { requests_failed: 1 }
+            assert download is .Err(.Permanent(_))
+        }
+        for url in ["http://shop.example/data", "https://shop.example/data"] {
+            request.url = url.clone()
+            let crawl = crawl_through(.Serve, [request.clone()])?
+            assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 }
+            assert crawl.requests.is_empty()
+            assert recorded(crawl.context)[0].contains("Proxy-Authorization comes from the proxy URL")
+            assert !has_login(recorded(crawl.context)[0])
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a login that the proxy refuses doesn't block another login at the same address" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let crawler = proxy_crawler(local_proxies(["http://wrong:secret@127.0.0.1:$port", "http://user:secret@127.0.0.1:$port"])?, true)
+        let context = crawlee.Context.new()
+        // One origin in one batch, so both requests need the same robots.txt.
+        let _ = context.add_requests(pages(["http://shop.example/page/1", "http://shop.example/page/2"]))
+        scope {
+            let proxy = fork { run_proxy(listener, .OnlyUser)? }
+            let stats = crawler.run_concurrent(mut context, 2)
+            stop_proxy(port)
+            let requests = proxy.join()?
+            // Only the first request needs its retry, which takes the other login.
+            assert stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+            assert [path_of(request) for request in requests] == ["/robots.txt", "/robots.txt", "/page/2", "/page/1"]
+            assert recorded(context) == ["Page 2 via http://127.0.0.1:$port", "Page 1 via http://127.0.0.1:$port"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a download goes through the proxy, with its limit, however the response ends" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = crawlee.HttpCrawlerOptions {
+            client: http.ClientFetchConfig { allow_http: true }, timeout_ms: 2000,
+            proxies: .Some(local_proxies(["http://user:secret@127.0.0.1:$port"])?)
+        }
+        let request = crawlee.Request.new("http://files.example/report")
+        let endings = [
+            "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n4;x=y\r\ndefg\r\n0\r\n\r\n",
+            "Content-Length: 7\r\n\r\nabcdefg",
+            "Connection: close\r\n\r\nabcdefg"
+        ]
+        for ending in endings {
+            let output = std.bytes.Bytes.new()
+            scope {
+                let proxy = fork { run_proxy(listener, .Answer("HTTP/1.1 200 OK\r\n$ending"))? }
+                let whole = try crawlee.download(request, options, 7) { part =>
+                    output.push_bytes(part)
+                    true
+                }
+                let too_small = try crawlee.download(request, options, 6) { _ => true }
+                let cancelled = try crawlee.download(request, options, 7) { _ => false }
+                stop_proxy(port)
+                let requests = proxy.join()?
+                let info = whole?
+                assert info.bytes_written == 7 && info.status == 200
+                assert output.to_str()? == "abcdefg"
+                assert too_small is .Err(.Permanent(_))
+                assert cancelled is .Err(.Permanent { message: "Download cancelled by sink" })
+                assert requests.len() == 3
+                for head in requests {
+                    assert head.starts_with("GET http://files.example/report HTTP/1.1\r\n") && head.contains(LOGIN)
+                }
+            }
+        }
+    }
+}
+
+/// Keeps which session came with which proxy.
+priv fn save_session_and_proxy(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let .Some(session) = context.session else { return .Err(.Permanent { message: "no session" }) }
+    let proxy = context.page.proxy.clone() ?? "nothing"
+    context.push_data(std.json.Value.Str("${session.id()} $proxy"))
+    .Ok(())
+}
+
+priv fn pooled_crawler(
+    urls: [str],
+    max_pool_size: u64,
+    robots: bool,
+    handler: fn(crawlee.Request, mut crawlee.HttpContext) -> Result<(), crawlee.RouteError>,
+) -> crawlee.HttpCrawler fails { crawlee.InvalidProxy } {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(handler)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        proxies: .Some(local_proxies(urls)?), timeout_ms: 2000, max_request_retries: 1, respect_robots_txt: robots,
+        client: http.ClientFetchConfig { allow_http: true },
+        // Zero stands for no pool.
+        session_pool: if max_pool_size == 0 { .None } else { .Some(crawlee.SessionPoolOptions { max_pool_size }) }
+    })
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+@timeout(ms: 60000)
+test "a session keeps its proxy for all its pages, and new sessions take the next one" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for proxy_count in 1u64..4 {
+            for max_pool_size in 1u64..5 {
+                for concurrency in [1u64, 4] {
+                    // The login tells the proxies apart, and the test proxy sees it.
+                    let urls = ["http://proxy$n:secret@127.0.0.1:$port" for n in 0..proxy_count]
+                    let crawler = pooled_crawler(urls, max_pool_size, false, save_session_and_proxy)?
+                    let context = crawlee.Context.new()
+                    // Two runs with the same context share the sessions.
+                    for first in [0u64, 10] {
+                        let _ = context.add_requests(pages(["http://shop.example/${first + n}" for n in 0..10]))
+                        scope {
+                            let proxy = fork { run_proxy(listener, .Answer(http_reply("200 OK", "text/plain", "")))? }
+                            let stats = crawler.run_concurrent(mut context, concurrency)
+                            stop_proxy(port)
+                            let requests = proxy.join()?
+                            assert stats == crawlee.CrawlStats { requests_finished: 10 }
+                            let used: Set<str> = Set.new()
+                            for request in requests {
+                                for line in request.split("\r\n") {
+                                    if line.starts_with("Proxy-Authorization: ") { let _ = used.insert(line.clone()) }
+                                }
+                            }
+                            assert used.len() <= std.num.min(proxy_count, max_pool_size)
+                        }
+                    }
+                    let sessions = context.sessions.sessions.len()
+                    assert sessions == max_pool_size
+                    let numbers = [session.proxy_number ?? 99 for session in context.sessions.sessions]
+                    numbers.sort()
+                    assert numbers == [n for n in 0..max_pool_size]
+                }
+            }
+        }
+    }
+}
+
+/// Crawls four pages with one good proxy and one that fails, and expects every page after at most one
+/// retry. `None` is a proxy that isn't there, and concurrency zero stands for autoscaling.
+priv fn crawl_around(mode: Option<ProxyMode>, scheme: str, bad_first: bool, max_pool_size: u64, robots: bool, concurrency: u64)
+    needs { std.test.Asserts, std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let good = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move good)
+    let bad = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move bad)
+    let good_port = std.sys.Net.local_port(good)?
+    let bad_port = std.sys.Net.local_port(bad)?
+    // Without a mode nobody listens at the bad proxy.
+    let dead_port = closed_port()?
+    let failing = if mode is .None { dead_port } else { bad_port }
+    let good_url = "http://user:secret@127.0.0.1:$good_port"
+    let bad_url = "http://user:secret@127.0.0.1:$failing"
+    let urls = if bad_first { [bad_url, good_url] } else { [good_url, bad_url] }
+    let crawler = pooled_crawler(urls, max_pool_size, robots, save_title_and_proxy)?
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["$scheme://shop.example/page/$n" for n in 0..4]))
+    let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 3 })
+    let stats = scope {
+        let working = fork { run_proxy(good, .Serve)? }
+        let broken = fork { run_proxy(bad, mode ?? .Hang)? }
+        let result = if concurrency == 0 { crawler.run_autoscaled(mut context, mut pool) } else { crawler.run_concurrent(mut context, concurrency) }
+        stop_proxy(good_port)
+        stop_proxy(bad_port)
+        let asked = working.join()
+        let refused = broken.join()?
+        let _ = asked?
+        assert refused.is_empty() == (mode is .None || result.retries == 0)
+        result
+    }
+    assert stats == crawlee.CrawlStats { requests_finished: 4, retries: stats.retries }
+    // Only a single session with the good proxy never meets the bad one.
+    assert (stats.retries == 0) == (!bad_first && max_pool_size == 1)
+    for row in recorded(context) { assert row.ends_with(" via http://127.0.0.1:$good_port") }
+    if max_pool_size > 0 { assert context.sessions.sessions.len() <= max_pool_size }
+    // Nothing stays behind: no failure of a finished request, and no session with the bad proxy.
+    assert context.proxies.failed.len() == 0
+    let bad_slot = if bad_first { 0u64 } else { 1u64 }
+    for session in context.sessions.sessions { assert (session.proxy_number ?? bad_slot) % 2 != bad_slot }
+}
+
+@timeout(ms: 120000)
+test "a retry after a proxy failed takes another proxy, with and without sessions" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Test, http.LiteralLookup, std.sys.SystemFs } {
+        std.sys.TlsRoots.TestControl.set_der([test_authority()?])
+        let refusal = http_reply("407 Proxy Authentication Required", "text/plain", "")
+        for bad_first in [true, false] {
+            for max_pool_size in [0u64, 1, 2, 3, 8] {
+                for concurrency in [0u64, 1, 2, 3] {
+                    for robots in [false, true] {
+                        crawl_around(.Some(.Answer(refusal.clone())), "http", bad_first, max_pool_size, robots, concurrency)?
+                        crawl_around(.Some(.Hang), "http", bad_first, max_pool_size, robots, concurrency)?
+                        crawl_around(.None, "http", bad_first, max_pool_size, robots, concurrency)?
+                    }
+                    crawl_around(.Some(.Answer(refusal.clone())), "https", bad_first, max_pool_size, false, concurrency)?
+                    crawl_around(.Some(.Cut), "https", bad_first, max_pool_size, true, concurrency)?
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a POST through a proxy that fails isn't sent again, but its session is retired" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for method in ["POST", "PATCH"] {
+            for concurrency in [1u64, 2] {
+                let request = crawlee.Request.new("http://shop.example/form")
+                request.method = method.clone()
+                request.payload = .Some("color=blue")
+                let urls = ["http://user:secret@127.0.0.1:$port", "http://other:secret@127.0.0.1:$port"]
+                let crawler = pooled_crawler(urls, 1, false, save_title_and_proxy)?
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([request])
+                scope {
+                    let proxy = fork { run_proxy(listener, .Answer(http_reply("407 Proxy Authentication Required", "text/plain", "")))? }
+                    let stats = crawler.run_concurrent(mut context, concurrency)
+                    stop_proxy(port)
+                    let requests = proxy.join()?
+                    assert requests.len() == 1
+                    assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                    assert context.sessions.sessions.is_empty()
+                    assert context.proxies.failed.len() == 0
+                }
+            }
+        }
+    }
+}
+
+/// Stops the crawl at its first page, and lets the second run go on.
+priv fn stop_once(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if context.page.url.ends_with("/stop") { return .Err(.Critical { message: "stop" }) }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "a critical error in the same batch doesn't hide that a proxy failed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for robots in [false, true] {
+            for max_pool_size in [2u64, 5] {
+                let urls = ["http://user:secret@127.0.0.1:$port", "http://wrong:secret@127.0.0.1:$port"]
+                let crawler = pooled_crawler(urls, max_pool_size, robots, stop_once)?
+                let context = crawlee.Context.new()
+                let _ = context.add_requests(pages(["http://one.example/stop", "http://two.example/page/1"]))
+                scope {
+                    let proxy = fork { run_proxy(listener, .OnlyUser)? }
+                    let stats = crawler.run_concurrent(mut context, 2)
+                    stop_proxy(port)
+                    let _ = proxy.join()?
+                    assert stats == crawlee.CrawlStats { critical_error: .Some("stop") }
+                    // The session with the wrong login is gone, and the request won't get that login again.
+                    assert [session.proxy_number ?? 99 for session in context.sessions.sessions] == [0u64]
+                    assert context.proxies.failed.len() == 1
+                }
+            }
+        }
+    }
+}

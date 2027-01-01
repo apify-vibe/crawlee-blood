@@ -10,6 +10,8 @@ pub struct Page {
     pub body: str
     /// Empty if the response isn't HTML or XML.
     pub document: crawlee.html.Document
+    /// The proxy that the page came through, as `http://host:port` without user name and password.
+    pub proxy: Option<str> = .None
 }
 
 /// What a handler of an `HttpCrawler` works with.
@@ -47,6 +49,28 @@ pub struct HttpCrawlerOptions {
     pub session_pool: Option<SessionPoolOptions> = .None
     /// Plain HTTP and private addresses are refused unless this allows them.
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
+    /// Send everything through these proxies. Each attempt uses one for the page and its redirects.
+    /// Sessions keep theirs, otherwise the proxies take turns. See `lookup_proxy` for robots.txt.
+    pub proxies: Option<ProxyConfiguration> = .None
+}
+
+/// What fetching a page needs from `HttpCrawlerOptions`. Workers can't share those, because the
+/// proxies can hold a function.
+@derive(Copy)
+priv struct HopOptions {
+    timeout_ms: u64
+    max_redirects: u32
+    respect_robots_txt: bool
+    client: http.ClientFetchConfig
+}
+
+priv fn hop_options(options: HttpCrawlerOptions) -> HopOptions {
+    HopOptions {
+        timeout_ms: options.timeout_ms,
+        max_redirects: options.max_redirects,
+        respect_robots_txt: options.respect_robots_txt,
+        client: options.client
+    }
 }
 
 /// Fetches and parses each request, then gives it to the router's handler.
@@ -96,8 +120,8 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
 }
 
 /// Crawls within the configured limits. Timeouts, lost connections, answers that aren't valid HTTP,
-/// server errors (5xx) and a status that means blocked (401 or 403) are retried. Errors that stay, such as an invalid
-/// URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
+/// server errors (5xx), failures of a proxy and a status that means blocked (401 or 403) are retried.
+/// Errors that stay, such as an invalid URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
 /// see `RouteError.RateLimited`. POST and PATCH are never retried, even when
 /// rate limited. Handlers see every other status, 404 too.
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
@@ -122,11 +146,15 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
         let started = std.sys.Clock.now()
         note_start(mut pacer, request.url, started)
         let attempt = begin_request_attempt(mut context, mut request, started)
+        let hop = hop_options(crawler.options)
         let session: Option<SessionUse> = .None
-        let loaded: Result<Page, RouteError> = match try wire_request(request, crawler.options) {
+        let loaded: Result<Page, RouteError> = match try wire_request(request, hop) {
             .Ok(wire) => {
-                session = take_session(mut context, crawler.options)
-                try load_wire(wire, crawler.options, mut session)
+                let Route { session: taken, proxy } = take_route(mut context, crawler.options, request.unique_key)
+                session = taken
+                let result = try load_wire(wire, hop, proxy, mut session)
+                note_proxy(mut context, crawler.options, request.unique_key, proxy, result)
+                result
             }
             .Err(error) => .Err(error.clone())
         }
@@ -263,12 +291,18 @@ priv fn drive_batches(
         let dispatch_start = if measure { std.sys.Clock.now() } else { 0u64 }
         let refused: Vec<(u64, Option<u64>)> = []
         for attempt in move attempts {
-            let Attempt { started, session, loaded, reused_robots_error } = move attempt
+            let Attempt { started, session, proxy, loaded, reused_robots_error } = move attempt
             let req_attempt = req_attempts[i].clone()
+            if loaded is .Some(result) { note_proxy(mut context, config, batch[i].unique_key, proxy, result) }
             if stats.critical_error is .Some(_) {
-                // The handler doesn't run, so nobody judges the page, but its cookies count.
+                // The handler doesn't run, so nobody judges the page, but its cookies count, and so
+                // does a proxy that failed.
+                let verdict: Result<(), RouteError> = match loaded {
+                    .Some(.Err(.Session(message))) => .Err(.Session { message: message.clone() })
+                    _ => .Err(.Critical { message: "interrupted" })
+                }
                 let interrupted = return_session(mut context, move session)
-                keep_session(mut context, move interrupted, .Err(.Critical { message: "interrupted" }))
+                keep_session(mut context, move interrupted, verdict)
                 let status_code: Option<u16> = if reused_robots_error {
                     .None
                 } else {
@@ -369,18 +403,21 @@ priv fn drive_batches(
 priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    // Only the caller can take sessions, and only requests that go out get one.
-    let wires = [try wire_request(request, config) for request in batch]
-    let sessions: Vec<Option<SessionUse>> = []
-    for wire in wires { sessions.push(if wire is .Ok(_) { take_session(mut context, config) } else { .None }) }
+    // Only the caller can take sessions and proxies, and only requests that go out get them.
+    let hop = hop_options(config)
+    let wires = [try wire_request(request, hop) for request in batch]
+    let routes: Vec<Route> = []
+    for i in 0..batch.len() {
+        routes.push(if wires[i] is .Ok(_) { take_route(mut context, config, batch[i].unique_key) } else { Route {} })
+    }
     std.tasks.for_n_bounded<Attempt>(batch.len(), batch.len()) { i =>
         match wires[i] {
             .Err(error) => Attempt { loaded: .Some(.Err(error.clone())) }
             .Ok(wire) => {
-                let session = sessions[i].clone()
+                let Route { session, proxy } = routes[i].clone()
                 let started = std.sys.Clock.now()
-                let loaded = try load_wire(wire.clone(), config, mut session)
-                Attempt { started: .Some(started), session, loaded: .Some(loaded) }
+                let loaded = try load_wire(wire.clone(), hop, proxy, mut session)
+                Attempt { started: .Some(started), session, proxy, loaded: .Some(loaded) }
             }
         }
     }
@@ -391,6 +428,7 @@ priv struct Attempt {
     /// The last hop's start time. None until the transport takes the request.
     started: Option<u64> = .None
     session: Option<SessionUse> = .None
+    proxy: Option<Proxy> = .None
     /// `None` if robots.txt forbids the page.
     loaded: Option<Result<Page, RouteError>> = .None
     /// True when `loaded` reuses an earlier robots.txt lookup error in the same batch.
@@ -452,13 +490,13 @@ priv fn error_status_code(error: RouteError) -> Option<u16> {
     }
 }
 
-priv fn load_wire(move wire: http.ClientRequest, options: HttpCrawlerOptions, mut session: Option<SessionUse>) -> Page
+priv fn load_wire(move wire: http.ClientRequest, options: HopOptions, proxy: Option<Proxy>, mut session: Option<SessionUse>) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
     let hops: u32 = 0
     loop {
-        match move page_hop(wire, options, hops, mut session)? {
+        match move page_hop(wire, options, proxy, hops, mut session)? {
             .Page(page) => return page
             .Redirect(next) => wire = next
         }

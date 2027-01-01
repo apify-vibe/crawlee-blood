@@ -1,0 +1,223 @@
+/// Which proxy a session and a retry get, without a network and with every size that fits in a loop.
+namespace crawlee
+
+priv fn numbered_proxies(count: u64) -> ProxyConfiguration {
+    ProxyConfiguration { urls: ["http://p$n.example" for n in 0..count] }
+}
+
+/// A pool size of zero stands for no pool.
+priv fn proxied(config: ProxyConfiguration, max_pool_size: u64, max_usage_count: u64 = 50) -> HttpCrawlerOptions {
+    let pool: Option<SessionPoolOptions> = if max_pool_size == 0 { .None } else { .Some(SessionPoolOptions { max_pool_size, max_usage_count }) }
+    HttpCrawlerOptions { session_pool: pool, proxies: .Some(config.clone()) }
+}
+
+priv struct ProxyAttempt {
+    key: str
+    session: Option<SessionUse>
+    proxy: Option<Proxy>
+}
+
+priv fn start_attempt(mut context: Context, options: HttpCrawlerOptions, key: str) -> ProxyAttempt needs { std.sys.Clock, std.sys.Random } {
+    let Route { session, proxy } = take_route(mut context, options, key)
+    ProxyAttempt { key: key.clone(), session, proxy }
+}
+
+/// Ends the attempt as the crawler does, with a page or with a proxy that failed.
+priv fn end_attempt(mut context: Context, options: HttpCrawlerOptions, move attempt: ProxyAttempt, is_ok: bool) needs { std.sys.Clock } {
+    let ProxyAttempt { key, session, proxy } = move attempt
+    let failure = RouteError.Session { message: "refused" }
+    if !is_ok { note_proxy(mut context, options, key, proxy, .Err(failure.clone())) }
+    if is_ok { let _ = context.proxies.failed.remove(key) }
+    let returned = return_session(mut context, move session)
+    keep_session(mut context, move returned, if is_ok { .Ok(()) } else { .Err(failure) })
+}
+
+priv fn url_of(attempt: ProxyAttempt) -> str {
+    let .Some(proxy) = attempt.proxy else { return "" }
+    proxy.url.clone()
+}
+
+test "a session has one proxy until it leaves the pool, for every size of pool and list" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for count in 1u64..5 {
+            for max_pool_size in 1u64..5 {
+                for batch in 1u64..4 {
+                    let options = proxied(numbered_proxies(count), max_pool_size, 7)
+                    let context = Context.new()
+                    let proxy_by_session: Map<str, str> = Map.new()
+                    // More uses than the first sessions have.
+                    for _ in 0..40 {
+                        let attempts = [start_attempt(mut context, options, "key") for _ in 0..batch]
+                        for attempt in move attempts {
+                            let url = url_of(attempt)
+                            let .Some(used) = attempt.session else { assert false; return }
+                            let id = used.session.id()
+                            if proxy_by_session.get_cloned_str(id) is .Some(known) {
+                                assert known == url
+                            } else {
+                                // Each new session has the next proxy.
+                                assert url == "http://p${proxy_by_session.len() % count}.example"
+                                proxy_by_session.insert(id, url.clone())
+                            }
+                            end_attempt(mut context, options, move attempt, true)
+                        }
+                    }
+                    assert proxy_by_session.len() > max_pool_size
+                    assert context.sessions.sessions.len() <= max_pool_size
+                }
+            }
+        }
+    }
+}
+
+priv fn url_from_arguments(session_id: Option<str>, number: u64) -> str {
+    match session_id {
+        .Some(id) => "http://$id-$number.example"
+        .None => "http://any-$number.example"
+    }
+}
+
+test "a proxy function gets the id and the number of the session, or the next number" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let config = ProxyConfiguration.from_function(url_from_arguments)
+        let context = Context.new()
+        for _ in 0..3 {
+            let attempt = start_attempt(mut context, proxied(config, 1), "key")
+            let .Some(used) = attempt.session else { assert false; return }
+            assert url_of(attempt) == "http://${used.session.id()}-0.example"
+            end_attempt(mut context, proxied(config, 1), move attempt, true)
+        }
+        for number in 1..4 {
+            assert url_of(start_attempt(mut context, proxied(config, 0), "key")) == "http://any-$number.example"
+        }
+    }
+}
+
+test "a request never gets a proxy that failed for it while another is left" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let failures: u64 = 0
+        for count in 2u64..5 {
+            for max_pool_size in 0u64..5 {
+                for batch in 1u64..5 {
+                    // Each bit of the mask is a broken proxy. At least one works.
+                    for broken in 1u64..(1u64 << count.to_u32()) - 1 {
+                        let options = proxied(numbered_proxies(count), max_pool_size)
+                        let context = Context.new()
+                        let queue = ["r$n" for n in 0..8]
+                        let attempts_by_key: Map<str, Vec<str>> = Map.new()
+                        while !queue.is_empty() {
+                            let size = std.num.min(batch, queue.len())
+                            let keys = queue.slice(0, size)
+                            queue = queue.slice(size, queue.len())
+                            let attempts = [start_attempt(mut context, options, key) for key in keys]
+                            if max_pool_size > 0 { assert context.sessions.sessions.len() <= max_pool_size }
+                            for attempt in move attempts {
+                                let url = url_of(attempt)
+                                let key = attempt.key.clone()
+                                let tried = attempts_by_key.get_cloned_str(key) ?? []
+                                assert !tried.contains(url)
+                                tried.push(url.clone())
+                                attempts_by_key.insert(key.clone(), tried)
+                                let slot = std.num.parse_u64(url["http://p".len()..url.len() - ".example".len()]) ?? 99
+                                let works = (broken >> slot.to_u32()) & 1 == 0
+                                end_attempt(mut context, options, move attempt, works)
+                                if !works {
+                                    failures += 1
+                                    queue.push(key)
+                                }
+                            }
+                        }
+                        assert attempts_by_key.len() == 8
+                        assert context.proxies.failed.len() == 0
+                    }
+                }
+            }
+        }
+        assert failures > 0
+    }
+}
+
+test "after every proxy failed a request goes round again, and the pool stays small" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for count in 1u64..5 {
+            for max_pool_size in 0u64..4 {
+                let options = proxied(numbered_proxies(count), max_pool_size)
+                let context = Context.new()
+                let urls: Vec<str> = []
+                for _ in 0..3 * count {
+                    let attempt = start_attempt(mut context, options, "key")
+                    urls.push(url_of(attempt))
+                    end_attempt(mut context, options, move attempt, false)
+                    assert context.sessions.sessions.is_empty()
+                }
+                let first_round: Set<str> = Set.new()
+                for i in 0..count { assert first_round.insert(urls[i].clone()) }
+                if count > 1 { for i in 1..urls.len() { assert urls[i] != urls[i - 1] } }
+            }
+        }
+    }
+}
+
+test "a session goes on with the list of the crawler that uses it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let context = Context.new()
+        let attempt = start_attempt(mut context, proxied(numbered_proxies(2), 1), "key")
+        end_attempt(mut context, proxied(numbered_proxies(2), 1), move attempt, true)
+        let other = ProxyConfiguration { urls: ["http://other.example"] }
+        assert url_of(start_attempt(mut context, proxied(other, 1), "key")) == "http://other.example"
+        let none = HttpCrawlerOptions { session_pool: .Some(SessionPoolOptions { max_pool_size: 1 }) }
+        assert start_attempt(mut context, none, "key").proxy is .None
+    }
+}
+
+test "a robots lookup uses the proxy that a new session gets, and doesn't take its turn" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for count in 1u64..5 {
+            for max_pool_size in 0u64..4 {
+                let options = proxied(numbered_proxies(count), max_pool_size)
+                let context = Context.new()
+                let attempts = if max_pool_size == 0 { 5u64 } else { max_pool_size }
+                for n in 0..attempts {
+                    for _ in 0..3 {
+                        let .Some(lookup) = lookup_proxy(context, options, "key") else { assert false; return }
+                        assert lookup.url == "http://p${n % count}.example"
+                    }
+                    assert url_of(start_attempt(mut context, options, "key")) == "http://p${n % count}.example"
+                }
+                // A failed lookup passes the turn on, for this request and for others.
+                let .Some(lookup) = lookup_proxy(context, options, "key") else { assert false; return }
+                note_proxy(mut context, options, "key", .Some(lookup.clone()), .Err(.Session { message: "refused" }))
+                for key in ["key", "other"] {
+                    let .Some(next) = lookup_proxy(context, options, key) else { assert false; return }
+                    assert (next.url == lookup.url) == (count == 1)
+                }
+            }
+        }
+        assert lookup_proxy(Context.new(), HttpCrawlerOptions {}, "key") is .None
+    }
+}
+
+test "in a full pool without a working proxy a new session replaces the least useful" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for max_pool_size in 1u64..5 {
+            for worst in 0..max_pool_size {
+                let options = proxied(numbered_proxies(2), max_pool_size)
+                let context = Context.new()
+                for i in 0..max_pool_size {
+                    let _ = start_attempt(mut context, options, "other")
+                    context.sessions.sessions[i].proxy_number = .Some(2 * i)
+                    context.sessions.sessions[i].error_score = if i == worst { 2.0 } else { 1.0 }
+                }
+                let replaced = context.sessions.sessions[worst].id()
+                context.proxies.failed.insert("key", ["http://p0.example"])
+                let attempt = start_attempt(mut context, options, "key")
+                assert url_of(attempt) == "http://p1.example"
+                let ids = [session.id() for session in context.sessions.sessions]
+                assert ids.len() == max_pool_size && !ids.contains(replaced)
+                // Other requests can still have any of them.
+                end_attempt(mut context, options, move attempt, true)
+                assert context.sessions.sessions.len() == max_pool_size
+            }
+        }
+    }
+}

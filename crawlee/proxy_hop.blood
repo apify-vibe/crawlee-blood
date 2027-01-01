@@ -1,0 +1,432 @@
+/// One request through an HTTP proxy. pkg/http has no proxy support, so this writes the request
+/// itself, with the full URL for an http page, and through a CONNECT tunnel for an https page.
+/// Parsing, sockets and TLS come from the public parts of pkg/http and pkg/tls.
+namespace crawlee
+
+priv const MAX_INTERIM_REPLIES: u64 = 8
+
+/// The connection to the proxy.
+priv struct ProxyStream {
+    socket: http.Socket
+    /// TLS with the page's server, once the tunnel is open.
+    session: Option<tls.Conn> = .None
+    /// The start of a TLS record that isn't complete yet.
+    sealed: Vec<u8> = []
+}
+
+/// A response whose head has arrived. `next_chunk` reads the body.
+priv struct ProxyReply {
+    stream: ProxyStream
+    status: u16
+    headers: http.ClientHeaders
+    framing: http.BodyFraming
+    decoder: http.ChunkedDecoder
+    /// Bytes after the head that haven't been handed out.
+    rx: std.bytes.Bytes
+    /// How much of the body has been handed out.
+    taken: u64 = 0
+    total_at: u64
+}
+
+/// The whole response to `request` through `proxy`.
+priv fn send_through(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Proxy) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    let reply = open_through(request, config, proxy)?
+    defer close_reply(move reply)
+    let body: Vec<u8> = []
+    while next_chunk(mut reply, request, proxy)? is .Some(chunk) { body.push_bytes(chunk.view_of()) }
+    http.ClientResponse { status: reply.status, headers: reply.headers.clone(), body, method: request.method, url: request.url.clone() }
+}
+
+/// Sends `request` to `proxy` and never anywhere else. A page's host name goes to the proxy and
+/// isn't looked up here, so `allow_private_ips` of `config` covers only hosts that are written as
+/// an address, and localhost.
+priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Proxy) -> ProxyReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    let url = http.parse_url(request.url) catch { _ => fail hop_error(request, .InvalidUrl { detail: "not an HTTP URL" }) }
+    let name = tls.ServerName.parse(url.host) catch { _ => fail hop_error(request, .InvalidUrl { detail: "invalid host" }) }
+    if url.scheme is .Http && !config.allow_http { fail hop_error(request, .Insecure) }
+    if !config.allow_private_ips && is_private_host(url.host, name) {
+        fail hop_error(request, .PrivateAddress { host: url.host.clone(), addr: url.host.clone() })
+    }
+    let endpoint = proxy_endpoint(proxy) catch {
+        InvalidProxy { reason } => fail hop_error(request, .InvalidUrl { detail: "the proxy URL $reason" })
+    }
+    let started = std.sys.Clock.now()
+    let total_at = deadline_after(started, request.timeout.total_ms, u64.MAX)
+    let connect_at = deadline_after(started, request.timeout.connect_ms, total_at)
+    let fd = dial_proxy(request, proxy, endpoint, connect_at)?
+    let socket = http.Socket.from_fd(move fd) catch { error => fail lost(request, proxy, .Io { fault: error }) }
+    let stream = ProxyStream { socket }
+    errdefer close_stream(move stream)
+    if url.scheme is .Https {
+        open_tunnel(mut stream, request, url, name, proxy, endpoint, connect_at) catch { error => fail unreachable_by(error) }
+    }
+    let bytes = request_bytes(request, url, endpoint)?
+    let rx = std.bytes.Bytes.new()
+    let head_at = deadline_after(std.sys.Clock.now(), request.timeout.headers_ms, total_at)
+    let answer = try ask(mut stream, mut rx, request, proxy, bytes.view_of(), head_at, total_at)
+    // Outside a tunnel a proxy that hangs up without a word has refused. A slow answer can be the page's.
+    if url.scheme is .Http && rx.is_empty() && std.sys.Clock.now() < head_at {
+        if answer is .Err(error) { fail unreachable_by(error) }
+    }
+    let head = answer?
+    // Outside a tunnel these come from a proxy. A page's own server has no reason to send them.
+    if url.scheme is .Http && (head.status == 407 || head.status == 502 || head.status == 504) {
+        fail proxy_refusal(request, proxy, head.status)
+    }
+    if head.framing is .Sized { len } && len > request.max_response_bytes { fail too_large(request, head.status, len) }
+    let headers = http.ClientHeaders.new()
+    for line in head.headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? fail bad_reply(request, proxy)
+        headers.append(line[0..colon].clone(), line[colon + 1..].trim().clone()) catch { _ => fail bad_reply(request, proxy) }
+    }
+    ProxyReply { stream, status: head.status, headers, framing: head.framing, decoder: http.ChunkedDecoder.new(), rx, total_at }
+}
+
+priv fn ask(
+    mut stream: ProxyStream,
+    mut rx: std.bytes.Bytes,
+    request: http.ClientRequest,
+    proxy: Proxy,
+    bytes: [u8],
+    head_at: u64,
+    total_at: u64,
+) -> http.ReplyHead
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { http.ClientError }
+{
+    send(mut stream, bytes, total_at) catch { error => fail lost(request, proxy, error) }
+    read_head(mut stream, mut rx, request, proxy, request.method is .Head, head_at)?
+}
+
+/// The next part of the body, or `None` after the last one.
+priv fn next_chunk(mut reply: ProxyReply, request: http.ClientRequest, proxy: Proxy) -> Option<std.bytes.Bytes>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { http.ClientError }
+{
+    let max = request.max_response_bytes
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        match reply.framing {
+            .Empty => return .None
+            .Sized { len } => {
+                if reply.taken == len { return .None }
+                let count = std.num.min(reply.rx.len(), len - reply.taken)
+                chunk.push_bytes(reply.rx.view_of()[0..count])
+                drop_front(mut reply.rx, count)
+            }
+            .Chunked => {
+                if reply.decoder.is_done() { return .None }
+                let used = reply.decoder.feed_bounded(reply.rx.view_of(), mut chunk, max) catch {
+                    http.BodyTooLarge { len, .. } => fail too_large(request, reply.status, len)
+                    _ => fail bad_reply(request, proxy)
+                }
+                drop_front(mut reply.rx, used)
+            }
+            .UntilClose => {
+                chunk.push_bytes(reply.rx.view_of())
+                reply.rx.clear()
+            }
+        }
+        reply.taken += chunk.len()
+        if reply.taken > max { fail too_large(request, reply.status, reply.taken) }
+        if !chunk.is_empty() { return .Some(chunk) }
+        if reply.framing is .Chunked && reply.decoder.is_done() { return .None }
+        let idle_at = deadline_after(std.sys.Clock.now(), request.timeout.idle_ms, reply.total_at)
+        let more = receive_bytes(mut reply.stream, mut reply.rx, idle_at) catch { error => fail lost(request, proxy, error) }
+        if !more {
+            if reply.framing is .UntilClose { return .None }
+            fail lost(request, proxy, .Truncated { at: .Connected })
+        }
+    }
+}
+
+priv fn close_reply(move reply: ProxyReply) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } {
+    let ProxyReply { stream, .. } = move reply
+    close_stream(move stream)
+}
+
+priv fn close_stream(move stream: ProxyStream) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } {
+    let ProxyStream { socket, session, .. } = move stream
+    if move session is .Some(ended) { tls.Tls.close(move ended) }
+    socket.close_before(0)
+}
+
+/// For an https page the proxy only connects the two ends. The login stays out of the tunnel.
+priv fn open_tunnel(
+    mut stream: ProxyStream,
+    request: http.ClientRequest,
+    url: http.Url,
+    name: tls.ServerName,
+    proxy: Proxy,
+    endpoint: ProxyEndpoint,
+    connect_at: u64,
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { http.ClientError }
+{
+    let target = "${url.host}:${url.port}"
+    write(mut stream.socket, "CONNECT $target HTTP/1.1\r\nHost: $target${login_line(endpoint)}\r\n\r\n", connect_at) catch {
+        error => fail lost(request, proxy, error)
+    }
+    let rx = std.bytes.Bytes.new()
+    let answer = read_head(mut stream, mut rx, request, proxy, false, connect_at)?
+    if answer.status < 200 || answer.status > 299 { fail proxy_refusal(request, proxy, answer.status) }
+    stream.sealed.push_bytes(rx.view_of())
+    start_tls(mut stream, name, connect_at) catch { error => fail lost(request, proxy, error) }
+}
+
+priv fn start_tls(mut stream: ProxyStream, name: tls.ServerName, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { tls.Error }
+{
+    let random = std.sys.Random.bytes(32) catch { error => fail .Io { fault: std.sys.io_of(error.code, "random") } }
+    let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.system()?)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let session = tls.Tls.open_client(name, roots, ["http/1.1"], [], [], tls.array32(random), now)?
+    errdefer tls.Tls.close(move session)
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(session, mut stream.sealed, mut tx)?
+        write(mut stream.socket, tx, deadline)?
+        if !(step is .NeedMore) { break }
+        if !fill(mut stream.socket, mut stream.sealed, deadline)? { fail .Truncated { at: .Connected } }
+    }
+    let before = std.mem.replace<Option<tls.Conn>>(mut stream.session, .Some(move session))
+    if move before is .Some(older) { tls.Tls.close(move older) }
+}
+
+/// Reads bytes from the socket into `sealed`. False at the end of the stream.
+priv fn fill(mut socket: http.Socket, mut sealed: Vec<u8>, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { tls.Error }
+{
+    let chunk = std.bytes.Bytes.new()
+    if !read(mut socket, mut chunk, deadline)? { return false }
+    sealed.push_bytes(chunk.view_of())
+    true
+}
+
+priv fn read(mut socket: http.Socket, mut into: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { tls.Error }
+{
+    let count = socket.read(mut into, http.CLIENT_READ_CHUNK_BYTES, deadline) catch {
+        std.sys.IoError { kind, path } => fail .Io { fault: std.sys.IoError { kind, path: path.clone() } }
+        error => fail error
+    }
+    count > 0
+}
+
+priv fn write(mut socket: http.Socket, data: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { tls.Error }
+{
+    socket.write_all(data, deadline) catch {
+        std.sys.IoError { kind, path } => fail .Io { fault: std.sys.IoError { kind, path: path.clone() } }
+        error => fail error
+    }
+}
+
+/// Writes to the page's server: inside the tunnel if there is one.
+priv fn send(mut stream: ProxyStream, data: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { tls.Error }
+{
+    let .Some(session) = stream.session else { return write(mut stream.socket, data, deadline)? }
+    let tx: Vec<u8> = []
+    tls.Tls.seal(session, data, mut tx)?
+    write(mut stream.socket, tx, deadline)?
+}
+
+/// Appends the next readable bytes to `rx`, decrypted inside a tunnel. False at the end.
+priv fn receive_bytes(mut stream: ProxyStream, mut rx: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { tls.Error }
+{
+    let .Some(session) = stream.session else { return read(mut stream.socket, mut rx, deadline)? }
+    while true {
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let opened = tls.Tls.open_record(session, mut stream.sealed, mut plain, mut tx)?
+        write(mut stream.socket, tx, deadline)?
+        rx.push_bytes(plain.view_of())
+        match opened {
+            .Data => if !plain.is_empty() { return true }
+            .Handled => ()
+            .PeerClosed => return false
+            // Without the closing message of TLS, somebody may have cut the page short.
+            .NeedMore => if !fill(mut stream.socket, mut stream.sealed, deadline)? { fail .Truncated { at: .Connected } }
+        }
+    }
+    false
+}
+
+/// Reads up to the end of the response's head and leaves what follows in `rx`.
+priv fn read_head(
+    mut stream: ProxyStream,
+    mut rx: std.bytes.Bytes,
+    request: http.ClientRequest,
+    proxy: Proxy,
+    head_only: bool,
+    deadline: u64,
+) -> http.ReplyHead
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { http.ClientError }
+{
+    let scanned: u64 = 0
+    let interim: u64 = 0
+    while interim <= MAX_INTERIM_REPLIES && rx.len() <= http.MAX_REPLY_HEAD {
+        if (try http.scan_head(rx.view_of(), mut scanned)) is .Ok(end) {
+            let head = http.parse_reply_head(rx.view_of()[0..end], head_only) catch { _ => fail bad_reply(request, proxy) }
+            drop_front(mut rx, end)
+            if head.status >= 200 || head.status == 101 { return head }
+            scanned = 0
+            interim += 1
+            continue
+        }
+        let more = receive_bytes(mut stream, mut rx, deadline) catch { error => fail lost(request, proxy, error) }
+        if !more { fail lost(request, proxy, .Truncated { at: .Connected }) }
+    }
+    fail bad_reply(request, proxy)
+}
+
+/// Connects to the first address of the proxy that answers. All of them have to be allowed.
+priv fn dial_proxy(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup }
+    fails { http.ClientError }
+{
+    let addresses = http.HostLookup.resolve(endpoint.host) catch {
+        _ => fail hop_error(request, .Dns { host: endpoint.host.clone(), detail: "no address for proxy $proxy" })
+    }
+    let targets: Vec<std.sys.SocketAddr> = []
+    for address in addresses {
+        if !proxy.allow_private_ips && http.is_private(address) {
+            fail hop_error(request, .PrivateAddress { host: "proxy $proxy", addr: address.clone() })
+        }
+        match http.parse_ip(address) {
+            .Some(.V4 { addr }) => targets.push(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_bits(addr)), endpoint.port))
+            .Some(.V6 { hi, lo }) => targets.push(std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr { hi, lo }), endpoint.port))
+            .None => ()
+        }
+    }
+    for i in 0..targets.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let share = (deadline - now) / (targets.len() - i)
+        let timeout = std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
+        if (try std.sys.Net.connect(targets[i], .Some(timeout))) is .Ok(fd) { return fd }
+    }
+    fail hop_error(request, .Connect { detail: "can't connect to proxy $proxy" })
+}
+
+/// The bytes that pkg/http sends without a proxy. For an http page the proxy also needs the full
+/// URL, and its login if it has one.
+priv fn request_bytes(request: http.ClientRequest, url: http.Url, endpoint: ProxyEndpoint) -> std.bytes.Bytes fails { http.ClientError } {
+    let lines = ""
+    for header in request.headers.entries() {
+        // It would end up at the page's server.
+        if std.text.ascii_lower_str(header.name) == "proxy-authorization" { continue }
+        let value = std.text.from_utf8_slice(header.value.view_of()) catch {
+            _ => fail hop_error(request, .InvalidUrl { detail: "header ${header.name} isn't UTF-8" })
+        }
+        lines.push("${header.name}: $value\r\n")
+    }
+    if !request.headers.contains("Content-Type") && request.body.default_content_type() is .Some(kind) {
+        lines.push("Content-Type: $kind\r\n")
+    }
+    let head = http.format_request_head(request.method, url, "*/*", lines, request.body.len(), false) catch {
+        _ => fail hop_error(request, .InvalidUrl { detail: "the request has an invalid URL or header" })
+    }
+    let bytes = std.bytes.Bytes.new()
+    if url.scheme is .Http {
+        let line_end = head.find("\r\n") ?? head.len()
+        bytes.push_str("${http.method_name(request.method)} ${http.url_text(url)} HTTP/1.1${login_line(endpoint)}")
+        bytes.push_str(head[line_end..])
+    } else {
+        bytes.push_str(head)
+    }
+    match request.body {
+        .Empty => ()
+        .Text { data } | .Json { data } => bytes.push_str(data)
+        .Bytes { data } => bytes.push_bytes(data.view_of())
+    }
+    bytes
+}
+
+priv fn login_line(endpoint: ProxyEndpoint) -> str {
+    let .Some(value) = endpoint.authorization else { return "" }
+    "\r\nProxy-Authorization: $value"
+}
+
+/// `ms` after `from`, but not later than `latest`. Zero means no limit, as in pkg/http.
+priv fn deadline_after(from: u64, ms: u64, latest: u64) -> u64 {
+    if ms == 0 { latest } else { std.num.min(from + to_ns(ms), latest) }
+}
+
+priv fn drop_front(mut bytes: std.bytes.Bytes, count: u64) {
+    let rest = bytes.view_of()[count..].to_vec()
+    bytes.clear()
+    bytes.push_bytes(rest.view_of())
+}
+
+/// `name` is the host in lower case without a dot at the end.
+priv fn is_private_host(host: str, name: tls.ServerName) -> bool {
+    if name is .Dns { name: domain } { return domain == "localhost" || domain.ends_with(".localhost") }
+    http.is_private(host.replace("[", "").replace("]", ""))
+}
+
+priv fn hop_error(request: http.ClientRequest, move kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method: request.method, url: request.url.clone(), kind }
+}
+
+/// Another attempt can work, also after a wrong login, because it can take another proxy.
+priv fn proxy_refusal(request: http.ClientRequest, proxy: Proxy, status: u16) -> http.ClientError {
+    hop_error(request, .Connect { detail: "proxy $proxy answered with status $status" })
+}
+
+/// A connection that broke or made no sense before the page's server was reached is the fault of the
+/// proxy. A bad certificate isn't.
+priv fn unreachable_by(error: http.ClientError) -> http.ClientError {
+    match error {
+        .Request { method, url, kind: .Transport { detail } } => .Request { method, url: url.clone(), kind: .Connect { detail: detail.clone() } }
+        .Response { method, url, kind: .Malformed { detail }, .. } => .Request { method, url: url.clone(), kind: .Connect { detail: detail.clone() } }
+        _ => error.clone()
+    }
+}
+
+priv fn too_large(request: http.ClientRequest, status: u16, seen: u64) -> http.ClientError {
+    http.ClientError.Response {
+        method: request.method, url: request.url.clone(), status, headers: http.ClientHeaders.new(), body: [],
+        kind: .BodyTooLarge { seen, max: request.max_response_bytes }
+    }
+}
+
+priv fn bad_reply(request: http.ClientRequest, proxy: Proxy) -> http.ClientError {
+    http.ClientError.Response {
+        method: request.method, url: request.url.clone(), status: 0, headers: http.ClientHeaders.new(), body: [],
+        kind: .Malformed { detail: "invalid response through proxy $proxy" }
+    }
+}
+
+/// What a broken connection means for a retry. Only a fault in TLS itself stays.
+priv fn lost(request: http.ClientRequest, proxy: Proxy, error: tls.Error) -> http.ClientError {
+    match error {
+        .Io { fault } => {
+            let reason = if fault.kind is .TimedOut { "timed out" } else { "was lost" }
+            hop_error(request, .Transport { detail: "the connection through proxy $proxy $reason" })
+        }
+        .Truncated { .. } => hop_error(request, .Transport { detail: "the connection through proxy $proxy ended early" })
+        .Cert { .. } => hop_error(request, .Tls { kind: .BadCert, detail: "through proxy $proxy: $error" })
+        .Alert { .. } | .Protocol { .. } | .Disabled => {
+            hop_error(request, .Tls { kind: .Handshake, detail: "through proxy $proxy: $error" })
+        }
+    }
+}

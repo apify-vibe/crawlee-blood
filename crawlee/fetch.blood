@@ -2,24 +2,57 @@ namespace crawlee
 
 /// GET with redirects. The timeout applies to each hop. HTTP errors such as 404
 /// return a response so handlers can inspect the status, headers and body.
+/// With a proxy every hop goes through it, and none goes out directly.
 /// The experiment uses BLOOD's unaudited TLS implementation to avoid native
 /// dependencies. Never use it for production traffic.
-pub fn fetch(url: str, timeout_ms: u64 = 30_000, config: http.ClientFetchConfig = http.ClientFetchConfig {}, max_redirects: u32 = 10) -> http.ClientResponse
+pub fn fetch(
+    url: str,
+    timeout_ms: u64 = 30_000,
+    config: http.ClientFetchConfig = http.ClientFetchConfig {},
+    max_redirects: u32 = 10,
+    proxy: Option<Proxy> = .None,
+) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
     let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: timeout_ms })
-    provide { tls.Unaudited, http.ClientFetch(config) } {
-        http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?
-    }
+    send_with_redirects(move request, config, max_redirects, proxy)?
 }
 
-/// Sends one request and returns whatever it answers, redirects too.
-priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig) -> http.ClientResponse
+/// Sends one request without following redirects, through `proxy` if there is one.
+priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy> = .None) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    provide { tls.Unaudited, http.ClientFetch(config) } {
-        http.Client.execute(request)?
+    provide { tls.Unaudited } {
+        if proxy is .Some(through) { return send_through(request, config, through)? }
+    }
+    provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
+}
+
+priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>)
+    -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError }
+{
+    if proxy is .None {
+        return provide { tls.Unaudited, http.ClientFetch(config) } {
+            http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?
+        }
+    }
+    let hops: u32 = 0
+    loop {
+        let response = send_hop(request, config, proxy)?
+        let location = response.header("location") ?? ""
+        if !http.is_redirect(response.status) || location.is_empty() { return response }
+        if hops >= max_redirects {
+            fail hop_error(request, .TooManyRedirects { max: std.num.min(max_redirects, 255).to_u8() })
+        }
+        let url = http.parse_url(request.url) catch { _ => fail hop_error(request, .InvalidUrl { detail: "not an HTTP URL" }) }
+        let .Some(next) = http.redirect_next_request(response.status, url.scheme, url.host, url.port, location, move request)? else {
+            return response
+        }
+        request = move next
+        hops += 1
     }
 }
