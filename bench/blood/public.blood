@@ -1,0 +1,101 @@
+/// One fresh HttpCrawler per page. With no session, no cookies can carry over.
+namespace examples.public_probe
+
+@derive(std.Json)
+priv struct Observation {
+    utc: str
+    url: str
+    status: Option<u16> = .None
+    elapsed_ms: u64 = 0
+    decoded_bytes: Option<u64> = .None
+    title_ok: Option<bool> = .None
+    result: str = "error"
+}
+
+priv fn check(url: str, robots: bool, client: http.ClientFetchConfig) -> Observation
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if robots {
+        let utc = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%NZ")
+        let start = std.sys.Clock.now()
+        let (status, decoded_bytes, allowed) = crawlee.public_probe_robots(url, client)
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+        let result = if allowed { "allowed" } else { "skip" }
+        return Observation { utc, url: url.clone(), status, decoded_bytes, elapsed_ms, result }
+    }
+    let request = crawlee.Request.new(url)
+    request.headers.insert("User-Agent", "CrawleeBlood")
+    let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { persist_enabled: false })
+    let _ = context.add_requests([move request])
+    let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+        max_requests: 1
+        max_depth: 0
+        max_request_retries: 0
+        max_redirects: 0
+        max_rate_limit_ms: 0
+        timeout_ms: 10_000
+        client
+    })
+    let utc = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%NZ")
+    let row = Observation { utc, url: url.clone() }
+    let start = std.sys.Clock.now()
+    let stats = crawler.run_with_handler(mut context, 1) { _, visit =>
+        row.decoded_bytes = .Some(visit.page.body.len())
+        if visit.page.status == 200 && visit.page.url == url {
+            let titles = visit.page.document.select("title") ?? []
+            let ok = !titles.is_empty() && !visit.page.document.text(titles[0]).trim().is_empty()
+            row.title_ok = .Some(ok)
+            row.result = if ok { "ok" } else { "missing-title" }
+        }
+        .Ok(())
+    }
+    let end = std.sys.Clock.now()
+    row.elapsed_ms = (end - start) / 1_000_000
+    let snapshot = context.statistics.snapshot(end)
+    for code in snapshot.requests_with_status_code.keys_view() { row.status = .Some(code) }
+    if stats.requests_finished != 1 || stats.retries != 0 { row.result = "error" }
+    row
+}
+
+priv fn probe(origins: [str], client: http.ClientFetchConfig) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let first = true
+    let passed = true
+    for origin in origins {
+        // Explicit seeds let us pace robots too and fail closed on every non-200.
+        for robots in [true, false] {
+            if !first { std.time.sleep(std.time.seconds(5)) }
+            first = false
+            let url = if robots { "$origin/robots.txt" } else { "$origin/" }
+            let row = check(url, robots, client)
+            std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
+            if row.result != "allowed" && row.result != "ok" { passed = false; break }
+        }
+    }
+    if passed { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let args = std.os.args()
+        if args == ["--live"] {
+            return provide { http.DnsLookup } {
+                probe(["https://books.toscrape.com", "https://quotes.toscrape.com"], http.ClientFetchConfig {})?
+            }
+        }
+        // The offline test harness supplies ports only, never hostnames or URLs.
+        if (args.len() != 2 && args.len() != 3) || args[0] != "--loopback" { return 2 }
+        let origins: Vec<str> = []
+        for i in 1..args.len() {
+            let port: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(n) = port else { return 2 }
+            if n == 0 || n > 65535 { return 2 }
+            origins.push("http://127.0.0.1:$n")
+        }
+        provide { http.LiteralLookup } {
+            probe(origins, http.ClientFetchConfig { allow_http: true, allow_private_ips: true })?
+        }
+    }
+}

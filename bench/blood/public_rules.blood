@@ -1,0 +1,34 @@
+/// Compiled beside crawlee/robots.blood only for this benchmark. Use the same
+/// parser as the crawler, but don't treat a failed robots lookup as permission.
+namespace crawlee
+
+/// Use HttpCrawler's single-hop transport before any page charset conversion.
+pub fn public_probe_robots(url: str, client: http.ClientFetchConfig) -> (Option<u16>, Option<u64>, bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let .Ok(request) = try identified_get(url, 10_000) else { return (.None, .None, false) }
+    accept_compressed(mut request)
+    let .Ok(response) = move try send_hop(request, client) else { return (.None, .None, false) }
+    let status = Option.Some(response.status)
+    if response.status != 200 { return (status, .None, false) }
+    // decoded skips empty bodies. An empty wire body cannot contain a gzip stream.
+    if response.body.is_empty() && response.headers.contains("Content-Encoding") {
+        return (status, .None, false)
+    }
+    let .Ok(policy) = move try decoded(move response, 524_288) else { return (status, .None, false) }
+    let size = Option.Some(policy.body.len())
+    let types = policy.headers.entries().to_vec().filter { h => std.text.ascii_lower_str(h.name) == "content-type" }
+    if types.len() != 1 { return (status, size, false) }
+    let kind = std.text.ascii_lower_str(policy.headers.get("content-type") ?? "")
+    let parts = kind.split(";")
+    if parts[0].trim() != "text/plain" || parts.len() > 2 { return (status, size, false) }
+    if parts.len() == 2 {
+        let param = parts[1].trim()
+        if param != "charset=utf-8" && param != "charset=\"utf-8\"" { return (status, size, false) }
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(policy.body.view_of()) else { return (status, size, false) }
+    if text.contains("\u{0}") || text.contains("\u{fffd}") { return (status, size, false) }
+    let rules = parse_robots(text, ROBOTS_AGENT, true)
+    // Skip rather than shorten a requested delay.
+    (status, size, rules.crawl_delay_ms <= 5000 && robots_allowed(rules, "/"))
+}
