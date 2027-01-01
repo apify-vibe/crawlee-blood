@@ -255,8 +255,9 @@ priv fn drive_batches(
                     }
                 }
                 .None => {
-                    let unused = return_session(mut context, move session)
-                    keep_session(mut context, move unused, .Ok(()))
+                    // Only a redirect to a forbidden page gets here with a session.
+                    let skipped = return_session(mut context, move session)
+                    keep_session(mut context, move skipped, .Err(.Skipped { message: "robots.txt" }))
                     finish(mut context, batch[i])
                     stats.requests_skipped += 1
                 }

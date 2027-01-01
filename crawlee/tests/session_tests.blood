@@ -360,6 +360,7 @@ priv fn cookie_response(path: str, seen: u64, away: str) -> str {
         "/login" => redirect_with("/home", "user=ann; Path=/")
         "/logout" => redirect_with("/home", "user=; Path=/; Max-Age=0")
         "/away" => redirect_with("$away/landing", "trip=1")
+        "/out" => redirect_with("/private", "out=1; Path=/")
         "/loop" => redirect_with("/loop", "turn=1")
         "/landing" => redirect_with("$away/back", "theirs=1; Path=/")
         "/blocked" | "/denied" => if seen == 0 { reply_with("403 Forbidden", "mark=1; Path=/") } else { reply_with("200 OK", "") }
@@ -776,6 +777,22 @@ test "batch size, pool size, use limit and the order of the seeds don't change w
                         assert cookies.contains("a=1") && cookies.contains("c=1")
                     }
                 }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a redirect to a forbidden page keeps its cookie and doesn't change the score" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for paths in [["/bad", "/out"], ["/out", "/bad"]] {
+            for concurrency in [1u64, 2, 8] {
+                let (crawl, _) = crawl_with_sessions(paths, 1, concurrency, true)?
+                assert pages_in(crawl.hits).len() == 2
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+                let session = crawl.context.sessions.sessions[0]
+                assert session.error_score() == 1.0 && session.usage_count() == 2
+                assert session.cookie_header("http://127.0.0.1/") == .Some("out=1")
             }
         }
     }
