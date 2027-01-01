@@ -21,8 +21,9 @@ priv struct QueuedRequest {
     first: Option<Request> = .None
     /// Waiting after a 429. A fresh seed may pass it on restart.
     postponed: bool = false
-    /// Added to the front of the queue while still waiting. Cleared once fetched or reclaimed.
-    forefront: bool = false
+    /// Monotonic sequence number for pending or in-progress forefront entries (> 0; higher fetches
+    /// first). Preserved across fetch/interruption and cleared to 0 on reclaim or mark_handled.
+    forefront_seq: u64 = 0
 }
 
 /// Requests in first-in, first-out order, each `unique_key` once. Handled requests stay known, so
@@ -33,6 +34,8 @@ pub struct RequestQueue {
     /// Positions in `entries` that wait to be fetched.
     priv pending: std.VecDeque<u64>
     priv handled: u64
+    /// Next sequence number assigned to a forefront entry.
+    priv next_forefront: u64 = 1
     /// A link to a seed that has not reached the queue yet must use the seed's data.
     priv seeds: Map<str, Request> = Map.new()
     priv handoff: Option<RequestList> = .None
@@ -82,8 +85,15 @@ priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64,
         return add_at_depth(mut queue, move seed, 0, forefront)
     }
     let entry = queue.entries.len()
+    let forefront_seq = if forefront {
+        let seq = queue.next_forefront
+        queue.next_forefront += 1
+        seq
+    } else {
+        0u64
+    }
     queue.entry_by_key.insert(request.unique_key.clone(), entry)
-    queue.entries.push(QueuedRequest { request, state: .Pending, depth, forefront })
+    queue.entries.push(QueuedRequest { request, state: .Pending, depth, forefront_seq })
     if forefront {
         queue.pending.push_front(entry)
     } else {
@@ -98,13 +108,13 @@ pub fn RequestQueue.fetch_next(mut queue: RequestQueue) -> Option<Request> {
     let .Some(entry) = queue.pending.pop_front() else { return .None }
     queue.entries[entry].state = .InProgress
     queue.entries[entry].postponed = false
-    queue.entries[entry].forefront = false
     .Some(queue.entries[entry].request.clone())
 }
 
 pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fails { NotInProgress } {
     let entry = entry_in_progress(queue, request.unique_key)?
     queue.entries[entry].state = .Handled
+    queue.entries[entry].forefront_seq = 0
     queue.handled += 1
 }
 
@@ -117,7 +127,7 @@ pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fail
         queue.entries[entry].first = .Some(before)
     }
     queue.entries[entry].state = .Pending
-    queue.entries[entry].forefront = false
+    queue.entries[entry].forefront_seq = 0
     if front { queue.pending.push_front(entry) } else { queue.pending.push_back(entry) }
 }
 

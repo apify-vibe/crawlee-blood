@@ -73,7 +73,7 @@ priv fn end_writes(mut context: Context, start: Checkpoint, outcome: Result<(), 
     while context.requests.entries.len() > start.requests {
         let last = context.requests.entries.len() - 1
         let _ = context.requests.entry_by_key.remove(context.requests.entries[last].request.unique_key)
-        let removed = if context.requests.entries[last].forefront {
+        let removed = if context.requests.entries[last].forefront_seq > 0 {
             context.requests.pending.pop_front()
         } else {
             context.requests.pending.pop_back()

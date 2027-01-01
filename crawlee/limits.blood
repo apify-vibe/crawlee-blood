@@ -63,8 +63,27 @@ priv fn defer_interrupted(mut limits: RunLimits, mut context: Context, request: 
 
 priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
     while limits.postponed.pop_front() is .Some(index) { context.requests.pending.push_back(index) }
-    limits.deferred.reverse()
-    for index in limits.deferred { context.requests.pending.push_front(index) }
+    // Keep all forefront entries ahead of regular entries, newest forefront first,
+    // while restoring deferred regular entries ahead of later regular entries.
+    let forefront: Vec<u64> = []
+    let regular: Vec<u64> = []
+    for index in limits.deferred {
+        if context.requests.entries[index].forefront_seq > 0 {
+            forefront.push(index)
+        } else {
+            regular.push(index)
+        }
+    }
+    while context.requests.pending.pop_front() is .Some(index) {
+        if context.requests.entries[index].forefront_seq > 0 {
+            forefront.push(index)
+        } else {
+            regular.push(index)
+        }
+    }
+    forefront.sort_by_key { index => u64.MAX - context.requests.entries[index].forefront_seq }
+    for index in forefront { context.requests.pending.push_back(index) }
+    for index in regular { context.requests.pending.push_back(index) }
     limits.deferred = []
     context.child_depth = .Some(0)
     context.queued_retries = 0

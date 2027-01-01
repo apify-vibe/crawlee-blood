@@ -1,0 +1,334 @@
+/// Internal unit tests for `EnqueueLinksOptions` and `HttpContext.enqueue_links_with`
+/// (in `namespace crawlee` to construct `HttpContext` with its private `Sender`).
+namespace crawlee
+
+priv fn el_ctx(request_url: str, page_url: str, html: str) -> HttpContext {
+    let page = Page {
+        url: page_url.clone()
+        status: 200
+        headers: http.ClientHeaders.new()
+        body: html.clone()
+        document: crawlee.html.parse(html)
+    }
+    HttpContext {
+        crawl: Context.new()
+        request_url: request_url.clone()
+        page
+        sender: Sender { hop: hop_options(HttpCrawlerOptions {}), proxy: .None, policies: Map.new() }
+    }
+}
+
+priv fn el_unit_drain_requests(context: Context) -> Vec<Request> {
+    let queue = context.requests.clone()
+    let out: Vec<Request> = []
+    while queue.fetch_next() is .Some(req) {
+        out.push(req)
+    }
+    out
+}
+
+priv fn el_unit_drain_urls(context: Context) -> Vec<str> {
+    [req.url.clone() for req in el_unit_drain_requests(context)]
+}
+
+// --- Strategies, schemes, and base URL / redirect anchor ---
+
+test "enqueue_links_with honors all four strategies including two-part public suffixes and drops non-HTTP(S)" {
+    let html = r#"
+        <a href="https://shop.example.co.uk/a">same origin</a>
+        <a href="http://shop.example.co.uk/b">diff scheme</a>
+        <a href="https://shop.example.co.uk:8443/c">diff port</a>
+        <a href="https://blog.example.co.uk/d">subdomain same domain</a>
+        <a href="https://other.co.uk/e">different registrable domain under co.uk</a>
+        <a href="https://external.org/f">other host</a>
+        <a href="mailto:hi@example.co.uk">mail</a>
+        <a href="javascript:void(0)">js</a>
+        <a href="data:text/plain,hi">data</a>
+        <a href="ftp://shop.example.co.uk/file">ftp</a>
+        <a href="tel:+1234567890">tel</a>
+        <a href="">empty</a>
+        <a href="   ">spaces</a>
+        <a href="http://[bad">malformed</a>
+        <a>missing href</a>
+    "#
+    let anchor = "https://shop.example.co.uk/start"
+
+    let same_origin = el_ctx(anchor, anchor, html)
+    assert same_origin.enqueue_links_with(EnqueueLinksOptions { strategy: .SameOrigin }) == 1
+    assert el_unit_drain_urls(same_origin.crawl) == ["https://shop.example.co.uk/a"]
+
+    let same_hostname = el_ctx(anchor, anchor, html)
+    assert same_hostname.enqueue_links_with(EnqueueLinksOptions { strategy: .SameHostname }) == 3
+    assert el_unit_drain_urls(same_hostname.crawl) == [
+        "https://shop.example.co.uk/a",
+        "http://shop.example.co.uk/b",
+        "https://shop.example.co.uk:8443/c",
+    ]
+
+    let same_domain = el_ctx(anchor, anchor, html)
+    assert same_domain.enqueue_links_with(EnqueueLinksOptions { strategy: .SameDomain }) == 4
+    assert el_unit_drain_urls(same_domain.crawl) == [
+        "https://shop.example.co.uk/a",
+        "http://shop.example.co.uk/b",
+        "https://shop.example.co.uk:8443/c",
+        "https://blog.example.co.uk/d",
+    ]
+
+    let all = el_ctx(anchor, anchor, html)
+    assert all.enqueue_links_with(EnqueueLinksOptions { strategy: .All }) == 6
+    assert el_unit_drain_urls(all.crawl) == [
+        "https://shop.example.co.uk/a",
+        "http://shop.example.co.uk/b",
+        "https://shop.example.co.uk:8443/c",
+        "https://blog.example.co.uk/d",
+        "https://other.co.uk/e",
+        "https://external.org/f",
+    ]
+}
+
+test "enqueue_links_with resolves relative hrefs against base_url or page.url while anchoring strategy on request_url" {
+    let html = r#"
+        <base href="/ignored-when-overridden/">
+        <a href="rel">rel</a>
+        <a href="https://first.example/back">back</a>
+    "#
+    // Redirected from first.example to second.example.
+    let redirected = el_ctx("https://first.example/start", "https://second.example/dir/page", html)
+    // Default SameHostname keeps only links back to request_url's host; relative link resolves to second.example and drops.
+    assert redirected.enqueue_links_with(EnqueueLinksOptions {}) == 1
+    assert el_unit_drain_urls(redirected.crawl) == ["https://first.example/back"]
+
+    // Strategy All keeps the relative link resolved via <base href> on page.url.
+    let redirected_all = el_ctx("https://first.example/start", "https://second.example/dir/page", html)
+    assert redirected_all.enqueue_links_with(EnqueueLinksOptions { strategy: .All }) == 2
+    assert el_unit_drain_urls(redirected_all.crawl) == [
+        "https://second.example/ignored-when-overridden/rel",
+        "https://first.example/back",
+    ]
+
+    // Explicit base_url overrides page.url and <base href>, while strategy still checks request_url.
+    let overridden = el_ctx("https://first.example/start", "https://second.example/dir/page", html)
+    assert overridden.enqueue_links_with(EnqueueLinksOptions {
+        strategy: .SameHostname
+        base_url: .Some("https://first.example/docs/v2/")
+    }) == 2
+    assert el_unit_drain_urls(overridden.crawl) == [
+        "https://first.example/docs/v2/rel",
+        "https://first.example/back",
+    ]
+
+    // Invalid base_url returns 0 cleanly without panicking.
+    let bad_base = el_ctx("https://first.example/start", "https://first.example/start", html)
+    assert bad_base.enqueue_links_with(EnqueueLinksOptions { base_url: .Some("not a url") }) == 0
+    assert el_unit_drain_urls(bad_base.crawl).is_empty()
+}
+
+// --- Custom CSS selectors ---
+
+test "enqueue_links_with supports custom CSS selectors and returns 0 for invalid selectors" {
+    let html = r#"
+        <nav><a href="/nav-1">N1</a><a href="/nav-2">N2</a></nav>
+        <section class="product">
+            <a href="/prod-1">P1</a>
+            <div><a href="/nested">Nested</a></div>
+            <span>No href</span>
+        </section>
+        <section class="product">
+            <a href="/prod-2">P2</a>
+        </section>
+        <footer><a href="/footer">F</a></footer>
+    "#
+    let url = "https://shop.example/"
+
+    let nav = el_ctx(url, url, html)
+    assert nav.enqueue_links_with(EnqueueLinksOptions { selector: "nav a[href]" }) == 2
+    assert el_unit_drain_urls(nav.crawl) == ["https://shop.example/nav-1", "https://shop.example/nav-2"]
+
+    let direct = el_ctx(url, url, html)
+    assert direct.enqueue_links_with(EnqueueLinksOptions { selector: ".product > a[href]" }) == 2
+    assert el_unit_drain_urls(direct.crawl) == ["https://shop.example/prod-1", "https://shop.example/prod-2"]
+
+    // Selector matching elements without href skips them cleanly.
+    let mixed = el_ctx(url, url, html)
+    assert mixed.enqueue_links_with(EnqueueLinksOptions { selector: ".product > *" }) == 2
+    assert el_unit_drain_urls(mixed.crawl) == ["https://shop.example/prod-1", "https://shop.example/prod-2"]
+
+    // Invalid CSS selectors return 0 without panicking.
+    for bad in ["", "   ", "a >", "[href", "a:hover", "p::before"] {
+        let invalid = el_ctx(url, url, html)
+        assert invalid.enqueue_links_with(EnqueueLinksOptions { selector: bad.clone() }) == 0
+        assert el_unit_drain_urls(invalid.crawl).is_empty()
+    }
+}
+
+// --- Include / exclude globs ---
+
+test "enqueue_links_with applies include and exclude glob filters with exclude precedence" {
+    let html = r#"
+        <a href="/products/tea">1</a>
+        <a href="/products/coffee">2</a>
+        <a href="/products/tea/reviews">3</a>
+        <a href="/blog/news">4</a>
+        <a href="/admin/users">5</a>
+    "#
+    let url = "https://shop.example/"
+
+    let inc_exc = el_ctx(url, url, html)
+    assert inc_exc.enqueue_links_with(EnqueueLinksOptions {
+        include: ["https://shop.example/products/*", "https://shop.example/blog/*"]
+        exclude: ["*/reviews", "*/coffee"]
+    }) == 2
+    assert el_unit_drain_urls(inc_exc.crawl) == [
+        "https://shop.example/products/tea",
+        "https://shop.example/blog/news",
+    ]
+
+    let only_exc = el_ctx(url, url, html)
+    assert only_exc.enqueue_links_with(EnqueueLinksOptions {
+        exclude: ["*/admin/*", "*/reviews"]
+    }) == 3
+    assert el_unit_drain_urls(only_exc.crawl) == [
+        "https://shop.example/products/tea",
+        "https://shop.example/products/coffee",
+        "https://shop.example/blog/news",
+    ]
+
+    let none_match = el_ctx(url, url, html)
+    assert none_match.enqueue_links_with(EnqueueLinksOptions {
+        include: ["*/does-not-exist/*"]
+    }) == 0
+}
+
+// --- Limit with duplicates and already-known keys ---
+
+priv fn el_drop_skip(request: Request) -> Option<Request> {
+    if request.url.ends_with("/skip") { return .None }
+    .Some(request.clone())
+}
+
+test "enqueue_links_with respects limit counting only newly enqueued unique requests" {
+    let html = r#"
+        <a href="/known">known</a>
+        <a href="/skip">skip</a>
+        <a href="/a#one">a1</a>
+        <a href="/a#two">a2</a>
+        <a href="/b">b</a>
+        <a href="/b">b dup</a>
+        <a href="/c">c</a>
+        <a href="/d">d</a>
+    "#
+    let url = "https://shop.example/"
+
+    // limit = 0 enqueues nothing.
+    let zero = el_ctx(url, url, html)
+    assert zero.enqueue_links_with(EnqueueLinksOptions { limit: .Some(0) }) == 0
+    assert el_unit_drain_urls(zero.crawl).is_empty()
+
+    // limit = 1 skips already-known and transform-dropped links.
+    let one = el_ctx(url, url, html)
+    let _ = one.add_requests([Request.new("https://shop.example/known")])
+    assert one.enqueue_links_with(EnqueueLinksOptions {
+        limit: .Some(1)
+        transform: .Some(el_drop_skip)
+    }) == 1
+    assert el_unit_drain_urls(one.crawl) == ["https://shop.example/known", "https://shop.example/a#one"]
+
+    // limit = 2 skips fragment duplicate (/a#two) and exact duplicate (/b) so /a#one and /b both enter.
+    let two = el_ctx(url, url, html)
+    let _ = two.add_requests([Request.new("https://shop.example/known")])
+    assert two.enqueue_links_with(EnqueueLinksOptions {
+        limit: .Some(2)
+        transform: .Some(el_drop_skip)
+    }) == 2
+    assert el_unit_drain_urls(two.crawl) == [
+        "https://shop.example/known",
+        "https://shop.example/a#one",
+        "https://shop.example/b",
+    ]
+
+    // limit larger than available enqueues all remaining unique links.
+    let many = el_ctx(url, url, html)
+    let _ = many.add_requests([Request.new("https://shop.example/known")])
+    assert many.enqueue_links_with(EnqueueLinksOptions {
+        limit: .Some(50)
+        transform: .Some(el_drop_skip)
+    }) == 4
+    assert el_unit_drain_urls(many.crawl) == [
+        "https://shop.example/known",
+        "https://shop.example/a#one",
+        "https://shop.example/b",
+        "https://shop.example/c",
+        "https://shop.example/d",
+    ]
+}
+
+// --- label, user_data, and transform ---
+
+priv fn el_custom_transform(request: Request) -> Option<Request> {
+    if request.url.ends_with("/drop") { return .None }
+    let next = request.clone()
+    if next.url.ends_with("/alias-2") {
+        // Collapse onto the same custom unique_key as /alias-1.
+        next.unique_key = "shared-key"
+    } else if next.url.ends_with("/alias-1") {
+        next.unique_key = "shared-key"
+    }
+    next.method = "POST"
+    next.headers.insert("X-Source", "enqueue")
+    next.label = .Some("TRANSFORMED")
+    .Some(next)
+}
+
+test "enqueue_links_with applies label, user_data, and transform including key rewriting and drops" {
+    let html = r#"
+        <a href="/alias-1">1</a>
+        <a href="/drop">drop</a>
+        <a href="/alias-2">2</a>
+        <a href="/keep">3</a>
+    "#
+    let url = "https://shop.example/"
+    let data = std.json.Value.parse(r#"{"from":"category","page":3}"#)?
+
+    // Without transform: label and cloned user_data land on every queued request.
+    let plain = el_ctx(url, url, html)
+    assert plain.enqueue_links_with(EnqueueLinksOptions {
+        label: .Some("DETAIL")
+        user_data: .Some(data.clone())
+    }) == 4
+    for req in el_unit_drain_requests(plain.crawl) {
+        assert req.label == .Some("DETAIL")
+        assert req.user_data == data
+        assert req.method == "GET"
+    }
+
+    // With transform: sees label + user_data, mutates method/headers/label/unique_key, drops /drop,
+    // and deduplicates the collapsed unique_key before counting toward limit.
+    let transformed = el_ctx(url, url, html)
+    assert transformed.enqueue_links_with(EnqueueLinksOptions {
+        label: .Some("INITIAL")
+        user_data: .Some(data.clone())
+        transform: .Some(el_custom_transform)
+        limit: .Some(2)
+    }) == 2
+    let reqs = el_unit_drain_requests(transformed.crawl)
+    assert reqs.len() == 2
+    assert reqs[0].url == "https://shop.example/alias-1"
+    assert reqs[0].unique_key == "shared-key"
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get_cloned_str("X-Source") == .Some("enqueue")
+    assert reqs[0].label == .Some("TRANSFORMED")
+    assert reqs[0].user_data == data
+    assert reqs[1].url == "https://shop.example/keep"
+    assert reqs[1].unique_key == "https://shop.example/keep"
+    assert reqs[1].label == .Some("TRANSFORMED")
+    assert reqs[1].user_data == data
+
+    // Backwards-compatible enqueue_links keeps same-host + label behavior.
+    let compat_html = r#"<a href="/x">x</a><a href="https://other.example/y">y</a>"#
+    let compat = el_ctx("https://shop.example/start", "https://shop.example/start", compat_html)
+    assert compat.enqueue_links(.Some("CAT")) == 1
+    let compat_reqs = el_unit_drain_requests(compat.crawl)
+    assert compat_reqs.len() == 1
+    assert compat_reqs[0].url == "https://shop.example/x"
+    assert compat_reqs[0].label == .Some("CAT")
+}

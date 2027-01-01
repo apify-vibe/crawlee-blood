@@ -425,19 +425,17 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
         if queue.pending.get(position) is .Some(entry) { is_waiting[entry] = true }
     }
     let state = QueueState {}
-    let forefront_prefix: Vec<u64> = []
-    let regular_start: u64 = 0
-    while regular_start < queue.pending.len() {
-        let .Some(entry) = queue.pending.get(regular_start) else { break }
-        if !queue.entries[entry].forefront { break }
-        forefront_prefix.push(entry)
-        regular_start += 1
+    // Persist every non-handled forefront entry (waiting, deferred, or in-progress) oldest-first
+    // so reload fetches newest-first (highest sequence number first), keeping each key once.
+    let forefront_entries: Vec<u64> = []
+    for index in 0..queue.entries.len() {
+        if queue.entries[index].state != .Handled && queue.entries[index].forefront_seq > 0 {
+            forefront_entries.push(index)
+        }
     }
-    // Forefront entries fetch newest-first (highest sequence number first), so write the leading
-    // forefront prefix from back to front.
-    forefront_prefix.reverse()
-    for entry in forefront_prefix {
-        add_to_forefront_order(mut state, queue.entries[entry].request.unique_key)
+    forefront_entries.sort_by_key { index => queue.entries[index].forefront_seq }
+    for index in forefront_entries {
+        add_to_forefront_order(mut state, queue.entries[index].request.unique_key)
     }
     for index in 0..queue.entries.len() {
         let key = queue.entries[index].request.unique_key
@@ -446,15 +444,19 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
             .InProgress => {
                 // It was fetched before everything that still waits, so it goes first again.
                 state.in_progress_requests.push(key.clone())
-                add_to_order(mut state, key)
+                if queue.entries[index].forefront_seq == 0 { add_to_order(mut state, key) }
             }
             // A running crawl took it from the front because of its limits, and puts it back there.
-            .Pending => if !is_waiting[index] { add_to_order(mut state, key) }
+            .Pending => if !is_waiting[index] && queue.entries[index].forefront_seq == 0 {
+                add_to_order(mut state, key)
+            }
         }
     }
-    for position in regular_start..queue.pending.len() {
+    for position in 0..queue.pending.len() {
         if queue.pending.get(position) is .Some(entry) {
-            add_to_order(mut state, queue.entries[entry].request.unique_key)
+            if queue.entries[entry].forefront_seq == 0 {
+                add_to_order(mut state, queue.entries[entry].request.unique_key)
+            }
         }
     }
     for path in request_files(folder)? {
@@ -506,15 +508,19 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
     let postponed: Option<Vec<str>> = .None
     let order = load_order(storage_dir, mut queue, mut postponed)?
     waiting.sort_by_key { item => order.get_cloned_str(item.0.unique_key) ?? (2, 0) }
+    let forefront_count: u64 = 0
+    for (request, _) in waiting {
+        if order.get_cloned_str(request.unique_key) is .Some((0, _)) { forefront_count += 1 }
+    }
+    let next_seq = forefront_count
     for (request, depth) in move waiting {
-        let is_forefront = match order.get_cloned_str(request.unique_key) {
-            .Some((0, _)) => true
-            _ => false
-        }
+        let is_forefront = order.get_cloned_str(request.unique_key) is .Some((0, _))
         if add_at_depth(mut queue, move request, depth, false) && is_forefront {
-            queue.entries[queue.entries.len() - 1].forefront = true
+            queue.entries[queue.entries.len() - 1].forefront_seq = next_seq
+            next_seq -= 1
         }
     }
+    queue.next_forefront = forefront_count + 1
     if postponed is .Some(keys) { restore_postponed(mut queue, keys) }
     queue
 }

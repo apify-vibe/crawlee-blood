@@ -116,7 +116,9 @@ let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
 - `include` and `exclude` match whole resolved URLs with `*` globs; `exclude`
   wins when both match. `transform` (`fn(Request) -> Option<Request>`) runs
   after `label` and `user_data` are applied and can modify or drop (`.None`)
-  each candidate before deduplication. `limit` counts newly queued requests.
+  each candidate before deduplication. A transform that rewrites `request.url`
+  owns updating `unique_key` and any host or filter checks for the new URL.
+  `limit` counts newly queued requests.
 - `forefront: true` (and `RequestQueue.add_forefront` /
   `Context.add_requests_forefront` / `HttpContext.add_requests_forefront`)
   places new requests at the front of the queue, preserving batch order while
