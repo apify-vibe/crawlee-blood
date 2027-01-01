@@ -535,12 +535,16 @@ pages and finds the same elements as Chromium's `querySelectorAll`. Namespaces,
 `:nth-child(… of …)`, and pseudo-classes for state, such as `:checked`, fail as
 unsupported. `:nth-child()` slows down with thousands of siblings.
 
-The [text decoder](crawlee/charset.blood) checks a byte order mark first,
-then the HTTP charset and finally HTML meta declarations in the first
-1,024 bytes. It supports UTF-8, UTF-16LE/BE, Windows-1250 through 1252 and
-ISO-8859-2. Latin-1 labels use Windows-1252. Missing or unsupported labels
-fall back to UTF-8 with replacement characters. Responses stay compressed
-if the server sends compressed data.
+The [text decoder](crawlee/charset.blood) implements the WHATWG Encoding
+Standard across all 40 encodings and 228 labels: UTF-8, UTF-16LE/BE, all 28
+single-byte encodings, `x-user-defined`, `replacement`, and the CJK multi-byte
+encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`, `EUC-KR`, `GBK`/`gb18030`,
+and `Big5` with HKSCS). It checks a byte order mark first, then the HTTP
+`Content-Type` charset, and finally HTML `<meta>` declarations in the first
+1,024 bytes (mapping UTF-16 labels in `<meta>` to UTF-8 and `x-user-defined`
+to Windows-1252). Missing or unsupported labels fall back to UTF-8 with
+replacement characters. Responses stay compressed if the server sends
+compressed data.
 
 `BrowserCrawler` reuses one
 Chromium tab and passes rendered body text to the handler. The DevTools

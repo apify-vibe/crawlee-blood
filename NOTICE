@@ -23,3 +23,6 @@ Apify API client for Rust (storage client organization)
 https://github.com/apify/apify-client-rust
 
 The BLOOD implementation uses the published Apify API. It includes no Rust source code.
+
+Character encoding tables in `crawlee/charset_tables.blood` implement the
+WHATWG Encoding Standard (https://encoding.spec.whatwg.org/).
