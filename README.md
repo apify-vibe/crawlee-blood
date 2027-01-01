@@ -116,7 +116,7 @@ compressed.
 
 ### Compressed pages
 
-`HttpCrawler` asks for `gzip` and `deflate` and [unpacks](crawlee/decompress.blood)
+`HttpCrawler` asks for `gzip`, `deflate` and `br` and [unpacks](crawlee/decompress.blood)
 pages and `robots.txt` before decoding the text, with and without a proxy.
 Handlers see the headers without `Content-Encoding` and `Content-Length`,
 which describe the compressed bytes. An answer without a body keeps both. An
@@ -130,8 +130,8 @@ which describe the compressed bytes. An answer without a body keeps both. An
 | Another coding, such as `zstd`, or more than five at once | The request fails at once |
 
 `max_decoded_bytes` is 8 MiB by default, which is also the limit for an answer
-on the wire. A `deflate` answer without the zlib header works too, but it has no
-checksum, so damage in it can go unnoticed.
+on the wire. A `deflate` answer without the zlib header works too. Like `br`, it has
+no checksum, so damage in it can go unnoticed.
 
 ### Keep retries from duplicating rows
 

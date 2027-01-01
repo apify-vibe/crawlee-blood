@@ -21,12 +21,14 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
         "/gzip" => packed_answer("200 OK", gzip_line, gzip)
         "/zlib" => packed_answer("200 OK", "Content-Encoding: deflate\r\n", unpacked(ZLIB))
         "/raw" => packed_answer("200 OK", "content-encoding: Deflate\r\n", unpacked(RAW))
+        "/brotli" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI))
         "/stacked" => packed_answer("200 OK", "Content-Encoding: deflate\r\nContent-Encoding: gzip\r\n", unpacked(ZLIB_IN_GZIP))
         "/missing" => packed_answer("404 Not Found", gzip_line, gzip)
         "/cut" => packed_answer("200 OK", gzip_line, gzip[0..if is_first { 100u64 } else { gzip.len() }])
         "/damaged" => packed_answer("200 OK", gzip_line, if is_first { damaged } else { gzip })
         "/always-cut" => packed_answer("200 OK", gzip_line, gzip[0..100])
         "/bomb" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress(Vec.zeroed_u8(20_000_000)))
+        "/brotli-bomb" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI_BOMB))
         "/unknown" => packed_answer("200 OK", "Content-Encoding: compress\r\n", gzip)
         "/empty" => packed_answer("200 OK", gzip_line, "")
         "/no-content" => packed_answer("204 No Content", gzip_line, "")
@@ -139,12 +141,13 @@ priv fn crawl_packed(
 @timeout(ms: 30000)
 test "compressed pages reach the handler as text, one at a time, in parallel and with robots.txt" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        let paths = ["/gzip", "/zlib", "/raw", "/stacked", "/missing", "/moved", "/plain"]
+        let paths = ["/gzip", "/brotli", "/zlib", "/raw", "/stacked", "/missing", "/moved", "/plain"]
         for robots in [false, true] {
             for concurrency in [1u64, 4] {
                 let crawl = crawl_packed([Request.new(path) for path in paths], concurrency, robots)?
-                assert crawl.stats == CrawlStats { requests_finished: 7 }
+                assert crawl.stats == CrawlStats { requests_finished: 8 }
                 assert crawl.rows == [
+                    "brotli 200 Compressed page, 10 links, decoded"
                     "gzip 200 Compressed page, 10 links, decoded"
                     "missing 404 Compressed page, 10 links, decoded"
                     "moved 200 Compressed page, 10 links, decoded"
@@ -154,7 +157,7 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
                     "zlib 200 Compressed page, 10 links, decoded"
                 ]
                 // Every hop asks, robots.txt too.
-                assert crawl.hits.len() == if robots { 9u64 } else { 8u64 }
+                assert crawl.hits.len() == if robots { 10u64 } else { 9u64 }
                 for hit in crawl.hits { assert hit.ends_with(": $ACCEPTED_CODINGS") }
             }
         }
@@ -165,12 +168,13 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
 test "a cut-off or damaged compressed page is tried again, a bomb or an unknown coding isn't" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for concurrency in [1u64, 4] {
-            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/unknown"]
+            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/unknown"]
             let crawl = crawl_packed([Request.new(path) for path in paths], concurrency)?
-            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 3, retries: 3 }
+            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 4, retries: 3 }
             assert crawl.rows == [
                 "always-cut broken after 1 retries"
                 "bomb refused after 0 retries"
+                "brotli-bomb refused after 0 retries"
                 "cut 200 Compressed page, 10 links, decoded"
                 "damaged 200 Compressed page, 10 links, decoded"
                 "unknown refused after 0 retries"

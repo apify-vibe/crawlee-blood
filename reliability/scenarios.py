@@ -1,10 +1,13 @@
 """What the three crawlers are compared on. Each scenario has its own folder on one site."""
+import base64
 import gzip
 import zlib
 
 from faults import BROKEN_MARKUP, CUTS, Page, page_body
 
 OTHER_HOST = "127.0.0.2"
+# `html()` as Node 22.24 compresses it. Python's standard library has no brotli.
+BROTLI = base64.b64decode("CxCAPHRpdGxlPlQ8L3RpdGxlPjxwIGlkPWVuZD5FTkQ8L3A+Aw==")
 
 
 def html(title="T", links=(), rest=""):
@@ -67,6 +70,8 @@ def main_site(port):
     coded("deflate body", "deflate", zlib.compress(html()))
     coded("deflate body without a zlib header", "deflate", raw.compress(html()) + raw.flush())
     coded("deflate and gzip body", "deflate, gzip", gzip.compress(zlib.compress(html())))
+    coded("br body", "br", BROTLI)
+    coded("br body cut off", "br", BROTLI[:25])
     # The connection ends properly, so only the compressed bytes show that something is missing.
     coded("gzip body cut off", "gzip", packed[:len(packed) * 3 // 4])
     coded("gzip body without its checksum", "gzip", packed[:-8])

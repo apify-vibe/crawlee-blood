@@ -3,7 +3,7 @@
 namespace crawlee
 
 /// Only what `decode_coding` can read.
-priv const ACCEPTED_CODINGS: str = "gzip, deflate"
+priv const ACCEPTED_CODINGS: str = "gzip, deflate, br"
 /// How many codings one answer may stack. curl has the same limit.
 priv const MAX_CODINGS: u64 = 5
 
@@ -34,7 +34,7 @@ priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.Clie
         fail RouteError.Permanent { message: "$url has ${codings.len()} content codings, the limit is $MAX_CODINGS" }
     }
     for coding in codings {
-        if coding != "gzip" && coding != "deflate" {
+        if coding != "gzip" && coding != "deflate" && coding != "br" {
             fail RouteError.Permanent { message: "$url has the unsupported content coding $coding" }
         }
     }
@@ -65,15 +65,19 @@ priv fn content_codings(headers: http.ClientHeaders) -> Vec<str> {
 }
 
 priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails { CodingError } {
-    if coding == "gzip" {
-        return std.compress.gzip.decompress(body, max_bytes) catch {
+    match coding {
+        "gzip" => std.compress.gzip.decompress(body, max_bytes) catch {
             std.compress.gzip.Error.OutputTooLarge => fail CodingError.TooLarge
             error => fail CodingError.Broken("$error")
         }
-    }
-    inflate_body(body, max_bytes) catch {
-        std.compress.deflate.Error.OutputTooLarge => fail CodingError.TooLarge
-        error => fail CodingError.Broken("$error")
+        "br" => brotli.decompress(body, max_bytes) catch {
+            brotli.Error.OutputTooLarge => fail CodingError.TooLarge
+            error => fail CodingError.Broken("$error")
+        }
+        _ => inflate_body(body, max_bytes) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail CodingError.TooLarge
+            error => fail CodingError.Broken("$error")
+        }
     }
 }
 

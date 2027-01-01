@@ -1243,6 +1243,46 @@
   "verdict": "choice",
   "why": "BLOOD undoes several codings in reverse order, as RFC 9110 says. Both Crawlees save unreadable text."
  },
+ "br body": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
+ "br body cut off": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  }
+ },
  "gzip body cut off": {
   "blood": {
    "result": [
