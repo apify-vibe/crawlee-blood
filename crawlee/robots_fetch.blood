@@ -78,12 +78,13 @@ priv fn page_hop(request: http.ClientRequest, config: HttpCrawlerOptions, hops: 
 }
 
 /// Resolve policies on the caller before releasing workers. Only redirects
-/// re-enter the loop. Each result keeps its original position for dispatch.
-priv fn checked_pages(batch: [Request], sessions: [Option<SessionUse>], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
+/// re-enter the loop, with the session of their first hop. A page that is forbidden at once takes no
+/// session. Each result keeps its original position for dispatch.
+priv fn checked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
     -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    let attempts: Vec<Attempt> = [Attempt { session: session.clone() } for session in sessions]
+    let attempts: Vec<Attempt> = [Attempt {} for _ in 0..batch.len()]
     let pending: Vec<(u64, http.ClientRequest)> = []
     for i in 0..batch.len() {
         match try wire_request(batch[i], config) {
@@ -116,6 +117,9 @@ priv fn checked_pages(batch: [Request], sessions: [Option<SessionUse>], config: 
             }
         }
         if allowed.is_empty() { break }
+        if hops == 0 {
+            for entry in allowed { attempts[entry.0].session = take_session(mut context, config) }
+        }
         let replies = std.tasks.for_n_bounded<HopReply>(allowed.len(), allowed.len()) { j =>
             let session = attempts[allowed[j].0].session.clone()
             let started = std.sys.Clock.now()

@@ -12,6 +12,7 @@ priv fn wire_request(request: Request, config: HttpCrawlerOptions) -> http.Clien
         "OPTIONS" => .Options
         _ => fail RouteError.Permanent { message: "Unsupported HTTP method" }
     }
+    if (try http.parse_url(request.url)) is .Err(_) { fail RouteError.Permanent { message: "Invalid HTTP URL" } }
     let wire = http.ClientRequest.new(method, request.url).with_timeout(http.ClientTimeout { total_ms: config.timeout_ms })
     if request.payload is .Some(data) {
         if method == .Get || method == .Head {

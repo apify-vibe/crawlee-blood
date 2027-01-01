@@ -7,7 +7,6 @@ priv fn pool_of(max_pool_size: u64, max_usage_count: u64 = 50) -> HttpCrawlerOpt
 
 priv fn start(mut context: Context, options: HttpCrawlerOptions) -> SessionUse needs { std.sys.Clock, std.sys.Random } fails { std.NotFound } {
     let .Some(attempt) = take_session(mut context, options) else { fail std.NotFound {} }
-    attempt.was_sent = true
     attempt
 }
 
@@ -139,29 +138,6 @@ test "a block retires the session, and a late success doesn't bring it back" {
     }
 }
 
-test "a session stays in the pool while an attempt holds it, whoever returns it first" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        for unsent_first in [false, true] {
-            let context = Context.new()
-            let sent = start(mut context, pool_of(1, 2))?
-            let unsent = start(mut context, pool_of(1, 2))?
-            let id = sent.session.id()
-            receive(mut sent, "a=1")
-            unsent.was_sent = false
-            if unsent_first {
-                assert finish_use(mut context, move unsent, true)? == .Usable
-                assert finish_use(mut context, move sent, true)? == .Usable
-            } else {
-                assert finish_use(mut context, move sent, true)? == .Retired
-                assert finish_use(mut context, move unsent, true)? == .Usable
-            }
-            let next = start(mut context, pool_of(1, 2))?
-            assert next.session.id() == id && next.session.usage_count() == 2
-            assert next.session.cookie_header("http://a.test/") == .Some("a=1")
-        }
-    }
-}
-
 test "a held session that is blocked isn't given out, and doesn't take the place of another" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
         let context = Context.new()
@@ -173,7 +149,6 @@ test "a held session that is blocked isn't given out, and doesn't take the place
         let replacement = start(mut context, pool_of(1))?.session.id()
         assert replacement != id
         for _ in 0..20 { assert start(mut context, pool_of(1))?.session.id() == replacement }
-        assert context.sessions.sessions.len() == 2
         assert finish_use(mut context, move held, true)? == .Retired
         assert context.sessions.sessions.len() == 1
     }
@@ -185,14 +160,14 @@ priv fn pool_content(context: Context) -> Vec<str> {
     for session in context.sessions.sessions {
         let cookies = (session.cookie_header("http://a.test/") ?? "").split("; ")
         cookies.sort()
-        out.push("${session.id} ${session.state()} ${session.in_use} ${session.usage_count} ${session.error_score} ${std.text.join(cookies, " ")}")
+        out.push("${session.id} ${session.state()} ${session.usage_count} ${session.error_score} ${std.text.join(cookies, " ")}")
     }
     out.sort()
     out
 }
 
 /// Takes a batch of sessions and returns them starting from `shift`. By position, an attempt stores a
-/// cookie, sends nothing, is blocked, or is interrupted by a critical error.
+/// cookie, gets none, is blocked, or is interrupted by a critical error.
 priv fn return_from(shift: u64, backwards: bool, batch: u64, options: HttpCrawlerOptions, kinds: u64) -> Vec<str>
     needs { std.test.Asserts, std.sys.Clock, std.sys.Random }
     fails { std.NotFound }
@@ -205,7 +180,7 @@ priv fn return_from(shift: u64, backwards: bool, batch: u64, options: HttpCrawle
         let i = if backwards { batch - 1 - position } else { position }
         let attempt = attempts[i].clone()
         let kind = (i + kinds) % 4
-        if kind == 1 { attempt.was_sent = false } else { receive(mut attempt, "c$i=1") }
+        if kind != 1 { receive(mut attempt, "c$i=1") }
         if kind == 2 { attempt.is_blocked = true }
         let outcome: Result<(), RouteError> = if kind == 3 { .Err(.Critical { message: "stop" }) } else { .Ok(()) }
         let session = return_session(mut context, .Some(attempt))
@@ -224,7 +199,7 @@ test "the order in which a batch returns its sessions makes no difference" {
                     for kinds in 0u64..4 {
                         let options = pool_of(max_pool_size, max_usage_count)
                         let expected = return_from(0, false, batch, options, kinds)?
-                        for content in expected { assert content.contains(" SessionState.Usable 0 ") }
+                        for content in expected { assert content.contains(" SessionState.Usable ") }
                         for shift in 0..batch {
                             assert return_from(shift, false, batch, options, kinds)? == expected
                             assert return_from(shift, true, batch, options, kinds)? == expected
@@ -235,17 +210,6 @@ test "the order in which a batch returns its sessions makes no difference" {
             }
         }
         assert compared == 2016
-    }
-}
-
-test "an attempt that sent nothing leaves the session as it was" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live } {
-        let context = Context.new()
-        let unused = start(mut context, pool_of(1, 1))?
-        unused.was_sent = false
-        assert finish_use(mut context, move unused, false)? == .Usable
-        assert context.sessions.sessions[0].usage_count() == 0
-        assert context.sessions.sessions[0].error_score() == 0.0
     }
 }
 
@@ -403,6 +367,20 @@ priv fn note_session(request: crawlee.Request, mut context: crawlee.HttpContext)
     if name == "b" {
         let root = request.url.replace("/set/b", "")
         let _ = context.add_requests([crawlee.Request.new("$root/show")])
+    }
+    if name.starts_with("then-") {
+        // The letters name what to queue: a forbidden page, an invalid method or URL, or the page itself.
+        let root = request.url.split("/set/")[0].clone()
+        for i in 5..name.len() {
+            let next = match name[i..i + 1] {
+                "f" => crawlee.Request.new("$root/private/$i")
+                "m" => crawlee.Request.with_key("$root/method", "method $i")
+                "u" => crawlee.Request.with_key("http://", "url $i")
+                _ => crawlee.Request.new("$root/show")
+            }
+            if next.url.ends_with("/method") { next.method = "INVALID" }
+            let _ = context.add_requests([next])
+        }
     }
     .Ok(())
 }
@@ -691,14 +669,14 @@ test "a session error retires the session, and a skipped page doesn't change its
 test "a critical error in a batch keeps the score and the cookies of all its pages" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for robots in [false, true] {
-            // With three uses the session is used up, and still held when the first page returns it.
+            // With three uses the session is used up when the first page returns it.
             for (max_usage_count, left) in [(4u64, 1u64), (3, 0)] {
                 let (crawl, _) = crawl_with_sessions(["/bad", "/critical", "/set/c"], 1, 3, robots, 3, max_usage_count)?
                 assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, critical_error: .Some("stop now") }
                 assert crawl.context.sessions.sessions.len() == left
                 if left == 0 { continue }
                 let session = crawl.context.sessions.sessions[0]
-                assert session.in_use == 0 && session.usage_count() == 3 && session.error_score() == 1.0
+                assert session.usage_count() == 3 && session.error_score() == 1.0
                 assert session.cookie_header("http://127.0.0.1/") == .Some("c=1")
             }
             // A block counts, although the handler of its page never runs.
@@ -764,9 +742,10 @@ test "batch size, pool size, use limit and the order of the seeds don't change w
                         let (crawl, _) = crawl_with_sessions(paths, pool_size, concurrency, true, 3, max_usage_count)?
                         assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 2 }
                         assert pages_in(crawl.hits).len() == 2
+                        assert crawl.context.sessions.sessions.len() <= pool_size
                         let uses: u64 = 0
                         for session in crawl.context.sessions.sessions {
-                            assert session.in_use == 0 && session.usage_count() < max_usage_count
+                            assert session.usage_count() < max_usage_count
                             uses += session.usage_count()
                         }
                         if max_usage_count < 3 { continue }
@@ -793,6 +772,43 @@ test "a redirect to a forbidden page keeps its cookie and doesn't change the sco
                 let session = crawl.context.sessions.sessions[0]
                 assert session.error_score() == 1.0 && session.usage_count() == 2
                 assert session.cookie_header("http://127.0.0.1/") == .Some("out=1")
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "requests that never go out don't cost the next page its session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        // The session has two uses: one for the first page and the last one for `s`.
+        for order in ["fs", "sf", "ffs", "fsf", "ms", "sm", "us", "su", "fmus", "sumf", "mfsu"] {
+            for concurrency in [1u64, 2, 3, 8] {
+                let forbidden = order.split("f").len() - 1
+                for robots in [false, true] {
+                    // Without robots.txt a forbidden page is a page like any other.
+                    if !robots && forbidden > 0 { continue }
+                    let (crawl, _) = crawl_with_sessions(["/set/then-$order"], 1, concurrency, robots, 3, 2)?
+                    assert pages_in(crawl.hits) == ["/set/then-$order", "/show then-$order=1"]
+                    assert crawl.stats == crawlee.CrawlStats {
+                        requests_finished: 2, requests_skipped: forbidden, requests_failed: order.len() - forbidden - 1
+                    }
+                    assert crawl.context.sessions.sessions.is_empty()
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "the pool never has more sessions than it may" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for paths in [["/set/a", "/private/1", "/private/2", "/set/c"], ["/private/1", "/set/a", "/set/c", "/private/2"]] {
+            for concurrency in [1u64, 2, 4, 8] {
+                let (crawl, _) = crawl_with_sessions(paths, 1, concurrency, true, 3, 3)?
+                assert crawl.context.sessions.sessions.len() == 1
+                let session = crawl.context.sessions.sessions[0]
+                assert session.usage_count() == 2
+                assert session.cookie_header("http://127.0.0.1/") == .Some("a=1; c=1")
             }
         }
     }

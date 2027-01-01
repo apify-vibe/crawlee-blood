@@ -33,8 +33,6 @@ pub struct Session {
     priv cookies: http.CookieJar
     priv error_score: f64 = 0.0
     priv usage_count: u64 = 0
-    /// Attempts that have taken the session and not returned it yet.
-    priv in_use: u64 = 0
     priv is_retired: bool = false
     /// Whether the score already reflects the current attempt.
     priv is_judged: bool = false
@@ -154,8 +152,8 @@ priv fn path_of(url: http.Url) -> str {
     url.target[0..std.bytes.find_byte(bytes, 0, bytes.len(), '?')].clone()
 }
 
-/// The sessions that may be used again, and those that an attempt still holds. So it makes no
-/// difference in which order attempts at the same time end. Handlers can't reach it.
+/// The sessions that may be used again. One that can't is dropped, even if an attempt still has a copy,
+/// because nothing makes it usable again. Handlers can't reach the pool.
 priv struct SessionPool {
     sessions: Vec<Session> = []
     source: Option<SessionSource> = .None
@@ -169,14 +167,14 @@ priv struct SessionSource {
     jar_key: std.crypto.SipKey
 }
 
-/// One attempt's own copy of a session. Attempts at the same time may have copies of the same one.
+/// One attempt's own copy of a session, taken only when its first request goes out. A request that is
+/// invalid or that robots.txt forbids has none. Attempts at the same time may have copies of the same one.
 /// When an attempt ends, the pooled session takes over the cookies that the attempt received, one
 /// by one. So a cookie that only one of them changed is kept, and if both changed the same one, the
 /// attempt whose handler runs last wins.
 priv struct SessionUse {
     session: Session
     received: Vec<ReceivedCookie> = []
-    was_sent: bool = false
     is_blocked: bool = false
 }
 
@@ -187,13 +185,10 @@ priv fn take_session(mut context: Context, options: HttpCrawlerOptions) -> Optio
     let .Some(limits) = options.session_pool else { return .None }
     let i = choose_session(mut context.sessions, limits)
     context.sessions.sessions[i].usage_count += 1
-    context.sessions.sessions[i].in_use += 1
     .Some(SessionUse { session: context.sessions.sessions[i].clone() })
 }
 
-/// The position of a usable session: a new one until the pool is full, then a random one. Sessions
-/// that are only held don't count. If one of them gets a use back, there can be more than
-/// `max_pool_size` until it is used up.
+/// The position of a usable session: a new one until the pool is full, then a random one.
 priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let source = pool.source ?? new_source()
     source.draws += 1
@@ -205,10 +200,7 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions) -> u64
         update_age(mut pool.sessions[i])
         if pool.sessions[i].state() == .Usable { return i }
         for session in mut pool.sessions { update_age(mut session) }
-        pool.sessions.retain { session => session.state() == .Usable || session.in_use > 0 }
-        let usable: Vec<u64> = []
-        for j in 0..pool.sessions.len() { if pool.sessions[j].state() == .Usable { usable.push(j) } }
-        if !usable.is_empty() && usable.len() >= limits.max_pool_size { return usable[random % usable.len()] }
+        pool.sessions.retain { session => session.state() == .Usable }
     }
     pool.sessions.push(Session {
         id: "session_$random"
@@ -234,25 +226,19 @@ priv fn new_source() -> SessionSource needs { std.sys.Clock, std.sys.Random } {
 }
 
 /// Ends an attempt: takes its session out of the pool for the handler, with the attempt's cookies.
-/// `keep_session` puts it back. A blocked session is retired, and one that no request went out with
-/// gets its use back.
+/// `keep_session` puts it back. A blocked session is retired.
 priv fn return_session(mut context: Context, move used: Option<SessionUse>) -> Option<Session> needs { std.sys.Clock } {
     let .Some(attempt) = move used else { return .None }
-    let SessionUse { session, received, was_sent, is_blocked } = move attempt
+    let SessionUse { session, received, is_blocked } = move attempt
     match try context.sessions.sessions.swap_remove(position_of(context.sessions, session.id)) {
         .Ok(pooled) => {
             session = pooled
             for cookie in received { let _ = store_cookie(mut session, cookie) }
         }
-        // Only a handler that replaced its context or its session can lose one that is held.
+        // Another attempt with the same session blocked it or used it up.
         .Err(_) => session.is_retired = true
     }
     update_age(mut session)
-    session.in_use -= 1
-    if !was_sent {
-        session.usage_count -= 1
-        session.is_judged = true
-    }
     if is_blocked { session.retire() }
     .Some(session)
 }
@@ -267,7 +253,7 @@ priv fn keep_session(mut context: Context, move returned: Option<Session>, outco
         if outcome is .Ok(_) { session.mark_good() } else { session.mark_bad() }
     }
     session.is_judged = false
-    if session.state() == .Usable || session.in_use > 0 { context.sessions.sessions.push(session) }
+    if session.state() == .Usable { context.sessions.sessions.push(session) }
 }
 
 /// The end of the vector if the session isn't there.
@@ -291,7 +277,6 @@ priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchC
         let added = try wire.headers.set("Cookie", cookies)
         assert added is .Ok(_)
     }
-    attempt.was_sent = true
     let response = send_hop(wire, config)?
     attempt.is_blocked = response.status == 401 || response.status == 403 || response.status == 429
     let parsed = try http.parse_url(wire.url)
