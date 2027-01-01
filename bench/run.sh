@@ -1,13 +1,29 @@
 #!/usr/bin/env bash
-# Usage: bench/run.sh [--smoke|--example]
+# Usage: bench/run.sh [--smoke] [--concurrency 1|4] or bench/run.sh --example
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --smoke && $1 != --example ) ]]; then
-    echo "Usage: bench/run.sh [--smoke|--example]" >&2
+usage() {
+    echo "Usage: bench/run.sh [--smoke] [--concurrency 1|4] or bench/run.sh --example" >&2
     exit 2
-fi
+}
+mode=full
+concurrency=
+while (( $# )); do
+    case "$1" in
+        --example) [[ $# == 1 && $mode == full && -z $concurrency ]] || usage
+            mode=example ;;
+        --smoke) [[ $mode == full ]] || usage
+            mode=smoke ;;
+        --concurrency) [[ -z $concurrency && ( ${2:-} == 1 || ${2:-} == 4 ) ]] || usage
+            concurrency=$2
+            shift ;;
+        *) usage ;;
+    esac
+    shift
+done
+concurrency=${concurrency:-1}
 revision=$(git rev-parse HEAD)
-if [[ $# -eq 0 ]] && [[ -n $(git status --porcelain -- . ':!bench/results') ]]; then
+if [[ $mode == full ]] && [[ -n $(git status --porcelain -- . ':!bench/results') ]]; then
     echo "Commit changes before recording measurements, or use --smoke." >&2
     exit 1
 fi
@@ -28,18 +44,18 @@ measure() {
         -v "$PWD/crawlee:/work/crawlee:ro" \
         -v "$PWD/examples:/work/examples:ro" \
         -v "$PWD/bench/blood:/work/bench/blood:ro" \
-        "$toolchain" bash /work/bench/blood/build.sh |
+        "$toolchain" bash /work/bench/blood/build.sh "$concurrency" |
     "${run[@]}" -i --entrypoint sh "$image" -ec '
         mkdir /tmp/blood
         tar -xf - -C /tmp/blood
         exec python /bench/measure.py "$@"
-    ' benchmark "$revision" "$@"
+    ' benchmark "$revision" "$concurrency" "$@"
 }
 
-if [[ ${1:-} == --example ]]; then
+if [[ $mode == example ]]; then
     measure --example
     exit 0
-elif [[ ${1:-} == --smoke ]]; then
+elif [[ $mode == smoke ]]; then
     "${run[@]}" --entrypoint python "$image" /bench/test_fixture.py
     measure --smoke
     exit 0

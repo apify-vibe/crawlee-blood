@@ -8,6 +8,17 @@ The build downloads the images and dependencies. The measurement
 container has no external network. It writes results to stdout and the
 launcher saves the JSON and Markdown under `bench/results/<UTC timestamp>-<commit>`.
 
+To run the larger shop on a threaded server with four requests in flight, use
+
+```sh
+bench/run.sh --smoke --concurrency 4
+bench/run.sh --concurrency 4
+```
+
+The first command runs the validator tests and one 31-page crawl per client.
+The second records five runs per client at each size. Run it alone. The
+default and `--concurrency 1` use the original small pages and serial server.
+
 ## Results at 3334414
 
 On 10,000 local pages, median client CPU time was 0.22 seconds for BLOOD,
@@ -45,19 +56,33 @@ writes URL, name and price as a tab-separated row. Each run must produce
 every expected row and make exactly one GET per page. The harness stops on
 a mismatch, a nonzero exit or a 15-minute timeout.
 
-Concurrency is one. Retries, session pools, robots checks and persistent
+Retries, session pools, robots checks, and persistent
 storage are off. The JavaScript client uses the last 3.x API so it can disable
 sessions. The Python client uses BeautifulSoup with the Python HTML parser.
 This workload measures a small local site and excludes public network latency.
 
-The BLOOD client uses the repository's sequential `HttpCrawler`. It permits
+The BLOOD client permits
 plain HTTP on loopback, collects rows in memory and prints them after the
 crawl. The other clients print each row from their handlers. All three pay
 for producing output within the timed process.
 
 The pinned toolchain builds the [HTTP example](../examples/shop.blood)
-offline in release mode. The runner receives the executable, compiler
-version, and a small C program that measures all three clients.
+offline in release mode. For concurrency four, the [builder](blood/build.sh)
+changes only the temporary copy to accept four and call `run_concurrent`
+with `std.tasks.PoolTasks`. BLOOD fetches and parses a batch before handling
+its pages in queue order. JavaScript and Python set minimum, desired, and
+maximum concurrency to the requested value.
+
+The larger pages add a gallery, color options, a specifications table, and
+ten reviews. All three clients still follow only product links. They skip
+images. The JSON includes HTML byte counts and the peak number of GETs
+the server handled at once, from entry into the handler until headers were ready.
+
+For each concurrent crawl, the server holds back the first four related
+products until all four requests arrive. A five-second timeout or a peak
+other than four invalidates the run. This wait counts toward wall time.
+The check proves overlap once per crawl. Clients can run below the cap
+elsewhere, especially at the start and end of the tree.
 
 ## Measurement
 
@@ -71,8 +96,9 @@ The table shows medians and ranges. Avoid simultaneous CPU-heavy jobs on the VM.
   The C program forks each client so the Python fixture's memory before
   exec does not inflate the peak. The harness tests this with a 32 MiB
   allocation and checks that a failed process stops the run.
-  Fixture generation, validation and the loopback server are outside those
-  measurements. The server and crawler share a four-CPU, 4 GiB container.
+  The meter excludes fixture generation and validation. Server CPU time and
+  memory stay outside the client metrics. Wall time includes waiting for the
+  server, which shares a four-CPU, 4 GiB container with the crawler.
 - Install size sums regular files in `node_modules` or the virtual environment's
   `site-packages`, excluding symlinks, bytecode, Node.js and Python themselves.
   For BLOOD it counts the release executable, including any linked runtime

@@ -17,7 +17,6 @@ CLIENTS = {
     "BeautifulSoupCrawler": ["/venv/bin/python", "/bench/python/crawl.py"],
     "BLOOD HttpCrawler": ["/tmp/blood/client"],
 }
-CONCURRENCY = 1
 METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib")
 
 
@@ -78,12 +77,13 @@ def check_meter():
 
 
 def run_client(command, origin, site, install):
-    site.hits.clear()
+    site.reset()
     with tempfile.TemporaryFile(mode="w+t") as output:
-        sample = measure([*command, origin + "/p/0", str(CONCURRENCY)], output)
+        sample = measure([*command, origin + "/p/0", str(site.concurrency)], output)
         output.seek(0)
         site.validate(origin, output)
-    return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=install, **sample)
+    return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=install,
+                peak_requests=site.peak, **sample)
 
 
 def http_example():
@@ -91,7 +91,7 @@ def http_example():
     site = Site(5)
     with serve(site) as origin:
         output = subprocess.check_output(
-            [*CLIENTS["BLOOD HttpCrawler"], origin + "/p/0", str(CONCURRENCY)],
+            [*CLIENTS["BLOOD HttpCrawler"], origin + "/p/0", "1"],
             text=True, timeout=60,
         )
         site.validate(origin, output.splitlines())
@@ -107,7 +107,7 @@ def summarize(runs):
     return summary
 
 
-def benchmark(revision, smoke):
+def benchmark(revision, concurrency, smoke):
     sizes, repeats = ([31], 1) if smoke else ([1000, 10000], 5)
     check_meter()
     machine = metadata()
@@ -117,10 +117,12 @@ def benchmark(revision, smoke):
         "BLOOD HttpCrawler": machine["blood_binary_bytes"] / 2**20,
     }
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
-                  machine=machine, seed=SEED, concurrency=CONCURRENCY,
-                  repetitions=repeats, results=[])
+                  machine=machine, seed=SEED, concurrency=concurrency,
+                  threaded=concurrency == 4, repetitions=repeats, results=[])
     for size in sizes:
-        site = Site(size)
+        site = Site(size, concurrency=concurrency)
+        lengths = [len(body) for body in site.pages.values()]
+        html_bytes = dict(min=min(lengths), max=max(lengths), total=sum(lengths))
         samples = {name: [] for name in CLIENTS}
         with serve(site) as origin:
             for i in range(repeats):
@@ -129,9 +131,11 @@ def benchmark(revision, smoke):
                     print(f"{size} pages, run {i + 1}/{repeats}, {name}", file=sys.stderr)
                     result = run_client(CLIENTS[name], origin, site, installs[name])
                     samples[name].append(result)
-                    print(f"verified {size} rows, {result['pages_per_s']:.2f} pages/s", file=sys.stderr)
+                    print(f"verified {size} rows, {result['pages_per_s']:.2f} pages/s, "
+                          f"peak {result['peak_requests']} requests", file=sys.stderr)
         for name, runs in samples.items():
-            report["results"].append(dict(client=name, pages=size, runs=runs, summary=summarize(runs)))
+            report["results"].append(dict(client=name, pages=size, html_bytes=html_bytes,
+                                          runs=runs, summary=summarize(runs)))
     return report
 
 
@@ -139,6 +143,18 @@ def markdown(report):
     print(f"# Crawlee benchmark at `{report['revision']}`\n")
     print(f"{report['repetitions']} run(s) per cell at concurrency {report['concurrency']}. "
           "Values show the median followed by the minimum and maximum.\n")
+    if report.get("threaded"):
+        print("Threaded loopback shop. The server waited for all four requests for the first "
+              "group of related products before replying.\n")
+        for size in sorted({row["pages"] for row in report["results"]}):
+            rows = [row for row in report["results"] if row["pages"] == size]
+            lengths = rows[0]["html_bytes"]
+            peaks = {run["peak_requests"] for row in rows for run in row["runs"]}
+            if peaks != {report["concurrency"]}:
+                raise ValueError(f"unexpected request peaks: {peaks}")
+            print(f"- {size:,} pages, {lengths['min']:,}–{lengths['max']:,} bytes each. "
+                  f"Every run reached {report['concurrency']} simultaneous requests.")
+        print()
     print("| Pages | Client | Pages/s | Wall s | Peak RSS MiB | CPU s | Install MiB |")
     print("|---:|:---|---:|---:|---:|---:|---:|")
     for row in report["results"]:
@@ -158,9 +174,10 @@ if __name__ == "__main__":
     elif "--example" in sys.argv:
         http_example()
     else:
-        if "--smoke" in sys.argv:
+        concurrency = int(sys.argv[2])
+        if "--smoke" in sys.argv and concurrency == 1:
             http_example()
-        results = benchmark(sys.argv[1], "--smoke" in sys.argv)
+        results = benchmark(sys.argv[1], concurrency, "--smoke" in sys.argv)
         if "--smoke" in sys.argv:
             markdown(results)
         else:
