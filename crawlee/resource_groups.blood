@@ -1,0 +1,61 @@
+namespace crawlee
+
+priv const CGROUP_ROOT: str = "/sys/fs/cgroup"
+
+priv struct ResourceGroups {
+    unified: str = CGROUP_ROOT
+    cpu: str = ""
+    accounting: str = ""
+    memory: str = ""
+}
+
+priv fn group_dir(base: str, path: str) -> str {
+    if path == "/" { base.clone() } else { "$base$path" }
+}
+
+/// v1 can mount cpu and cpuacct together or in separate hierarchies. Common
+/// distributions also symlink the separate names to the combined mount.
+priv fn legacy_dir(name: str, path: str) -> str needs { std.sys.Fs } {
+    let dir = group_dir("$CGROUP_ROOT/$name", path)
+    if name == "memory" || (std.sys.Fs.exists(dir) ?? false) { return dir }
+    for mount in ["cpu,cpuacct", "cpuacct,cpu"] {
+        let combined = group_dir("$CGROUP_ROOT/$mount", path)
+        if std.sys.Fs.exists(combined) ?? false { return combined }
+    }
+    dir
+}
+
+/// Each membership path is relative to that controller's mount. If procfs
+/// hides membership, a container can still expose its own group at the root.
+priv fn resource_groups() -> ResourceGroups needs { std.sys.Fs } {
+    let groups = ResourceGroups {}
+    let membership = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    for line in membership.split("\n") {
+        let first = std.bytes.find_byte(line, 0, line.len(), ':')
+        if first == line.len() { continue }
+        let second = std.bytes.find_byte(line, first + 1, line.len(), ':')
+        if second == line.len() { continue }
+        let path = line[second + 1..].clone()
+        if !path.starts_with("/") || path.split("/").contains("..") { continue }
+        let names = line[first + 1..second].clone()
+        if names.is_empty() && first == 1 && line[0..1] == "0" {
+            groups.unified = group_dir(CGROUP_ROOT, path)
+            continue
+        }
+        let controllers = names.split(",")
+        if controllers.contains("memory") { groups.memory = legacy_dir("memory", path) }
+        if controllers.contains("cpu") { groups.cpu = legacy_dir("cpu", path) }
+        if controllers.contains("cpuacct") { groups.accounting = legacy_dir("cpuacct", path) }
+    }
+    if membership.trim().is_empty() {
+        let cpu = legacy_dir("cpu", "/")
+        let acct = legacy_dir("cpuacct", "/")
+        if (std.sys.Fs.exists("$cpu/cpu.cfs_quota_us") ?? false) || (std.sys.Fs.exists("$acct/cpuacct.usage") ?? false) {
+            groups.cpu = cpu
+            groups.accounting = acct
+        }
+        let memory = "$CGROUP_ROOT/memory"
+        if std.sys.Fs.exists("$memory/memory.limit_in_bytes") ?? false { groups.memory = memory }
+    }
+    groups
+}

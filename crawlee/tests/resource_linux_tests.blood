@@ -1,0 +1,188 @@
+namespace crawlee.tests
+
+priv fn v1_cpu(dir: str, quota: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/cpu.cfs_quota_us", quota)?
+    std.sys.write_text("$dir/cpu.cfs_period_us", "100000\n")?
+}
+
+priv fn v1_memory(dir: str, limit: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/memory.limit_in_bytes", limit)?
+    std.sys.write_text("$dir/memory.usage_in_bytes", "950\n")?
+    std.sys.write_text("$dir/memory.stat", "inactive_file 50\ntotal_inactive_file 200\n")?
+}
+
+test "resource monitor measures v1 split controllers in different subgroups and rejects invalid counters" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "8:cpu:/team/sub\n7:cpuacct:/worker\n3:memory:/team/run\n")?
+        std.sys.write_text("/proc/stat", "cpu 0 0 0 500 0 0 0 0\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1024 kB\nMemAvailable: 999 kB\n")?
+        let cpu = "$CGROUP/cpu/team/sub"
+        let acct = "$CGROUP/cpuacct/worker"
+        let mem = "$CGROUP/memory/team/run"
+        v1_cpu(cpu, "50000\n")?
+        std.sys.Fs.make_dir_all(acct)?
+        std.sys.write_text("$acct/cpuacct.usage", "1000000000")?
+        v1_memory(mem, "1000\n")?
+        let monitor = crawlee.ResourceMonitor.new()
+        assert monitor.sample(0) == crawlee.ResourceUsage { memory_percent: .Some(75) }
+        std.sys.write_text("$acct/cpuacct.usage", "1250000000")?
+        assert monitor.sample(1_000_000_000) == crawlee.ResourceUsage { cpu_percent: .Some(50), memory_percent: .Some(75) }
+        std.sys.write_text("$acct/cpuacct.usage", "1")?
+        std.sys.write_text("$mem/memory.stat", "total_inactive_file 951")?
+        assert monitor.sample(2_000_000_000) == crawlee.ResourceUsage { memory_percent: .Some(95) }
+        std.sys.write_text("$cpu/cpu.cfs_period_us", "0")?
+        std.sys.write_text("$mem/memory.limit_in_bytes", "bogus")?
+        assert monitor.sample(3_000_000_000) == crawlee.ResourceUsage {}
+        std.sys.write_text("$cpu/cpu.cfs_period_us", "100000")?
+        std.sys.write_text("$acct/cpuacct.usage", "?")?
+        std.sys.write_text("$mem/memory.limit_in_bytes", "1000")?
+        std.sys.write_text("$mem/memory.usage_in_bytes", "?")?
+        assert monitor.sample(4_000_000_000) == crawlee.ResourceUsage {}
+        std.sys.Fs.remove("$acct/cpuacct.usage")?
+        std.sys.Fs.remove("$mem/memory.usage_in_bytes")?
+        assert monitor.sample(5_000_000_000) == crawlee.ResourceUsage {}
+    }
+}
+
+test "resource monitor uses v1 affinity and physical memory for unlimited groups" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "7:cpuacct,cpu:/\n3:memory:/\n")?
+        std.sys.write_text("/proc/self/status", "Cpus_allowed:\t00000003\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 2048 kB\n")?
+        let cpu = "$CGROUP/cpu,cpuacct"
+        let mem = "$CGROUP/memory"
+        v1_cpu(cpu, "-1")?
+        std.sys.write_text("$cpu/cpuacct.usage", "1000")?
+        v1_memory(mem, "9223372036854771712")?
+        std.sys.write_text("$mem/memory.usage_in_bytes", "524488")?
+        let monitor = crawlee.ResourceMonitor.new()
+        assert monitor.sample(0) == crawlee.ResourceUsage { memory_percent: .Some(25) }
+        std.sys.write_text("$cpu/cpuacct.usage", "1500001000")?
+        assert monitor.sample(1_000_000_000).cpu_percent == .Some(75)
+        std.sys.write_text("/proc/self/status", "Cpus_allowed: ?")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 2 MB")?
+        assert monitor.sample(2_000_000_000) == crawlee.ResourceUsage {}
+    }
+}
+
+test "resource monitor measures host tick deltas without guests and uses available memory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/stat", "cpu  100 200 300 400 500 600 700 800 0 0\ncpu0 0 0 0 0\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable:\t750 kB\n")?
+        let monitor = crawlee.ResourceMonitor.new()
+        assert monitor.sample(0) == crawlee.ResourceUsage { memory_percent: .Some(25) }
+        std.sys.write_text("/proc/stat", "cpu 110 201 305 460 520 601 701 802 10 1\n")?
+        assert monitor.sample(1000) == crawlee.ResourceUsage { cpu_percent: .Some(20), memory_percent: .Some(25) }
+        assert monitor.sample(2000).cpu_percent is .None
+        std.sys.write_text("/proc/stat", "cpu 1 400 400 600 700 700 800 900\n")?
+        assert monitor.sample(3000).cpu_percent is .None
+        std.sys.write_text("/proc/stat", "cpu 2 400 400 600 700 700 800 900\n")?
+        assert monitor.sample(3000).cpu_percent is .None
+        std.sys.write_text("/proc/stat", "cpu 3 400 400 600 700 700 800 900\n")?
+        assert monitor.sample(4000).cpu_percent == .Some(100)
+        for bad in ["cpu0 1 2 3 4", "cpu 1 2 3", "cpu 1 ? 3 4", "cpu 1 2 3 4 5 6 7 ?"] {
+            std.sys.write_text("/proc/stat", bad)?
+            assert monitor.sample(5000).cpu_percent is .None
+        }
+        for bad in ["MemFree: 12 kB", "MemAvailable: 1001 kB", "MemAvailable: ? kB", "MemAvailable: 500 B"] {
+            std.sys.write_text("/proc/meminfo", "MemTotal: 1000 kB\n$bad")?
+            assert monitor.sample(6000).memory_percent is .None
+        }
+    }
+}
+
+test "resource monitor resets CPU when switching sources or migrating between same-quota groups" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/stat", "cpu 1 0 0 2")?
+        let monitor = crawlee.ResourceMonitor.new()
+        assert monitor.sample(0).cpu_percent is .None
+        for group in ["a", "b"] {
+            let dir = "$CGROUP/cpuacct,cpu/$group"
+            std.sys.write_text("/proc/self/cgroup", "5:cpu,cpuacct:/$group")?
+            v1_cpu(dir, "100000")?
+            std.sys.write_text("$dir/cpuacct.usage", "1000")?
+            let start: u64 = if group == "a" { 1000 } else { 3000 }
+            assert monitor.sample(start).cpu_percent is .None
+            assert monitor.sample(start + 1000).cpu_percent == .Some(0)
+        }
+        std.sys.write_text("/proc/self/cgroup", "0::/")?
+        std.sys.write_text("$CGROUP/cpu.max", "100000 100000")?
+        std.sys.write_text("$CGROUP/cpu.stat", "usage_usec 1000")?
+        assert monitor.sample(5000).cpu_percent is .None
+        assert monitor.sample(6000).cpu_percent == .Some(0)
+        std.sys.write_text("$CGROUP/cpu.max", "invalid")?
+        assert monitor.sample(7000).cpu_percent is .None
+    }
+}
+
+/// Supply one more idle tick each time the real HTTP loop samples the test host.
+layer TickingCpu(): std.sys.Fs needs { std.sys.Fs } {
+    let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path != "/proc/stat" { return std.sys.Fs.read_text(path)? }
+        let idle = ticks.load(.SeqCst)
+        ticks.store(idle + 1, .SeqCst)
+        "cpu 0 0 0 $idle 0 0 0 0 0 0\n"
+    }
+    ..
+}
+
+priv fn check_linux_growth() needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_and_follow)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, same_domain_delay_ms: 1100, max_requests: 2
+    })
+    let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { max_concurrency: 2, scale_interval_ms: 1000 })
+    assert pool.concurrency() == 1
+    let crawl = crawl_autoscaled_site(crawler, mut pool, ["/data", "/missing", "/page/1"])?
+    assert crawl.hits == ["/data", "/missing"]
+    assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+    assert pool.current_status() == crawlee.SystemStatus {}
+    assert pool.concurrency() == 2
+}
+
+@timeout(ms: 20000)
+test "resource monitor grows a loopback HTTP crawl under v1 quotas" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "8:cpu,cpuacct:/job\n7:memory:/job\n")?
+        let dir = "$CGROUP/cpu,cpuacct/job"
+        v1_cpu(dir, "50000")?
+        std.sys.write_text("$dir/cpuacct.usage", "0")?
+        v1_memory("$CGROUP/memory/job", "1000")?
+        check_linux_growth()?
+    }
+}
+
+@timeout(ms: 20000)
+test "resource monitor grows a loopback HTTP crawl on plain Linux" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1024 kB\nMemAvailable: 768 kB\n")?
+        provide { TickingCpu() } {
+            check_linux_growth()?
+        }
+    }
+}
+
+test "resource monitor can read controller roots without procfs membership" {
+    provide { std.sys.MemFs } {
+        let dir = "$CGROUP/cpu,cpuacct"
+        v1_cpu(dir, "100000")?
+        std.sys.write_text("$dir/cpuacct.usage", "0")?
+        v1_memory("$CGROUP/memory", "1000")?
+        let monitor = crawlee.ResourceMonitor.new()
+        assert monitor.sample(0).memory_percent == .Some(75)
+        std.sys.write_text("$dir/cpuacct.usage", "100")?
+        assert monitor.sample(200).cpu_percent == .Some(50)
+    }
+}
