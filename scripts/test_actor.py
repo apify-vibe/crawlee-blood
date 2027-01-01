@@ -59,9 +59,9 @@ class LocalActorTests(unittest.TestCase):
                 self.assertEqual(site.hits, Counter(paths))
                 site.reset()
 
-    def test_cli_input_key_and_no_title(self):
+    def test_cli_input_key_and_svg_title_without_page_title(self):
         site = Site(1)
-        site.pages["/p/0"] = b"<html><body>No heading</body></html>"
+        site.pages["/p/0"] = b"<html><body><svg><title>Cart icon</title></svg></body></html>"
         with serve(site) as origin:
             url = origin + "/p/0"
             self.input.write_text("{}")

@@ -16,7 +16,7 @@ priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> 
     if page.status < 200 || page.status >= 300 {
         return .Err(crawlee.RouteError.HandlerFailed { message: "Page returned HTTP ${page.status}" })
     }
-    let titles = page.document.select("title") ?? []
+    let titles = page.document.select("head > title") ?? []
     let title = if titles.is_empty() { "" } else { page.document.text(titles[0]) }
     let row = std.json.object()
     row.push("url", .Str(page.url.clone()))

@@ -9,7 +9,7 @@ The [example](../examples/actor.blood) accepts the following input in
 
 The Actor accepts 1 to 100 individual public HTTPS URLs. It visits only the
 start URLs, removes duplicate requests by URL without the fragment, and
-extracts the first `title` from static HTML. Each successful page adds one
+extracts the first `head > title` from static HTML. Each successful page adds one
 object to the default dataset. For example, a page titled “Example Domain”
 would produce this row.
 
@@ -17,7 +17,8 @@ would produce this row.
 {"url": "https://example.com/", "title": "Example Domain"}
 ```
 
-The URL reflects redirects. The title is empty if the page has none. When
+The URL reflects redirects. If the head has no title, the Actor saves an
+empty string even when the page contains an SVG icon with a title. When
 a page fails, the Actor saves successful rows and returns a nonzero exit
 code. A storage error stops the run. Repeating a run appends new rows,
 including rows for URLs seen in previous runs.
