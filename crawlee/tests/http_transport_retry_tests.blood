@@ -1,0 +1,74 @@
+namespace crawlee.tests
+
+@timeout(ms: 20000)
+test "direct GET and untyped POST limit response headers separately from the body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send"
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nX-Pad: "
+        for size in [http.MAX_REPLY_HEAD + 2, http.MAX_REPLY_HEAD + 3] {
+            let pad = std.text.repeat("x", size - prefix.len() - 4)
+            let answer = "$prefix$pad\r\n\r\nbody"
+            for request in [crawlee.Request.new(url), untyped_post(url)] {
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([request.clone()])
+                scope {
+                    let server = fork { capture_http(listener, answer)? }
+                    let stats = redirect_crawler(false).run(mut context)
+                    let wire = server.join()?
+                    if request.method == "POST" { check_untyped_post(wire, "/send") }
+                    else { assert wire.starts_with("GET /send ") }
+                    if size == http.MAX_REPLY_HEAD + 2 {
+                        assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                        assert recorded(context) == ["send", "body"]
+                    } else {
+                        assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                        assert recorded(context).is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a connection closed before the first byte uses the crawler retry budget" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for concurrency in [1u64, 4] {
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new("$site/drop")])
+            scope {
+                let server = fork { serve_broken(listener, "", u64.MAX)? }
+                let stats = local_crawler(save_url_and_status, 1).run_concurrent(mut context, concurrency)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let methods = server.join()?
+                let _ = stop?
+                assert methods == ["GET", "GET"]
+                assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+            }
+        }
+        for method in ["GET", "HEAD"] {
+            let (stats, methods) = crawl_broken("", 1, method)?
+            assert methods == [method.clone(), method.clone()]
+            assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "direct page requests require both HTTP and private address opt-ins on loopback" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for client in [http.ClientFetchConfig { allow_http: true }, http.ClientFetchConfig { allow_private_ips: true }] {
+            let router = crawlee.Router.new<crawlee.HttpContext>()
+            router.add_default_handler(save_url_and_status)
+            let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client })
+            let result = crawl_site(crawler, ["/page/1"])?
+            assert result.hits.is_empty()
+            assert result.stats == crawlee.CrawlStats { requests_failed: 1 }
+        }
+    }
+}

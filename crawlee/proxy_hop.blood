@@ -363,8 +363,11 @@ priv fn read_head(
     let ready = false
     let scanned: u64 = 0
     let interim: u64 = 0
-    while interim <= MAX_INTERIM_REPLIES && rx.len() <= http.MAX_REPLY_HEAD {
+    // The limit excludes the final CRLF. A read may already include the body.
+    let head_limit = http.MAX_REPLY_HEAD + 2
+    while interim <= MAX_INTERIM_REPLIES {
         if (try http.scan_head(rx.view_of(), mut scanned)) is .Ok(end) {
+            if end > head_limit { fail bad_reply(request, proxy) }
             let head = parse_head(rx.view_of()[0..end], head_only) catch { _ => fail bad_reply(request, proxy) }
             drop_front(mut rx, end)
             if head.status >= 200 || head.status == 101 { return head }
@@ -374,6 +377,7 @@ priv fn read_head(
             interim += 1
             continue
         }
+        if rx.len() >= head_limit { fail bad_reply(request, proxy) }
         if pending && ready {
             send(mut stream, deferred, deadline) catch { error => fail lost(request, proxy, error) }
             pending = false

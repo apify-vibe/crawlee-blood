@@ -102,16 +102,14 @@ class ProblemTests(unittest.TestCase):
 
     def test_wrong_number_of_tries(self):
         dead = self.site.hits[-1]
-        self.site.pages[dead.path].always = "500"
-        self.site.hits.append(dead)
-        self.assert_found("was asked for")
-        # The HTTP package may double the requests, but not add more.
-        self.site.pages[dead.path].always = "close"
-        self.site.hits += [dead] * soak.MAX_RETRIES
-        self.assertEqual(self.found(), [])
-        self.site.hits.append(dead)
-        self.assert_found("was asked for")
-        del self.site.hits[-soak.MAX_RETRIES - 3:]
+        for fault in ("500", "close", "reset"):
+            with self.subTest(fault=fault):
+                self.site.pages[dead.path].always = fault
+                self.site.hits.append(dead)
+                self.assert_found("was asked for")
+                self.site.hits.pop()
+                self.assertEqual(self.found(), [])
+        self.site.hits.pop()
         self.assert_found("was asked for")
 
     def test_wrong_number_of_retries_in_the_rows(self):

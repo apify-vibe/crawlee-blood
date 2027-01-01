@@ -785,7 +785,7 @@
    "result": [
     "a failed"
    ],
-   "gets": "a x4"
+   "gets": "a x2"
   },
   "python": {
    "result": [
@@ -798,9 +798,7 @@
     "a failed"
    ],
    "gets": "a x2"
-  },
-  "verdict": "choice",
-  "why": "The HTTP package repeats a GET once by itself if the connection closes without an answer. So each try can cost two requests."
+  }
  },
  "short_body always": {
   "blood": {

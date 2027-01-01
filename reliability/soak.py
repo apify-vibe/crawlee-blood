@@ -24,8 +24,6 @@ MAX_RETRIES = MAX_FAULTS + 2
 DEADLINE_S = 120
 # After the crawler has exited, its connections close at once.
 GRACE_S = 3
-# The HTTP package repeats a GET once by itself if the connection ends before the answer begins.
-REPEATED = ("close", "reset")
 
 
 def options_for(seed):
@@ -121,10 +119,9 @@ def problems(rows, site, origin, alive, failed, job):
                 break
     for i in failed:
         path = f"/p/{i}"
-        fewest = MAX_RETRIES + 1
-        most = fewest * 2 if site.pages[path].always in REPEATED else fewest
-        if not fewest <= len(hits[path]) <= most:
-            found.append(f"server: {path} was asked for {len(hits[path])} times, expected {fewest} to {most}")
+        expected = MAX_RETRIES + 1
+        if len(hits[path]) != expected:
+            found.append(f"server: {path} was asked for {len(hits[path])} times, expected {expected}")
     for path, asked in hits.items():
         for hit in asked:
             held = (time.monotonic() if hit.ended is None else hit.ended) - hit.started

@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 115 of 161 scenarios all three did the same.
-The other 46 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 116 of 161 scenarios all three did the same.
+The other 45 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429, robots.txt, cookies,
@@ -29,11 +29,10 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 
 ## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it. 18 scenarios.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 17 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
-| close always | `a failed`<br>GET `a x4` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | The HTTP package repeats a GET once by itself if the connection closes without an answer. So each try can cost two requests. |
 | content type application/json | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | Both Crawlees extract the title and the link from HTML served as `application/json`. BLOOD gives the handler the body without a parsed document. |
 | content type text/plain | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
 | content type image/png | `a 200 null end=None`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry, Python parses it as HTML. BLOOD gives the handler the body without a parsed document. |
