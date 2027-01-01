@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 111 of 161 scenarios all three did the same.
-The other 50 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 112 of 161 scenarios all three did the same.
+The other 49 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429, robots.txt, cookies,
@@ -23,14 +23,6 @@ It says `Requests` if there are other methods, and those are named. The parenthe
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
 It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
-
-## BLOOD should change
-
-Both Crawlees agree here and BLOOD's behavior can hurt a crawl. 1 scenario.
-
-| Scenario | BLOOD | Python | JavaScript | Why |
-|---|---|---|---|---|
-| gzip body with bytes after it | `a failed`<br>GET `a x2` | `a 200 "T"`<br>GET `a` | `a 200 "T"`<br>GET `a` | The page is complete, and other bytes follow it. Both Crawlees ignore them. BLOOD treats them as damage, tries again and loses the page. |
 
 ## Different on purpose
 

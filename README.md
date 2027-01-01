@@ -174,6 +174,7 @@ which describe the compressed bytes. An answer without a body keeps both. An
 | Answer | What happens |
 |---|---|
 | Cut off or damaged | The attempt fails and is retried |
+| Other bytes after a complete `gzip` page | They are ignored, unless they look like another, damaged part of the page |
 | Larger than `max_decoded_bytes` after unpacking | The request fails at once. Unpacking stops at the limit |
 | Another coding, such as `zstd`, more than five at once, or a malformed `Content-Encoding` | The request fails at once |
 

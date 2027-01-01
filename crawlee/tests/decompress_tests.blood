@@ -194,3 +194,84 @@ test "decompression never gives a page with wrong text for one damaged byte" {
         }
     }
 }
+
+/// The page as a gzip member whose header has every optional part.
+priv fn member_with_full_header() -> Vec<u8> {
+    let member: Vec<u8> = [0x1f, 0x8b, 0x08, 0x1e, 0, 0, 0, 0, 0, 3, 4, 0, 0x41, 0, 0x1f, 0x8b]
+    member.push_bytes("page.html")
+    member.push(0)
+    member.push_bytes("a comment")
+    member.push(0)
+    let sum = std.hash.crc32_from(0, member)
+    member.push((sum & 0xff).to_u8())
+    member.push((sum >> 8 & 0xff).to_u8())
+    member.push_bytes(unpacked(RAW))
+    let plain = unpacked(GZIP)
+    member.push_bytes(plain[plain.len() - 8..plain.len()])
+    member
+}
+
+priv fn joined(first: [u8], second: [u8]) -> Vec<u8> {
+    let all = first.to_vec()
+    all.push_bytes(second)
+    all
+}
+
+test "bytes after a complete gzip page are ignored" {
+    let long: Vec<u8> = []
+    while long.len() < 200_000 { long.push_bytes("<!-- served by x -->") }
+    let zeros: [u8] = [0, 0, 0, 0]
+    let size = packed_page().len()
+    for page in [unpacked(GZIP), unpacked(TWO_MEMBERS), member_with_full_header(), joined(unpacked(GZIP), zeros)] {
+        assert decodes_to_page(["gzip"], page)
+        for extra in [bytes_of("\n"), bytes_of("\r\n"), bytes_of("<!-- served by x -->"), [0xffu8], [0x1fu8, 0x41], [0u8, 0, 0x41], long.clone()] {
+            let body = joined(page, extra)
+            assert decodes_to_page(["gzip"], body)
+            assert decodes_to_page(["deflate, x-gzip"], joined(unpacked(ZLIB_IN_GZIP), extra))
+            // The limit counts the page alone.
+            assert decode_one("gzip", body, size) is .Ok(_)
+            assert decode_one("gzip", body, size - 1) is .Err(.Permanent(_))
+        }
+    }
+    // With nothing complete before them, they are no page.
+    for body in [bytes_of("<title>Plain</title>"), bytes_of("\n"), joined(bytes_of("\n"), unpacked(GZIP))] {
+        assert decode_one("gzip", body) is .Err(.HandlerFailed(_))
+    }
+}
+
+test "a cut-off or damaged gzip page fails whatever follows it" {
+    let page = unpacked(GZIP)
+    let extra = "<!-- served by x -->"
+    for end in 1..page.len() {
+        assert decode_one("gzip", joined(page[0..end], extra)) is .Err(.HandlerFailed(_))
+    }
+    for at in 0..page.len() {
+        let damaged = page.clone()
+        damaged[at] = damaged[at] ^ 0x10
+        match decode_one("gzip", joined(damaged, extra)) {
+            .Ok(response) => { assert std.text.from_utf8_lossy(response.body) == packed_page() }
+            .Err(error) => { assert error is .HandlerFailed(_) }
+        }
+    }
+}
+
+test "a second gzip member that is cut off or damaged isn't taken for other bytes" {
+    let both = unpacked(TWO_MEMBERS)
+    let second: u64 = 1
+    while magic_bytes(both, second) < 3 { second += 1 }
+    for end in second + 1..both.len() {
+        assert decode_one("gzip", both[0..end]) is .Err(.HandlerFailed(_))
+    }
+    for zeros in [0u64, 1, 5] {
+        for at in 0u64..3 {
+            for value in [0u8, 0x0f, 0x41, 0xff] {
+                let padded = both[0..second].to_vec()
+                for _ in 0..zeros { padded.push(0) }
+                padded.push_bytes(both[second..both.len()])
+                assert decodes_to_page(["gzip"], padded)
+                padded[second + zeros + at] = value
+                assert decode_one("gzip", padded) is .Err(.HandlerFailed(_))
+            }
+        }
+    }
+}

@@ -75,7 +75,7 @@ priv fn content_codings(url: str, headers: http.ClientHeaders) -> Vec<str> fails
 
 priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails { CodingError } {
     match coding {
-        "gzip" => std.compress.gzip.decompress(body, max_bytes) catch {
+        "gzip" => gunzip(body, max_bytes) catch {
             std.compress.gzip.Error.OutputTooLarge => fail CodingError.TooLarge
             error => fail CodingError.Broken("$error")
         }
@@ -88,6 +88,67 @@ priv fn decode_coding(coding: str, body: [u8], max_bytes: u64) -> Vec<u8> fails 
             error => fail CodingError.Broken("$error")
         }
     }
+}
+
+/// Some servers send more after a complete gzip file, such as a comment from a proxy. Python and Node ignore
+/// that, and so does this. Bytes that look like another part of the file aren't ignored: see `end_of_members`.
+priv fn gunzip(body: [u8], max_bytes: u64) -> Vec<u8> fails { std.compress.gzip.Error } {
+    std.compress.gzip.decompress(body, max_bytes) catch {
+        // All members before the bad bytes are complete and have the right checksum, if there are any.
+        std.compress.gzip.Error.BadMagic => {
+            let .Some(end) = end_of_members(body, max_bytes) else { fail std.compress.gzip.Error.BadMagic }
+            std.compress.gzip.decompress(body[0..end], max_bytes)?
+        }
+        error => fail error
+    }
+}
+
+/// Where the last complete member of a gzip file ends, for a file with other bytes behind it. `.None` if no
+/// member is complete, or if the other bytes share two of the three bytes that begin every member. Then they
+/// are more likely a damaged member, and without it the page would miss a part.
+priv fn end_of_members(body: [u8], max_bytes: u64) -> Option<u64> {
+    let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
+    let at: u64 = 0
+    while magic_bytes(body, at) == 3 {
+        let .Some(start) = member_data(body, at) else { return .None }
+        let .Ok(data) = try std.compress.deflate.inflate_consumed(body[start..body.len()], options, std.compress.deflate.WINDOW) else { return .None }
+        // The checksum and the size follow the data.
+        let end = start + data.consumed + 8
+        if end > body.len() { return .None }
+        // Zeros may fill the space between two members.
+        at = end
+        while at < body.len() && body[at] == 0 { at += 1 }
+        if magic_bytes(body, at) < 3 {
+            // One byte earlier too, in case the first byte of a member was damaged into a zero.
+            return if magic_bytes(body, at) == 2 || magic_bytes(body, at - 1) == 2 { .None } else { .Some(end) }
+        }
+    }
+    .None
+}
+
+/// How many of the three bytes that begin every gzip member are at this position.
+priv fn magic_bytes(body: [u8], at: u64) -> u64 {
+    let magic: [u8; 3] = [0x1f, 0x8b, 0x08]
+    let same: u64 = 0
+    for offset in 0u64..3 {
+        if at + offset < body.len() && body[at + offset] == magic[offset] { same += 1 }
+    }
+    same
+}
+
+/// Where the compressed data of a gzip member begins, after the optional parts of its header (RFC 1952, 2.3).
+priv fn member_data(body: [u8], at: u64) -> Option<u64> {
+    if body.len() - at < 12 { return .None }
+    let flags = body[at + 3]
+    let start = at + 10
+    if flags & 0x04 != 0 { start += 2 + std.bytes.load_u16_le(body, start).to_u64() }
+    // A name and a comment, each up to a zero.
+    for flag in [0x08u8, 0x10] {
+        if start >= body.len() { return .None }
+        if flags & flag != 0 { start = std.bytes.find_byte(body, start, body.len(), 0u8) + 1 }
+    }
+    if flags & 0x02 != 0 { start += 2 }
+    if start < body.len() { .Some(start) } else { .None }
 }
 
 /// HTTP's `deflate` is a zlib stream, but some servers send the raw one without its header and checksum.

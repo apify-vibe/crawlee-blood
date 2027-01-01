@@ -1755,9 +1755,9 @@
  "gzip body with bytes after it": {
   "blood": {
    "result": [
-    "a failed"
+    "a 200 \"T\""
    ],
-   "gets": "a x2"
+   "gets": "a"
   },
   "python": {
    "result": [
@@ -1770,9 +1770,7 @@
     "a 200 \"T\""
    ],
    "gets": "a"
-  },
-  "verdict": "fix",
-  "why": "The page is complete, and other bytes follow it. Both Crawlees ignore them. BLOOD treats them as damage, tries again and loses the page."
+  }
  },
  "gzip header on a plain body": {
   "blood": {

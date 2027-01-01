@@ -28,6 +28,7 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
         "/raw" => packed_answer("200 OK", "content-encoding: Deflate\r\n", unpacked(RAW))
         "/brotli" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI))
         "/stacked" => packed_answer("200 OK", "Content-Encoding: deflate\r\nContent-Encoding: gzip\r\n", unpacked(ZLIB_IN_GZIP))
+        "/trailing" => packed_answer("200 OK", gzip_line, joined(gzip, "<!-- served by x -->"))
         "/missing" => packed_answer("404 Not Found", gzip_line, gzip)
         "/cut" => packed_answer("200 OK", gzip_line, gzip[0..if is_first { 100u64 } else { gzip.len() }])
         "/damaged" => packed_answer("200 OK", gzip_line, if is_first { damaged } else { gzip })
@@ -157,11 +158,11 @@ priv fn crawl_packed(
 @timeout(ms: 30000)
 test "compressed pages reach the handler as text, one at a time, in parallel and with robots.txt" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        let paths = ["/gzip", "/brotli", "/zlib", "/raw", "/stacked", "/missing", "/moved", "/plain"]
+        let paths = ["/gzip", "/brotli", "/zlib", "/raw", "/stacked", "/trailing", "/missing", "/moved", "/plain"]
         for robots in [false, true] {
             for concurrency in [1u64, 4] {
                 let crawl = crawl_packed([Request.new(path) for path in paths], concurrency, robots)?
-                assert crawl.stats == CrawlStats { requests_finished: 8 }
+                assert crawl.stats == CrawlStats { requests_finished: 9 }
                 assert crawl.rows == [
                     "brotli 200 Compressed page, 10 links, decoded"
                     "gzip 200 Compressed page, 10 links, decoded"
@@ -170,10 +171,11 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
                     "plain 200 Plain, 0 links, sized"
                     "raw 200 Compressed page, 10 links, decoded"
                     "stacked 200 Compressed page, 10 links, decoded"
+                    "trailing 200 Compressed page, 10 links, decoded"
                     "zlib 200 Compressed page, 10 links, decoded"
                 ]
                 // Every hop asks, robots.txt too.
-                assert crawl.hits.len() == if robots { 10u64 } else { 9u64 }
+                assert crawl.hits.len() == if robots { 11u64 } else { 10u64 }
                 for hit in crawl.hits { assert hit.ends_with(": $ACCEPTED_CODINGS") }
             }
         }
