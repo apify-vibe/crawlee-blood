@@ -1,0 +1,72 @@
+namespace crawlee
+
+/// Stored router functions can't carry BLOOD services. This inline handler runs
+/// instead of the router, with the caller's services and the usual transaction.
+/// Use concurrency 1 for sequential requests or up to 64 for bounded batches.
+pub fn HttpCrawler.run_with_handler(
+    crawler: HttpCrawler,
+    mut context: Context,
+    concurrency: u64,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let limit = std.num.max(1, std.num.min(64, concurrency))
+    drive_with_handler(crawler, mut context, limit, false, { _, _ => true }, { _, _ => limit }, handler)
+}
+
+/// State that stays with a page across all of its handler's requests.
+priv struct Sender {
+    hop: HopOptions
+    proxy: Option<Proxy>
+    policies: Map<str, CachedRobots>
+    proxy_failed: bool = false
+    write: Option<str> = .None
+}
+
+/// Sends an explicit request through the page's proxy and session, without
+/// queuing, pacing, or retrying it. Use from `run_with_handler`. A POST or PATCH
+/// also prevents automatic replay of the parent request if the handler fails.
+pub fn HttpContext.send_request(mut context: HttpContext, request: Request) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let wire = wire_request(request, context.sender.hop)?
+    // The handler already owns the merged session. Keep all cookie changes,
+    // including Set-Cookie on redirects and errors, without returning it twice.
+    let used: Option<SessionUse> = match std.mem.replace(mut context.session, .None) {
+        .Some(session) => .Some(SessionUse { session })
+        .None => .None
+    }
+    let result = try send_extra(move wire, mut context.sender, mut used)
+    if result is .Err(.Session(_)) { context.sender.proxy_failed = true }
+    if move used is .Some(attempt) {
+        if attempt.is_blocked || context.sender.proxy_failed { attempt.session.retire() }
+        context.session = .Some(attempt.session)
+    }
+    result?
+}
+
+priv fn send_extra(move wire: http.ClientRequest, mut sender: Sender, mut used: Option<SessionUse>) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let hops: u32 = 0
+    loop {
+        if sender.hop.respect_robots_txt {
+            let .Ok(url) = try http.parse_url(wire.url) else {
+                fail RouteError.Permanent { message: "Invalid HTTP URL" }
+            }
+            if !check_policy(url, sender.hop, sender.proxy, mut sender.policies)? {
+                fail RouteError.Skipped { message: "robots.txt" }
+            }
+        }
+        if wire.method == .Post { sender.write = .Some("POST") }
+        if wire.method == .Patch { sender.write = .Some("PATCH") }
+        match move page_hop(wire, sender.hop, sender.proxy, hops, mut used)? {
+            .Page(page) => return page
+            .Redirect(next) => wire = next
+        }
+        hops += 1
+    }
+}
