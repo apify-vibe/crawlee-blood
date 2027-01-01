@@ -20,7 +20,40 @@ The build downloads the images and dependencies. The measurement container
 has no external network. The launcher saves the raw JSON and Markdown under
 `bench/results/<UTC timestamp>-<commit>`.
 
-## Same shop at both limits
+## Same shop with reusable server threads at cea983c
+
+The [shop server](fixture.py) reuses up to 16 threads for each page count.
+The previous server started a thread for each connection. Since the shop
+closes each connection after one GET, that added thread creation to every page.
+
+All three clients now use the same pool. Spare workers let the server
+detect requests above the limit of four.
+
+All 60 runs passed the row, GET, and request peak checks. The SHA-256
+digests match those at `1c46844` for both page counts. The
+[host and VM checks](results/2027-01-01T203058Z-cea983c87dc6.load.md)
+showed no competing jobs in the log or container samples.
+
+| Request limit | Median and range | Five samples per client and size |
+|---:|---|---|
+| 1 | [Report](results/2027-01-01T203058Z-cea983c87dc6.md) | [JSON](results/2027-01-01T203058Z-cea983c87dc6.json) |
+| 4 | [Report](results/2027-01-01T203413Z-cea983c87dc6.md) | [JSON](results/2027-01-01T203413Z-cea983c87dc6.json) |
+
+At 10,000 pages, BLOOD took 1.40–1.43 seconds with one request and
+1.54–1.80 seconds with four. Median client CPU time rose from 0.53 to
+0.83 seconds.
+
+The Python process that runs the shop also used more CPU
+time in every four-request BLOOD run than in any single-request BLOOD
+run at this size. The JSON records that cost in `harness_cpu_s`.
+
+At four requests, JavaScript and Python took 7.00 and 17.11 seconds
+respectively (medians), compared with 7.10 and 17.29 on the old server.
+BLOOD's median peak RSS at four fell from 18.29 to 15.17 MiB. The server,
+BLOOD's queue storage, and link handling all changed between revisions.
+These results can't tell us how much each change contributed.
+
+## Same shop with a new thread per GET at 1c46844
 
 At `1c46844`, with Crawlee 4.0.2 for JavaScript and 1.11.9 for Python, all 60
 runs passed the row, GET and request peak checks. The SHA-256 digests match
@@ -142,8 +175,9 @@ The pinned toolchain builds the [HTTP example](../examples/shop.blood)
 offline in release mode. For concurrency four, the [builder](blood/build.sh)
 changes only the temporary copy to accept four and call `run_concurrent`
 with `std.tasks.PoolTasks`. BLOOD fetches and parses a batch before handling
-its pages in queue order. JavaScript and Python set minimum, desired, and
-maximum concurrency to the requested value.
+its pages in queue order. This uses a fixed limit of four. Adaptive scaling
+stays off. JavaScript and Python set minimum, desired, and maximum
+concurrency to the requested value.
 
 Compare `fixture_sha256` for the same page count across both reports to
 verify identical input. The digest covers sorted paths and their HTML,
@@ -174,6 +208,13 @@ and ranges.
   The meter excludes fixture generation and validation. Server CPU time and
   memory stay outside the client metrics. Wall time includes waiting for the
   server, which shares a four-CPU, 4 GiB container with the crawler.
+- Each JSON sample from the pooled server records `harness_cpu_s` separately.
+  It measures CPU time in the Python process, including the shop's threads,
+  while the parent launches
+  the meter, waits for it, and reads its results. It excludes the client,
+  page generation, and row validation. The server and client can work at
+  the same time, so subtracting this value from wall time would give a
+  misleading estimate of client work.
 - Install size sums regular files in `node_modules` or the virtual environment's
   `site-packages`, excluding symlinks, bytecode, Node.js and Python themselves.
   For BLOOD it counts the release executable, including any linked runtime
