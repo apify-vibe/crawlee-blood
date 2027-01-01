@@ -1,9 +1,9 @@
-/// HTML parsing for crawlers. `parse` never fails, and it builds the tree that a browser builds from
-/// the same page: it follows the tree construction rules of the WHATWG HTML standard, and a test
-/// compares it with Chromium.
+/// HTML parsing for crawlers. `parse` never fails. It follows the tree construction rules of the
+/// WHATWG HTML standard, and a test compares it with Chromium. The sources whose tree isn't the same
+/// are listed in `crawlee/tests/markup/differences.json`.
 ///
-/// As in a browser without JavaScript, the content of `noscript` is part of the page. Comments and
-/// the doctype aren't kept.
+/// As in a browser without JavaScript, the content of `noscript` is part of the page. Unlike in a
+/// browser, comments and the doctype aren't kept.
 namespace crawlee.html
 
 /// One attribute. HTML names are lowercase, and character references in the value are decoded.
@@ -15,6 +15,8 @@ pub struct Attribute {
 /// A parsed page. Its nodes are in document order, so the descendants of a node directly follow it.
 pub struct Document {
     priv nodes: Vec<Node>
+    /// Old pages, by their doctype. Class and id selectors ignore case there.
+    priv quirks: bool
 }
 
 /// An element of the `Document` that returned it. Don't use it with another document.
@@ -33,7 +35,8 @@ pub fn parse(source: str) -> Document {
     } else {
         read_page(mut tree, source)
     }
-    Document { nodes: in_document_order(move tree) }
+    let quirks = tree.quirks
+    Document { nodes: in_document_order(move tree), quirks }
 }
 
 /// The tag name, which is lowercase except for SVG names such as `linearGradient`.

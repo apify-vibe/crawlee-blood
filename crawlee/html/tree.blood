@@ -83,10 +83,9 @@ priv fn link(mut tree: Tree, id: u64, place: Place) {
     tree.nodes[id].previous = previous
     tree.nodes[id].next = before
     if previous == 0 { tree.nodes[parent].first = id } else { tree.nodes[previous].next = id }
-    if before == 0 { tree.nodes[parent].last = id } else {
-        tree.nodes[before].previous = id
-        tree.reordered = true
-    }
+    if before == 0 { tree.nodes[parent].last = id } else { tree.nodes[before].previous = id }
+    // Content taken out of a table can also end up behind a row that is still open.
+    if before != 0 || tree.foster { tree.reordered = true }
 }
 
 priv fn detach(mut tree: Tree, id: u64) {

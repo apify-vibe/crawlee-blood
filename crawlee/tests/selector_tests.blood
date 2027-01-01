@@ -1,0 +1,72 @@
+/// Compares `select` with Chromium's `querySelectorAll`: every selector of `selectors.json` on every
+/// page in `crawlee/tests/markup`.
+namespace crawlee.html
+
+/// One line per source and selector: the positions of the found elements in the page, or `error`.
+priv const SELECT_SCRIPT: str = r#"
+const results = [];
+for (const source of sources) {
+  const page = new DOMParser().parseFromString(source, 'text/html');
+  const position = new Map([...page.querySelectorAll('*')].map((element, i) => [element, i]));
+  for (const selector of selectors) {
+    try { results.push([...page.querySelectorAll(selector)].map(element => position.get(element)).join(' ')); }
+    catch { results.push('error'); }
+  }
+}
+"#
+
+/// The same line as `SELECT_SCRIPT` writes.
+priv fn select_line(page: Document, selector: str) -> str {
+    let .Ok(found) = try page.select(selector) else { return "error" }
+    let all = page.select("*") ?? []
+    let line = ""
+    let position: u64 = 0
+    for element in found {
+        while all[position] != element { position += 1 }
+        line.push(if line.is_empty() { "$position" } else { " $position" })
+    }
+    line
+}
+
+@derive(std.Json)
+priv struct Selectors {
+    valid: Vec<str>
+    malformed: Vec<str>
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "selectors find the same elements as in Chromium" {
+    provide { std.sys.Host } {
+        let Selectors { valid, malformed } = read_json<Selectors>("selectors")?
+        let valid_count = valid.len()
+        let selectors = move valid
+        selectors.append_move(move malformed)
+        let page = std.sys.Fs.read_text("$MARKUP/selectors.html")?
+        // Without a doctype the page is in quirks mode, where class and id selectors ignore case.
+        let groups: Vec<Vec<str>> = [["<!DOCTYPE html>$page", page]]
+        for name in PAGES { groups.push([std.sys.Fs.read_text("$MARKUP/$name.html")?]) }
+        let list = std.json.encode(selectors).replace("<", "\\u003c")
+        let answers = ask_chromium(groups, "const selectors = $list;$SELECT_SCRIPT")?
+        let total: u64 = 0
+        let different: u64 = 0
+        for g in 0..groups.len() {
+            assert answers[g].len() == groups[g].len() * selectors.len()
+            for i in 0..groups[g].len() {
+                let parsed = parse(groups[g][i])
+                for s in 0..selectors.len() {
+                    let ours = select_line(parsed, selectors[s])
+                    let browser: view str = answers[g][i * selectors.len() + s]
+                    total += 1
+                    // Both sides agreeing isn't enough: a valid selector has to work, a malformed one to fail.
+                    if ours != browser || (ours == "error") != (s >= valid_count) {
+                        different += 1
+                        show_difference("group $g, source $i: ${selectors[s]}", ours, browser)
+                    }
+                }
+            }
+        }
+        let _ = dbg("$different of $total results differ")
+        assert different == 0
+    }
+}

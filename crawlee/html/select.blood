@@ -1,0 +1,227 @@
+/// Finds elements by CSS selector.
+namespace crawlee.html
+
+/// What follows for the rest of the search if a selector doesn't match at some element.
+@derive(Copy, Eq)
+priv enum Match {
+    Yes
+    /// Not here, but another ancestor or sibling may match.
+    NotHere
+    /// Not at any other sibling either.
+    NoSibling
+    /// Not at any other ancestor either.
+    Nowhere
+}
+
+/// Every element that matches the selector, in document order, as `querySelectorAll` in a browser.
+///
+/// Supported are tags, `*`, `.class`, `#id`, attributes with all comparisons (`[a]`, `=`, `~=`, `|=`,
+/// `^=`, `$=`, `*=`, and the flag `i`), lists with commas, the combinators (a space, `>`, `+`
+/// and `~`), escapes, `:is()`, `:where()`, `:not()`, `:has()`, `:root`, `:empty`, `:first-child`,
+/// `:last-child`, `:only-child`, `:nth-child()`, `:nth-last-child()` and the same for `-of-type`.
+/// Everything else fails, pseudo-elements and brackets that aren't closed too.
+///
+/// Three things work here and not in a browser: values may start with a digit without quotes, as in
+/// `[data-id=3]`, `:has()` may contain another `:has()`, and `[xlink\:href]` finds such SVG links.
+pub fn Document.select(document: Document, selector: str) -> Vec<Element> fails { BadSelector } {
+    let list = parse_selector(selector)?
+    let found: Vec<Element> = []
+    let id = next_visible(document.nodes, 0)
+    while id < document.nodes.len() {
+        if matches_any(document, id, list, 0) { found.push(Element { node: id }) }
+        id = next_visible(document.nodes, id)
+    }
+    found
+}
+
+/// Whether an element matches one of the selectors. `anchor` is the element that `:has()` stands
+/// at, and the first step of each selector has to relate to it. Without `:has()` it is 0.
+priv fn matches_any(document: Document, id: u64, list: [Vec<Step>], anchor: u64) -> bool {
+    if document.nodes[id].tag.is_empty() { return false }
+    for steps in list {
+        if match_steps(document, id, steps, steps.len() - 1, anchor) is .Yes { return true }
+    }
+    false
+}
+
+/// Matches from the last step to the first. The kind of failure keeps this from trying places that
+/// can't match, so the time doesn't multiply with each step.
+priv fn match_steps(document: Document, id: u64, steps: [Step], last: u64, anchor: u64) -> Match {
+    let nodes: [Node] = document.nodes
+    if !matches_step(document, id, steps[last]) { return .NotHere }
+    if last == 0 {
+        return if anchor == 0 || relates(nodes, id, steps[0].combinator, anchor) { .Yes } else { .NotHere }
+    }
+    match steps[last].combinator {
+        .Child => {
+            let parent = nodes[id].parent
+            if parent == 0 { .Nowhere } else { match_steps(document, parent, steps, last - 1, anchor) }
+        }
+        .Descendant => {
+            let ancestor = nodes[id].parent
+            while ancestor != 0 {
+                let result = match_steps(document, ancestor, steps, last - 1, anchor)
+                if result is .Yes | .Nowhere { return result }
+                ancestor = nodes[ancestor].parent
+            }
+            .Nowhere
+        }
+        .NextSibling => {
+            let sibling = previous_element(nodes, id)
+            if sibling == 0 { .NoSibling } else { match_steps(document, sibling, steps, last - 1, anchor) }
+        }
+        .LaterSibling => {
+            let sibling = previous_element(nodes, id)
+            while sibling != 0 {
+                let result = match_steps(document, sibling, steps, last - 1, anchor)
+                if !(result is .NotHere) { return result }
+                sibling = previous_element(nodes, sibling)
+            }
+            .NoSibling
+        }
+    }
+}
+
+/// Whether an element stands to the anchor of `:has()` as the combinator says.
+priv fn relates(nodes: [Node], id: u64, combinator: Combinator, anchor: u64) -> bool {
+    match combinator {
+        .Child => nodes[id].parent == anchor
+        .Descendant => {
+            let ancestor = nodes[id].parent
+            // Ancestors have lower numbers.
+            while ancestor > anchor { ancestor = nodes[ancestor].parent }
+            ancestor == anchor
+        }
+        .NextSibling => previous_element(nodes, id) == anchor
+        .LaterSibling => id > anchor && nodes[id].parent == nodes[anchor].parent
+    }
+}
+
+priv fn previous_element(nodes: [Node], id: u64) -> u64 {
+    let sibling = nodes[id].previous
+    while sibling != 0 && nodes[sibling].kind is .Text { sibling = nodes[sibling].previous }
+    sibling
+}
+
+priv fn next_element(nodes: [Node], id: u64) -> u64 {
+    let sibling = nodes[id].next
+    while sibling != 0 && nodes[sibling].kind is .Text { sibling = nodes[sibling].next }
+    sibling
+}
+
+priv fn matches_step(document: Document, id: u64, step: Step) -> bool {
+    if !step.tag.is_empty() && !std.text.eq_ignore_ascii_case(document.nodes[id].tag, step.tag) { return false }
+    for condition in step.conditions {
+        if !holds(document, id, condition) { return false }
+    }
+    true
+}
+
+priv fn holds(document: Document, id: u64, condition: Condition) -> bool {
+    let nodes: [Node] = document.nodes
+    match condition {
+        .Class(name) => match attribute_value(nodes[id].attributes, "class") {
+            .Some(classes) => has_word(classes, name, document.quirks)
+            .None => false
+        }
+        .Id(name) => match attribute_value(nodes[id].attributes, "id") {
+            .Some(actual) => is_equal(actual, name, document.quirks)
+            .None => false
+        }
+        .Attribute { name, comparison, value, ignore_case } => {
+            for attribute in nodes[id].attributes {
+                if std.text.eq_ignore_ascii_case(attribute.name, name) {
+                    return compares(attribute.value, comparison, value, ignore_case)
+                }
+            }
+            false
+        }
+        .Nth(nth) => matches_nth(nodes, id, nth)
+        .Root => nodes[id].parent == 0
+        .Empty => nodes[id].first == 0 || nodes[id].kind is .Template
+        .Is(list) => matches_any(document, id, list, 0)
+        .Not(list) => !matches_any(document, id, list, 0)
+        .Has(list) => has_related(document, id, list)
+    }
+}
+
+/// Whether `:has()` finds something below the element or, for `+` and `~`, after it.
+priv fn has_related(document: Document, anchor: u64, list: [Vec<Step>]) -> bool {
+    let nodes: [Node] = document.nodes
+    for steps in list {
+        let one: [Vec<Step>] = [steps.clone()]
+        let looks_below = steps[0].combinator is .Child | .Descendant
+        // Everything below the element, or else below its parent and after the element.
+        let limit = if looks_below { anchor } else { nodes[anchor].parent }
+        let id = next_visible(nodes, anchor)
+        while id < nodes.len() && nodes[id].parent >= limit {
+            if matches_any(document, id, one, anchor) { return true }
+            id = next_visible(nodes, id)
+        }
+    }
+    false
+}
+
+priv fn matches_nth(nodes: [Node], id: u64, nth: Nth) -> bool {
+    let position: i64 = 1
+    let sibling = if nth.from_end { next_element(nodes, id) } else { previous_element(nodes, id) }
+    while sibling != 0 {
+        if !nth.of_type || is_same_type(nodes[sibling], nodes[id]) { position += 1 }
+        // For `:first-child` and the like there is no need to count further.
+        if nth.step == 0 && position > nth.offset { return false }
+        sibling = if nth.from_end { next_element(nodes, sibling) } else { previous_element(nodes, sibling) }
+    }
+    let distance = position - nth.offset
+    if nth.step == 0 { distance == 0 } else { distance % nth.step == 0 && distance / nth.step >= 0 }
+}
+
+priv fn is_same_type(a: Node, b: Node) -> bool {
+    a.tag == b.tag && is_foreign(a.kind) == is_foreign(b.kind)
+}
+
+// --- comparing text ---
+
+priv fn compares(actual: str, comparison: Comparison, value: str, ignore_case: bool) -> bool {
+    let size = value.len()
+    match comparison {
+        .Exists => true
+        .Equals => is_equal(actual, value, ignore_case)
+        .HasWord => has_word(actual, value, ignore_case)
+        .Language => is_equal(actual, value, ignore_case)
+            || (actual.len() > size && byte_at(actual, size) == '-' && is_part(actual, 0, value, ignore_case))
+        .StartsWith => size > 0 && is_part(actual, 0, value, ignore_case)
+        .EndsWith => size > 0 && actual.len() >= size && is_part(actual, actual.len() - size, value, ignore_case)
+        .Contains => size > 0 && contains_text(actual, value, ignore_case)
+    }
+}
+
+priv fn is_equal(a: str, b: str, ignore_case: bool) -> bool {
+    if ignore_case { std.text.eq_ignore_ascii_case(a, b) } else { a == b }
+}
+
+/// Whether `part` stands at this position of `text`.
+priv fn is_part(text: [u8], at: u64, part: str, ignore_case: bool) -> bool {
+    let stop = at + part.len()
+    if stop > text.len() { return false }
+    if ignore_case { std.bytes.eq_ignore_ascii_case(text, at, stop, part) } else { std.bytes.eq(text[at..stop], part) }
+}
+
+priv fn contains_text(text: [u8], part: str, ignore_case: bool) -> bool {
+    if !ignore_case { return std.bytes.find(text, 0, text.len(), part) < text.len() }
+    for at in 0..text.len() {
+        if is_part(text, at, part, true) { return true }
+    }
+    false
+}
+
+/// Whether one of the words is `word`. Words are what stands between white space.
+priv fn has_word(text: [u8], word: str, ignore_case: bool) -> bool {
+    if word.is_empty() { return false }
+    let at = skip_spaces(text, 0)
+    while at < text.len() {
+        let stop = next_space(text, at)
+        if stop - at == word.len() && is_part(text, at, word, ignore_case) { return true }
+        at = skip_spaces(text, stop)
+    }
+    false
+}

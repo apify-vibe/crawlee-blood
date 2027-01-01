@@ -96,3 +96,9 @@
   - Before, on the 159 snippets and 4 pages: 0 of 163, or 75 of 163 if implied elements don't count, none of the 4 pages. Now 163 of 163.
   - Release build, old parser against new: NHC 101 and 114 µs, SPC 87 and 107 µs, NDBC 74 and 89 µs, crawlee.dev 250 and 227 µs. One run of 200 parses each.
   - Next: step 2, wider selectors, compared with `querySelectorAll`.
+- 2027-01-01 | Claude Code | HTML parser, step 2 of 2 (Board reply 89) | review requested | the commit that adds `crawlee/html/select.blood` | Selectors: lists, `+` and `~`, every attribute comparison with the flag `i`, escapes, `:is()`, `:where()`, `:not()`, `:has()`, `:root`, `:empty`, `-child` and `-of-type`. In quirks mode class and id selectors ignore case.
+  - Comparison: `scripts/test.sh test -k 'selectors find the same'`. 189 selectors on 6 pages, 1,134 results, all the same as Chromium's `querySelectorAll`. 34 of the selectors are malformed, and the test requires that both refuse them.
+  - On purpose not like a browser, so not in the comparison: brackets that aren't closed and pseudo-elements fail with `BadSelector`, `[data-id=3]` works without quotes, `:has()` may contain `:has()`.
+  - Parser: about 11,400 random splices of the web-platform-tests inputs against Chromium, not in the repo. They found one bug, misplaced table text inside a `template`. It is fixed, both inputs are in `snippets.json`, and the 7,537 splices after the fix all match. Now 1,910 sources, 1,895 the same, the same 15 listed.
+  - Release build, hostile pages of 20,000 repeated tags: 1 to 50 ms to parse. `:nth-child()` counts siblings for each element: 18 ms for 3,000 siblings, 509 ms for 20,000.
+  - Found on the way: `BrowserCrawler` fails on a URL or page text over 1 MiB (`WsError.TooLarge`), the default limit of `pkg/http` for WebSocket messages.

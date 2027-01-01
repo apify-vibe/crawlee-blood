@@ -1,5 +1,5 @@
-/// CSS selectors for `Document.select`: `tag`, `*`, `.class`, `#id`, `[attr]`, `[attr=value]`, the
-/// descendant combinator (a space) and the child combinator (`>`).
+/// Reads CSS selectors. `select.blood` matches them.
+/// https://www.w3.org/TR/selectors-4/
 namespace crawlee.html
 
 /// The selector is malformed, or uses CSS that isn't supported. `at` is the byte where reading stopped.
@@ -13,163 +13,324 @@ pub struct BadSelector {
 priv enum Combinator {
     Descendant
     Child
+    /// `+`
+    NextSibling
+    /// `~`
+    LaterSibling
+}
+
+/// How an attribute's value is compared, as in `[href^=x]`.
+@derive(Copy, Eq)
+priv enum Comparison {
+    Exists
+    Equals
+    /// `~=`
+    HasWord
+    /// `|=`, for languages: `en` matches `en` and `en-US`
+    Language
+    StartsWith
+    EndsWith
+    Contains
+}
+
+/// `:nth-child(2n+1)` and everything that can be written like it, such as `:first-child`.
+@derive(Copy)
+priv struct Nth {
+    step: i64
+    offset: i64
+    from_end: bool = false
+    of_type: bool = false
 }
 
 priv enum Condition {
-    Has(str)
-    Equals { name: str, value: str }
+    Attribute { name: str, comparison: Comparison, value: str, ignore_case: bool }
     Class(str)
+    Id(str)
+    Nth(Nth)
+    Root
+    Empty
+    Is(Vec<Vec<Step>>)
+    Not(Vec<Vec<Step>>)
+    Has(Vec<Vec<Step>>)
 }
 
 /// One part of a selector, such as `a.next[href]`. An empty `tag` matches every element.
 priv struct Step {
     combinator: Combinator
-    tag: str
-    conditions: Vec<Condition>
+    tag: str = ""
+    conditions: Vec<Condition> = []
 }
 
-/// Every element that matches the selector, in document order.
-pub fn Document.select(document: Document, selector: str) -> Vec<Element> fails { BadSelector } {
-    let steps = parse_selector(selector)?
-    let found: Vec<Element> = []
-    let id: u64 = 1
-    while id < document.nodes.len() {
-        if matches_steps(document.nodes, id, steps, steps.len() - 1) { found.push(Element { node: id }) }
-        id = next_visible(document.nodes, id)
-    }
-    found
-}
-
-/// Whether node `id` matches step `last` and its ancestors match the steps before it.
-priv fn matches_steps(nodes: [Node], id: u64, steps: [Step], last: u64) -> bool {
-    if !matches_step(nodes[id], steps[last]) { return false }
-    if last == 0 { return true }
-    let ancestor = nodes[id].parent
-    if steps[last].combinator == .Child {
-        return ancestor != 0 && matches_steps(nodes, ancestor, steps, last - 1)
-    }
-    while ancestor != 0 {
-        if matches_steps(nodes, ancestor, steps, last - 1) { return true }
-        ancestor = nodes[ancestor].parent
-    }
-    false
-}
-
-priv fn matches_step(node: Node, step: Step) -> bool {
-    if node.tag.is_empty() { return false }
-    if !step.tag.is_empty() && step.tag != node.tag { return false }
-    for condition in step.conditions {
-        if !holds(condition, node.attributes) { return false }
-    }
-    true
-}
-
-priv fn holds(condition: Condition, attributes: [Attribute]) -> bool {
-    match condition {
-        .Has(name) => attribute_value(attributes, name) is .Some(_)
-        .Equals { name, value } => match attribute_value(attributes, name) {
-            .Some(actual) => actual == value
-            .None => false
-        }
-        .Class(name) => match attribute_value(attributes, "class") {
-            .Some(classes) => has_word(classes, name)
-            .None => false
-        }
-    }
-}
-
-priv fn has_word(text: str, word: str) -> bool {
+priv fn parse_selector(selector: str) -> Vec<Vec<Step>> fails { BadSelector } {
     let at: u64 = 0
-    while at < text.len() {
-        let (start, stop) = std.text.next_word(text, at)
-        if start < stop && text[start..stop] == word { return true }
-        at = stop
-    }
-    false
+    let list = read_list(selector, mut at, false)?
+    if at < selector.len() { fail BadSelector { at } }
+    list
 }
 
-// --- parsing ---
+/// Reads selectors with commas between them. In `:has()` each may start with a combinator.
+priv fn read_list(selector: str, mut at: u64, is_relative: bool) -> Vec<Vec<Step>> fails { BadSelector } {
+    let list: Vec<Vec<Step>> = [read_steps(selector, mut at, is_relative)?]
+    while byte_at(selector, at) == ',' {
+        at += 1
+        list.push(read_steps(selector, mut at, is_relative)?)
+    }
+    list
+}
 
-priv fn parse_selector(selector: str) -> Vec<Step> fails { BadSelector } {
-    let bytes: [u8] = selector
+/// Reads one selector up to a comma, a closing parenthesis or the end.
+priv fn read_steps(selector: str, mut at: u64, is_relative: bool) -> Vec<Step> fails { BadSelector } {
     let steps: Vec<Step> = []
+    at = skip_spaces(selector, at)
     let combinator: Combinator = .Descendant
-    let at = skip_spaces(bytes, 0)
-    while at < bytes.len() {
-        let (step, stop) = read_step(selector, at, combinator)?
-        steps.push(step)
-        at = skip_spaces(bytes, stop)
-        if at == bytes.len() { break }
-        combinator = if bytes[at] == '>' { .Child } else { .Descendant }
-        if combinator == .Child {
-            at = skip_spaces(bytes, at + 1)
-            if at == bytes.len() { fail BadSelector { at } }
-        } else if at == stop {
-            fail BadSelector { at }
+    if is_relative {
+        if read_combinator(selector, mut at) is .Some(first) { combinator = first }
+    }
+    while true {
+        steps.push(read_step(selector, mut at, combinator)?)
+        let step_end = at
+        at = skip_spaces(selector, at)
+        if at == selector.len() || byte_at(selector, at) == ',' || byte_at(selector, at) == ')' { break }
+        combinator = match read_combinator(selector, mut at) {
+            .Some(written) => written
+            .None => {
+                if at == step_end { fail BadSelector { at } }
+                .Descendant
+            }
         }
     }
-    if steps.is_empty() { fail BadSelector { at } }
     steps
 }
 
-/// Reads one step and returns it with the position after it.
-priv fn read_step(selector: str, at: u64, combinator: Combinator) -> (Step, u64) fails { BadSelector } {
-    let bytes: [u8] = selector
-    let next = identifier_end(bytes, at)
-    let tag = std.text.ascii_lower_str(selector[at..next].clone())
-    if next == at && bytes[at] == '*' { next += 1 }
-    let conditions: Vec<Condition> = []
-    while next < bytes.len() {
-        let mark = bytes[next]
-        if mark == '[' {
-            next = read_attribute_condition(mut conditions, selector, next)?
-        } else if mark == '.' || mark == '#' {
-            let stop = identifier_end(bytes, next + 1)
-            if stop == next + 1 { fail BadSelector { at: stop } }
-            let name = selector[next + 1..stop].clone()
-            conditions.push(if mark == '.' { Condition.Class(name) } else { Condition.Equals { name: "id", value: name } })
-            next = stop
-        } else {
-            break
+priv fn read_combinator(selector: str, mut at: u64) -> Option<Combinator> {
+    let combinator: Combinator = match byte_at(selector, at) {
+        '>' => .Child
+        '+' => .NextSibling
+        '~' => .LaterSibling
+        _ => return .None
+    }
+    at = skip_spaces(selector, at + 1)
+    .Some(combinator)
+}
+
+priv fn read_step(selector: str, mut at: u64, combinator: Combinator) -> Step fails { BadSelector } {
+    let start = at
+    let step = Step { combinator }
+    if byte_at(selector, at) == '*' { at += 1 } else {
+        step.tag = read_name(selector, mut at)?
+    }
+    while true {
+        match byte_at(selector, at) {
+            '.' => {
+                at += 1
+                step.conditions.push(Condition.Class(read_required_name(selector, mut at)?))
+            }
+            '#' => {
+                at += 1
+                step.conditions.push(Condition.Id(read_required_name(selector, mut at)?))
+            }
+            '[' => step.conditions.push(read_attribute_condition(selector, mut at)?)
+            ':' => step.conditions.push(read_pseudo_class(selector, mut at)?)
+            _ => break
         }
     }
-    if next == at { fail BadSelector { at } }
-    (Step { combinator, tag, conditions }, next)
+    if at == start { fail BadSelector { at } }
+    step
 }
 
-/// Reads `[name]` or `[name=value]`, where `at` is the bracket, and returns the position after it.
-priv fn read_attribute_condition(mut conditions: Vec<Condition>, selector: str, at: u64) -> u64 fails { BadSelector } {
-    let bytes: [u8] = selector
-    let name_at = skip_spaces(bytes, at + 1)
-    let name_end = identifier_end(bytes, name_at)
-    let equals = skip_spaces(bytes, name_end)
-    if name_end == name_at || equals == bytes.len() { fail BadSelector { at: equals } }
-    let name = std.text.ascii_lower_str(selector[name_at..name_end].clone())
-    if bytes[equals] == ']' {
-        conditions.push(Condition.Has(name))
-        return equals + 1
+/// Reads `[name]` or `[name=value]`, with one of the other comparisons or the flag `i`.
+priv fn read_attribute_condition(selector: str, mut at: u64) -> Condition fails { BadSelector } {
+    at = skip_spaces(selector, at + 1)
+    let name = read_required_name(selector, mut at)?
+    at = skip_spaces(selector, at)
+    if byte_at(selector, at) == ']' {
+        at += 1
+        return .Attribute { name, comparison: .Exists, value: "", ignore_case: false }
     }
-    let value_at = skip_spaces(bytes, equals + 1)
-    if bytes[equals] != '=' || value_at == bytes.len() { fail BadSelector { at: equals } }
-
-    let quote = bytes[value_at]
-    let is_quoted = quote == '"' || quote == '\''
-    let from = if is_quoted { value_at + 1 } else { value_at }
-    let to = if is_quoted { std.bytes.find_byte(bytes, from, bytes.len(), quote) } else { identifier_end(bytes, from) }
-    if to == bytes.len() || (to == from && !is_quoted) { fail BadSelector { at: to } }
-    let bracket = skip_spaces(bytes, if is_quoted { to + 1 } else { to })
-    if bracket == bytes.len() || bytes[bracket] != ']' { fail BadSelector { at: bracket } }
-    conditions.push(Condition.Equals { name, value: selector[from..to].clone() })
-    bracket + 1
+    let comparison: Comparison = match byte_at(selector, at) {
+        '=' => .Equals
+        '~' => .HasWord
+        '|' => .Language
+        '^' => .StartsWith
+        '$' => .EndsWith
+        '*' => .Contains
+        _ => fail BadSelector { at }
+    }
+    if comparison != .Equals { at += 1 }
+    if byte_at(selector, at) != '=' { fail BadSelector { at } }
+    at = skip_spaces(selector, at + 1)
+    let quote = byte_at(selector, at)
+    let value = if quote == '"' || quote == '\'' { read_quoted(selector, mut at)? } else { read_required_name(selector, mut at)? }
+    at = skip_spaces(selector, at)
+    let has_flag = byte_at(selector, at) == 'i' || byte_at(selector, at) == 'I'
+    if has_flag { at = skip_spaces(selector, at + 1) }
+    let ignore_case = has_flag || ignores_case(std.text.ascii_lower_str(name))
+    if byte_at(selector, at) != ']' { fail BadSelector { at } }
+    at += 1
+    .Attribute { name, comparison, value, ignore_case }
 }
 
-/// Where a name made of letters, digits, `-`, `_` and non-ASCII characters ends.
-priv fn identifier_end(bytes: [u8], from: u64) -> u64 {
-    let at = from
-    while at < bytes.len() && is_identifier_byte(bytes[at]) { at += 1 }
-    at
+/// Attributes of HTML elements whose values browsers compare without regard to case.
+/// https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors
+priv fn ignores_case(attribute: str) -> bool {
+    match attribute {
+        "accept" | "accept-charset" | "align" | "alink" | "axis" | "bgcolor" | "charset" | "checked" | "clear"
+        | "codetype" | "color" | "compact" | "declare" | "defer" | "dir" | "direction" | "disabled" | "enctype"
+        | "face" | "frame" | "hreflang" | "http-equiv" | "lang" | "language" | "link" | "media" | "method"
+        | "multiple" | "nohref" | "noresize" | "noshade" | "nowrap" | "readonly" | "rel" | "rev" | "rules" | "scope"
+        | "scrolling" | "selected" | "shape" | "target" | "text" | "type" | "valign" | "valuetype" | "vlink" => true
+        _ => false
+    }
 }
 
-priv fn is_identifier_byte(b: u8) -> bool {
+priv fn read_pseudo_class(selector: str, mut at: u64) -> Condition fails { BadSelector } {
+    let start = at
+    at += 1
+    let name = std.text.ascii_lower_str(read_name(selector, mut at)?)
+    if byte_at(selector, at) != '(' {
+        return match name {
+            "first-child" => .Nth(Nth { step: 0, offset: 1 })
+            "last-child" => .Nth(Nth { step: 0, offset: 1, from_end: true })
+            "only-child" => .Is([[Step { combinator: .Descendant, conditions: only(false) }]])
+            "first-of-type" => .Nth(Nth { step: 0, offset: 1, of_type: true })
+            "last-of-type" => .Nth(Nth { step: 0, offset: 1, from_end: true, of_type: true })
+            "only-of-type" => .Is([[Step { combinator: .Descendant, conditions: only(true) }]])
+            "root" => .Root
+            "empty" => .Empty
+            _ => fail BadSelector { at: start }
+        }
+    }
+    at += 1
+    let condition: Condition = match name {
+        "is" | "where" => .Is(read_list(selector, mut at, false)?)
+        "not" => .Not(read_list(selector, mut at, false)?)
+        "has" => .Has(read_list(selector, mut at, true)?)
+        "nth-child" => .Nth(read_nth(selector, mut at)?)
+        "nth-last-child" => .Nth(Nth { from_end: true, ..read_nth(selector, mut at)? })
+        "nth-of-type" => .Nth(Nth { of_type: true, ..read_nth(selector, mut at)? })
+        "nth-last-of-type" => .Nth(Nth { from_end: true, of_type: true, ..read_nth(selector, mut at)? })
+        _ => fail BadSelector { at: start }
+    }
+    if byte_at(selector, at) != ')' { fail BadSelector { at } }
+    at += 1
+    condition
+}
+
+/// Both the first and the last, for `:only-child` and `:only-of-type`.
+priv fn only(of_type: bool) -> Vec<Condition> {
+    [.Nth(Nth { step: 0, offset: 1, of_type }), .Nth(Nth { step: 0, offset: 1, from_end: true, of_type })]
+}
+
+/// Reads `odd`, `even`, `3`, `2n`, `-n + 3` and the like.
+priv fn read_nth(selector: str, mut at: u64) -> Nth fails { BadSelector } {
+    at = skip_spaces(selector, at)
+    for (word, offset) in [("odd", 1i64), ("even", 0i64)] {
+        if starts_with_at(selector, at, word) {
+            at = skip_spaces(selector, at + word.len())
+            return Nth { step: 2, offset }
+        }
+    }
+    let sign = read_sign(selector, mut at)
+    let has_sign = sign is .Some(_)
+    let number = read_number(selector, mut at)?
+    let next = byte_at(selector, at)
+    if next != 'n' && next != 'N' {
+        let .Some(offset) = number else { fail BadSelector { at } }
+        at = skip_spaces(selector, at)
+        return Nth { step: 0, offset: if has_sign { (sign ?? 1) * offset } else { offset } }
+    }
+    at = skip_spaces(selector, at + 1)
+    let step = (sign ?? 1) * (number ?? 1)
+    let .Some(offset_sign) = read_sign(selector, mut at) else { return Nth { step, offset: 0 } }
+    at = skip_spaces(selector, at)
+    let .Some(offset) = read_number(selector, mut at)? else { fail BadSelector { at } }
+    at = skip_spaces(selector, at)
+    Nth { step, offset: offset_sign * offset }
+}
+
+priv fn read_sign(selector: str, mut at: u64) -> Option<i64> {
+    let sign: i64 = match byte_at(selector, at) {
+        '+' => 1
+        '-' => -1
+        _ => return .None
+    }
+    at += 1
+    .Some(sign)
+}
+
+priv fn read_number(selector: str, mut at: u64) -> Option<i64> fails { BadSelector } {
+    let start = at
+    while std.text.is_ascii_digit(byte_at(selector, at)) { at += 1 }
+    if at == start { return .None }
+    // No page has more siblings than nine digits can count.
+    if at - start > 9 { fail BadSelector { at: start } }
+    .Some((std.num.parse_u64_radix(selector[start..at], 10) ?? 0).to_i64())
+}
+
+// --- names and text ---
+
+/// The byte at a position, or 0 after the end.
+priv fn byte_at(text: str, at: u64) -> u8 {
+    let bytes: [u8] = text
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+priv fn read_required_name(selector: str, mut at: u64) -> str fails { BadSelector } {
+    let name = read_name(selector, mut at)?
+    if name.is_empty() { fail BadSelector { at } }
+    name
+}
+
+/// Reads letters, digits, `-`, `_`, non-ASCII characters and escapes. Unlike in CSS, a name may
+/// start with a digit, so that `[data-id=3]` needs no quotes.
+priv fn read_name(selector: str, mut at: u64) -> str fails { BadSelector } {
+    let name = ""
+    while true {
+        let start = at
+        while is_name_byte(byte_at(selector, at)) { at += 1 }
+        name.push(selector[start..at])
+        if byte_at(selector, at) != '\\' { break }
+        read_escape(selector, mut at, mut name)?
+    }
+    name
+}
+
+priv fn is_name_byte(b: u8) -> bool {
     b == '-' || b == '_' || b >= 0x80 || std.text.is_ascii_alnum(b)
+}
+
+/// Reads text in quotes, where `at` is the opening one.
+priv fn read_quoted(selector: str, mut at: u64) -> str fails { BadSelector } {
+    let bytes: [u8] = selector
+    let quote = bytes[at]
+    at += 1
+    let text = ""
+    while true {
+        let start = at
+        while at < bytes.len() && bytes[at] != quote && bytes[at] != '\\' && bytes[at] != '\n' { at += 1 }
+        text.push(selector[start..at])
+        if at == bytes.len() || bytes[at] == '\n' { fail BadSelector { at } }
+        if bytes[at] == quote { break }
+        read_escape(selector, mut at, mut text)?
+    }
+    at += 1
+    text
+}
+
+/// Reads `\` with the character or the hexadecimal code after it, such as `\:` or `\3A `.
+priv fn read_escape(selector: str, mut at: u64, mut out: str) fails { BadSelector } {
+    let bytes: [u8] = selector
+    at += 1
+    if at == bytes.len() || bytes[at] == '\n' { fail BadSelector { at } }
+    let start = at
+    while at < bytes.len() && at - start < 6 && std.text.is_ascii_hexdigit(bytes[at]) { at += 1 }
+    if at == start {
+        at += std.text.scalar_len(bytes[at])
+        out.push(selector[start..at])
+        return
+    }
+    let code = std.num.parse_u64_radix(selector[start..at], 16) ?? 0
+    let is_scalar = code != 0 && code <= 0x10_ffff && !(code >= 0xd800 && code <= 0xdfff)
+    std.text.push_scalar(mut out, if is_scalar { code.to_u32() } else { 0xfffd })
+    if at < bytes.len() && is_html_space(bytes[at]) { at += 1 }
 }

@@ -157,5 +157,7 @@
   "\f<p>\fx\f</p>",
   "<template><tr><td>x</template>y",
   "<div><template>a<div>b</template>c</div>",
-  "<template><template>x</template>y</template>z"
+  "<template><template>x</template>y</template>z",
+  "<table><template><tr>><td><select><tr><td>x</table><body><template><meta><td></td></template>",
+  "<template><template><tbody><script<!doctype html</div><table><tr><td><p>a<tr><td>b<"
 ]

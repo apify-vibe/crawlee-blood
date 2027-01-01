@@ -68,16 +68,38 @@ test "a descendant step tries every ancestor" {
     assert texts(nested, ".a > section p")? == ["x"]
 }
 
+test "lists, siblings and pseudo-classes" {
+    assert texts(SHOP, "h2, p")? == ["Green", "Five", "Black", "Three"]
+    assert texts(SHOP, "h2 + p")? == ["Five"]
+    assert texts(SHOP, "h2 ~ div p")? == ["Three"]
+    assert texts(SHOP, "article:not(.sale) h2")? == ["Green"]
+    assert texts(SHOP, "article:has(div) h2")? == ["Black"]
+    assert texts(SHOP, "article:nth-child(2) h2")? == ["Black"]
+    assert texts(SHOP, "nav a:first-child, nav a:last-child")? == ["Home", "About"]
+}
+
+test "attribute comparisons and escapes" {
+    assert texts(SHOP, "a[href^='/']")? == ["Home"]
+    assert texts(SHOP, "a[href$=out]")? == ["About"]
+    assert texts(SHOP, "a[class*=ACTIVE i]")? == ["About"]
+    assert texts("<p class='md:w-1/2'>x</p>", r".md\:w-1\/2")? == ["x"]
+    assert texts("<p id=1a>x</p>", r"#\31 a")? == ["x"]
+}
+
 test "unsupported and malformed selectors fail where reading stopped" {
     assert selector_error("") == .Some(0)
     assert selector_error("  ") == .Some(2)
-    assert selector_error("a, b") == .Some(1)
+    assert selector_error("a, ") == .Some(3)
     assert selector_error("a:hover") == .Some(1)
+    assert selector_error("p::before") == .Some(1)
+    assert selector_error("[a='x]") == .Some(6)
+    assert selector_error("p:nth-child(2n+)") == .Some(15)
+    assert selector_error("p:not(b") == .Some(7)
     assert selector_error("a >") == .Some(3)
     assert selector_error("> a") == .Some(0)
     assert selector_error("p.") == .Some(2)
     assert selector_error("[href") == .Some(5)
-    assert selector_error("[href^=x]") == .Some(5)
+    assert selector_error("[href^x]") == .Some(6)
     assert selector_error("p") == .None
 }
 

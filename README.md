@@ -58,14 +58,20 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
 ## Limits
 
 The HTML parser follows the WHATWG tree construction rules, with scripting off.
-A [test](crawlee/tests/markup/README.md) compares its trees with Chromium's on 1,908
-sources, four of them real pages and 1,745 from web-platform-tests. 1,893 are the
+A [test](crawlee/tests/markup/README.md) compares its trees with Chromium's on 1,910
+sources, four of them real pages and 1,745 from web-platform-tests. 1,895 are the
 same, and [the other 15](crawlee/tests/markup/differences.json) are listed with reasons.
 The parser drops comments and the doctype.
 
-Selectors support tags, classes, IDs, attributes, descendants, and children. HTTP
-assumes UTF-8 and doesn't decompress responses. `BrowserCrawler` reuses one
-Chromium tab and passes rendered body text to the handler.
+Selectors cover lists, all four combinators, attribute comparisons, escapes, `:is()`,
+`:where()`, `:not()`, `:has()`, `:root`, `:empty`, and the `-child` and `-of-type`
+pseudo-classes. A [test](crawlee/tests/selector_tests.blood) runs 189 selectors on six
+pages and finds the same elements as Chromium's `querySelectorAll`. Namespaces,
+`:nth-child(… of …)`, and pseudo-classes for state, such as `:checked`, fail as
+unsupported. `:nth-child()` slows down with thousands of siblings.
+
+HTTP assumes UTF-8 and doesn't decompress responses. `BrowserCrawler` reuses one
+Chromium tab and passes rendered body text to the handler. A URL or text over 1 MiB fails.
 
 This port lacks session pools, proxies, robots.txt handling, sitemaps,
 throttling, autoscaling, adaptive crawling, and automatic crawl recovery.
