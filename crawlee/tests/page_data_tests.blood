@@ -1,0 +1,146 @@
+namespace crawlee.tests
+
+test "page data includes the title only when the source omits the body tag" {
+    assert crawlee.html.parse("<title>Title</title><p>Body</p>").to_text() == "Title\nBody"
+    assert crawlee.html.parse("<title>Title</title><BODY><p>Body</p>").to_text() == "Body"
+    assert crawlee.html.parse("<title>Title</title><!-- <body> --><p>Body").to_text() == "Title\nBody"
+}
+
+test "page data keeps inline words, block breaks, preformatted text and cells apart" {
+    let page = crawlee.html.parse("""
+        <title>Tab</title><style>body{}</style>
+        <body>  Fin<em>ish</em>&nbsp;  <b>  here</b>!<br>R&amp;D
+        <script>no</script><noscript>no</noscript><svg><text>no</text></svg>
+        <template>no</template><iframe>no</iframe><canvas>no</canvas>
+        <pre>
+        one   <i>two</i>
+          three</pre><table><tr><th>A<th>B<tr><td>1<td>2</table>
+        """)
+    assert page.to_text() == "Finish here!\nR&D \none   two\n  three\nA\tB\t\n1\t2"
+    assert crawlee.html.parse(" <p>Žluťoučký\u{2003}kůň<p>🐴").to_text() == "Žluťoučký kůň\n🐴"
+}
+
+test "page data Open Graph groups repeated values and keeps child fields without a parent" {
+    let page = crawlee.html.parse("""
+        <meta property='og:title' content='A &amp; B'>
+        <meta property='og:site_name' content='News'>
+        <meta property='og:image' content='a'>
+        <meta property='og:image:secure_url' content='https://example.test/a'>
+        <meta property='og:image' content='b'>
+        <meta property='video:actor:role' content='lead'>
+        <meta property='article:tag' content='new'>
+        <meta property='article:tag'>
+        <meta property='og:description' content=''>
+        <meta property='og:type'><meta name='og:title' content='ignore'>
+        <template><meta property='og:title' content='ignore'></template>
+        """)
+    assert page.parse_open_graph().encode() == r#"{"title":"A & B","image":{"imageValue":["a","b"],"secureUrl":"https://example.test/a"},"siteName":"News","videoInfo":{"actor":{"role":"lead"}},"articleInfo":{"tag":["new",null]}}"#
+}
+
+test "page data JSON-LD skips malformed and unrelated blocks and keeps arrays and graphs" {
+    let page = crawlee.html.parse("""
+        <script type='application/ld+json'>{bad}</script>
+        <script type='APPLICATION/LD+JSON ; charset=UTF-8'>{"@graph":[{"name":"A&amp;B"}]}</script>
+        <script type='application/json'>{"other":true}</script>
+        <script type='application/ld+json'>null</script>
+        <script type='application/ld+json'>[{"id":2}]</script>
+        <template><script type='application/ld+json'>{"skip":true}</script></template>
+        <script type='application/ld+json'>[{"id":2}]</script>
+        """)
+    let blocks = page.extract_json_ld()
+    assert blocks.len() == 3
+    assert blocks[0].encode() == r#"{"@graph":[{"name":"A&amp;B"}]}"#
+    assert blocks[1].encode() == r#"[{"id":2}]"#
+    assert blocks[2].encode() == blocks[1].encode()
+}
+
+test "page data microdata keeps nesting, aliases and repeated values in document order" {
+    let page = crawlee.html.parse("""
+        <div id="early"><meta itemprop="tag" content="first"></div>
+        <div itemscope itemtype="A  B A" itemid=" id " itemref="late early missing own early">
+          <span itemprop="name name title">  Tea&nbsp; <b>&amp;</b> Co </span>
+          <div itemprop="maker" itemscope><a itemprop="url" href="../a">link</a></div>
+          <div itemscope><time itemprop="time">  noon   today </time></div>
+          <span itemprop="tag" id="own">second</span>
+          <template><span itemprop="tag">skip</span></template>
+        </div>
+        <template><span id="late" itemprop="tag">skip</span></template>
+        <data itemprop="tag" id="late" value="last"></data>
+        <data itemprop="tag" id="late" value="duplicate id"></data>
+        """)
+    let items = page.extract_microdata()?
+    assert items.len() == 2
+    assert items[0].encode() == r#"{"type":["A","B"],"id":"id","properties":{"tag":["first","second","last"],"name":"Tea & Co","title":"Tea & Co","maker":{"properties":{"url":"../a"}}}}"#
+    assert items[1].encode() == r#"{"properties":{"time":"noon today"}}"#
+}
+
+test "page data microdata reads values from attributes and terminates cyclic references" {
+    let page = crawlee.html.parse("""
+        <section itemscope>
+          <img itemprop="photo" src="p"><object itemprop="file" data="f"></object>
+          <meter itemprop="rate" value="4"></meter><time itemprop="at" datetime="2020">year</time>
+          <meta itemprop="empty"><div itemscope id="self" itemprop="child" itemref="self"></div>
+        </section>
+        """)
+    let items = page.extract_microdata()?
+    assert items.len() == 1
+    assert items[0].encode() == r#"{"properties":{"photo":"p","file":"f","rate":"4","at":"2020","empty":"","child":{"properties":{"child":{"properties":{}}}}}}"#
+}
+
+test "page data deep markup does not exhaust the text walker or expand unbounded items" {
+    let html = "<div itemscope>"
+    for _ in 0..1000 { html.push("<div itemprop='nested' itemscope>") }
+    html.push("end")
+    let page = crawlee.html.parse(html)
+    assert page.to_text() == "end"
+    assert (try page.extract_microdata()) is .Err(_)
+}
+
+test "page data on an empty document has no text or structured values" {
+    let page = crawlee.html.parse("")
+    assert page.to_text() == ""
+    assert page.parse_open_graph().encode() == "{}"
+    assert page.extract_microdata()?.is_empty()
+    assert page.extract_json_ld().is_empty()
+}
+
+priv fn save_page_data(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let text = context.page.document.to_text()
+    let graph = context.page.document.parse_open_graph()
+    let items = context.page.document.extract_microdata() ?? []
+    let blocks = context.page.document.extract_json_ld()
+    context.push_data(.Str(move text))
+    context.push_data(move graph)
+    for item in move items { context.push_data(move item) }
+    for block in move blocks { context.push_data(move block) }
+    .Ok(())
+}
+
+@timeout(ms: 10000)
+test "page data in a loopback HTTP handler uses the decoded HTML document" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let html = """
+            <meta property='og:title' content='Čaj'>
+            <script type='application/ld+json'>{"price":4}</script>
+            <article itemscope><h1 itemprop='name'>Čaj</h1></article>
+            """
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new(url)])
+        let crawler = local_crawler(save_page_data, 0)
+        scope {
+            let server = fork { reply(listener, http_reply("200 OK", "text/html; charset=utf-8", html))? }
+            let stats = crawler.run(mut context)
+            server.join()?
+            assert stats.requests_finished == 1
+        }
+        let rows = context.dataset.get_data()
+        assert rows.len() == 4
+        assert rows[0].encode() == r#""Čaj""#
+        assert rows[1].encode() == r#"{"title":"Čaj"}"#
+        assert rows[2].encode() == r#"{"properties":{"name":"Čaj"}}"#
+        assert rows[3].encode() == r#"{"price":4}"#
+    }
+}

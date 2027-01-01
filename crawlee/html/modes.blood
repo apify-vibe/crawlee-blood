@@ -164,6 +164,7 @@ priv fn start_after_head(mut tree: Tree, mut tag: Tag) -> Outcome {
     match tag.kind {
         .Html => return start_in_body(mut tree, mut tag)
         .Body => {
+            tree.explicit_body = true
             let _ = insert_element(mut tree, mut tag)
             tree.frameset_ok = false
             tree.mode = .InBody
@@ -191,6 +192,7 @@ priv fn start_in_body(mut tree: Tree, mut tag: Tag) -> Outcome {
         .Base | .HeadVoid | .Title | .Style | .Script | .Template => return start_in_head(mut tree, mut tag)
         .Html => if tree.template_modes.is_empty() { add_attributes(mut tree, tree.open[0].id, mut tag) }
         .Body => if has_body(tree) && tree.template_modes.is_empty() {
+            tree.explicit_body = true
             tree.frameset_ok = false
             add_attributes(mut tree, tree.open[1].id, mut tag)
         }

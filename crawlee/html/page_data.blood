@@ -1,0 +1,109 @@
+/// Page data from the same parsed tree as the selectors.
+namespace crawlee.html
+
+/// Plain text from the body, or the whole page if the markup omits the body tag.
+/// Keep line breaks around blocks, tabs after table cells and
+/// whitespace inside pre. Like crawlee-rs, this works without applying CSS or running scripts.
+pub fn Document.to_text(document: Document) -> str {
+    let out = ""
+    let pre: u64 = 0
+    let id: u64 = 0
+    // Walk down and back up the tree without recursion, including on deeply nested pages.
+    while true {
+        let node = document.nodes[id]
+        let skip = match node.tag {
+            "head" => document.explicit_body
+            "script" | "style" | "canvas" | "svg" | "noscript" | "template"
+            | "iframe" | "noembed" | "noframes" => true
+            _ => false
+        }
+        if node.kind is .Text {
+            if pre > 0 { out.push(node.text) } else { append_collapsed(mut out, node.text) }
+        } else if node.kind is .Br {
+            out.push("\n")
+        } else if text_block(node.tag) && !out.is_empty() && !out.ends_with("\n") {
+            out.push("\n")
+        }
+        if node.tag == "pre" { pre += 1 }
+        if !skip && node.first != 0 {
+            id = node.first
+            continue
+        }
+        while id != 0 {
+            let tag = document.nodes[id].tag
+            if tag == "pre" { pre -= 1 }
+            if tag == "td" || tag == "th" { out.push("\t") }
+            if text_block(tag) && !out.ends_with("\n") { out.push("\n") }
+            if document.nodes[id].next != 0 { break }
+            id = document.nodes[id].parent
+        }
+        if id == 0 { break }
+        id = document.nodes[id].next
+    }
+    out.trim().clone()
+}
+
+priv fn text_block(tag: str) -> bool {
+    match tag {
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ol" | "ul" | "li" | "pre"
+        | "address" | "blockquote" | "dl" | "dt" | "dd" | "div" | "fieldset" | "legend"
+        | "form" | "table" | "caption" | "tr" | "select" | "option" | "hr" | "article"
+        | "aside" | "section" | "nav" | "header" | "footer" | "main" | "hgroup" | "figure"
+        | "figcaption" | "details" | "summary" | "dialog" | "menu" => true
+        _ => false
+    }
+}
+
+/// Collapse runs of JavaScript whitespace, including across inline elements.
+priv fn append_collapsed(mut out: str, text: str) {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = i + std.text.scalar_len(bytes[i])
+        let space = if bytes[i] < 128 { is_html_space(bytes[i]) || bytes[i] == 11 } else {
+            match text[i..end] {
+                "\u{a0}" | "\u{1680}" | "\u{2000}" | "\u{2001}" | "\u{2002}" | "\u{2003}"
+                | "\u{2004}" | "\u{2005}" | "\u{2006}" | "\u{2007}" | "\u{2008}" | "\u{2009}"
+                | "\u{200a}" | "\u{2028}" | "\u{2029}" | "\u{202f}" | "\u{205f}" | "\u{3000}"
+                | "\u{feff}" => true
+                _ => false
+            }
+        }
+        if space {
+            if i > start { out.push(text[start..i]) }
+            if !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") && !out.ends_with("\t") {
+                out.push(" ")
+            }
+            start = end
+        }
+        i = end
+    }
+    if start < i { out.push(text[start..i]) }
+}
+
+/// One JSON object or array per valid inline application/ld+json script, in document order.
+/// Preserve arrays, duplicate scripts and @graph. Skip invalid blocks independently.
+pub fn Document.extract_json_ld(document: Document) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    for script in document.select("script[type]") ?? [] {
+        let mime = document.attribute(script, "type") ?? ""
+        let end = mime.find(";") ?? mime.len()
+        if std.text.ascii_lower_str(mime[0..end].trim()) != "application/ld+json" { continue }
+        let text = document.text(script)
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+        if parsed is .Some(value) {
+            if value.is_object() || value.is_array() { blocks.push(move value) }
+        }
+    }
+    blocks
+}
+
+/// Open Graph and microdata share the same rule for repeated properties.
+priv fn one_or_many(move values: Vec<std.json.Value>) -> std.json.Value {
+    if values.is_empty() { return .Null }
+    if values.len() == 1 { return values.pop() ?? .Null }
+    let items = std.buf.new<std.json.Value>()
+    for value in move values { items.push(move value) }
+    .List { items }
+}

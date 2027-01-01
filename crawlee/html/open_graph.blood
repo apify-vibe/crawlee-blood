@@ -1,0 +1,82 @@
+namespace crawlee.html
+
+/// Read crawlee-rs's built-in Open Graph properties. Repeated values become arrays in
+/// document order. A property with children keeps its own value under e.g. image.imageValue.
+pub fn Document.parse_open_graph(document: Document) -> std.json.Value {
+    let values: Map<str, Vec<std.json.Value>> = Map.new()
+    for meta in document.select("meta[property]") ?? [] {
+        let name = document.attribute(meta, "property") ?? ""
+        let value = match document.attribute(meta, "content") {
+            .Some(content) => std.json.Value.Str(move content)
+            .None => std.json.Value.Null
+        }
+        let group = values.remove(name) ?? []
+        group.push(move value)
+        values.insert(move name, move group)
+    }
+    let out = std.json.object()
+    graph_fields(mut out, mut values, "og:", [
+        "title", "type", "image", "url", "audio", "description", "determiner", "locale", "site_name", "video"
+    ])
+    graph_fields(mut out, mut values, "", ["video", "music", "article", "book", "profile"])
+    out.finish()
+}
+
+priv fn graph_fields(
+    mut out: std.json.ObjectBuilder, mut values: Map<str, Vec<std.json.Value>>, prefix: str, fields: [str],
+) {
+    for field in fields {
+        let name = "$prefix$field"
+        let key = if prefix.is_empty() { "${field}Info" } else { graph_key(field) }
+        let group = values.remove(name) ?? []
+        let content = one_or_many(move group)
+        let children = graph_children(name)
+        if children.is_empty() {
+            if graph_present(content) { out.push(key, content) }
+        } else {
+            let nested = std.json.object()
+            if graph_present(content) { nested.push("${key}Value", content) }
+            graph_fields(mut nested, mut values, "$name:", children)
+            let value = nested.finish()
+            if value.len() > 0 { out.push(key, value) }
+        }
+    }
+}
+
+priv fn graph_present(value: std.json.Value) -> bool {
+    match value {
+        .Null => false
+        .Str { value: text } => !text.is_empty()
+        _ => true
+    }
+}
+
+priv fn graph_key(field: str) -> str {
+    match field {
+        "secure_url" => "secureUrl"
+        "site_name" => "siteName"
+        "published_time" => "publishedTime"
+        "modified_time" => "modifiedTime"
+        "expiration_time" => "expirationTime"
+        "release_date" => "releaseDate"
+        "first_name" => "firstName"
+        "last_name" => "lastName"
+        _ => field.clone()
+    }
+}
+
+priv fn graph_children(name: str) -> Vec<str> {
+    match name {
+        "og:image" | "og:video" => ["url", "secure_url", "type", "width", "height", "alt"]
+        "og:audio" => ["url", "secure_url", "type"]
+        "og:locale" => ["alternate"]
+        "video" => ["actor", "director", "writer", "duration", "release_date", "tag", "series"]
+        "video:actor" => ["role"]
+        "music" => ["duration", "album", "musician", "song", "release_date", "creator"]
+        "music:album" | "music:song" => ["disc", "track"]
+        "article" => ["published_time", "modified_time", "expiration_time", "author", "section", "tag"]
+        "book" => ["author", "isbn", "release_date", "tag"]
+        "profile" => ["first_name", "last_name", "username", "gender"]
+        _ => []
+    }
+}

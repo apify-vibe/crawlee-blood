@@ -60,6 +60,8 @@ priv struct Tree {
     /// Text directly in a table. What becomes of it depends on whether it is all white space.
     table_text: str = ""
     head: u64 = 0
+    /// The parser can also insert an implied body. Only an explicit body limits to_text.
+    explicit_body: bool = false
     form: u64 = 0
     /// How many `p` elements are open. Most blocks ask for it, and it is mostly 0.
     open_paragraphs: u64 = 0

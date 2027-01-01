@@ -1,0 +1,159 @@
+namespace crawlee.html
+
+/// Expanding itemref and multiple itemprop names can turn a small tree into a very large result.
+@derive(Copy, Eq, Show)
+pub struct MicrodataLimit {}
+
+priv struct Microdata {
+    ids: Map<str, u64> = Map.new()
+    ancestors: Set<u64> = Set.new()
+    remaining: u64 = 100_000
+    text_left: u64 = 16_777_216
+}
+
+/// Top-level items, each with properties and optional type (a list) and id. Nested items stay
+/// under their property names. Repeated properties become arrays. URLs stay as written.
+/// Fail as a whole past 32 item levels, 100,000 items and property values or 16 MiB of strings.
+pub fn Document.extract_microdata(document: Document) -> Vec<std.json.Value> fails { MicrodataLimit } {
+    let state = Microdata {}
+    let roots: Vec<u64> = []
+    let i = next_visible(document.nodes, 0)
+    while i < document.nodes.len() {
+        if attribute_value(document.nodes[i].attributes, "id") is .Some(name) {
+            if !state.ids.contains_str(name) { state.ids.insert(name.to_owned(), i) }
+        }
+        if has_scope(document.nodes[i]) && attribute_value(document.nodes[i].attributes, "itemprop") is .None {
+            roots.push(i)
+        }
+        i = next_visible(document.nodes, i)
+    }
+    let items: Vec<std.json.Value> = []
+    for root in roots { items.push(read_item(document, mut state, root)?) }
+    items
+}
+
+priv fn has_scope(node: Node) -> bool {
+    attribute_value(node.attributes, "itemscope") is .Some(_)
+}
+
+priv fn item_tokens(node: Node, name: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let .Some(raw) = attribute_value(node.attributes, name) else { return tokens }
+    let collapsed = ""
+    append_collapsed(mut collapsed, raw)
+    let seen: Set<str> = Set.new()
+    for word in collapsed.split(" ") {
+        if !word.is_empty() && seen.insert(word.clone()) { tokens.push(word.clone()) }
+    }
+    tokens
+}
+
+/// Collect one subtree iteratively. A nested scope may itself be a property, but owns its children.
+priv fn collect_properties(nodes: [Node], root: u64, mut seen: Set<u64>, mut found: Vec<u64>) {
+    let i = root
+    while true {
+        if seen.insert(i) {
+            if attribute_value(nodes[i].attributes, "itemprop") is .Some(_) { found.push(i) }
+            if !has_scope(nodes[i]) && !(nodes[i].kind is .Template) && nodes[i].first != 0 {
+                i = nodes[i].first
+                continue
+            }
+        }
+        while i != root && nodes[i].next == 0 { i = nodes[i].parent }
+        if i == root { break }
+        i = nodes[i].next
+    }
+}
+
+priv fn item_properties(nodes: [Node], scope: u64, ids: Map<str, u64>) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let child = nodes[scope].first
+    while child != 0 && !(nodes[scope].kind is .Template) {
+        collect_properties(nodes, child, mut seen, mut found)
+        child = nodes[child].next
+    }
+    let own = found.len()
+    for name in item_tokens(nodes[scope], "itemref") {
+        if ids.get_cloned_str(name) is .Some(id) { collect_properties(nodes, id, mut seen, mut found) }
+    }
+    // Document node numbers are already in tree order, including after HTML error recovery.
+    if found.len() > own { found.sort() }
+    found
+}
+
+priv fn Microdata.charge(mut state: Microdata, size: u64) fails { MicrodataLimit } {
+    if size > state.text_left { fail MicrodataLimit {} }
+    state.text_left -= size
+}
+
+priv fn read_item(document: Document, mut state: Microdata, id: u64) -> std.json.Value fails { MicrodataLimit } {
+    if state.remaining == 0 || state.ancestors.len() >= 32 { fail MicrodataLimit {} }
+    state.remaining -= 1
+    let item = std.json.object()
+    if !state.ancestors.insert(id) {
+        // An itemref back to an ancestor denotes an empty item in crawlee-rs.
+        item.push("properties", std.json.object().finish())
+        return item.finish()
+    }
+    let types = std.buf.new<std.json.Value>()
+    for name in move item_tokens(document.nodes[id], "itemtype") {
+        state.charge(name.len())?
+        types.push(.Str(move name))
+    }
+    if types.len() > 0 { item.push("type", .List { items: move types }) }
+    if attribute_value(document.nodes[id].attributes, "itemid") is .Some(value) {
+        if !value.is_empty() {
+            state.charge(value.len())?
+            item.push("id", .Str(value.trim().clone()))
+        }
+    }
+    let keys: Vec<str> = []
+    let groups: Map<str, Vec<std.json.Value>> = Map.new()
+    let elements = item_properties(document.nodes, id, state.ids)
+    for element in elements {
+        for name in move item_tokens(document.nodes[element], "itemprop") {
+            if state.remaining == 0 { fail MicrodataLimit {} }
+            state.remaining -= 1
+            state.charge(name.len())?
+            let value = if has_scope(document.nodes[element]) {
+                read_item(document, mut state, element)?
+            } else {
+                let text = property_text(document, Element { node: element })
+                state.charge(text.len())?
+                std.json.Value.Str(move text)
+            }
+            let values = groups.remove(name) ?? []
+            if values.is_empty() { keys.push(name.clone()) }
+            values.push(move value)
+            groups.insert(move name, move values)
+        }
+    }
+    let properties = std.json.object()
+    for key in keys {
+        let values = groups.remove(key) ?? []
+        properties.push(key, one_or_many(move values))
+    }
+    item.push("properties", properties.finish())
+    let _ = state.ancestors.remove(id)
+    item.finish()
+}
+
+priv fn property_text(document: Document, element: Element) -> str {
+    let attribute = match document.nodes[element.node].tag {
+        "meta" => "content"
+        "audio" | "embed" | "iframe" | "img" | "source" | "track" | "video" => "src"
+        "a" | "area" | "link" => "href"
+        "object" => "data"
+        "data" | "meter" => "value"
+        "time" => "datetime"
+        _ => ""
+    }
+    if !attribute.is_empty() {
+        if document.attribute(element, attribute) is .Some(value) { return value }
+        if attribute != "datetime" { return "" }
+    }
+    let text = ""
+    append_collapsed(mut text, document.text(element))
+    text.trim().clone()
+}

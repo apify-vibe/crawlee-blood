@@ -15,6 +15,7 @@ pub struct Attribute {
 /// A parsed page. Its nodes are in document order, so the descendants of a node directly follow it.
 pub struct Document {
     priv nodes: Vec<Node>
+    priv explicit_body: bool
     /// Old pages, by their doctype. Class and id selectors ignore case there.
     priv quirks: bool
 }
@@ -36,7 +37,8 @@ pub fn parse(source: str) -> Document {
         read_page(mut tree, source)
     }
     let quirks = tree.quirks
-    Document { nodes: in_document_order(move tree), quirks }
+    let explicit_body = tree.explicit_body
+    Document { nodes: in_document_order(move tree), quirks, explicit_body }
 }
 
 /// The tag name, which is lowercase except for SVG names such as `linearGradient`.
