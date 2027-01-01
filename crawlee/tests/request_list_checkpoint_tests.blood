@@ -30,6 +30,49 @@ priv fn note_list_seed(request: crawlee.Request, mut context: crawlee.Context) -
     .Ok(())
 }
 
+test "request list replays the source if the first save stops before the list exists" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([keyed("a"), keyed("b")]))
+        assert job.refill(1) == 1
+        provide { StopAfter(1) } {
+            let saved: Option<()> = try job.save("storage")
+            assert saved is .None
+        }
+        let missing: Option<crawlee.RequestManagerTandem> = try crawlee.RequestManagerTandem.load("storage")
+        assert missing is .None
+        let replay = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([keyed("a"), keyed("b")]))
+        assert replay.refill(1) == 1
+        replay.save("storage")?
+        let resumed = crawlee.RequestManagerTandem.load("storage")?
+        assert resumed.refill(2) == 1
+        assert crawler_with(note_list_seed).run(mut resumed.context).requests_finished == 2
+        assert recorded(resumed.context) == ["a", "b"]
+        assert resumed.is_finished()
+    }
+}
+
+test "request list refuses unsavable pending seeds before writing the crawl or cursor" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())
+        assert job.list.add_chunk([], "page-1")
+        job.save("storage")?
+        for data in ["null", r#"{"label":"x"}"#, r#"{"__crawlee":{"crawlDepth":1}}"#] {
+            let next = crawlee.RequestManagerTandem.load("storage")?
+            let bad = keyed("b")
+            bad.user_data = std.json.Value.parse(data)?
+            assert next.list.add_chunk([keyed("a"), bad], "page-2")
+            assert next.refill(1) == 1
+            record(mut next.context, "uncommitted")
+            let saved: Option<()> = try next.save("storage")
+            assert saved is .None
+            let prior = crawlee.RequestManagerTandem.load("storage")?
+            assert prior.list.cursor() == .Some("page-1")
+            assert prior.context.requests.total_count() == 0
+            assert recorded(prior.context).len() == 0
+        }
+    }
+}
+
 test "request list advances a stream cursor only after its entire chunk is durable" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())

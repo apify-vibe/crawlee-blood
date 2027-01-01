@@ -228,7 +228,10 @@ let stats = crawler.run(mut job.context)
 job.save("storage")?
 ```
 
-On restart, use `let job = crawlee.RequestManagerTandem.load("storage")?`.
+Keep the original seeds until the first save succeeds. If that save stops
+before it creates `request_list.json`, rebuild the job from those seeds
+before running the crawler. After the first save, restart with
+`let job = crawlee.RequestManagerTandem.load("storage")?`.
 Repeat the refill, run, and save steps until `job.is_finished()`. Stop on
 critical errors and respect postponed requests. If an open stream runs dry,
 wait for more input. You can replay a chunk using the same unique keys.
@@ -244,6 +247,9 @@ If a checkpoint interrupts the crawl, an older list can offer a seed again.
 The queue ignores any key it already knows. Loading fails if a transferred
 key is missing from the queue.
 
+Use a JSON object for `user_data`. Set labels through `Request.label` and
+leave `user_data.__crawlee.crawlDepth` to the queue. The tandem checks
+pending seeds against the queue format before saving the crawl.
 Keep credentials out of requests. The job holds known keys and queued
 records in memory. The [checkpoint limits](#continue-after-a-crash) on
 repeating requests, dataset writes, and external effects also apply here.

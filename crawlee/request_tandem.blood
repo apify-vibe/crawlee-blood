@@ -56,6 +56,11 @@ pub fn RequestManagerTandem.save(manager: RequestManagerTandem, storage_dir: str
     let remaining: Vec<Request> = []
     for i in 0..manager.list.pending.len() {
         let assert .Some(request) = manager.list.pending.get(i)
+        // Once the producer acknowledges the cursor it may discard this chunk.
+        // Only new keys need to fit the queue. A known key keeps its original request.
+        if !manager.context.requests.entry_by_key.contains_str(request.unique_key) {
+            let _ = stored_request(request, 0, .None, path)?
+        }
         remaining.push(request.to_owned())
     }
     manager.context.save(storage_dir)?
