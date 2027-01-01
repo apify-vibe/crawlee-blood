@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 116 of 161 scenarios all three did the same.
-The other 45 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 117 of 161 scenarios all three did the same.
+The other 44 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429, robots.txt, cookies,
@@ -29,7 +29,7 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 
 ## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it. 17 scenarios.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 16 scenarios.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
@@ -47,7 +47,6 @@ BLOOD differs from at least one Crawlee, and there is a reason for it. 17 scenar
 | handler blocks past its time limit | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | The handler may take 1 second and blocks for 2.5 without an `await`. Both Crawlees notice the limit only when the handler gives control back, and by then it has succeeded. BLOOD checks the time when the handler returns, so the attempt fails and is retried. |
 | robots.txt | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page. |
 | robots.txt with gzip | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page. |
-| extra GET answered with 500 once | `a 200 "A"`<br>`extra a-extra 200`<br>GET `a a-extra a a-extra` | `a 200 "A"`<br>`extra a-extra 500`<br>GET `a a-extra` | `a 200 "A"`<br>`extra a-extra 500`<br>GET `a a-extra` | In both Crawlees the handler gets the answer with its status 500 and has to check it. This handler doesn't, so the page counts as done. In BLOOD `send_request` fails as a page would. The handler passes that on, and the retry asks for both again. |
 | extra POST before the handler fails | `fail-last/a failed`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | The handler sends a POST and then fails once. BLOOD doesn't retry the page after that, because the POST would go out twice. Both Crawlees retry it and send the POST again. |
 | proxy refuses with 407 | `a failed`<br>GET `a (refused by the proxy), a (refused by the proxy)` | `a failed`<br>GET `a (refused by the proxy)` | `a 407 "Proxy login needed" end=None`<br>GET `a (refused by the proxy)` | BLOOD takes a 407 as a proxy that refuses, and retries. Python failed after one request to the refusing proxy. This crawl has only one proxy, so it doesn't show whether a retry would use another. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page. |
 

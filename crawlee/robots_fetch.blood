@@ -66,7 +66,7 @@ priv struct HopReply {
 }
 
 /// Fetch one hop so the next URL goes back through the same policy check.
-priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<Proxy>, hops: u32, mut session: Option<SessionUse>) -> PageHop
+priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<Proxy>, hops: u32, mut session: Option<SessionUse>, return_server_errors: bool = false) -> PageHop
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
@@ -82,7 +82,7 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
     if next_hop(wire, response.status, response.headers, hops, config)? is .Some(target) {
         return .Redirect(target)
     }
-    let page = page_from_response(request.url, move response, config.max_decoded_bytes)?
+    let page = page_from_response(request.url, move response, config.max_decoded_bytes, return_server_errors)?
     page.proxy = proxy_label(proxy)
     .Page(page)
 }

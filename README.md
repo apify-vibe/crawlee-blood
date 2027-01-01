@@ -211,7 +211,10 @@ let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
 Supply the URL, method, headers, and body in a new `Request`. The call uses
 the page's proxy and session cookies, including cookies set by earlier calls.
 It returns a separate `Page` and applies the same address rules, redirect
-checks, robots rules, per-hop timeout, and HTTP status handling as a page fetch.
+checks, robots rules, and per-hop timeout as a page fetch. If you send a GET,
+check `page.status` yourself. A 5xx response returns a page so the handler
+can decide whether to fail the attempt. [Proxy refusals](#use-proxies) still
+fail, as do 5xx responses to writes that redirect to GET.
 
 Extra calls run immediately, outside queue limits, pacing, and statistics.
 They have no separate retries. Returning the error from the handler applies

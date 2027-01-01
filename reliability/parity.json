@@ -3431,9 +3431,9 @@
   "blood": {
    "result": [
     "a 200 \"A\"",
-    "extra a-extra 200"
+    "extra a-extra 500"
    ],
-   "gets": "a a-extra a a-extra"
+   "gets": "a a-extra"
   },
   "python": {
    "result": [
@@ -3448,9 +3448,7 @@
     "extra a-extra 500"
    ],
    "gets": "a a-extra"
-  },
-  "verdict": "choice",
-  "why": "In both Crawlees the handler gets the answer with its status 500 and has to check it. This handler doesn't, so the page counts as done. In BLOOD `send_request` fails as a page would. The handler passes that on, and the retry asks for both again."
+  }
  },
  "extra POST before the handler fails": {
   "blood": {
