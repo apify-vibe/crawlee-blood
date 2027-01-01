@@ -495,7 +495,9 @@ limit. Even unlisted hosts still get 429 protection.
 
 A positive `Retry-After` sets the pause. Otherwise, waits start at
 `base_delay_ms` (2 seconds) and double up to `max_delay_ms` (60 seconds).
-Both settings have a 1 ms minimum. Only `cap_retry_after: true` shortens
+When a batch gets several 429s for one domain, the longest wait applies,
+including the fallback for any response without a positive `Retry-After`.
+Both delay settings have a 1 ms minimum. Only `cap_retry_after: true` shortens
 a server's requested wait to that maximum. If the pause would take a run
 of 429s past `max_rate_limit_ms` (15 minutes), the crawler leaves that
 domain's pending requests queued and counts them in `requests_postponed`.

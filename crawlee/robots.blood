@@ -16,6 +16,10 @@ priv fn parse_robots(text: str, agent: str, read_delay: bool = false) -> RobotsR
     let found_agent = false
     let applies = false
     let in_rules = false
+    // Crawl-delay can end a group for the delay extension only. It must
+    // never change which Allow and Disallow rules apply.
+    let delay_applies = false
+    let in_delay = false
     let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
     let lines = text[start..].clone().replace("\r", "\n")
     for line in lines.split("\n") {
@@ -26,21 +30,26 @@ priv fn parse_robots(text: str, agent: str, read_delay: bool = false) -> RobotsR
         let value = line[colon + 1..end].trim()
         if field == "user-agent" {
             if value.is_empty() { continue }
+            if in_rules || in_delay {
+                delay_applies = false
+                in_delay = false
+            }
             if in_rules {
                 applies = false
                 in_rules = false
             }
             if value == "*" {
-                if !found_agent { applies = true }
+                if !found_agent { applies = true; delay_applies = true }
             } else if std.text.eq_ignore_ascii_case(value, agent) {
                 // Discard the wildcard fallback once, then merge exact matches.
                 if !found_agent { rules = RobotsRules {} }
                 found_agent = true
                 applies = true
+                delay_applies = true
             }
         } else if read_delay && field == "crawl-delay" {
-            in_rules = true
-            if applies {
+            in_delay = true
+            if delay_applies {
                 rules.crawl_delay_ms = std.num.max(rules.crawl_delay_ms, robots_delay_ms(value))
             }
         } else if field == "allow" || field == "disallow" {

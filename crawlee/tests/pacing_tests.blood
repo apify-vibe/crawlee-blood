@@ -30,6 +30,37 @@ priv fn pause_after_refusal(mut pacer: Pacer, mut context: Context, retry_after_
 
 priv const DAY_MS: u64 = 86_400_000
 
+test "throttling parses delays without changing robots access rules" {
+    for (value, expected) in [("1", 1000u64), ("invalid", 0)] {
+        let policy = "User-agent: Bot\nCrawl-delay: $value\nUser-agent: Other\nCrawl-delay: 9\nDisallow: /private"
+        let plain = parse_robots(policy, "Bot")
+        let delayed = parse_robots(policy, "Bot", true)
+        assert !robots_allowed(plain, "/private")
+        assert !robots_allowed(delayed, "/private")
+        assert delayed.crawl_delay_ms == expected
+    }
+}
+
+test "throttling uses the longest grouped 429 wait regardless of response order" {
+    provide { std.sys.Clock.Test } {
+        let batch = [Request.new("http://a.site.test/1"), Request.new("http://b.site.test/2")]
+        for (first, second) in [(0u64, 1u64), (1, 0)] {
+            let pacer = new_pacer(0, DAY_MS, ThrottlingOptions {
+                group_subdomains_of: ["site.test"], base_delay_ms: 3000
+            })
+            let start = std.sys.Clock.now()
+            limit_batch(mut pacer, batch, [(first, .Some(1000), true), (second, .None, false)])
+            assert pacer.hosts[0].pauses == 1
+            assert pacer.hosts[0].backoff_until == start + 3_000_000_000
+            std.time.sleep(std.time.seconds(3))
+            limit_batch(mut pacer, batch, [(first, .Some(8000), false), (second, .Some(0), false)])
+            assert pacer.hosts[0].pauses == 2
+            assert pacer.hosts[0].waiting.len() == 1
+            assert pacer.hosts[0].backoff_until == start + 11_000_000_000
+        }
+    }
+}
+
 test "throttling reads the longest matching crawl delay and stretches the prior wait" {
     let rules = parse_robots("""
         User-agent: *

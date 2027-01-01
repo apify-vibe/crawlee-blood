@@ -263,7 +263,7 @@ priv fn refuse(mut pacer: Pacer, move request: Request, retry_after_ms: Option<u
 }
 
 /// A rate-limited write pauses the host even when we cannot replay the write itself.
-priv fn pause_after_limit(mut pacer: Pacer, i: u64, retry_after_ms: Option<u64>) needs { std.sys.Clock } {
+priv fn pause_after_limit(mut pacer: Pacer, i: u64, retry_after_ms: Option<u64>, include_fallback: bool = false) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let since = pacer.hosts[i].refused_since ?? now
     pacer.hosts[i].refused_since = .Some(since)
@@ -281,7 +281,8 @@ priv fn pause_after_limit(mut pacer: Pacer, i: u64, retry_after_ms: Option<u64>)
             delay *= 2
         }
         pacer.hosts[i].pauses += 1
-        pause(mut pacer.hosts[i], now, if asked > 0 { asked } else { std.num.min(delay, maximum) })
+        if asked == 0 || include_fallback { asked = std.num.max(asked, std.num.min(delay, maximum)) }
+        pause(mut pacer.hosts[i], now, asked)
     } else if now + asked > pacer.hosts[i].backoff_until {
         pause(mut pacer.hosts[i], now, asked)
     }
@@ -315,13 +316,25 @@ priv fn limit_batch(mut pacer: Pacer, batch: [Request], refused: [(u64, Option<u
         let width = widths.get_cloned_str(name) ?? 0
         widths.insert(name, width + 1)
     }
+    // One pause per domain, even if a short Retry-After could elapse while
+    // processing this batch. A missing or zero hint contributes the fallback.
+    let waits: Map<str, (u64, bool)> = Map.new()
+    let affected: Vec<str> = []
     for (position, retry_after_ms, replay) in refused {
         let name = pacing_key(pacer.options, batch[position].url)
         let i = domain_index(mut pacer, name)
+        if replay { pacer.hosts[i].waiting.push_front(batch[position].clone()) }
+        if !waits.contains_str(name) { affected.push(name.clone()) }
+        let (longest, fallback) = waits.get_cloned_str(name) ?? (0, false)
+        let hint = retry_after_ms ?? 0
+        waits.insert(name, (std.num.max(longest, hint), fallback || hint == 0))
+    }
+    for name in affected {
+        let i = domain_index(mut pacer, name)
         let width = widths.get_cloned_str(name) ?? 1
         pacer.hosts[i].cap = .Some(std.num.max(1, width / 2).to_f64())
-        if replay { pacer.hosts[i].waiting.push_front(batch[position].clone()) }
-        pause_after_limit(mut pacer, i, retry_after_ms)
+        let assert .Some((longest, fallback)) = waits.get_cloned_str(name)
+        pause_after_limit(mut pacer, i, .Some(longest), fallback)
     }
 }
 
