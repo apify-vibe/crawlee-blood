@@ -9,6 +9,8 @@ VERDICTS = {
     "fix": ("BLOOD should change", "Both Crawlees agree here and BLOOD's behavior can hurt a crawl."),
     "missing": ("Not built yet", "BLOOD lacks the feature."),
     "choice": ("Different on purpose", "BLOOD differs from at least one Crawlee, and there is a reason for it."),
+    "compat": ("Safe by default, Crawlee compat mode matches",
+               "BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream."),
     "split": ("The two Crawlees disagree", "BLOOD does the same as one of them."),
 }
 MATCHES = {"js": "JavaScript", "python": "Python"}
@@ -71,6 +73,24 @@ def render(recorded):
                 matched = MATCHES[seen["matches"]]
                 parts.append(
                     f"| {name} | {matched} | {cell(seen['blood'])} | {cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |"
+                )
+        elif verdict == "compat":
+            parts.append(f"## {title}\n\n{text} {count}.\n")
+            parts.append("| Scenario | Compat matches | BLOOD (default) | BLOOD (compat) | Python | JavaScript | Why |\n|---|---|---|---|---|---|---|")
+            for name, seen in rows.items():
+                if "bloodCompat" not in seen:
+                    raise ValueError(f"{name}: compat row requires bloodCompat")
+                if seen["python"] == seen["js"]:
+                    if "matches" in seen:
+                        raise ValueError(f"{name}: compat row with agreeing upstreams must not carry matches")
+                    matched = "Both"
+                else:
+                    if seen.get("matches") not in MATCHES:
+                        raise ValueError(f"{name}: compat row with split upstreams requires matches in {tuple(MATCHES)}")
+                    matched = MATCHES[seen["matches"]]
+                parts.append(
+                    f"| {name} | {matched} | {cell(seen['blood'])} | {cell(seen['bloodCompat'])} | "
+                    f"{cell(seen['python'])} | {cell(seen['js'])} | {seen['why']} |"
                 )
         else:
             # No number in the heading, because gaps.md links to it.

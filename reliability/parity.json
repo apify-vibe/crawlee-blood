@@ -40,7 +40,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
+  "why": "BLOOD and JavaScript pass the response to the handler on the first attempt. Python fails the request."
  },
  "status 401": {
   "blood": {
@@ -63,7 +63,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python changes the session up to 10 times and doesn't count that as a retry. BLOOD and JavaScript use the normal retries."
+  "why": "BLOOD and JavaScript retry once, then fail the request. Python rotates sessions before using its retry budget."
  },
  "status 403": {
   "blood": {
@@ -86,7 +86,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python changes the session up to 10 times and doesn't count that as a retry. BLOOD and JavaScript use the normal retries."
+  "why": "BLOOD and JavaScript retry once, then fail the request. Python rotates sessions before using its retry budget."
  },
  "status 404": {
   "blood": {
@@ -109,7 +109,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
+  "why": "BLOOD and JavaScript pass the response to the handler on the first attempt. Python fails the request."
  },
  "status 410": {
   "blood": {
@@ -132,7 +132,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
+  "why": "BLOOD and JavaScript pass the response to the handler on the first attempt. Python fails the request."
  },
  "status 418": {
   "blood": {
@@ -155,7 +155,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
+  "why": "BLOOD and JavaScript pass the response to the handler on the first attempt. Python fails the request."
  },
  "status 500": {
   "blood": {
@@ -240,7 +240,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
+  "why": "BLOOD and JavaScript save the title of the 404 page and follow its link to b. Python stops at the 404."
  },
  "empty 200": {
   "blood": {
@@ -1712,6 +1712,26 @@
    "gets": "a x2"
   }
  },
+ "zstd body": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  }
+ },
  "gzip body cut off": {
   "blood": {
    "result": [
@@ -2033,7 +2053,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python ignores upper and lower case in the whole URL and loses the second page. BLOOD and JavaScript fetch both."
+  "why": "BLOOD and JavaScript fetch both B and b. Python treats them as one URL."
  },
  "link: dot segments": {
   "blood": {
@@ -2153,7 +2173,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python treats `%62` and `b` as one URL. BLOOD and JavaScript fetch both."
+  "why": "BLOOD and JavaScript fetch both %62 and b. Python treats them as one URL."
  },
  "link: backslash": {
   "blood": {
@@ -2179,7 +2199,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "Python escapes the backslash. BLOOD and JavaScript read it as a slash, as browsers do."
+  "why": "BLOOD and JavaScript treat backslashes as path separators and reach b. Python escapes the backslashes."
  },
  "link: other schemes": {
   "blood": {
@@ -2504,7 +2524,7 @@
   },
   "verdict": "split",
   "matches": "python",
-  "why": "JavaScript follows links inside a `template`. BLOOD and Python don't, and a browser doesn't show them."
+  "why": "BLOOD and Python skip the link inside the template. JavaScript follows it."
  },
  "seeds with two fragments": {
   "blood": {
@@ -2843,7 +2863,7 @@
   },
   "verdict": "split",
   "matches": "python",
-  "why": "The types of Crawlee for JavaScript allow only text as the payload of a queued request. Given bytes, it sent no POST and called no failure handler. BLOOD and Python send the bytes unchanged. From a handler, all three can send bytes."
+  "why": "BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no POST for this queued request."
  },
  "PUT with bytes": {
   "blood": {
@@ -2864,7 +2884,7 @@
   },
   "verdict": "split",
   "matches": "python",
-  "why": "The types of Crawlee for JavaScript allow only text as the payload of a queued request. Given bytes, it sent no PUT and called no failure handler. BLOOD and Python send the bytes unchanged. From a handler, all three can send bytes."
+  "why": "BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no PUT for this queued request."
  },
  "POST answered with 500 once": {
   "blood": {
@@ -3184,7 +3204,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "BLOOD pauses the host, so `a` is asked again before `b` goes out. JavaScript also retries `a` before `b`. Python fetches `b` first."
+  "why": "BLOOD and JavaScript retry a before fetching b. Python fetches b before retrying a."
  },
  "429 with Retry-After: 1": {
   "blood": {
@@ -3210,7 +3230,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "BLOOD pauses the host for the second that the site asks for. JavaScript also retries `a` before `b`. Python fetches `b` first."
+  "why": "With a one-second Retry-After, BLOOD and JavaScript retry a before fetching b. Python fetches b first. The comparison checks request order only."
  },
  "429 with Retry-After: 3600": {
   "blood": {
@@ -3236,7 +3256,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "With the bounded loopback probe settings, BLOOD caps the 3600 s wait and retries `a` once before `b`, matching JavaScript. Python ignores the header and rotates sessions."
+  "why": "With the bounded loopback probe settings, BLOOD and JavaScript request `a` twice before fetching `b`. Python fetches `b` between the first and second requests for `a`, with ten requests for `a` in total. The comparison checks outcomes and request order only."
  },
  "robots.txt": {
   "blood": {

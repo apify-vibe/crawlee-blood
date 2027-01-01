@@ -11,6 +11,7 @@ scripts/test.sh reliability soak --seconds 0 --seed 1003     # repeat one round
 scripts/test.sh reliability parity                           # only the comparison
 scripts/test.sh reliability parity --strict                  # fail if any choice, fix or missing row remains
 scripts/test.sh reliability parity --scenario 429 --record   # inspect observed output for matching scenarios
+scripts/test.sh reliability parity --scenario POST --compat-scenario POST --record  # also record compat mode
 ```
 
 ## Soak
@@ -46,11 +47,15 @@ The [scenarios](scenarios.py) run with BLOOD, Crawlee for Python 1.11.9 and Craw
 [parity.json](parity.json) records what each of them does, so the test fails when any of them changes.
 Every `"split"` row (where Python and JavaScript disagree) also names `"matches": "python"` or `"matches": "js"`,
 and the runner verifies that BLOOD matches that upstream and the two upstreams still disagree.
+Every `"compat"` row (where BLOOD keeps a safer default and matches upstream with `crawlee_compat`) records
+`"bloodCompat"` alongside `"blood"`, and the runner verifies both default and compat runs (plus `"matches"` when
+Python and JavaScript disagree).
 [docs/parity.md](../docs/parity.md) lists the differences and is generated from it.
 
 To inspect observed output for a subset of scenarios without editing shared files, run
 `scripts/test.sh reliability parity --scenario <substr> --record` (`--scenario` is case-insensitive and repeatable).
-To check whether any non-`split` differences remain, pass `--strict`.
+Pass `--compat-scenario <substr>` with `--record` to also capture BLOOD with `{"compat": true}`.
+To check whether any open (`choice`, `fix`, `missing`) differences remain, pass `--strict` (`split` and `compat` pass).
 
 After a wanted change, run `scripts/test.sh reliability parity --record`, update `parity.json` from its output,
 explain new differences there, and run `python3 reliability/parity_doc.py > docs/parity.md`.

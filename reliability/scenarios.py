@@ -7,8 +7,9 @@ from dataclasses import dataclass, field, replace
 from faults import BROKEN_MARKUP, CUTS, PROXY, REFUSING_PROXY, Page, page_body
 
 OTHER_HOST = "127.0.0.2"
-# `html()` as Node 22.24 compresses it. Python's standard library has no brotli.
+# `html()` as Node 22.24 compresses it. Python's standard library has no brotli or zstd on 3.13.
 BROTLI = base64.b64decode("CxCAPHRpdGxlPlQ8L3RpdGxlPjxwIGlkPWVuZD5FTkQ8L3A+Aw==")
+ZSTD = base64.b64decode("KLUv/SAhCQEAPHRpdGxlPlQ8L3RpdGxlPjxwIGlkPWVuZD5FTkQ8L3A+")
 
 
 @dataclass
@@ -117,6 +118,7 @@ def main_site(port):
     coded("deflate and gzip body", "deflate, gzip", gzip.compress(zlib.compress(html())))
     coded("br body", "br", BROTLI)
     coded("br body cut off", "br", BROTLI[:25])
+    coded("zstd body", "zstd", ZSTD)
     # The connection ends properly, so only the compressed bytes show that something is missing.
     coded("gzip body cut off", "gzip", packed[:len(packed) * 3 // 4])
     coded("gzip body without its checksum", "gzip", packed[:-8])

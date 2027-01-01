@@ -234,27 +234,87 @@ class ParityTests(unittest.TestCase):
             "OK parity: 4 known differences (1 identical, 2 split [1 JS, 1 Python], 1 open choice, 1 open fix), nothing new",
         )
 
+    def test_compare_compat_enforcement_and_strict(self):
+        # Agreeing upstreams: bloodCompat must match both python and js, and no matches key.
+        found_both = {"s": self._entry("S", "U", "U", bloodCompat=self._seen("U"))}
+        ok_both = {"s": self._entry("S", "U", "U", bloodCompat=self._seen("U"), verdict="compat", why="safe default")}
+        self.assertEqual(parity.compare(found_both, ok_both, strict=True), [])
+
+        # Split upstreams: bloodCompat must match named upstream.
+        found_split = {"s": self._entry("S", "P", "J", bloodCompat=self._seen("J"))}
+        ok_split = {"s": self._entry("S", "P", "J", bloodCompat=self._seen("J"), verdict="compat", matches="js", why="safe default")}
+        self.assertEqual(parity.compare(found_split, ok_split, strict=True), [])
+
+        # Missing bloodCompat observation or recording fails.
+        no_obs = {"s": self._entry("S", "U", "U")}
+        self.assertTrue(any("requires bloodCompat" in p for p in parity.compare(no_obs, ok_both)))
+
+        # Unchanged bloodCompat == default blood fails.
+        same_as_default = {"s": self._entry("U", "U", "U", bloodCompat=self._seen("U"))}
+        self.assertTrue(any("no longer differs" in p for p in parity.compare(same_as_default, ok_both)))
+        fake_compat = {"s": self._entry("S", "U", "U", bloodCompat=self._seen("S"))}
+        fake_rec = {"s": self._entry("S", "U", "U", bloodCompat=self._seen("S"), verdict="compat", why="bad")}
+        problems = parity.compare(fake_compat, fake_rec)
+        self.assertTrue(any("differ from default blood" in p for p in problems))
+        self.assertTrue(any("does not match python and js" in p for p in problems))
+
+        # Agreeing upstreams must not carry matches; split upstreams require valid matches.
+        extra_matches = {"s": self._entry("S", "U", "U", bloodCompat=self._seen("U"), verdict="compat", matches="js", why="x")}
+        self.assertTrue(any("must not carry matches" in p for p in parity.compare(found_both, extra_matches)))
+        missing_matches = {"s": self._entry("S", "P", "J", bloodCompat=self._seen("J"), verdict="compat", why="x")}
+        self.assertTrue(any("requires matches" in p for p in parity.compare(found_split, missing_matches)))
+
+        # Non-compat rows must not carry bloodCompat.
+        stale_compat = {"s": self._entry("S", "U", "U", bloodCompat=self._seen("U"), verdict="choice", why="x")}
+        self.assertTrue(any("bloodCompat is only allowed" in p for p in parity.compare(no_obs, stale_compat)))
+
+    def test_expected_for_scenarios_catches_missing_matching_row(self):
+        recorded = {
+            "status 400": self._entry("J", "P", "J", verdict="split", matches="js", why="js"),
+            "status 404": self._entry("J", "P", "J", verdict="split", matches="js", why="js"),
+            "429 once": self._entry("J", "P", "J", verdict="split", matches="js", why="js"),
+        }
+        expected = parity.expected_for_scenarios(recorded, ["status"])
+        self.assertEqual(set(expected), {"status 400", "status 404"})
+        # Omitting status 400 from observed results must fail comparison under --scenario status --strict.
+        observed_missing = {"status 404": self._entry("J", "P", "J")}
+        problems = parity.compare(observed_missing, expected, strict=True)
+        self.assertTrue(any("status 400: in parity.json only" in p for p in problems), problems)
+
     def test_render_includes_matches_column_and_validates(self):
         recorded = {
             "same": self._entry("T", "T", "T"),
             "open": self._entry("B", "U", "U", verdict="choice", why="intentional"),
+            "compat_both": self._entry("S", "U", "U", bloodCompat=self._seen("U"), verdict="compat", why="safe default"),
+            "compat_js": self._entry("S", "P", "J", bloodCompat=self._seen("J"), verdict="compat", matches="js", why="safe default"),
             "split_js": self._entry("J", "P", "J", verdict="split", matches="js", why="js reason"),
             "split_py": self._entry("P", "P", "J", verdict="split", matches="python", why="py reason"),
         }
         rendered = parity_doc.render(recorded)
         self.assertIn("| Scenario | Matches | BLOOD | Python | JavaScript | Why |", rendered)
+        self.assertIn("| Scenario | Compat matches | BLOOD (default) | BLOOD (compat) | Python | JavaScript | Why |", rendered)
+        self.assertIn("| compat_both | Both |", rendered)
+        self.assertIn("| compat_js | JavaScript |", rendered)
         self.assertIn("2 scenarios (1 JavaScript, 1 Python).", rendered)
         self.assertIn("| split_js | JavaScript |", rendered)
         self.assertIn("| split_py | Python |", rendered)
         self.assertIn("## Different on purpose\n\nBLOOD differs from at least one Crawlee, and there is a reason for it. 1 scenario.\n", rendered)
+        self.assertIn("2 compat", parity.summary_line(recorded))
 
         bad = {"split_bad": self._entry("J", "P", "J", verdict="split", why="missing matches")}
         with self.assertRaises(ValueError):
             parity_doc.render(bad)
 
+        bad_compat = {"compat_bad": self._entry("S", "U", "U", verdict="compat", why="missing bloodCompat")}
+        with self.assertRaises(ValueError):
+            parity_doc.render(bad_compat)
+
     def test_recorded_parity_json_is_internally_consistent(self):
         recorded = json.loads(Path(__file__).with_name("parity.json").read_text())
-        observed = {name: {c: seen[c] for c in parity.CLIENTS} for name, seen in recorded.items()}
+        observed = {
+            name: {k: seen[k] for k in (*parity.CLIENTS, "bloodCompat") if k in seen}
+            for name, seen in recorded.items()
+        }
         self.assertEqual(parity.compare(observed, recorded, strict=False), [])
 
 

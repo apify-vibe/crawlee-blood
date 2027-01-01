@@ -4,6 +4,7 @@
   parity.py --strict             also fail if any open choice, fix or missing row remains
   parity.py --scenario SUBSTR    run only scenarios whose name contains SUBSTR (repeatable)
   parity.py --record             print observed JSON, preserving explanations from parity.json
+  parity.py --compat-scenario S  also run BLOOD with {"compat": true} for matching scenarios
 
 What each client does is recorded in parity.json, so a change in any of them fails the test.
 """
@@ -118,8 +119,8 @@ def select_scenarios(names, patterns):
     return [name for name in names if any(pattern in name.lower() for pattern in lowered)]
 
 
-def measure(patterns=None):
-    """Scenario -> client -> outcome."""
+def measure(patterns=None, compat_names=()):
+    """Scenario -> client -> outcome (plus bloodCompat for scenarios in compat_names)."""
     found = {}
     all_main = main_site(0)
     all_apart = separate_runs(0)
@@ -129,49 +130,70 @@ def measure(patterns=None):
     if patterns and not names and not apart:
         raise SystemExit(f"no scenarios matched: {', '.join(patterns)}")
 
-    def site_pages(port):
-        return {folder_of(name) + path: page for name, (pages, _) in main_site(port).items()
-                if name in names for path, page in pages.items()}
+    compat_set = set(compat_names)
+    compat_main = {name: starts for name, starts in names.items() if name in compat_set}
+    compat_apart = [name for name in apart if name in compat_set]
+
+    def site_pages(selected):
+        def build(port):
+            return {folder_of(name) + path: page for name, (pages, _) in main_site(port).items()
+                    if name in selected for path, page in pages.items()}
+        return build
 
     if len({folder_of(name) for name in names}) != len(names):
         raise SystemExit("two scenarios share a folder")
 
-    def all_together(client):
+    def all_together(client, selected, extra_job=None):
         starts = [start.below(folder_of(name)) if isinstance(start, Ask) else folder_of(name) + start
-                  for name, paths in names.items() for start in paths]
-        rows, hits, port = run(client, site_pages, starts, {})
+                  for name, paths in selected.items() for start in paths]
+        rows, hits, port = run(client, site_pages(selected), starts, extra_job or {})
         if rows[0]["event"] == "stuck":
             raise SystemExit(f"{client} didn't finish")
-        for name in names:
+        for name in selected:
             folder = folder_of(name)
             mine = [row for row in rows if folder in row.get("url", "")]
             yield name, outcome(mine, [hit for hit in hits if hit.path.startswith(folder)], port, folder)
 
-    def alone(client, name):
+    def alone(client, name, extra_job=None):
         _, starts, job = separate_runs(0)[name]
-        rows, hits, port = run(client, lambda p: separate_runs(p)[name][0], starts, job)
+        merged = {**job, **(extra_job or {})}
+        rows, hits, port = run(client, lambda p: separate_runs(p)[name][0], starts, merged)
         if rows[0]["event"] == "stuck":
             return name, {"result": [f"still running after {DEADLINE_S} s"], "gets": ""}
         seen = outcome(rows, hits, port, "/s/")
-        if job.get("concurrency") == 1:
+        if merged.get("concurrency") == 1:
             # One at a time, so the order means something too.
             asked = [asked_for(hit, "/s/") for hit in hits]
             seen["gets"] = (", " if any(" " in one for one in asked) else " ").join(asked)
         return name, seen
 
     with ThreadPoolExecutor(3) as pool:
-        together = {client: pool.submit(lambda c=client: list(all_together(c))) for client in CLIENTS} if names else {}
+        together = {client: pool.submit(lambda c=client: list(all_together(c, names))) for client in CLIENTS} if names else {}
         singles = {(client, name): pool.submit(alone, client, name) for name in apart for client in CLIENTS}
+        compat_together = pool.submit(lambda: list(all_together("blood", compat_main, {"compat": True}))) if compat_main else None
+        compat_singles = {name: pool.submit(alone, "blood", name, {"compat": True}) for name in compat_apart}
         for client, future in together.items():
             for name, seen in future.result():
                 found.setdefault(name, {})[client] = seen
         for (client, name), future in singles.items():
             found.setdefault(name, {})[client] = future.result()[1]
+        if compat_together is not None:
+            for name, seen in compat_together.result():
+                found.setdefault(name, {})["bloodCompat"] = seen
+        for name, future in compat_singles.items():
+            found.setdefault(name, {})["bloodCompat"] = future.result()[1]
     return found
 
 
 def differs(seen):
     return any(seen[client] != seen["blood"] for client in CLIENTS)
+
+
+def expected_for_scenarios(recorded, patterns):
+    """Filter recorded entries by scenario patterns independently of what was observed."""
+    if not patterns:
+        return recorded
+    return {name: recorded[name] for name in select_scenarios(recorded, patterns)}
 
 
 def compare(found, recorded, strict=False):
@@ -189,10 +211,12 @@ def compare(found, recorded, strict=False):
         is_diff = differs(seen)
         if is_diff != explained:
             wrong.append(f"{name}: " + ("no longer differs, drop the reason" if explained else "needs a verdict and a reason"))
-        elif not is_diff and any(key in known for key in ("verdict", "matches", "why")):
-            wrong.append(f"{name}: identical scenario must not carry verdict, matches, or why")
+        elif not is_diff and any(key in known for key in ("verdict", "matches", "bloodCompat", "why")):
+            wrong.append(f"{name}: identical scenario must not carry verdict, matches, bloodCompat, or why")
         elif is_diff and explained:
             if verdict == "split":
+                if "bloodCompat" in known:
+                    wrong.append(f"{name}: bloodCompat is only allowed for compat verdicts")
                 matched = known.get("matches")
                 if seen["python"] == seen["js"]:
                     wrong.append(f"{name}: split verdict requires python and js to differ")
@@ -200,28 +224,55 @@ def compare(found, recorded, strict=False):
                     wrong.append(f"{name}: split verdict requires matches in ('python', 'js')")
                 elif seen["blood"] != seen[matched]:
                     wrong.append(f"{name}: blood does not match {matched}")
+            elif verdict == "compat":
+                compat_seen = seen.get("bloodCompat")
+                compat_known = known.get("bloodCompat")
+                if compat_seen is None or compat_known is None:
+                    wrong.append(f"{name}: compat verdict requires bloodCompat observation and recording")
+                else:
+                    if compat_seen != compat_known:
+                        wrong.append(f"{name}: bloodCompat now does {json.dumps(compat_seen, ensure_ascii=False)}, "
+                                     f"recorded is {json.dumps(compat_known, ensure_ascii=False)}")
+                    if compat_seen == seen["blood"]:
+                        wrong.append(f"{name}: compat verdict requires bloodCompat to differ from default blood")
+                    if seen["python"] == seen["js"]:
+                        if "matches" in known:
+                            wrong.append(f"{name}: compat verdict with agreeing upstreams must not carry matches")
+                        if compat_seen != seen["python"]:
+                            wrong.append(f"{name}: bloodCompat does not match python and js")
+                    else:
+                        matched = known.get("matches")
+                        if matched not in parity_doc.MATCHES:
+                            wrong.append(f"{name}: compat verdict with split upstreams requires matches in ('python', 'js')")
+                        elif compat_seen != seen[matched]:
+                            wrong.append(f"{name}: bloodCompat does not match {matched}")
             else:
                 if "matches" in known:
-                    wrong.append(f"{name}: matches is only allowed for split verdicts")
+                    wrong.append(f"{name}: matches is only allowed for split or compat verdicts")
+                if "bloodCompat" in known:
+                    wrong.append(f"{name}: bloodCompat is only allowed for compat verdicts")
                 if strict:
                     wrong.append(f"{name}: open {verdict} difference under --strict")
     return wrong
 
 
 def summary_line(recorded):
-    """Concise summary of identical, split (JS/Python), and open rows."""
+    """Concise summary of identical, split (JS/Python), compat, and open rows."""
     different = [seen for seen in recorded.values() if "why" in seen]
     identical = len(recorded) - len(different)
     split_js = sum(1 for seen in different if seen.get("verdict") == "split" and seen.get("matches") == "js")
     split_py = sum(1 for seen in different if seen.get("verdict") == "split" and seen.get("matches") == "python")
+    compat = sum(1 for seen in different if seen.get("verdict") == "compat")
     open_choice = sum(1 for seen in different if seen.get("verdict") == "choice")
     open_fix = sum(1 for seen in different if seen.get("verdict") == "fix")
     open_missing = sum(1 for seen in different if seen.get("verdict") == "missing")
     parts = [
         f"{identical} identical",
         f"{split_js + split_py} split [{split_js} JS, {split_py} Python]",
-        f"{open_choice} open choice",
     ]
+    if compat:
+        parts.append(f"{compat} compat")
+    parts.append(f"{open_choice} open choice")
     if open_fix:
         parts.append(f"{open_fix} open fix")
     if open_missing:
@@ -237,6 +288,8 @@ def parse_args(arguments):
                         help="fail if any choice, fix or missing row remains")
     parser.add_argument("--scenario", action="append", default=[], metavar="SUBSTR",
                         help="run only scenarios whose name contains SUBSTR (case-insensitive, repeatable)")
+    parser.add_argument("--compat-scenario", action="append", default=[], metavar="SUBSTR",
+                        help="also run BLOOD in compat mode for scenarios matching SUBSTR (repeatable)")
     args = parser.parse_args(arguments)
     if args.record and args.strict:
         parser.error("--strict cannot be combined with --record")
@@ -246,10 +299,15 @@ def parse_args(arguments):
 def main(arguments):
     args = parse_args(arguments)
     prepare()
-    started = time.monotonic()
-    found = measure(args.scenario)
-    print(f"{len(found)} scenarios, three clients, {time.monotonic() - started:.0f} s", flush=True)
     recorded = json.loads((HERE / "parity.json").read_text())
+    expected = expected_for_scenarios(recorded, args.scenario)
+    compat_names = {name for name, seen in expected.items() if seen.get("verdict") == "compat"}
+    if args.compat_scenario:
+        all_names = list(main_site(0)) + list(separate_runs(0))
+        compat_names.update(select_scenarios(all_names, args.compat_scenario))
+    started = time.monotonic()
+    found = measure(args.scenario, compat_names=compat_names)
+    print(f"{len(found)} scenarios, three clients, {time.monotonic() - started:.0f} s", flush=True)
     if args.record:
         for name, seen in found.items():
             if differs(seen):
@@ -257,7 +315,6 @@ def main(arguments):
                              if key in recorded.get(name, {})})
         print(json.dumps(found, indent=1, ensure_ascii=False))
         return 0
-    expected = {name: recorded[name] for name in found if name in recorded} if args.scenario else recorded
     wrong = compare(found, expected, strict=args.strict)
     if Path("/parity.md").read_text() != parity_doc.render(recorded):
         wrong.append("docs/parity.md is out of date, run python3 reliability/parity_doc.py > docs/parity.md")
