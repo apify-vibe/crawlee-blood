@@ -101,6 +101,7 @@ pub fn Context.add_requests_forefront(mut context: Context, move requests: Vec<R
     let batch_seen: Set<str> = Set.new()
     for request in move requests {
         if context.requests.entry_by_key.contains_str(request.unique_key) { continue }
+        if context.requests.handoff is .Some(_) && context.requests.seeds.contains_str(request.unique_key) { continue }
         if !batch_seen.insert(request.unique_key.clone()) { continue }
         unique.push(move request)
     }

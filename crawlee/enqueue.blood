@@ -65,6 +65,9 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
             .None => continue
             .Some(request) => {
                 if context.crawl.requests.entry_by_key.contains_str(request.unique_key) { continue }
+                if context.crawl.requests.handoff is .Some(_) && context.crawl.requests.seeds.contains_str(request.unique_key) {
+                    continue
+                }
                 if !batch_seen.insert(request.unique_key.clone()) { continue }
                 accepted.push(move request)
             }

@@ -496,3 +496,113 @@ test "cross-host strategy All follows redirects and 429 rolls back forefront lin
         }
     }
 }
+
+priv fn el_tandem_limited_forefront(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/root") {
+        // /root links to /branch-a, /branch-b, and /ignored. When /branch-a is a reserved list seed,
+        // limit=1 must skip /branch-a and enqueue /branch-b at forefront instead.
+        assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+            limit: .Some(1)
+            forefront: true
+        }) == 1
+    }
+    if request.label is .Some(label) {
+        context.push_data(std.json.Value.Str("${request.url}|$label"))
+    } else {
+        context.push_data(std.json.Value.Str(request.url.clone()))
+    }
+    .Ok(())
+}
+
+priv fn el_rate_limited_or_forefront(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/fail-once") {
+        let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { forefront: true })
+        return .Err(.RateLimited { message: "wait", retry_after_ms: .Some(60_000) })
+    }
+    if request.url.ends_with("/branch-b") {
+        assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
+            selector: "nav a[href]"
+            forefront: true
+        }) == 1
+    }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "tandem handoff with forefront enqueue_links_with skips reserved seeds before limit and orders postponed 429 behind ready work" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        // 1) Reserved seed /branch-a must not consume limit=1 on /root, and keeps its list label.
+        let root_seed = crawlee.Request.new("$site/root")
+        let reserved_branch_a = crawlee.Request.new("$site/branch-a")
+        reserved_branch_a.label = .Some("LIST_SEED")
+        let tandem = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([root_seed, reserved_branch_a])?)
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(el_tandem_limited_forefront)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            timeout_ms: 2000
+            client: LOCAL
+        })
+
+        // 2) Postponed 429 seed skipped into limits.postponed stays behind newly enqueued forefront
+        // and ready regular work after restore_pending across a tandem restart.
+        let router_cap = crawlee.Router.new<crawlee.HttpContext>()
+        router_cap.add_default_handler(el_rate_limited_or_forefront)
+        let cap_crawler = crawlee.HttpCrawler.new(move router_cap, crawlee.HttpCrawlerOptions {
+            max_requests: 1
+            max_rate_limit_ms: 0
+            max_request_retries: 0
+            timeout_ms: 2000
+            client: LOCAL
+        })
+        let p_tandem = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([
+            crawlee.Request.new("$site/fail-once"),
+            crawlee.Request.new("$site/sibling"),
+        ])?)
+
+        scope {
+            let server = fork { el_serve(listener)? }
+            let stats = tandem.run(.QueueFirst) { ctx => crawler.run(mut ctx) }
+            let recorded_items = [item.as_str() ?? "" for item in tandem.context.dataset.get_data()]
+
+            // First capped run postpones /fail-once (429).
+            let r1 = p_tandem.run(.QueueFirst) { ctx => cap_crawler.run(mut ctx) }
+            // Queue /branch-b and /leaf-a2 behind postponed /fail-once, save and reload tandem.
+            let added_after = p_tandem.context.add_requests([
+                crawlee.Request.new("$site/branch-b"),
+                crawlee.Request.new("$site/leaf-a2"),
+            ])
+            let saved: Option<()> = try p_tandem.save("el-tandem-429")
+            let loaded: Option<crawlee.RequestManagerTandem> = try crawlee.RequestManagerTandem.load("el-tandem-429")
+            let r2: Option<crawlee.CrawlStats> = .None
+            let remaining_after: Vec<str> = []
+            if loaded is .Some(resumed) {
+                // Next capped QueueFirst run skips /fail-once into limits.postponed, fetches /branch-b,
+                // enqueues /leaf-b1 at forefront, and restores /fail-once behind /leaf-b1 and /leaf-a2.
+                r2 = .Some(resumed.run(.QueueFirst) { ctx => cap_crawler.run(mut ctx) })
+                remaining_after = el_drain_urls(resumed.context)
+            }
+
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 3 }
+            assert tandem.is_finished()
+            // QueueFirst visits /root, then its forefront /branch-b (not /branch-a), then list seed /branch-a with LIST_SEED.
+            assert recorded_items == [
+                "$site/root",
+                "$site/branch-b",
+                "$site/branch-a|LIST_SEED",
+            ]
+            assert r1 == crawlee.CrawlStats { requests_postponed: 1 }
+            assert added_after == 2
+            assert saved is .Some(_)
+            assert r2 == .Some(crawlee.CrawlStats { requests_finished: 1 })
+            assert remaining_after == ["$site/leaf-b1", "$site/leaf-a2", "$site/fail-once"]
+            assert hits == ["/root", "/branch-b", "/branch-a", "/fail-once", "/branch-b"]
+        }
+    }
+}

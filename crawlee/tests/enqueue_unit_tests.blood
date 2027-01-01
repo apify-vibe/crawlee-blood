@@ -332,3 +332,92 @@ test "enqueue_links_with applies label, user_data, and transform including key r
     assert compat_reqs[0].url == "https://shop.example/x"
     assert compat_reqs[0].label == .Some("CAT")
 }
+
+// --- Tandem request-list + forefront overlap regressions ---
+
+test "enqueue_links_with skips reserved tandem handoff keys before spending limit" {
+    let html = r#"
+        <a href="/seed-b">reserved seed</a>
+        <a href="/child-1">first child</a>
+        <a href="/child-2">second child</a>
+    "#
+    let url = "https://shop.example/seed-a"
+    let seed_b = Request.new("https://shop.example/seed-b")
+    seed_b.label = .Some("FROM_LIST")
+
+    for forefront in [false, true] {
+        let tandem = RequestManagerTandem.new(RequestList.new([seed_b.clone()])?)
+        let queued = tandem.run(.QueueFirst) { ctx =>
+            let http_ctx = el_ctx(url, url, html)
+            http_ctx.crawl = std.mem.replace(mut ctx, Context.new())
+            let added = http_ctx.enqueue_links_with(EnqueueLinksOptions {
+                limit: .Some(1)
+                forefront
+            })
+            ctx = std.mem.replace(mut http_ctx.crawl, Context.new())
+            added
+        }
+        // /seed-b is reserved in the list handoff, so it must not spend limit=1.
+        assert queued == 1
+        assert tandem.list.pending_count() == 1
+        let reqs = el_unit_drain_requests(tandem.context)
+        assert reqs.len() == 1
+        assert reqs[0].url == "https://shop.example/child-1"
+    }
+}
+
+test "restore_pending keeps postponed entries behind deferred forefront and regular work" {
+    let ctx = Context.new()
+    assert ctx.add_requests([Request.new("https://shop.example/postponed-1"), Request.new("https://shop.example/postponed-2")]) == 2
+    assert ctx.add_requests([Request.new("https://shop.example/reg-ready")]) == 1
+    assert ctx.add_requests_forefront([Request.new("https://shop.example/front-a"), Request.new("https://shop.example/front-b")]) == 2
+    mark_postponed(mut ctx.requests, "https://shop.example/postponed-1")
+    mark_postponed(mut ctx.requests, "https://shop.example/postponed-2")
+
+    // Simulate a tandem run that deferred front-a, skipped postponed-1 and postponed-2 into limits.postponed,
+    // and left front-b + reg-ready waiting in queue.pending.
+    let limits = RunLimits {}
+    let assert .Some(front_a) = ctx.requests.pending.pop_front()
+    let assert .Some(front_b) = ctx.requests.pending.pop_front()
+    let assert .Some(post_1) = ctx.requests.pending.pop_front()
+    let assert .Some(post_2) = ctx.requests.pending.pop_front()
+    limits.deferred.push(front_a)
+    limits.postponed.push_back(post_1)
+    limits.postponed.push_back(post_2)
+    ctx.requests.pending.push_front(front_b)
+
+    restore_pending(mut limits, mut ctx)
+    assert el_unit_drain_urls(ctx) == [
+        "https://shop.example/front-a",
+        "https://shop.example/front-b",
+        "https://shop.example/reg-ready",
+        "https://shop.example/postponed-1",
+        "https://shop.example/postponed-2",
+    ]
+}
+
+test "reclaim preserves changed_seed front insertion while clearing forefront_seq" {
+    let seed = Request.new("https://shop.example/seed")
+    let tandem = RequestManagerTandem.new(RequestList.new([seed.clone()])?)
+    let _ = tandem.run(.QueueFirst) { ctx =>
+        // Offer the seed through the list, then add a forefront entry behind it after fetch.
+        offer_seed(mut ctx.requests)
+        let idx = ctx.requests.entry_by_key.get_cloned_str(seed.unique_key) ?? u64.MAX
+        // Even if the seed carried a forefront_seq, reclaim must clear it to 0 while pushing front.
+        ctx.requests.entries[idx].forefront_seq = 99
+        let assert .Some(fetched) = ctx.requests.fetch_next()
+        assert ctx.add_requests_forefront([Request.new("https://shop.example/front-child")]) == 1
+        let edited = fetched.clone()
+        edited.retry_count = 1
+        edited.payload = .Some("amended")
+        let reclaimed = try ctx.requests.reclaim(move edited)
+        assert reclaimed is .Ok(_)
+        assert ctx.requests.entries[idx].forefront_seq == 0
+        // Because changed_seed is true in QueueFirst, the edited seed sits at the very front.
+        let assert .Some(first) = ctx.requests.fetch_next()
+        assert first.unique_key == seed.unique_key
+        assert first.payload == .Some("amended")
+        let assert .Some(second) = ctx.requests.fetch_next()
+        assert second.url == "https://shop.example/front-child"
+    }
+}
