@@ -1,0 +1,389 @@
+/// Unit tests for sitemap format sniffing, gzip decoding, and XML / plain-text parsing.
+namespace crawlee.tests
+
+test "ChangeFreq parses lowercase values and round-trips through as_str" {
+    let pairs: [(str, crawlee.ChangeFreq); 7] = [
+        ("always", .Always),
+        ("hourly", .Hourly),
+        ("daily", .Daily),
+        ("weekly", .Weekly),
+        ("monthly", .Monthly),
+        ("yearly", .Yearly),
+        ("never", .Never),
+    ]
+    for (text, freq) in pairs {
+        assert crawlee.ChangeFreq.parse(text) == .Some(freq)
+        assert freq.as_str() == text
+    }
+    assert crawlee.ChangeFreq.parse("DAILY") is .None
+    assert crawlee.ChangeFreq.parse("sometimes") is .None
+    assert crawlee.ChangeFreq.parse("") is .None
+}
+
+test "parse_sitemap_xml reads urlset fields, entities, CDATA, and drops entries without loc" {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://example.com/a?x=1&amp;y=2&lt;3&gt;&quot;q&quot;&apos;s&#65;&#x42;&#X21;</loc>
+    <lastmod>2024-05-01</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc><![CDATA[https://example.com/b?p=1&q=2]]></loc>
+    <changefreq>sometimes</changefreq>
+    <priority>not-a-number</priority>
+  </url>
+  <url>
+    <lastmod>2024-01-01</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.5</priority>
+  </url>
+  <url>
+    <loc/>
+    <lastmod>2024-02-02</lastmod>
+  </url>
+  <url>
+    <loc>https://example.com/c</loc>
+    <priority>NaN</priority>
+  </url>
+  <url>
+    <loc>https://example.com/d</loc>
+    <priority>Infinity</priority>
+  </url>
+</urlset>"#
+
+    let items = crawlee.parse_sitemap_xml(xml)?
+    assert items.len() == 4
+    assert items[0] == .Url(crawlee.SitemapUrl {
+        loc: "https://example.com/a?x=1&y=2<3>\"q\"'sAB!",
+        lastmod: .Some("2024-05-01"),
+        changefreq: .Some(.Daily),
+        priority: .Some(0.8),
+    })
+    assert items[1] == .Url(crawlee.SitemapUrl {
+        loc: "https://example.com/b?p=1&q=2",
+    })
+    assert items[2] == .Url(crawlee.SitemapUrl {
+        loc: "https://example.com/c",
+    })
+    assert items[3] == .Url(crawlee.SitemapUrl {
+        loc: "https://example.com/d",
+    })
+}
+
+test "parse_sitemap_xml handles CDATA surrounded by whitespace and values split by CDATA or comments" {
+    let ws_cdata = r#"<urlset>
+  <url>
+    <loc>
+      <![CDATA[https://example.com/a]]>
+    </loc>
+    <priority>
+      <![CDATA[0.8]]>
+    </priority>
+  </url>
+</urlset>"#
+    assert crawlee.parse_sitemap_xml(ws_cdata)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://example.com/a", priority: .Some(0.8) }),
+    ]
+
+    let index_cdata = r#"<sitemapindex>
+  <sitemap>
+    <loc>
+      <![CDATA[https://example.com/s.xml]]>
+    </loc>
+  </sitemap>
+</sitemapindex>"#
+    assert crawlee.parse_sitemap_xml(index_cdata)? == [
+        crawlee.SitemapItem.Sitemap("https://example.com/s.xml"),
+    ]
+
+    // crawlee#4434: CDATA sections and comments inside a field do not split its text.
+    let split = r#"<!DOCTYPE urlset [<!ENTITY unused "x">]>
+<urlset>
+  <url><loc><![CDATA[http://example.com/catalog?item=80]]>&amp;desc=turkey</loc></url>
+  <url>
+    <loc>http://example.com/<!-- comment -->catalog?item=81</loc>
+    <priority>0.<!-- mid -->5</priority>
+  </url>
+</urlset>"#
+    assert crawlee.parse_sitemap_xml(split)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "http://example.com/catalog?item=80&desc=turkey" }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "http://example.com/catalog?item=81", priority: .Some(0.5) }),
+    ]
+
+    let split_index = r#"<sitemapindex>
+  <sitemap><loc><![CDATA[http://example.com/]]>sitemap_child.xml</loc></sitemap>
+</sitemapindex>"#
+    assert crawlee.parse_sitemap_xml(split_index)? == [
+        crawlee.SitemapItem.Sitemap("http://example.com/sitemap_child.xml"),
+    ]
+}
+
+test "parse_sitemap_xml reads sitemapindex and parse_sitemap_txt handles BOM, CRLF, CR, and blank lines" {
+    let index_xml = "\u{feff}<?xml version=\"1.0\"?><sitemapindex><sitemap><loc>https://example.com/s1.xml</loc></sitemap><sitemap><loc>   </loc></sitemap><sitemap><loc>https://example.com/s2.xml.gz</loc></sitemap></sitemapindex>"
+    assert crawlee.parse_sitemap_xml(index_xml)? == [
+        crawlee.SitemapItem.Sitemap("https://example.com/s1.xml"),
+        crawlee.SitemapItem.Sitemap("https://example.com/s2.xml.gz"),
+    ]
+
+    let txt = "\u{feff}https://a.test/1\r\n\n  https://a.test/2  \r\u{feff}https://a.test/3\u{feff}"
+    assert crawlee.parse_sitemap_txt(txt) == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/1" }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/2" }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/3" }),
+    ]
+
+    // Lossy UTF-8 replacement on non-UTF-8 bytes in plain-text sitemaps.
+    let latin1: [u8] = b"https://a.test/\xe9\nhttps://a.test/2\n"
+    let decoded = crawlee.decode_sitemap(latin1, .Some("text/plain"), "https://a.test/s")?
+    assert decoded == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/\u{fffd}" }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/2" }),
+    ]
+}
+
+test "parse_sitemap_xml respects sitemap namespace prefixes and ignores other namespaces" {
+    let prefixed = r#"<ns0:urlset xmlns:ns0="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <ns0:url>
+    <ns0:loc>https://a.test/1</ns0:loc>
+    <ns0:lastmod>2004-11-23</ns0:lastmod>
+    <ns0:changefreq>daily</ns0:changefreq>
+    <ns0:priority>0.4</ns0:priority>
+  </ns0:url>
+  <ns0:url><ns0:loc>https://a.test/2</ns0:loc></ns0:url>
+</ns0:urlset>"#
+    assert crawlee.parse_sitemap_xml(prefixed)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl {
+            loc: "https://a.test/1",
+            lastmod: .Some("2004-11-23"),
+            changefreq: .Some(.Daily),
+            priority: .Some(0.4),
+        }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/2" }),
+    ]
+
+    // HTTPS and legacy Google namespaces are also recognized.
+    let sm_index = r#"<sm:sitemapindex xmlns:sm='https://www.sitemaps.org/schemas/sitemap/0.9'>
+  <sm:sitemap><sm:loc>https://a.test/child.xml</sm:loc></sm:sitemap>
+</sm:sitemapindex>"#
+    assert crawlee.parse_sitemap_xml(sm_index)? == [crawlee.SitemapItem.Sitemap("https://a.test/child.xml")]
+
+    let legacy = r#"<g:urlset xmlns:g="http://www.google.com/schemas/sitemap/0.84">
+  <g:url><g:loc>https://a.test/legacy</g:loc></g:url>
+</g:urlset>"#
+    assert crawlee.parse_sitemap_xml(legacy)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/legacy" }),
+    ]
+
+    // image:loc must not overwrite the page's loc.
+    let with_image = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+            xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+  <url>
+    <loc>https://a.test/page</loc>
+    <image:image><image:loc>https://a.test/image.jpg</image:loc></image:image>
+  </url>
+</urlset>"#
+    assert crawlee.parse_sitemap_xml(with_image)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/page" }),
+    ]
+
+    // A prefix bound to an unrelated namespace or unbound is ignored.
+    let other = r#"<x:urlset xmlns:x="http://other.example/"><x:url><x:loc>https://a.test/1</x:loc></x:url></x:urlset>"#
+    assert crawlee.parse_sitemap_xml(other)?.is_empty()
+
+    // A default-namespace extension element inside <url> (such as Google image sitemap) must not overwrite <loc>.
+    let default_ns_ext = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://a.test/page</loc>
+    <image xmlns="http://www.google.com/schemas/sitemap-image/1.1">
+      <loc>https://a.test/pic</loc>
+    </image>
+  </url>
+</urlset>"#
+    assert crawlee.parse_sitemap_xml(default_ns_ext)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/page" }),
+    ]
+
+    // Unprefixed deeper <loc> inside a nested extension element and non-sitemap default roots are ignored.
+    let deep_ext = r#"<urlset><url><loc>https://a.test/page</loc><ext><loc>https://a.test/nested</loc></ext></url></urlset>"#
+    assert crawlee.parse_sitemap_xml(deep_ext)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/page" }),
+    ]
+    let non_sm_root = r#"<urlset xmlns="http://other.example/"><url><loc>https://a.test/ignored</loc></url></urlset>"#
+    assert crawlee.parse_sitemap_xml(non_sm_root)?.is_empty()
+
+    // Inner prefix rebinding to a non-sitemap namespace shadows the outer sitemap prefix.
+    let shadowed = r#"<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sm:url>
+    <sm:loc>https://a.test/ok</sm:loc>
+    <sm:ext xmlns:sm="http://other.example/"><sm:loc>https://a.test/bad</sm:loc></sm:ext>
+  </sm:url>
+</sm:urlset>"#
+    assert crawlee.parse_sitemap_xml(shadowed)? == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/ok" }),
+    ]
+}
+
+test "parse_sitemap_xml fails on malformed XML while preserving items_read" {
+    // Mismatched closing tag preserves the earlier completed URL.
+    match try crawlee.parse_sitemap_xml("<urlset><url><loc>a</loc></url><url><loc>b</url></urlset>") {
+        .Err(.Xml { items_read, .. }) => {
+            assert items_read == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "a" })]
+        }
+        _ => assert false
+    }
+
+    // Unknown entity preserves earlier items.
+    match try crawlee.parse_sitemap_xml("<urlset><url><loc>a</loc></url><url><loc>b&bogus;</loc></url></urlset>") {
+        .Err(.Xml { items_read, .. }) => {
+            assert items_read == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "a" })]
+        }
+        _ => assert false
+    }
+
+    // Invalid character references (NUL and surrogate) fail.
+    assert (try crawlee.parse_sitemap_xml("<urlset><url><loc>&#0;</loc></url></urlset>")) is .Err(.Xml { .. })
+    assert (try crawlee.parse_sitemap_xml("<urlset><url><loc>&#xD800;</loc></url></urlset>")) is .Err(.Xml { .. })
+
+    // Unclosed tag at EOF preserves earlier items.
+    match try crawlee.parse_sitemap_xml("<urlset><url><loc>a</loc></url><url><loc>b</loc>") {
+        .Err(.Xml { items_read, .. }) => {
+            assert items_read == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "a" })]
+        }
+        _ => assert false
+    }
+
+    // Unterminated comment, CDATA, and PI fail.
+    assert (try crawlee.parse_sitemap_xml("<urlset><!-- open")) is .Err(.Xml { .. })
+    assert (try crawlee.parse_sitemap_xml("<urlset><![CDATA[open")) is .Err(.Xml { .. })
+    assert (try crawlee.parse_sitemap_xml("<?xml version=\"1.0\"")) is .Err(.Xml { .. })
+}
+
+test "sitemap_format sniffs gzip, XML prolog, MIME types, URL extensions, and rejects HTML" {
+    let gz_magic: [u8; 3] = [0x1fu8, 0x8bu8, 0x08u8]
+
+    // .xml.gz strips .gz from path while keeping port, query, and fragment.
+    let (fmt1, url1) = crawlee.sitemap_format(gz_magic, .Some("application/octet-stream"), "https://a.test:8443/sitemap.xml.gz?k=1#top")?
+    assert fmt1 == crawlee.SitemapFormat { gzip: true, xml: true }
+    assert url1 == "https://a.test:8443/sitemap.xml?k=1#top"
+
+    // .gz without inner extension defaults to XML.
+    let (fmt2, url2) = crawlee.sitemap_format(gz_magic, .None, "https://a.test/sitemap.gz")?
+    assert fmt2 == crawlee.SitemapFormat { gzip: true, xml: true }
+    assert url2 == "https://a.test/sitemap"
+
+    // .txt.gz resolves to plain text after stripping .gz.
+    let (fmt3, url3) = crawlee.sitemap_format(gz_magic, .None, "https://a.test/sitemap.txt.gz")?
+    assert fmt3 == crawlee.SitemapFormat { gzip: true, xml: false }
+    assert url3 == "https://a.test/sitemap.txt"
+
+    // Host ending in .gz without a .gz path is untouched.
+    let (fmt_host, url_host) = crawlee.sitemap_format(gz_magic, .None, "https://host.gz/sitemap")?
+    assert fmt_host == crawlee.SitemapFormat { gzip: true, xml: true }
+    assert url_host == "https://host.gz/sitemap"
+
+    // <?xml  sniffed without Content-Type (with and without UTF-8 BOM).
+    let (fmt4, _) = crawlee.sitemap_format(b"<?xml ver", .None, "https://a.test/sitemap")?
+    assert fmt4 == crawlee.SitemapFormat { gzip: false, xml: true }
+    let (fmt5, _) = crawlee.sitemap_format(b"\xef\xbb\xbf<?xml ", .None, "https://a.test/sitemap")?
+    assert fmt5 == crawlee.SitemapFormat { gzip: false, xml: true }
+
+    // MIME types with parameters and +xml suffix.
+    let (fmt6, _) = crawlee.sitemap_format(b"https://a", .Some("text/plain; charset=utf-8"), "https://a.test/urls")?
+    assert fmt6 == crawlee.SitemapFormat { gzip: false, xml: false }
+    let (fmt7, _) = crawlee.sitemap_format(b"<rss>", .Some("Application/RSS+XML; charset=utf-8"), "https://a.test/feed")?
+    assert fmt7 == crawlee.SitemapFormat { gzip: false, xml: true }
+
+    // HTML and missing Content-Type without sniff/extension are refused.
+    match try crawlee.sitemap_format(b"<html>", .Some("text/html"), "https://a.test/urls") {
+        .Err(.UnsupportedContentType { content_type, url }) => {
+            assert content_type == "text/html"
+            assert url == "https://a.test/urls"
+        }
+        _ => assert false
+    }
+    match try crawlee.sitemap_format(b"plain", .None, "https://a.test/urls") {
+        .Err(.UnsupportedContentType { content_type, url }) => {
+            assert content_type == ""
+            assert url == "https://a.test/urls"
+        }
+        _ => assert false
+    }
+}
+
+test "decode_sitemap decompresses single-member and multi-member gzip payloads" {
+    let xml = b"<?xml version=\"1.0\"?><urlset><url><loc>https://a.test/1</loc></url></urlset>"
+    let gz = std.compress.gzip.compress(xml)
+
+    let items_xml_gz = crawlee.decode_sitemap(gz, .Some("application/octet-stream"), "https://a.test/sitemap.xml.gz")?
+    assert items_xml_gz == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/1" })]
+
+    let items_gz_only = crawlee.decode_sitemap(gz, .None, "https://a.test/sitemap.gz")?
+    assert items_gz_only == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/1" })]
+
+    let txt_gz = std.compress.gzip.compress(b"https://a.test/t1\nhttps://a.test/t2\n")
+    let items_txt_gz = crawlee.decode_sitemap(txt_gz, .None, "https://a.test/sitemap.txt.gz")?
+    assert items_txt_gz == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/t1" }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/t2" }),
+    ]
+
+    // Multi-member concatenated gzip stream (two separate members forming one XML document).
+    let multi = std.compress.gzip.compress(b"<urlset><url><loc>https://a.test/m1</loc></url>")
+    let part2 = std.compress.gzip.compress(b"<url><loc>https://a.test/m2</loc></url></urlset>")
+    multi.push_bytes(part2)
+    let items_multi = crawlee.decode_sitemap(multi, .None, "https://a.test/multi.xml.gz")?
+    assert items_multi == [
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/m1" }),
+        crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/m2" }),
+    ]
+}
+
+test "decode_sitemap reports Gzip error with partial items_read and enforces max_decompressed_bytes" {
+    // Valid first gzip member followed by corrupt second member bytes.
+    let partial_gz = std.compress.gzip.compress(b"<urlset><url><loc>https://a.test/ok</loc></url>")
+    partial_gz.push_bytes(b"\x1f\x8b\x08\x00\xff\xff")
+    match try crawlee.decode_sitemap(partial_gz, .None, "https://a.test/bad.xml.gz") {
+        .Err(.Gzip { items_read, .. }) => {
+            assert items_read == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/ok" })]
+        }
+        _ => assert false
+    }
+
+    // Truncated single gzip member (drop the 4 trailing bytes after a complete URL).
+    let full = std.compress.gzip.compress(b"<urlset><url><loc>https://a.test/before-eof</loc></url></urlset>")
+    let full_view: [u8] = full
+    let truncated = full_view[0..full_view.len() - 4]
+    match try crawlee.decode_sitemap(truncated, .None, "https://a.test/trunc.xml.gz") {
+        .Err(.Gzip { items_read, .. }) => {
+            assert items_read == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/before-eof" })]
+        }
+        _ => assert false
+    }
+
+    // Truncated/corrupt plain-text gzip emits only complete newline-terminated lines.
+    let partial_txt_gz = std.compress.gzip.compress(b"https://a.test/done\nhttps://a.test/par")
+    partial_txt_gz.push_bytes(b"\x1f\x8b\x08\x00\xff\xff")
+    match try crawlee.decode_sitemap(partial_txt_gz, .None, "https://a.test/bad.txt.gz") {
+        .Err(.Gzip { items_read, .. }) => {
+            assert items_read == [crawlee.SitemapItem.Url(crawlee.SitemapUrl { loc: "https://a.test/done" })]
+        }
+        _ => assert false
+    }
+    let no_nl_txt_gz = std.compress.gzip.compress(b"https://a.test/unfinished")
+    no_nl_txt_gz.push_bytes(b"\x1f\x8b\x08\x00\xff\xff")
+    match try crawlee.decode_sitemap(no_nl_txt_gz, .None, "https://a.test/nonl.txt.gz") {
+        .Err(.Gzip { items_read, .. }) => assert items_read.is_empty()
+        _ => assert false
+    }
+
+    // Oversized payload rejected by max_decompressed_bytes.
+    let big_xml = "<urlset>"
+    for i in 0u64..40u64 {
+        big_xml.push("<url><loc>https://a.test/item/$i</loc></url>")
+    }
+    big_xml.push("</urlset>")
+    let big_gz = std.compress.gzip.compress(big_xml)
+    assert (try crawlee.decode_sitemap(big_gz, .None, "https://a.test/big.xml.gz", 128)) is .Err(.Gzip { .. })
+}

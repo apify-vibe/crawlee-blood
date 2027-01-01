@@ -1,0 +1,676 @@
+/// Unit and loopback HTTP tests for robots.txt sitemap extraction, sitemap discovery,
+/// URL filtering, and recursive sitemap loading.
+namespace crawlee.tests
+
+test "sitemaps_from_robots extracts global, case-insensitive, deduplicated URLs with BOM and comments" {
+    let text = "\u{feff}Sitemap: https://example.org/top.xml # leading\r\n"
+    text.push("User-agent: OtherBot\r")
+    text.push("Disallow: /\n")
+    text.push("  SITEMAP\t: https://example.org/other.xml\t# comment\r\n")
+    text.push("User-agent: *\n")
+    text.push("SiteMap: https://example.org/top.xml\n")
+    text.push("Sitemap:   \n")
+    text.push("# Sitemap: https://example.org/commented.xml\n")
+    text.push("Sitemap: https://example.org/final.xml.gz")
+    assert crawlee.sitemaps_from_robots(text) == [
+        "https://example.org/top.xml",
+        "https://example.org/other.xml",
+        "https://example.org/final.xml.gz",
+    ]
+    assert crawlee.sitemaps_from_robots("") == []
+    assert crawlee.sitemaps_from_robots("User-agent: *\nDisallow: /private\n") == []
+}
+
+test "url_matches_strategy enforces all four strategies and rejects non-HTTP schemes" {
+    let parent = "https://shop.example.com/sitemap.xml"
+
+    assert crawlee.url_matches_strategy("https://shop.example.com/item/1", parent, .SameOrigin)
+    assert crawlee.url_matches_strategy("https://shop.example.com:443/item/1", parent, .SameOrigin)
+    assert !crawlee.url_matches_strategy("http://shop.example.com/item/1", parent, .SameOrigin)
+    assert !crawlee.url_matches_strategy("https://shop.example.com:8443/item/1", parent, .SameOrigin)
+    assert !crawlee.url_matches_strategy("https://blog.example.com/item/1", parent, .SameOrigin)
+
+    assert crawlee.url_matches_strategy("http://shop.example.com/item/1", parent, .SameHostname)
+    assert crawlee.url_matches_strategy("https://shop.example.com:8443/item/1", parent, .SameHostname)
+    assert !crawlee.url_matches_strategy("https://blog.example.com/item/1", parent, .SameHostname)
+
+    assert crawlee.url_matches_strategy("https://shop.example.com/a", parent, .SameDomain)
+    assert crawlee.url_matches_strategy("https://example.com/a", parent, .SameDomain)
+    assert crawlee.url_matches_strategy("https://blog.example.com/a", parent, .SameDomain)
+    assert crawlee.url_matches_strategy("https://a.b.example.com/a", parent, .SameDomain)
+    assert !crawlee.url_matches_strategy("https://notexample.com/a", parent, .SameDomain)
+    assert !crawlee.url_matches_strategy("https://other.org/a", parent, .SameDomain)
+    assert crawlee.url_matches_strategy("http://127.0.0.1:9000/a", "http://127.0.0.1:8000/s.xml", .SameDomain)
+    assert !crawlee.url_matches_strategy("http://10.0.0.1/a", "http://192.168.0.1/s.xml", .SameDomain)
+    assert crawlee.url_matches_strategy("http://localhost:9000/a", "http://localhost:8000/s.xml", .SameDomain)
+    assert !crawlee.url_matches_strategy("http://sub.localhost/a", "http://localhost/s.xml", .SameDomain)
+
+    // Multi-part public suffixes keep sibling domains distinct while matching subdomains.
+    assert !crawlee.url_matches_strategy("https://other.co.uk/a", "https://shop.co.uk/sitemap.xml", .SameDomain)
+    assert crawlee.url_matches_strategy("https://www.shop.co.uk/a", "https://shop.co.uk/sitemap.xml", .SameDomain)
+    assert crawlee.url_matches_strategy("https://www.shop.co.uk./a", "https://shop.co.uk/sitemap.xml", .SameDomain)
+    assert !crawlee.url_matches_strategy("https://co.uk/a", "https://shop.co.uk/sitemap.xml", .SameDomain)
+    assert !crawlee.url_matches_strategy("https://b.com.au/a", "https://a.com.au/sitemap.xml", .SameDomain)
+    assert crawlee.url_matches_strategy("https://blog.a.com.au/a", "https://a.com.au/sitemap.xml", .SameDomain)
+    assert !crawlee.url_matches_strategy("https://b.co.jp/a", "https://a.co.jp/sitemap.xml", .SameDomain)
+    assert crawlee.url_matches_strategy("https://shop.a.co.jp/a", "https://a.co.jp/sitemap.xml", .SameDomain)
+    assert !crawlee.url_matches_strategy("https://b.com.br/a", "https://a.com.br/sitemap.xml", .SameDomain)
+
+    assert crawlee.url_matches_strategy("https://other.org/a", parent, .All)
+    assert crawlee.url_matches_strategy("http://other.org/a", parent, .All)
+
+    assert !crawlee.url_matches_strategy("mailto:user@example.com", parent, .All)
+    assert !crawlee.url_matches_strategy("ftp://shop.example.com/file", parent, .All)
+    assert !crawlee.url_matches_strategy("javascript:alert(1)", parent, .All)
+    assert !crawlee.url_matches_strategy("not a url", parent, .All)
+}
+
+test "glob_match and url_matches_filters match anchored wildcards and apply include/exclude" {
+    assert crawlee.glob_match("", "")
+    assert !crawlee.glob_match("", "a")
+    assert crawlee.glob_match("*", "")
+    assert crawlee.glob_match("*", "anything")
+    assert crawlee.glob_match("https://example.com/blog/*", "https://example.com/blog/post-1")
+    assert !crawlee.glob_match("https://example.com/blog/*", "https://example.com/shop/item-1")
+    assert crawlee.glob_match("a*b*c", "axxxbyyyc")
+    assert crawlee.glob_match("a**b", "ab")
+    assert !crawlee.glob_match("repeat*repeat", "repeat")
+    assert crawlee.glob_match("repeat*repeat", "repeatrepeat")
+    assert crawlee.glob_match(r"price$10*", r"price$100")
+    assert !crawlee.glob_match(r"exact$", "exact")
+
+    assert crawlee.url_matches_filters("https://example.com/a", [], [])
+    assert crawlee.url_matches_filters(
+        "https://example.com/blog/post-1",
+        ["https://example.com/blog/*", "https://example.com/docs/*"],
+        ["*/draft-*"],
+    )
+    assert !crawlee.url_matches_filters(
+        "https://example.com/shop/item-1",
+        ["https://example.com/blog/*"],
+        [],
+    )
+    assert !crawlee.url_matches_filters(
+        "https://example.com/blog/draft-1",
+        ["https://example.com/blog/*"],
+        ["*/draft-*"],
+    )
+}
+
+priv fn sm_binary_reply(status: str, content_type: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+priv fn sm_head_reply(status: str, content_type: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv fn sm_parse_request_line(raw: str) -> (str, str) {
+    let words = raw.split(" ")
+    let method = if words.len() > 0 { words[0].clone() } else { "" }
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    (method, path)
+}
+
+/// Loopback server for discovery tests.
+/// `robots_body`: `.Some(text)` serves 200 for `/robots.txt`, `.None` serves 404.
+/// `existing`: paths that answer 200 to `HEAD` (and `GET`).
+priv fn sm_serve_discover(listener: std.os.Fd, robots_body: Option<str>, existing: Vec<str>) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let (method, path) = sm_parse_request_line(head.to_str() ?? "")
+        if path == "/stop" {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))?
+            break
+        }
+        hits.push("$method $path")
+        if path == "/robots.txt" {
+            match robots_body {
+                .Some(body) => std.sys.Net.send(peer, http_reply("200 OK", "text/plain", body))?
+                .None => std.sys.Net.send(peer, http_reply("404 Not Found", "text/plain", "missing"))?
+            }
+        } else if existing.contains(path) {
+            if method == "HEAD" {
+                std.sys.Net.send(peer, sm_head_reply("200 OK", "application/xml"))?
+            } else {
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", ""))?
+            }
+        } else if method == "HEAD" {
+            std.sys.Net.send(peer, sm_head_reply("404 Not Found", "text/plain"))?
+        } else {
+            std.sys.Net.send(peer, http_reply("404 Not Found", "text/plain", "missing"))?
+        }
+    }
+    hits
+}
+
+@timeout(ms: 20000)
+test "discover_sitemaps combines robots.txt, HEAD probing, dedup, explicit inputs, and distinct origins" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let opts = crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+        assert (try crawlee.discover_sitemaps(["not a url"], opts)) is .Err(_)
+
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l1)
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l2)
+        let l3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l3)
+
+        let s1 = "http://127.0.0.1:${std.sys.Net.local_port(l1)?}"
+        let s2 = "http://127.0.0.1:${std.sys.Net.local_port(l2)?}"
+        let s3 = "http://127.0.0.1:${std.sys.Net.local_port(l3)?}"
+
+        // Site 1: robots.txt lists /sitemap.xml and /custom-map.xml; /sitemap.txt also exists via HEAD.
+        // /sitemap.xml must NOT be probed via HEAD because robots.txt already reported it.
+        let robots1 = "User-agent: *\nSitemap: $s1/sitemap.xml\nSitemap: $s1/custom-map.xml\n"
+        // Site 2: no robots.txt (404); falls back to HEAD probing /sitemap.xml & /sitemap.txt.
+        // Site 3: explicit sitemap URL passed in input; must emit it directly without HEAD probing.
+        scope {
+            let srv1 = fork { sm_serve_discover(l1, .Some(robots1.clone()), ["/sitemap.xml", "/sitemap.txt"])? }
+            let srv2 = fork { sm_serve_discover(l2, .None, ["/sitemap.xml", "/sitemap.txt"])? }
+            let srv3 = fork { sm_serve_discover(l3, .None, ["/sitemap.xml"])? }
+
+            let found_res = try crawlee.discover_sitemaps(
+                ["$s1/page", "$s2/home", "$s3/nested/sitemap.xml.gz", "$s1/another"],
+                opts,
+            )
+
+            let stop1 = try crawlee.fetch("$s1/stop", 2000, LOCAL)
+            let stop2 = try crawlee.fetch("$s2/stop", 2000, LOCAL)
+            let stop3 = try crawlee.fetch("$s3/stop", 2000, LOCAL)
+            let r1 = srv1.join()
+            let r2 = srv2.join()
+            let r3 = srv3.join()
+            let hits1 = r1?
+            let hits2 = r2?
+            let hits3 = r3?
+            let _ = stop1?
+            let _ = stop2?
+            let _ = stop3?
+            let found = found_res?
+
+            assert found == [
+                "$s1/sitemap.xml",
+                "$s1/custom-map.xml",
+                "$s1/sitemap.txt",
+                "$s2/sitemap.xml",
+                "$s2/sitemap.txt",
+                "$s3/nested/sitemap.xml.gz",
+            ]
+            assert hits1 == ["GET /robots.txt", "HEAD /sitemap.txt", "HEAD /sitemap_index.xml"]
+            assert hits2 == ["GET /robots.txt", "HEAD /sitemap.xml", "HEAD /sitemap.txt", "HEAD /sitemap_index.xml"]
+            assert hits3 == ["GET /robots.txt"]
+        }
+    }
+}
+
+priv fn sm_xml_urlset(urls: [str]) -> str {
+    let out = r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#
+    for u in urls {
+        out.push("<url><loc>$u</loc></url>")
+    }
+    out.push("</urlset>")
+    out
+}
+
+priv fn sm_xml_index(sitemaps: [str]) -> str {
+    let out = r#"<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#
+    for s in sitemaps {
+        out.push("<sitemap><loc>$s</loc></sitemap>")
+    }
+    out.push("</sitemapindex>")
+    out
+}
+
+priv fn sm_serve_sitemaps(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    let flaky_count: u64 = 0
+    let wrong_ct_count: u64 = 0
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let (_, path) = sm_parse_request_line(head.to_str() ?? "")
+        if path == "/stop" {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))?
+            break
+        }
+        hits.push(path.clone())
+        match path {
+            "/index.xml" => {
+                let body = sm_xml_index(["$site/products.xml", "$site/blog.xml.gz", "$site/plain.txt"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/products.xml" => {
+                let body = sm_xml_urlset(["$site/p/1", "$site/p/2"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/blog.xml.gz" => {
+                let xml = sm_xml_urlset(["$site/b/1"])
+                let raw: [u8] = xml
+                let gz = std.compress.gzip.compress(raw)
+                let reply = sm_binary_reply("200 OK", "application/gzip", gz.view_of())
+                std.sys.Net.send(peer, reply.view_of())?
+            }
+            "/plain.txt" => {
+                let body = "$site/t/1\n$site/t/2\n"
+                std.sys.Net.send(peer, http_reply("200 OK", "text/plain", body))?
+            }
+            "/cycle-a.xml" => {
+                let body = sm_xml_index(["$site/cycle-b.xml"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/cycle-b.xml" => {
+                let body = sm_xml_index(["$site/cycle-a.xml"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/flaky.xml" => {
+                flaky_count += 1
+                if flaky_count == 1 {
+                    std.sys.Net.send(peer, http_reply("503 Service Unavailable", "text/plain", "retry"))?
+                } else {
+                    let body = sm_xml_urlset(["$site/recovered"])
+                    std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+                }
+            }
+            "/wrong-ct" => {
+                wrong_ct_count += 1
+                if wrong_ct_count == 1 {
+                    std.sys.Net.send(peer, http_reply("200 OK", "text/html", "<html>oops</html>"))?
+                } else {
+                    let body = sm_xml_urlset(["$site/ct-ok"])
+                    std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+                }
+            }
+            "/depth-0.xml" => {
+                let body = sm_xml_index(["$site/depth-1.xml"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/depth-1.xml" => {
+                let body = sm_xml_index(["$site/depth-2.xml"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/depth-2.xml" => {
+                let body = sm_xml_urlset(["$site/deep"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/mixed-origins.xml" => {
+                let body = sm_xml_urlset(["$site/local", "http://127.0.0.1:9/other-port", "https://external.example/page"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/sitemap.xml" => {
+                let body = sm_xml_urlset(["$site/common-xml"])
+                std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))?
+            }
+            "/sitemap.txt" => {
+                std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "$site/common-txt\n"))?
+            }
+            _ => {
+                std.sys.Net.send(peer, http_reply("404 Not Found", "text/plain", "missing"))?
+            }
+        }
+    }
+    hits
+}
+
+priv fn sm_keep_products(url: str) -> bool {
+    url.contains("products")
+}
+
+@timeout(ms: 20000)
+test "Sitemap.load traverses nested XML, gzip, and plain text and records origin_sitemap_url" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let opts = crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
+        scope {
+            let server = fork { sm_serve_sitemaps(listener, site)? }
+            let entries = crawlee.Sitemap.load_entries(["$site/index.xml"], opts)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert hits == ["/index.xml", "/products.xml", "/blog.xml.gz", "/plain.txt"]
+            assert entries.len() == 5
+            assert entries[0].url.loc == "$site/p/1"
+            assert entries[0].origin_sitemap_url == "$site/products.xml"
+            assert entries[1].url.loc == "$site/p/2"
+            assert entries[1].origin_sitemap_url == "$site/products.xml"
+            assert entries[2].url.loc == "$site/b/1"
+            assert entries[2].origin_sitemap_url == "$site/blog.xml.gz"
+            assert entries[3].url.loc == "$site/t/1"
+            assert entries[3].origin_sitemap_url == "$site/plain.txt"
+            assert entries[4].url.loc == "$site/t/2"
+            assert entries[4].origin_sitemap_url == "$site/plain.txt"
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "Sitemap.load breaks cycles, retries transient 503 and unsupported content-type, and enforces limits" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let base = crawlee.SitemapOptions { retries: 2, timeout_ms: 2000, client: LOCAL }
+
+        // Cycle a -> b -> a fetches each sitemap once.
+        scope {
+            let server = fork { sm_serve_sitemaps(listener, site)? }
+            let cycled = crawlee.Sitemap.load(["$site/cycle-a.xml"], base)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert cycled.urls == []
+            assert hits == ["/cycle-a.xml", "/cycle-b.xml"]
+        }
+
+        // Transient 503 and unsupported content-type are retried.
+        scope {
+            let server = fork { sm_serve_sitemaps(listener, site)? }
+            let retried = crawlee.Sitemap.load(["$site/flaky.xml", "$site/wrong-ct"], base)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert retried.urls == ["$site/recovered", "$site/ct-ok"]
+            assert hits == ["/flaky.xml", "/flaky.xml", "/wrong-ct", "/wrong-ct"]
+        }
+
+        // max_depth limits nested traversal depth.
+        scope {
+            let server = fork { sm_serve_sitemaps(listener, site)? }
+            let d1 = crawlee.Sitemap.load(["$site/depth-0.xml"], crawlee.SitemapOptions { max_depth: .Some(1), ..base.clone() })
+            let full = crawlee.Sitemap.load(["$site/depth-0.xml"], base)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert d1.urls == []
+            assert full.urls == ["$site/deep"]
+            assert hits == ["/depth-0.xml", "/depth-1.xml", "/depth-0.xml", "/depth-1.xml", "/depth-2.xml"]
+        }
+
+        // nested_sitemap_filter skips unwanted nested sitemaps before fetching them.
+        scope {
+            let server = fork { sm_serve_sitemaps(listener, site)? }
+            let filtered = crawlee.Sitemap.load(
+                ["$site/index.xml"],
+                crawlee.SitemapOptions { nested_sitemap_filter: .Some(sm_keep_products), ..base.clone() },
+            )
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert filtered.urls == ["$site/p/1", "$site/p/2"]
+            assert hits == ["/index.xml", "/products.xml"]
+        }
+
+        // EnqueueStrategy.SameOrigin drops off-origin links, SameHostname keeps different port, All keeps external.
+        scope {
+            let server = fork { sm_serve_sitemaps(listener, site)? }
+            let same_origin = crawlee.Sitemap.load(
+                ["$site/mixed-origins.xml"],
+                crawlee.SitemapOptions { enqueue_strategy: .SameOrigin, ..base.clone() },
+            )
+            let same_host = crawlee.Sitemap.load(
+                ["$site/mixed-origins.xml"],
+                crawlee.SitemapOptions { enqueue_strategy: .SameHostname, ..base.clone() },
+            )
+            let all = crawlee.Sitemap.load(
+                ["$site/mixed-origins.xml"],
+                crawlee.SitemapOptions { enqueue_strategy: .All, ..base.clone() },
+            )
+            let common = crawlee.Sitemap.try_common_names("$site/some/page", base)
+            let bad = crawlee.Sitemap.try_common_names("not a url", base)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+
+            assert same_origin.urls == ["$site/local"]
+            assert same_host.urls == ["$site/local", "http://127.0.0.1:9/other-port"]
+            assert all.urls == ["$site/local", "http://127.0.0.1:9/other-port", "https://external.example/page"]
+            assert common.urls == ["$site/common-xml", "$site/common-txt"]
+            assert bad.urls == []
+        }
+    }
+}
+
+layer SitemapRedirectLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let _ = host
+        ["127.0.0.1"]
+    }
+}
+
+priv fn sm_serve_outage_discover(listener: std.os.Fd, status_503: bool) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let (method, path) = sm_parse_request_line(head.to_str() ?? "")
+        if path == "/stop" {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))?
+            break
+        }
+        hits.push("$method $path")
+        if status_503 {
+            if method == "HEAD" {
+                std.sys.Net.send(peer, sm_head_reply("503 Service Unavailable", "text/plain"))?
+            } else {
+                std.sys.Net.send(peer, http_reply("503 Service Unavailable", "text/plain", "down"))?
+            }
+        } else if method == "HEAD" {
+            std.sys.Net.send(peer, sm_head_reply("404 Not Found", "text/plain"))?
+        } else {
+            std.sys.Net.send(peer, http_reply("404 Not Found", "text/plain", "missing"))?
+        }
+    }
+    hits
+}
+
+@timeout(ms: 20000)
+test "discover_sitemaps distinguishes network and 5xx failures from 404 and keeps default client fail-closed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let opts = crawlee.SitemapDiscoverOptions { request_timeout_ms: 2000, client: LOCAL }
+
+        // Closed port -> connection refused fails discover_sitemaps with Network error.
+        let closed_port = {
+            let closed_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move closed_listener)
+            std.sys.Net.local_port(closed_listener)?
+        }
+        let unreachable_url = "http://127.0.0.1:$closed_port/"
+        assert (try crawlee.discover_sitemaps([unreachable_url.clone()], opts)) is .Err(.Network { .. })
+        let detailed_down = crawlee.discover_sitemaps_detailed([unreachable_url.clone()], opts)?
+        assert detailed_down.urls.is_empty()
+        assert detailed_down.failed_urls == [unreachable_url]
+        assert !detailed_down.errors.is_empty()
+
+        // 503 fails discovery; 404 succeeds with empty list; default client never dials plain HTTP loopback.
+        let l_503 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_503)
+        let l_404 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_404)
+        let s_503 = "http://127.0.0.1:${std.sys.Net.local_port(l_503)?}"
+        let s_404 = "http://127.0.0.1:${std.sys.Net.local_port(l_404)?}"
+
+        scope {
+            let srv_503 = fork { sm_serve_outage_discover(l_503, true)? }
+            let srv_404 = fork { sm_serve_outage_discover(l_404, false)? }
+
+            let res_503 = try crawlee.discover_sitemaps(["$s_503/"], opts)
+            let res_404 = try crawlee.discover_sitemaps(["$s_404/" ], opts)
+
+            // Default fail-closed client refuses plain HTTP loopback without hitting the server.
+            let default_load = crawlee.Sitemap.load(["$s_404/sitemap.xml"])
+            let default_disc = try crawlee.discover_sitemaps(["$s_404/"])
+
+            let stop1 = try crawlee.fetch("$s_503/stop", 2000, LOCAL)
+            let stop2 = try crawlee.fetch("$s_404/stop", 2000, LOCAL)
+            let r_503 = srv_503.join()
+            let r_404 = srv_404.join()
+            let _ = r_503?
+            let hits_404 = r_404?
+            let _ = stop1?
+            let _ = stop2?
+
+            assert res_503 is .Err(.Network { .. })
+            assert (res_404?).is_empty()
+            assert default_load.urls.is_empty()
+            assert default_load.errors.len() == 1
+            assert default_load.errors[0].kind == .Fetch
+            assert (default_disc?).is_empty()
+            // Only the LOCAL res_404 discovery hit s_404 (GET /robots.txt + 3 HEAD probes).
+            assert hits_404.len() == 4
+        }
+    }
+}
+
+priv fn sm_serve_edge_cases(listener: std.os.Fd, site: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let (_, path) = sm_parse_request_line(head.to_str() ?? "")
+        if path == "/stop" {
+            let _ = try std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))
+            break
+        }
+        hits.push(path.clone())
+        match path {
+            "/nine.xml" => {
+                let tail = "y".repeat(190)
+                let body = sm_xml_urlset(["$site/$n/$tail" for n in 0..40000])
+                let _ = try std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))
+            }
+            "/moved.xml" => {
+                let target = site.replace("old.test", "www.old.test")
+                let reply = "HTTP/1.1 301 Moved Permanently\r\nLocation: $target/real.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _ = try std.sys.Net.send(peer, reply)
+            }
+            "/real.xml" => {
+                let body = sm_xml_urlset(["$site/kept/1", "$site/kept/2"])
+                let _ = try std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))
+            }
+            "/to-www.xml" => {
+                let target = site.replace("old.test", "www.old.test")
+                let reply = "HTTP/1.1 301 Moved Permanently\r\nLocation: $target/www.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _ = try std.sys.Net.send(peer, reply)
+            }
+            "/www.xml" => {
+                let www = site.replace("old.test", "www.old.test")
+                let body = sm_xml_urlset(["$www/1", "$www/2"])
+                let _ = try std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))
+            }
+            "/limited.xml" => {
+                let _ = try std.sys.Net.send(peer, limited_reply("1"))
+            }
+            "/bad-xml.xml" => {
+                let body = sm_xml_urlset(["$site/ok-1", "$site/bad?a=1&b=2", "$site/after"])
+                let _ = try std.sys.Net.send(peer, http_reply("200 OK", "application/xml", body))
+            }
+            "/bad-gz.xml.gz" => {
+                let partial_xml = "<urlset><url><loc>$site/gz-ok</loc></url>"
+                let partial_raw: [u8] = partial_xml
+                let partial = std.compress.gzip.compress(partial_raw)
+                partial.push_bytes(b"\x1f\x8b\x08\x00\xff\xff")
+                let reply = sm_binary_reply("200 OK", "application/gzip", partial.view_of())
+                let _ = try std.sys.Net.send(peer, reply.view_of())
+            }
+            _ => {
+                let _ = try std.sys.Net.send(peer, http_reply("404 Not Found", "text/plain", "missing"))
+            }
+        }
+    }
+    hits
+}
+
+@timeout(ms: 60000)
+test "Sitemap.load loads >8 MiB files, filters redirects by requested URL, honors Retry-After, and reports partial XML/gzip errors" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, SitemapRedirectLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://old.test:${std.sys.Net.local_port(listener)?}"
+
+        scope {
+            let server = fork { sm_serve_edge_cases(listener, site)? }
+            let opts = crawlee.SitemapOptions { retries: 1, timeout_ms: 20000, client: LOCAL }
+
+            // 1. Sitemap larger than pkg/http's 8 MiB default loads cleanly.
+            let nine = crawlee.Sitemap.load(["$site/nine.xml"], opts)
+
+            // 2. Redirect to www.old.test still filters items against requested host old.test.
+            let moved = crawlee.Sitemap.load(["$site/moved.xml"], opts)
+
+            // 3. 429 honors Retry-After: 1 between attempts and records status error.
+            let started = std.sys.Clock.now()
+            let limited = crawlee.Sitemap.load(["$site/limited.xml"], crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL })
+            let spent_ms = (std.sys.Clock.now() - started) / 1_000_000
+
+            // 4. Malformed XML and corrupt gzip keep partial URLs AND report structured errors.
+            let bad_xml = crawlee.Sitemap.load(["$site/bad-xml.xml"], opts)
+            let bad_gz = crawlee.Sitemap.load(["$site/bad-gz.xml.gz"], opts)
+
+            // 5. 404 is not retried and records a single status error.
+            let missing = crawlee.Sitemap.load(["$site/missing.xml"], crawlee.SitemapOptions { retries: 3, timeout_ms: 2000, client: LOCAL })
+
+            // 6. Redirect to www whose pages belong to www (all filtered out by SameHostname) reports a Filtered error.
+            let all_filtered = crawlee.Sitemap.load(["$site/to-www.xml"], crawlee.SitemapOptions { retries: 0, timeout_ms: 2000, client: LOCAL })
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+
+            assert nine.urls.len() == 40000
+            assert nine.errors.is_empty()
+
+            assert moved.urls == ["$site/kept/1", "$site/kept/2"]
+            assert moved.errors.is_empty()
+
+            assert spent_ms >= 1000
+            assert limited.urls.is_empty()
+            assert limited.errors.len() == 1
+            assert limited.errors[0].kind == .Status
+
+            assert bad_xml.urls == ["$site/ok-1"]
+            assert bad_xml.errors.len() == 1
+            assert bad_xml.errors[0].kind == .Xml
+            assert bad_xml.errors[0].items_read == 1
+
+            assert bad_gz.urls == ["$site/gz-ok"]
+            assert bad_gz.errors.len() == 1
+            assert bad_gz.errors[0].kind == .Gzip
+            assert bad_gz.errors[0].items_read == 1
+
+            assert missing.urls.is_empty()
+            assert missing.errors.len() == 1
+            assert missing.errors[0].kind == .Status
+            assert loader_count_hits(hits, "/missing.xml") == 1
+
+            assert all_filtered.urls.is_empty()
+            assert all_filtered.errors.len() == 1
+            assert all_filtered.errors[0].kind == .Filtered
+            assert all_filtered.errors[0].message.contains("www.old.test")
+        }
+    }
+}

@@ -114,3 +114,23 @@ priv fn robots_allowed(rules: RobotsRules, path: str) -> bool {
     }
     allowed
 }
+
+/// Extract all `Sitemap:` URLs from a `robots.txt` document, in order and deduplicated.
+/// Per RFC 9309, `Sitemap:` directives are global (not scoped to any `User-agent:` group).
+pub fn sitemaps_from_robots(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let lines = text[start..].clone().replace("\r", "\n")
+    for line in lines.split("\n") {
+        let end = std.bytes.find_byte(line, 0, line.len(), '#')
+        let colon = std.bytes.find_byte(line, 0, end, ':')
+        if colon == end { continue }
+        let field = std.text.ascii_lower_str(line[0..colon].trim())
+        if field != "sitemap" { continue }
+        let value = line[colon + 1..end].trim()
+        if value.is_empty() { continue }
+        if seen.insert(value.clone()) { out.push(value) }
+    }
+    out
+}

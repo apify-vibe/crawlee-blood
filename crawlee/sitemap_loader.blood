@@ -1,0 +1,1386 @@
+/// Resumable sitemap request loader with a bounded URL buffer (`max_buffer_size`) and
+/// KeyValueStore persistence. State shape and restart semantics follow the JSON schema used by
+/// Crawlee and `apify/crawlee-rs` (implemented from scratch in BLOOD).
+namespace crawlee
+
+pub const SITEMAP_LOADER_STATE_KEY: str = "CRAWLEE_SITEMAP_REQUEST_LOADER_STATE"
+
+/// Default cap on transient failure rounds per sitemap or discovery origin before marking it terminal.
+pub const DEFAULT_MAX_FAILED_RUNS: u64 = 3
+
+pub struct SitemapLoaderOptions {
+    pub sitemap_urls: Vec<str> = []
+    pub discover_from_urls: Vec<str> = []
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub max_buffer_size: u64 = 200
+    pub max_failed_runs: u64 = DEFAULT_MAX_FAILED_RUNS
+    pub enqueue_strategy: EnqueueStrategy = .SameHostname
+    pub sitemap: SitemapOptions = SitemapOptions {}
+    pub discover: SitemapDiscoverOptions = SitemapDiscoverOptions {}
+    pub persist_state_key: str = SITEMAP_LOADER_STATE_KEY
+    pub label: Option<str> = .None
+}
+
+pub fn SitemapLoaderOptions.new(sitemap_urls: [str]) -> SitemapLoaderOptions {
+    SitemapLoaderOptions { sitemap_urls: [url.clone() for url in sitemap_urls] }
+}
+
+priv struct ActiveSitemap {
+    url: str
+    depth: u64 = 0
+    pages: Vec<str>
+    cursor: u64 = 0
+    error: Option<SitemapLoadError> = .None
+    error_transient: bool = false
+}
+
+priv struct SitemapEntries {
+    sitemap: str
+    pages: Vec<str> = []
+    seen: Set<str> = Set.new()
+}
+
+/// Streams requests from one or more sitemaps (including nested indexes) with a bounded URL buffer
+/// (`max_buffer_size`), in-memory deduplication of emitted URLs and visited sitemaps, and
+/// restartable progress stored in a `KeyValueStore`.
+pub struct SitemapRequestLoader {
+    priv include: Vec<str>
+    priv exclude: Vec<str>
+    priv max_buffer_size: u64
+    priv max_failed_runs: u64
+    priv enqueue_strategy: EnqueueStrategy
+    priv sitemap_options: SitemapOptions
+    priv discover_options: SitemapDiscoverOptions
+    priv persist_state_key: str
+    priv label: Option<str>
+
+    priv pending_discover_urls: Vec<str> = []
+    priv transient_failed_discover_urls: Vec<str> = []
+    priv terminal_failed_discover_urls: Vec<str> = []
+    priv discover_failure_counts: Map<str, u64> = Map.new()
+    priv discover_not_before_ms: Map<str, u64> = Map.new()
+    priv discovery_attempted_this_round: bool = false
+
+    priv pending_sitemaps: std.VecDeque<str>
+    priv pending_set: Set<str> = Set.new()
+    priv in_progress_sitemaps: Vec<str> = []
+    priv in_progress_sitemaps_set: Set<str> = Set.new()
+    priv in_progress_entries: Vec<SitemapEntries> = []
+    priv in_progress_entries_idx: Map<str, u64> = Map.new()
+    priv processed_sitemaps: Vec<str> = []
+    priv processed_set: Set<str> = Set.new()
+    priv transient_failed_sitemaps: Vec<str> = []
+    priv transient_failed_set: Set<str> = Set.new()
+    priv terminal_failed_sitemaps: Vec<str> = []
+    priv terminal_failed_set: Set<str> = Set.new()
+    priv sitemap_failure_counts: Map<str, u64> = Map.new()
+    priv sitemap_not_before_ms: Map<str, u64> = Map.new()
+    priv sitemap_depths: Map<str, u64> = Map.new()
+    priv active_sitemap: Option<ActiveSitemap> = .None
+
+    priv url_queue: std.VecDeque<str>
+    priv emitted_urls: Set<str> = Set.new()
+    priv emitted_order: Vec<str> = []
+    priv in_progress: Vec<(str, u64)> = []
+    priv in_progress_gen: Map<str, u64> = Map.new()
+    priv in_progress_seq: u64 = 0
+    priv request_data: Map<str, Request> = Map.new()
+    priv request_data_order: Vec<str> = []
+
+    priv errors_map: Map<str, SitemapLoadError> = Map.new()
+    priv errors_order: Vec<str> = []
+    priv discover_errors_map: Map<str, SitemapLoadError> = Map.new()
+    priv discover_errors_order: Vec<str> = []
+    priv handled: u64 = 0
+    priv abort_loading: bool = false
+    priv closed: bool = false
+}
+
+pub fn SitemapRequestLoader.new(options: SitemapLoaderOptions) -> SitemapRequestLoader {
+    let pending: std.VecDeque<str> = std.VecDeque.new()
+    let pending_set: Set<str> = Set.new()
+    for url in options.sitemap_urls {
+        if pending_set.insert(url.clone()) {
+            pending.push_back(url.clone())
+        }
+    }
+    let max_buffer = if options.max_buffer_size == 0 { 1u64 } else { options.max_buffer_size }
+    let max_failed = if options.max_failed_runs == 0 { 1u64 } else { options.max_failed_runs }
+    SitemapRequestLoader {
+        include: [pattern.clone() for pattern in options.include]
+        exclude: [pattern.clone() for pattern in options.exclude]
+        max_buffer_size: max_buffer
+        max_failed_runs: max_failed
+        enqueue_strategy: options.enqueue_strategy
+        sitemap_options: SitemapOptions { enqueue_strategy: options.enqueue_strategy, ..options.sitemap.clone() }
+        discover_options: options.discover
+        persist_state_key: options.persist_state_key.clone()
+        label: options.label.clone()
+        pending_sitemaps: pending
+        pending_set
+        url_queue: std.VecDeque.new()
+    }
+}
+
+pub fn SitemapRequestLoader.open_stored(options: SitemapLoaderOptions, store: KeyValueStore) -> SitemapRequestLoader
+    fails { StorageError }
+{
+    let loader = SitemapRequestLoader.new(options)
+    if store.get(loader.persist_state_key) is .Some(record) {
+        loader.restore_json(record)?
+    }
+    loader
+}
+
+pub fn SitemapRequestLoader.open(options: SitemapLoaderOptions, store: KeyValueStore) -> SitemapRequestLoader
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { StorageError, std.Malformed }
+{
+    let loader = SitemapRequestLoader.new(options)
+    if store.get(loader.persist_state_key) is .Some(record) {
+        loader.restore_json(record)?
+        if !loader.pending_discover_urls.is_empty() && !loader.closed && !loader.abort_loading {
+            run_pending_discovery(mut loader, wall_ms())?
+        }
+        return loader
+    }
+    if !options.discover_from_urls.is_empty() {
+        for url in options.discover_from_urls {
+            let _ = std.url.parse(url)?
+            loader.pending_discover_urls.push(url.clone())
+        }
+        run_pending_discovery(mut loader, wall_ms())?
+    }
+    loader
+}
+
+pub fn SitemapRequestLoader.load_from_dir(options: SitemapLoaderOptions, storage_dir: str) -> SitemapRequestLoader
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError, std.Malformed }
+{
+    let store = KeyValueStore.load(storage_dir)?
+    SitemapRequestLoader.open(options, store)?
+}
+
+pub fn SitemapRequestLoader.to_json(loader: SitemapRequestLoader) -> std.json.Value {
+    let entries_obj = std.json.object()
+    for entry in loader.in_progress_entries {
+        entries_obj.push(entry.sitemap, json_value(entry.pages))
+    }
+
+    // Serialize pending sitemaps plus transiently failed sitemaps (not permanently failed ones).
+    let pending_out: Vec<str> = []
+    let pending_seen: Set<str> = Set.new()
+    for i in 0..loader.pending_sitemaps.len() {
+        if loader.pending_sitemaps.get(i) is .Some(url) {
+            let owned = url.to_owned()
+            if loader.pending_set.contains_str(owned) && pending_seen.insert(owned.clone()) {
+                pending_out.push(owned)
+            }
+        }
+    }
+    for url in loader.transient_failed_sitemaps {
+        if !loader.processed_set.contains_str(url) && pending_seen.insert(url.clone()) {
+            pending_out.push(url.clone())
+        }
+    }
+
+    let progress = std.json.object()
+    progress.push("pendingSitemapUrls", json_value(pending_out))
+    progress.push("inProgressSitemapUrls", json_value(loader.in_progress_sitemaps))
+    progress.push("inProgressEntriesPerSitemap", entries_obj.finish())
+    progress.push("processedSitemapUrls", json_value(loader.processed_sitemaps))
+
+    if !loader.terminal_failed_sitemaps.is_empty() {
+        progress.push("failedSitemapUrls", json_value(loader.terminal_failed_sitemaps))
+    }
+
+    // Persist non-zero sitemap depths (including processed sitemaps so a later shallower path can
+    // reopen a sitemap and propagate the lower depth to its descendants).
+    let has_depths = false
+    let depths_seen: Set<str> = Set.new()
+    let depths_obj = std.json.object()
+    for url in pending_out {
+        let d = loader.sitemap_depths.get_cloned_str(url) ?? 0
+        if d > 0 && depths_seen.insert(url.clone()) {
+            depths_obj.push(url, json_value(d))
+            has_depths = true
+        }
+    }
+    for url in loader.in_progress_sitemaps {
+        let d = loader.sitemap_depths.get_cloned_str(url) ?? 0
+        if d > 0 && depths_seen.insert(url.clone()) {
+            depths_obj.push(url, json_value(d))
+            has_depths = true
+        }
+    }
+    for url in loader.processed_sitemaps {
+        let d = loader.sitemap_depths.get_cloned_str(url) ?? 0
+        if d > 0 && depths_seen.insert(url.clone()) {
+            depths_obj.push(url, json_value(d))
+            has_depths = true
+        }
+    }
+    for url in loader.terminal_failed_sitemaps {
+        let d = loader.sitemap_depths.get_cloned_str(url) ?? 0
+        if d > 0 && depths_seen.insert(url.clone()) {
+            depths_obj.push(url, json_value(d))
+            has_depths = true
+        }
+    }
+    if has_depths {
+        progress.push("sitemapDepths", depths_obj.finish())
+    }
+
+    // Persist transient failure counts so multi-run save/reopen loops stay bounded by max_failed_runs.
+    let has_counts = false
+    let counts_obj = std.json.object()
+    for url in pending_out {
+        let c = loader.sitemap_failure_counts.get_cloned_str(url) ?? 0
+        if c > 0 {
+            counts_obj.push(url, json_value(c))
+            has_counts = true
+        }
+    }
+    for url in loader.in_progress_sitemaps {
+        let c = loader.sitemap_failure_counts.get_cloned_str(url) ?? 0
+        if c > 0 && !pending_seen.contains_str(url) {
+            counts_obj.push(url, json_value(c))
+            has_counts = true
+        }
+    }
+    if has_counts {
+        progress.push("sitemapFailureCounts", counts_obj.finish())
+    }
+
+    // Persist per-URL Retry-After deadlines so reopened runs honor server backoff windows.
+    let has_not_before = false
+    let not_before_obj = std.json.object()
+    for url in pending_out {
+        let nb = loader.sitemap_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > 0 {
+            not_before_obj.push(url, json_value(nb))
+            has_not_before = true
+        }
+    }
+    for url in loader.in_progress_sitemaps {
+        let nb = loader.sitemap_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > 0 && !pending_seen.contains_str(url) {
+            not_before_obj.push(url, json_value(nb))
+            has_not_before = true
+        }
+    }
+    if has_not_before {
+        progress.push("sitemapNotBeforeMs", not_before_obj.finish())
+    }
+
+    let pending_discover: Vec<str> = []
+    let discover_seen: Set<str> = Set.new()
+    for url in loader.pending_discover_urls {
+        if discover_seen.insert(url.clone()) { pending_discover.push(url.clone()) }
+    }
+    for url in loader.transient_failed_discover_urls {
+        if discover_seen.insert(url.clone()) { pending_discover.push(url.clone()) }
+    }
+    if !pending_discover.is_empty() {
+        progress.push("pendingDiscoverUrls", json_value(pending_discover))
+    }
+    if !loader.terminal_failed_discover_urls.is_empty() {
+        progress.push("failedDiscoverUrls", json_value(loader.terminal_failed_discover_urls))
+    }
+    let has_disc_counts = false
+    let disc_counts_obj = std.json.object()
+    for url in pending_discover {
+        let c = loader.discover_failure_counts.get_cloned_str(url) ?? 0
+        if c > 0 {
+            disc_counts_obj.push(url, json_value(c))
+            has_disc_counts = true
+        }
+    }
+    if has_disc_counts {
+        progress.push("discoverFailureCounts", disc_counts_obj.finish())
+    }
+    let has_disc_nb = false
+    let disc_nb_obj = std.json.object()
+    for url in pending_discover {
+        let nb = loader.discover_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > 0 {
+            disc_nb_obj.push(url, json_value(nb))
+            has_disc_nb = true
+        }
+    }
+    if has_disc_nb {
+        progress.push("discoverNotBeforeMs", disc_nb_obj.finish())
+    }
+
+    // In-progress requests go ahead of queued URLs (deduplicated via generation check) so they
+    // are retried first after a restart without ever duplicating reclaimed entries.
+    let queued: Vec<str> = []
+    let queued_seen: Set<str> = Set.new()
+    for entry in loader.in_progress {
+        let (url, gen) = entry
+        if loader.in_progress_gen.get_cloned_str(url) == .Some(gen) && queued_seen.insert(url.clone()) {
+            queued.push(url.clone())
+        }
+    }
+    for i in 0..loader.url_queue.len() {
+        if loader.url_queue.get(i) is .Some(url) {
+            let owned = url.to_owned()
+            if queued_seen.insert(owned.clone()) {
+                queued.push(owned)
+            }
+        }
+    }
+
+    let req_pairs: Vec<Vec<std.json.Value>> = []
+    for url in loader.request_data_order {
+        if loader.request_data.get_cloned_str(url) is .Some(req) {
+            req_pairs.push([std.json.Value.Str(url.clone()), json_value(req)])
+        }
+    }
+
+    let root = std.json.object()
+    root.push("sitemapParsingProgress", progress.finish())
+    root.push("urlQueue", json_value(queued))
+    root.push("requestData", json_value(req_pairs))
+    root.push("abortLoading", json_value(loader.abort_loading))
+    root.push("closed", json_value(loader.closed))
+
+    if !loader.emitted_order.is_empty() {
+        root.push("emittedUrls", json_value(loader.emitted_order))
+    }
+
+    let all_errors = loader.errors()
+    if !all_errors.is_empty() {
+        root.push("errors", json_value(all_errors))
+    }
+    root.finish()
+}
+
+pub fn SitemapRequestLoader.restore_json(mut loader: SitemapRequestLoader, record: std.json.Value) fails { StorageError } {
+    let path = loader.persist_state_key.clone()
+    if !(record is .Object { .. }) {
+        fail StorageError { path: path.clone(), reason: "saved sitemap loader state must be a JSON object" }
+    }
+
+    let new_pending_discover: Vec<str> = []
+    let new_terminal_discover: Vec<str> = []
+    let new_discover_counts: Map<str, u64> = Map.new()
+    let new_discover_nb: Map<str, u64> = Map.new()
+    let new_pending: std.VecDeque<str> = std.VecDeque.new()
+    let new_pending_set: Set<str> = Set.new()
+    let new_entries: Vec<SitemapEntries> = []
+    let new_entries_idx: Map<str, u64> = Map.new()
+    let new_processed: Vec<str> = []
+    let new_processed_set: Set<str> = Set.new()
+    let new_terminal_failed: Vec<str> = []
+    let new_terminal_failed_set: Set<str> = Set.new()
+    let new_failure_counts: Map<str, u64> = Map.new()
+    let new_not_before: Map<str, u64> = Map.new()
+    let new_depths: Map<str, u64> = Map.new()
+    let new_emitted: Set<str> = Set.new()
+    let new_emitted_order: Vec<str> = []
+
+    if optional_field(record, "sitemapParsingProgress") is .Some(progress) {
+        if !(progress is .Object { .. }) {
+            fail StorageError { path: path.clone(), reason: "sitemapParsingProgress must be a JSON object" }
+        }
+        if optional_field(progress, "processedSitemapUrls") is .Some(val) {
+            for url in decode_str_list(val, path, "processedSitemapUrls")? {
+                if new_processed_set.insert(url.clone()) { new_processed.push(url.clone()) }
+            }
+        }
+        if optional_field(progress, "visitedSitemapUrls") is .Some(val) {
+            for url in decode_str_list(val, path, "visitedSitemapUrls")? {
+                if new_processed_set.insert(url.clone()) { new_processed.push(url.clone()) }
+            }
+        }
+        if optional_field(progress, "failedSitemapUrls") is .Some(val) {
+            for url in decode_str_list(val, path, "failedSitemapUrls")? {
+                if !new_processed_set.contains_str(url) && new_terminal_failed_set.insert(url.clone()) {
+                    new_terminal_failed.push(url.clone())
+                }
+            }
+        }
+        if optional_field(progress, "pendingSitemapUrls") is .Some(val) {
+            for url in decode_str_list(val, path, "pendingSitemapUrls")? {
+                if !new_processed_set.contains_str(url) && !new_terminal_failed_set.contains_str(url) && new_pending_set.insert(url.clone()) {
+                    new_pending.push_back(url.clone())
+                }
+            }
+        }
+        if optional_field(progress, "inProgressEntriesPerSitemap") is .Some(val) {
+            let .Object { keys, values } = val else {
+                fail StorageError { path: path.clone(), reason: "inProgressEntriesPerSitemap must be a JSON object" }
+            }
+            for i in 0..keys.len() {
+                let pages = decode_str_list(values[i], path, "inProgressEntriesPerSitemap.${keys[i]}")?
+                ensure_entry_in(mut new_entries, mut new_entries_idx, keys[i])
+                for page in pages {
+                    record_entry_in(mut new_entries, mut new_entries_idx, keys[i], page)
+                    if new_emitted.insert(page.clone()) { new_emitted_order.push(page.clone()) }
+                }
+            }
+        }
+        let interrupted: Vec<str> = []
+        if optional_field(progress, "inProgressSitemapUrls") is .Some(val) {
+            interrupted = decode_str_list(val, path, "inProgressSitemapUrls")?
+        }
+        if interrupted.is_empty() {
+            if optional_field(progress, "inProgressSitemapUrl") is .Some(val) {
+                let .Some(legacy_url) = val.as_str() else {
+                    fail StorageError { path: path.clone(), reason: "inProgressSitemapUrl must be a JSON string" }
+                }
+                if !legacy_url.is_empty() {
+                    interrupted.push(legacy_url.clone())
+                    ensure_entry_in(mut new_entries, mut new_entries_idx, legacy_url)
+                    if optional_field(progress, "inProgressEntries") is .Some(entries_val) {
+                        for page in decode_str_list(entries_val, path, "inProgressEntries")? {
+                            record_entry_in(mut new_entries, mut new_entries_idx, legacy_url, page)
+                            if new_emitted.insert(page.clone()) { new_emitted_order.push(page.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+        for url in interrupted {
+            if !new_processed_set.contains_str(url) && !new_terminal_failed_set.contains_str(url) && new_pending_set.insert(url.clone()) {
+                new_pending.push_back(url.clone())
+            }
+        }
+        if optional_field(progress, "sitemapDepths") is .Some(val) {
+            decode_u64_map(val, path, "sitemapDepths", mut new_depths)?
+        }
+        if optional_field(progress, "sitemapFailureCounts") is .Some(val) {
+            decode_u64_map(val, path, "sitemapFailureCounts", mut new_failure_counts)?
+        }
+        if optional_field(progress, "sitemapNotBeforeMs") is .Some(val) {
+            decode_u64_map(val, path, "sitemapNotBeforeMs", mut new_not_before)?
+        }
+        if optional_field(progress, "pendingDiscoverUrls") is .Some(val) {
+            let seen_disc: Set<str> = Set.new()
+            for url in decode_str_list(val, path, "pendingDiscoverUrls")? {
+                if seen_disc.insert(url.clone()) { new_pending_discover.push(url.clone()) }
+            }
+        }
+        if optional_field(progress, "failedDiscoverUrls") is .Some(val) {
+            let seen_failed_disc: Set<str> = Set.new()
+            for url in decode_str_list(val, path, "failedDiscoverUrls")? {
+                if seen_failed_disc.insert(url.clone()) { new_terminal_discover.push(url.clone()) }
+            }
+        }
+        if optional_field(progress, "discoverFailureCounts") is .Some(val) {
+            decode_u64_map(val, path, "discoverFailureCounts", mut new_discover_counts)?
+        }
+        if optional_field(progress, "discoverNotBeforeMs") is .Some(val) {
+            decode_u64_map(val, path, "discoverNotBeforeMs", mut new_discover_nb)?
+        }
+    }
+
+    let new_url_queue: std.VecDeque<str> = std.VecDeque.new()
+    let restored_queue_seen: Set<str> = Set.new()
+    if optional_field(record, "urlQueue") is .Some(val) {
+        for url in decode_str_list(val, path, "urlQueue")? {
+            if restored_queue_seen.insert(url.clone()) {
+                new_url_queue.push_back(url.clone())
+            }
+            if new_emitted.insert(url.clone()) { new_emitted_order.push(url.clone()) }
+        }
+    }
+
+    if optional_field(record, "emittedUrls") is .Some(val) {
+        for url in decode_str_list(val, path, "emittedUrls")? {
+            if new_emitted.insert(url.clone()) { new_emitted_order.push(url.clone()) }
+        }
+    }
+
+    let new_request_data: Map<str, Request> = Map.new()
+    let new_request_order: Vec<str> = []
+    if optional_field(record, "requestData") is .Some(raw_data) {
+        if !(raw_data is .List { .. }) {
+            fail StorageError { path: path.clone(), reason: "requestData must be a JSON array" }
+        }
+        for i in 0..raw_data.len() {
+            let pair = raw_data.at(i) ?? std.json.Value.Null
+            if !(pair is .List { .. }) || pair.len() != 2 {
+                fail StorageError { path: path.clone(), reason: "requestData[$i] must be a 2-element [url, request] array" }
+            }
+            let .Some(url) = (pair.at(0) ?? std.json.Value.Null).as_str() else {
+                fail StorageError { path: path.clone(), reason: "requestData[$i][0] must be a string URL" }
+            }
+            let req_val = pair.at(1) ?? std.json.Value.Null
+            let encoded = req_val.encode()
+            let req = std.json.decode<Request>(encoded) catch {
+                bad => fail StorageError { path: path.clone(), reason: "requestData[$i][1]: ${bad.format_in(encoded)}" }
+            }
+            if req.url != url {
+                fail StorageError { path: path.clone(), reason: "requestData[$i] key '$url' does not match request.url '${req.url}'" }
+            }
+            if !new_request_data.contains_str(url) { new_request_order.push(url.clone()) }
+            new_request_data.insert(url.clone(), move req)
+        }
+    }
+
+    let discover_origins: Set<str> = Set.new()
+    for url in new_pending_discover {
+        if (try std.url.parse(url)) is .Ok(parsed) { let _ = discover_origins.insert(parsed.origin()) }
+    }
+    for url in new_terminal_discover {
+        if (try std.url.parse(url)) is .Ok(parsed) { let _ = discover_origins.insert(parsed.origin()) }
+    }
+
+    let new_errors_map: Map<str, SitemapLoadError> = Map.new()
+    let new_errors_order: Vec<str> = []
+    let new_disc_errors_map: Map<str, SitemapLoadError> = Map.new()
+    let new_disc_errors_order: Vec<str> = []
+    if optional_field(record, "errors") is .Some(val) {
+        if !(val is .List { .. }) {
+            fail StorageError { path: path.clone(), reason: "errors must be a JSON array" }
+        }
+        let encoded = val.encode()
+        let decoded_errors = std.json.decode<Vec<SitemapLoadError>>(encoded) catch {
+            bad => fail StorageError { path: path.clone(), reason: "errors: ${bad.format_in(encoded)}" }
+        }
+        for err in move decoded_errors {
+            let is_sitemap_err = new_terminal_failed_set.contains_str(err.url) || new_pending_set.contains_str(err.url)
+            let placed_in_discover = false
+            if !is_sitemap_err {
+                if (try std.url.parse(err.url)) is .Ok(parsed) {
+                    let origin = parsed.origin()
+                    if discover_origins.contains_str(origin) {
+                        if !new_disc_errors_map.contains_str(origin) {
+                            new_disc_errors_order.push(origin.clone())
+                        }
+                        new_disc_errors_map.insert(origin, err.clone())
+                        placed_in_discover = true
+                    }
+                }
+            }
+            if !placed_in_discover {
+                if !new_errors_map.contains_str(err.url) {
+                    new_errors_order.push(err.url.clone())
+                }
+                new_errors_map.insert(err.url.clone(), err)
+            }
+        }
+    }
+
+    let new_abort = match optional_field(record, "abortLoading") {
+        .Some(val) => decode_bool(val, path, "abortLoading")?
+        .None => false
+    }
+    let new_closed = match optional_field(record, "closed") {
+        .Some(val) => decode_bool(val, path, "closed")?
+        .None => false
+    }
+
+    loader.pending_discover_urls = new_pending_discover
+    loader.transient_failed_discover_urls = []
+    loader.terminal_failed_discover_urls = new_terminal_discover
+    loader.discover_failure_counts = new_discover_counts
+    loader.discover_not_before_ms = new_discover_nb
+    loader.discovery_attempted_this_round = false
+    loader.pending_sitemaps = new_pending
+    loader.pending_set = new_pending_set
+    loader.in_progress_sitemaps = []
+    loader.in_progress_sitemaps_set = Set.new()
+    loader.in_progress_entries = new_entries
+    loader.in_progress_entries_idx = new_entries_idx
+    loader.processed_sitemaps = new_processed
+    loader.processed_set = new_processed_set
+    loader.transient_failed_sitemaps = []
+    loader.transient_failed_set = Set.new()
+    loader.terminal_failed_sitemaps = new_terminal_failed
+    loader.terminal_failed_set = new_terminal_failed_set
+    loader.sitemap_failure_counts = new_failure_counts
+    loader.sitemap_not_before_ms = new_not_before
+    loader.sitemap_depths = new_depths
+    loader.active_sitemap = .None
+    loader.url_queue = new_url_queue
+    loader.emitted_urls = new_emitted
+    loader.emitted_order = new_emitted_order
+    loader.in_progress = []
+    loader.in_progress_gen = Map.new()
+    loader.in_progress_seq = 0
+    loader.request_data = new_request_data
+    loader.request_data_order = new_request_order
+    loader.errors_map = new_errors_map
+    loader.errors_order = new_errors_order
+    loader.discover_errors_map = new_disc_errors_map
+    loader.discover_errors_order = new_disc_errors_order
+    loader.handled = 0
+    loader.abort_loading = new_abort
+    loader.closed = new_closed
+}
+
+pub fn SitemapRequestLoader.save(loader: SitemapRequestLoader, mut store: KeyValueStore) {
+    store.set(loader.persist_state_key, loader.to_json())
+}
+
+pub fn SitemapRequestLoader.save_to_dir(loader: SitemapRequestLoader, storage_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let store = KeyValueStore.load(storage_dir)?
+    loader.save(mut store)
+    store.save(storage_dir)?
+}
+
+pub fn SitemapRequestLoader.fill_buffer(mut loader: SitemapRequestLoader)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if loader.closed || loader.abort_loading { return }
+
+    let cur_ms = wall_ms()
+
+    // If the previous round left only transiently failed items and the caller asks for more work
+    // (e.g. inside `while !loader.is_finished()`), promote only those whose Retry-After deadline is due.
+    if loader.active_sitemap is .None && loader.pending_set.is_empty() && loader.pending_discover_urls.is_empty() {
+        if loader.discovery_attempted_this_round {
+            loader.discovery_attempted_this_round = false
+        } else if !loader.transient_failed_discover_urls.is_empty() || !loader.transient_failed_sitemaps.is_empty() {
+            promote_due_transient_failures(mut loader, cur_ms)
+        }
+    } else {
+        loader.discovery_attempted_this_round = false
+    }
+
+    if !loader.pending_discover_urls.is_empty() {
+        if (try run_pending_discovery(mut loader, cur_ms)) is .Err(err) {
+            upsert_error(mut loader, SitemapLoadError {
+                url: ""
+                kind: .Fetch
+                message: "invalid pending discovery URL: $err"
+            })
+        }
+        loader.discovery_attempted_this_round = false
+    }
+
+    let wait_budget_ns = to_ns(loader.sitemap_options.max_retry_wait_ms)
+
+    while loader.url_queue.len() < loader.max_buffer_size {
+        let current = std.mem.replace(mut loader.active_sitemap, .None)
+        match move current {
+            .Some(active) => {
+                while active.cursor < active.pages.len() && loader.url_queue.len() < loader.max_buffer_size {
+                    let loc = active.pages[active.cursor].clone()
+                    active.cursor += 1
+                    if !url_matches_filters(loc, loader.include, loader.exclude) { continue }
+                    if loader.emitted_urls.contains_str(loc) { continue }
+                    let _ = loader.emitted_urls.insert(loc.clone())
+                    loader.emitted_order.push(loc.clone())
+                    record_entry_in(mut loader.in_progress_entries, mut loader.in_progress_entries_idx, active.url, loc)
+                    loader.url_queue.push_back(move loc)
+                }
+                if active.cursor >= active.pages.len() {
+                    match active.error {
+                        .Some(err) => fail_sitemap(mut loader, active.url, active.depth, err, active.error_transient, wall_ms())
+                        .None => finish_sitemap(mut loader, active.url, active.depth)
+                    }
+                } else {
+                    loader.active_sitemap = .Some(move active)
+                    break
+                }
+            }
+            .None => {
+                let .Some(sitemap) = pop_pending_sitemap(mut loader) else { break }
+                if loader.processed_set.contains_str(sitemap) || loader.terminal_failed_set.contains_str(sitemap) {
+                    continue
+                }
+                // Respect persisted wall-clock Retry-After deadlines without spending a failure round or starving ready siblings.
+                let not_before = loader.sitemap_not_before_ms.get_cloned_str(sitemap) ?? 0
+                if not_before > wall_ms() {
+                    if loader.transient_failed_set.insert(sitemap.clone()) {
+                        loader.transient_failed_sitemaps.push(sitemap.clone())
+                    }
+                    continue
+                }
+                let _ = loader.sitemap_not_before_ms.remove(sitemap)
+                let depth = loader.sitemap_depths.get_cloned_str(sitemap) ?? 0
+                if loader.sitemap_options.max_depth is .Some(max) && depth > max {
+                    continue
+                }
+                if loader.in_progress_sitemaps_set.insert(sitemap.clone()) {
+                    loader.in_progress_sitemaps.push(sitemap.clone())
+                }
+                ensure_entry_in(mut loader.in_progress_entries, mut loader.in_progress_entries_idx, sitemap)
+                let fetch_opts = SitemapOptions { enqueue_strategy: loader.enqueue_strategy, max_depth: .None, ..loader.sitemap_options.clone() }
+                let outcome = fetch_single_sitemap_detailed(sitemap, fetch_opts, mut wait_budget_ns)
+                if outcome.items.is_empty() && outcome.error is .Some(err) {
+                    fail_sitemap(mut loader, sitemap, depth, err, outcome.transient, wall_ms())
+                    continue
+                }
+                let next_depth = depth + 1
+                let can_nest = match loader.sitemap_options.max_depth {
+                    .Some(max) => next_depth <= max
+                    .None => true
+                }
+                let pages: Vec<str> = []
+                for item in move outcome.items {
+                    match move item {
+                        .Sitemap(nested) => {
+                            if can_nest {
+                                discover_nested_sitemap(mut loader, move nested, next_depth)
+                            }
+                        }
+                        .Url(entry) => {
+                            let SitemapUrl { loc, .. } = move entry
+                            pages.push(move loc)
+                        }
+                    }
+                }
+                loader.active_sitemap = .Some(ActiveSitemap {
+                    url: sitemap
+                    depth
+                    pages
+                    cursor: 0
+                    error: outcome.error
+                    error_transient: outcome.transient
+                })
+            }
+        }
+    }
+}
+
+pub fn SitemapRequestLoader.fetch_next(mut loader: SitemapRequestLoader) -> Option<Request>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if loader.closed { return .None }
+    if loader.url_queue.is_empty() && !loader.abort_loading {
+        loader.fill_buffer()
+    }
+    let .Some(url) = loader.url_queue.pop_front() else { return .None }
+    let request = match loader.request_data.get_cloned_str(url) {
+        .Some(saved) => saved
+        .None => {
+            let fresh = Request.new(url)
+            fresh.label = loader.label.clone()
+            fresh
+        }
+    }
+    upsert_request(mut loader, url, request.clone())
+    loader.in_progress_seq += 1
+    let gen = loader.in_progress_seq
+    loader.in_progress_gen.insert(url.clone(), gen)
+    loader.in_progress.push((url.clone(), gen))
+    .Some(request)
+}
+
+pub fn SitemapRequestLoader.mark_handled(mut loader: SitemapRequestLoader, request: Request) fails { NotInProgress } {
+    if loader.in_progress_gen.remove(request.url) is .None {
+        fail NotInProgress { unique_key: request.unique_key.clone() }
+    }
+    compact_in_progress(mut loader)
+    remove_request(mut loader, request.url)
+    loader.handled += 1
+}
+
+pub fn SitemapRequestLoader.reclaim(mut loader: SitemapRequestLoader, move request: Request) fails { NotInProgress } {
+    if loader.in_progress_gen.remove(request.url) is .None {
+        fail NotInProgress { unique_key: request.unique_key.clone() }
+    }
+    compact_in_progress(mut loader)
+    let url = request.url.clone()
+    upsert_request(mut loader, url, move request)
+    loader.url_queue.push_back(move url)
+}
+
+pub fn SitemapRequestLoader.enqueue_into(mut loader: SitemapRequestLoader, mut context: Context, limit: u64 = u64.MAX) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    // A handler rollback can undo queue writes but cannot rewind an external loader.
+    if context.store.recording { return 0 }
+    let .Some(_) = context.child_depth else { return 0 }
+    let total: u64 = 0
+    let count: u64 = 0
+    while count < limit {
+        let .Some(req) = loader.fetch_next() else { break }
+        total += context.add_requests([req.clone()])
+        let handled = try loader.mark_handled(req)
+        assert handled is .Ok(_)
+        count += 1
+    }
+    total
+}
+
+/// Errors recorded during sitemap discovery, fetching, gzip decompression, XML parsing, or filtering.
+pub fn SitemapRequestLoader.errors(loader: SitemapRequestLoader) -> Vec<SitemapLoadError> {
+    let out: Vec<SitemapLoadError> = []
+    let seen: Set<str> = Set.new()
+    for url in loader.errors_order {
+        if loader.errors_map.get_cloned_str(url) is .Some(err) && seen.insert(url.clone()) {
+            out.push(err)
+        }
+    }
+    for origin in loader.discover_errors_order {
+        if loader.discover_errors_map.get_cloned_str(origin) is .Some(err) && seen.insert(err.url.clone()) {
+            out.push(err)
+        }
+    }
+    if loader.active_sitemap is .Some(active) {
+        if active.error is .Some(err) && seen.insert(err.url.clone()) {
+            out.push(err.clone())
+        }
+    }
+    out
+}
+
+/// Soonest `Retry-After` delay (in milliseconds) reported by rate-limited failed sitemaps or discovery, if any.
+pub fn SitemapRequestLoader.retry_after_ms(loader: SitemapRequestLoader) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for err in loader.errors() {
+        if err.retry_after_ms is .Some(ms) {
+            soonest = match soonest {
+                .Some(prev) => .Some(std.num.min(prev, ms))
+                .None => .Some(ms)
+            }
+        }
+    }
+    soonest
+}
+
+/// Remaining wait (in milliseconds) until the soonest rate-limited sitemap or discovery origin
+/// becomes eligible to retry, or `None` when no deferred deadlines lie in the future.
+pub fn SitemapRequestLoader.next_retry_delay_ms(loader: SitemapRequestLoader) -> Option<u64> needs { std.sys.Clock } {
+    let cur_ms = wall_ms()
+    let soonest: Option<u64> = .None
+    for url in loader.transient_failed_sitemaps {
+        let nb = loader.sitemap_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > cur_ms {
+            let rem = nb - cur_ms
+            soonest = match soonest {
+                .Some(prev) => .Some(std.num.min(prev, rem))
+                .None => .Some(rem)
+            }
+        }
+    }
+    for i in 0..loader.pending_sitemaps.len() {
+        if loader.pending_sitemaps.get(i) is .Some(url) {
+            let owned = url.to_owned()
+            if loader.pending_set.contains_str(owned) {
+                let nb = loader.sitemap_not_before_ms.get_cloned_str(owned) ?? 0
+                if nb > cur_ms {
+                    let rem = nb - cur_ms
+                    soonest = match soonest {
+                        .Some(prev) => .Some(std.num.min(prev, rem))
+                        .None => .Some(rem)
+                    }
+                }
+            }
+        }
+    }
+    for url in loader.transient_failed_discover_urls {
+        let nb = loader.discover_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > cur_ms {
+            let rem = nb - cur_ms
+            soonest = match soonest {
+                .Some(prev) => .Some(std.num.min(prev, rem))
+                .None => .Some(rem)
+            }
+        }
+    }
+    for url in loader.pending_discover_urls {
+        let nb = loader.discover_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > cur_ms {
+            let rem = nb - cur_ms
+            soonest = match soonest {
+                .Some(prev) => .Some(std.num.min(prev, rem))
+                .None => .Some(rem)
+            }
+        }
+    }
+    soonest
+}
+
+/// All sitemap URLs that failed (either transiently or permanently).
+pub fn SitemapRequestLoader.failed_sitemaps(loader: SitemapRequestLoader) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for url in loader.transient_failed_sitemaps {
+        if seen.insert(url.clone()) { out.push(url.clone()) }
+    }
+    for url in loader.terminal_failed_sitemaps {
+        if seen.insert(url.clone()) { out.push(url.clone()) }
+    }
+    out
+}
+
+/// Move all failed sitemaps and discovery URLs (both transient and permanent) back to the pending
+/// queues and reset their failure counters and backoff deadlines so the caller can retry them explicitly.
+pub fn SitemapRequestLoader.retry_failed(mut loader: SitemapRequestLoader) -> u64 {
+    let moved: u64 = 0
+    loader.discovery_attempted_this_round = false
+
+    let trans_disc = std.mem.replace(mut loader.transient_failed_discover_urls, [])
+    for url in move trans_disc {
+        let _ = loader.discover_failure_counts.remove(url)
+        let _ = loader.discover_not_before_ms.remove(url)
+        if !loader.pending_discover_urls.contains(url) {
+            loader.pending_discover_urls.push(url)
+            moved += 1
+        }
+    }
+    let term_disc = std.mem.replace(mut loader.terminal_failed_discover_urls, [])
+    for url in move term_disc {
+        let _ = loader.discover_failure_counts.remove(url)
+        let _ = loader.discover_not_before_ms.remove(url)
+        if !loader.pending_discover_urls.contains(url) {
+            loader.pending_discover_urls.push(url)
+            moved += 1
+        }
+    }
+
+    let trans_sm = std.mem.replace(mut loader.transient_failed_sitemaps, [])
+    loader.transient_failed_set = Set.new()
+    for url in move trans_sm {
+        let _ = loader.sitemap_failure_counts.remove(url)
+        let _ = loader.sitemap_not_before_ms.remove(url)
+        if !loader.processed_set.contains_str(url) && loader.pending_set.insert(url.clone()) {
+            loader.pending_sitemaps.push_back(url)
+            moved += 1
+        }
+    }
+
+    let term_sm = std.mem.replace(mut loader.terminal_failed_sitemaps, [])
+    loader.terminal_failed_set = Set.new()
+    for url in move term_sm {
+        let _ = loader.sitemap_failure_counts.remove(url)
+        let _ = loader.sitemap_not_before_ms.remove(url)
+        if !loader.processed_set.contains_str(url) && loader.pending_set.insert(url.clone()) {
+            loader.pending_sitemaps.push_back(url)
+            moved += 1
+        }
+    }
+    moved
+}
+
+pub fn SitemapRequestLoader.is_fully_loaded(loader: SitemapRequestLoader) -> bool {
+    loader.pending_discover_urls.is_empty()
+        && loader.transient_failed_discover_urls.is_empty()
+        && loader.pending_set.is_empty()
+        && loader.in_progress_sitemaps_set.is_empty()
+        && loader.transient_failed_set.is_empty()
+        && loader.active_sitemap is .None
+}
+
+pub fn SitemapRequestLoader.is_finished(loader: SitemapRequestLoader) -> bool {
+    loader.closed
+        || ((loader.is_fully_loaded() || loader.abort_loading)
+            && loader.url_queue.is_empty()
+            && loader.in_progress_gen.is_empty())
+}
+
+pub fn SitemapRequestLoader.handled_count(loader: SitemapRequestLoader) -> u64 {
+    loader.handled
+}
+
+pub fn SitemapRequestLoader.pending_count(loader: SitemapRequestLoader) -> u64 {
+    loader.url_queue.len() + loader.in_progress_gen.len()
+}
+
+pub fn SitemapRequestLoader.abort(mut loader: SitemapRequestLoader) {
+    loader.abort_loading = true
+}
+
+pub fn SitemapRequestLoader.teardown(mut loader: SitemapRequestLoader, mut store: KeyValueStore) {
+    loader.closed = true
+    loader.abort_loading = true
+    loader.save(mut store)
+}
+
+// --- internal helpers ---
+
+/// Wall-clock Unix epoch time in milliseconds, used for persisted `Retry-After` deadlines
+/// so saved state remains valid across process restarts, VM reboots, and migrations.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0u64 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > u64.MAX - a { u64.MAX } else { a + b }
+}
+
+priv fn discover_nested_sitemap(mut loader: SitemapRequestLoader, move nested: str, next_depth: u64) {
+    if !knows_sitemap(loader, nested) {
+        enqueue_pending_sitemap(mut loader, move nested, next_depth)
+        return
+    }
+    let prev_depth = loader.sitemap_depths.get_cloned_str(nested) ?? 0
+    if next_depth >= prev_depth { return }
+
+    // A pending or transiently failed sitemap reached via a shallower path keeps the lower depth.
+    if loader.pending_set.contains_str(nested) || loader.transient_failed_set.contains_str(nested) {
+        set_sitemap_depth(mut loader.sitemap_depths, nested, next_depth)
+        return
+    }
+
+    // Under `max_depth`, reaching an already-processed sitemap at any lower depth reopens it so
+    // the shorter depth propagates through intermediate indexes to descendants that were pruned.
+    if loader.processed_set.contains_str(nested) && loader.sitemap_options.max_depth is .Some(_) {
+        let _ = loader.processed_set.remove(nested)
+        let _ = remove_str(mut loader.processed_sitemaps, nested)
+        set_sitemap_depth(mut loader.sitemap_depths, nested, next_depth)
+        if loader.pending_set.insert(nested.clone()) {
+            loader.pending_sitemaps.push_back(move nested)
+        }
+    }
+}
+
+priv fn set_sitemap_depth(mut depths: Map<str, u64>, url: str, depth: u64) {
+    if depth == 0 {
+        let _ = depths.remove(url)
+    } else {
+        depths.insert(url.clone(), depth)
+    }
+}
+
+priv fn promote_due_transient_failures(mut loader: SitemapRequestLoader, cur_ms: u64) {
+    let trans_disc = std.mem.replace(mut loader.transient_failed_discover_urls, [])
+    for url in move trans_disc {
+        let nb = loader.discover_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > cur_ms {
+            loader.transient_failed_discover_urls.push(url)
+        } else {
+            let _ = loader.discover_not_before_ms.remove(url)
+            if !loader.pending_discover_urls.contains(url) {
+                loader.pending_discover_urls.push(url)
+            }
+        }
+    }
+    let trans_sm = std.mem.replace(mut loader.transient_failed_sitemaps, [])
+    loader.transient_failed_set = Set.new()
+    for url in move trans_sm {
+        let nb = loader.sitemap_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > cur_ms {
+            if loader.transient_failed_set.insert(url.clone()) {
+                loader.transient_failed_sitemaps.push(url)
+            }
+        } else {
+            let _ = loader.sitemap_not_before_ms.remove(url)
+            if !loader.processed_set.contains_str(url) && !loader.terminal_failed_set.contains_str(url) && loader.pending_set.insert(url.clone()) {
+                loader.pending_sitemaps.push_back(url)
+            }
+        }
+    }
+}
+
+priv fn run_pending_discovery(mut loader: SitemapRequestLoader, cur_ms: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.Malformed }
+{
+    let batch = std.mem.replace(mut loader.pending_discover_urls, [])
+    if batch.is_empty() { return }
+
+    let due: Vec<str> = []
+    for url in move batch {
+        let nb = loader.discover_not_before_ms.get_cloned_str(url) ?? 0
+        if nb > cur_ms {
+            if !loader.transient_failed_discover_urls.contains(url) {
+                loader.transient_failed_discover_urls.push(url)
+            }
+        } else {
+            let _ = loader.discover_not_before_ms.remove(url)
+            due.push(url)
+        }
+    }
+    if due.is_empty() { return }
+
+    let result = discover_sitemaps_detailed(due, loader.discover_options)?
+    let failed_now: Set<str> = Set.new()
+    for url in result.failed_urls {
+        let _ = failed_now.insert(url.clone())
+    }
+    let origin_wait_ms: Map<str, u64> = Map.new()
+    for err in result.errors {
+        if err.retry_after_ms is .Some(wait_ms) {
+            if (try std.url.parse(err.url)) is .Ok(parsed) {
+                let origin = parsed.origin()
+                let prev = origin_wait_ms.get_cloned_str(origin) ?? 0
+                if wait_ms > prev { origin_wait_ms.insert(origin, wait_ms) }
+            }
+        }
+    }
+    for url in due {
+        if !failed_now.contains_str(url) {
+            let _ = loader.discover_failure_counts.remove(url)
+            let _ = loader.discover_not_before_ms.remove(url)
+            if (try std.url.parse(url)) is .Ok(parsed) {
+                clear_discover_error(mut loader, parsed.origin())
+            }
+        }
+    }
+    for url in move result.urls {
+        discover_nested_sitemap(mut loader, move url, 0)
+    }
+    let now_after = wall_ms()
+    let parked_transient = false
+    for url in move result.failed_urls {
+        let count = (loader.discover_failure_counts.get_cloned_str(url) ?? 0) + 1
+        loader.discover_failure_counts.insert(url.clone(), count)
+        if count < loader.max_failed_runs {
+            if (try std.url.parse(url)) is .Ok(parsed) {
+                if origin_wait_ms.get_cloned_str(parsed.origin()) is .Some(wait_ms) {
+                    loader.discover_not_before_ms.insert(url.clone(), sat_add_u64(now_after, wait_ms))
+                }
+            }
+            if !loader.transient_failed_discover_urls.contains(url) {
+                loader.transient_failed_discover_urls.push(url)
+            }
+            parked_transient = true
+        } else {
+            let _ = loader.discover_failure_counts.remove(url)
+            let _ = loader.discover_not_before_ms.remove(url)
+            if !loader.terminal_failed_discover_urls.contains(url) {
+                loader.terminal_failed_discover_urls.push(url)
+            }
+        }
+    }
+    for err in move result.errors {
+        let origin_key = match try std.url.parse(err.url) {
+            .Ok(parsed) => parsed.origin()
+            .Err(_) => err.url.clone()
+        }
+        upsert_discover_error(mut loader, origin_key, err)
+    }
+    loader.discovery_attempted_this_round = parked_transient
+}
+
+priv fn enqueue_pending_sitemap(mut loader: SitemapRequestLoader, move url: str, depth: u64) {
+    if loader.pending_set.insert(url.clone()) {
+        set_sitemap_depth(mut loader.sitemap_depths, url, depth)
+        loader.pending_sitemaps.push_back(move url)
+    }
+}
+
+priv fn pop_pending_sitemap(mut loader: SitemapRequestLoader) -> Option<str> {
+    while loader.pending_sitemaps.pop_front() is .Some(url) {
+        if loader.pending_set.remove(url) {
+            return .Some(url)
+        }
+    }
+    .None
+}
+
+priv fn finish_sitemap(mut loader: SitemapRequestLoader, url: str, depth: u64) {
+    let _ = loader.in_progress_sitemaps_set.remove(url)
+    let _ = remove_str(mut loader.in_progress_sitemaps, url)
+    let _ = loader.pending_set.remove(url)
+    let _ = loader.transient_failed_set.remove(url)
+    let _ = remove_str(mut loader.transient_failed_sitemaps, url)
+    let _ = loader.terminal_failed_set.remove(url)
+    let _ = remove_str(mut loader.terminal_failed_sitemaps, url)
+    let _ = loader.sitemap_failure_counts.remove(url)
+    let _ = loader.sitemap_not_before_ms.remove(url)
+    // Preserve non-zero depth on processed sitemaps so a later shallower discovery can reopen them.
+    set_sitemap_depth(mut loader.sitemap_depths, url, depth)
+    remove_entry_in(mut loader.in_progress_entries, mut loader.in_progress_entries_idx, url)
+    clear_error_for(mut loader, url)
+    if loader.processed_set.insert(url.clone()) {
+        loader.processed_sitemaps.push(url.clone())
+    }
+}
+
+priv fn fail_sitemap(mut loader: SitemapRequestLoader, url: str, depth: u64, err: SitemapLoadError, transient: bool, cur_ms: u64) {
+    let _ = loader.in_progress_sitemaps_set.remove(url)
+    let _ = remove_str(mut loader.in_progress_sitemaps, url)
+    set_sitemap_depth(mut loader.sitemap_depths, url, depth)
+
+    let keep_transient = false
+    if transient {
+        let count = (loader.sitemap_failure_counts.get_cloned_str(url) ?? 0) + 1
+        if count < loader.max_failed_runs {
+            loader.sitemap_failure_counts.insert(url.clone(), count)
+            keep_transient = true
+        } else {
+            let _ = loader.sitemap_failure_counts.remove(url)
+        }
+    } else {
+        let _ = loader.sitemap_failure_counts.remove(url)
+    }
+
+    if keep_transient {
+        if err.retry_after_ms is .Some(wait_ms) && wait_ms > 0 {
+            loader.sitemap_not_before_ms.insert(url.clone(), sat_add_u64(cur_ms, wait_ms))
+        } else {
+            let _ = loader.sitemap_not_before_ms.remove(url)
+        }
+        // Keep non-empty in_progress_entries so a resumed run skips pages already emitted before the outage.
+        if loader.in_progress_entries_idx.get_cloned_str(url) is .Some(idx) {
+            if loader.in_progress_entries[idx].pages.is_empty() {
+                remove_entry_in(mut loader.in_progress_entries, mut loader.in_progress_entries_idx, url)
+            }
+        }
+        if loader.transient_failed_set.insert(url.clone()) {
+            loader.transient_failed_sitemaps.push(url.clone())
+        }
+    } else {
+        // Permanent failure or exhausted transient budget: done for `is_finished()`, while emitted_urls
+        // preserves deduplication if the caller explicitly calls `retry_failed()`.
+        let _ = loader.sitemap_not_before_ms.remove(url)
+        remove_entry_in(mut loader.in_progress_entries, mut loader.in_progress_entries_idx, url)
+        let _ = loader.transient_failed_set.remove(url)
+        let _ = remove_str(mut loader.transient_failed_sitemaps, url)
+        if loader.terminal_failed_set.insert(url.clone()) {
+            loader.terminal_failed_sitemaps.push(url.clone())
+        }
+    }
+
+    upsert_error(mut loader, err.clone())
+}
+
+priv fn upsert_error(mut loader: SitemapRequestLoader, move err: SitemapLoadError) {
+    if !loader.errors_map.contains_str(err.url) {
+        loader.errors_order.push(err.url.clone())
+    }
+    loader.errors_map.insert(err.url.clone(), move err)
+}
+
+priv fn clear_error_for(mut loader: SitemapRequestLoader, url: str) {
+    let _ = loader.errors_map.remove(url)
+    compact_errors_order(mut loader)
+}
+
+priv fn upsert_discover_error(mut loader: SitemapRequestLoader, origin: str, move err: SitemapLoadError) {
+    if !loader.discover_errors_map.contains_str(origin) {
+        loader.discover_errors_order.push(origin.clone())
+    }
+    loader.discover_errors_map.insert(origin.clone(), move err)
+}
+
+priv fn clear_discover_error(mut loader: SitemapRequestLoader, origin: str) {
+    let _ = loader.discover_errors_map.remove(origin)
+    if loader.discover_errors_order.len() <= loader.discover_errors_map.len() * 2 + 64 { return }
+    let kept: Vec<str> = []
+    for o in loader.discover_errors_order {
+        if loader.discover_errors_map.contains_str(o) { kept.push(o.clone()) }
+    }
+    loader.discover_errors_order = kept
+}
+
+priv fn compact_errors_order(mut loader: SitemapRequestLoader) {
+    if loader.errors_order.len() <= loader.errors_map.len() * 2 + 64 { return }
+    let kept: Vec<str> = []
+    for url in loader.errors_order {
+        if loader.errors_map.contains_str(url) { kept.push(url.clone()) }
+    }
+    loader.errors_order = kept
+}
+
+priv fn knows_sitemap(loader: SitemapRequestLoader, url: str) -> bool {
+    loader.processed_set.contains_str(url)
+        || loader.pending_set.contains_str(url)
+        || loader.in_progress_sitemaps_set.contains_str(url)
+        || loader.transient_failed_set.contains_str(url)
+        || loader.terminal_failed_set.contains_str(url)
+}
+
+priv fn remove_str(mut list: Vec<str>, target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            let _ = list.remove(i) ?? ""
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_entry_in(mut entries: Vec<SitemapEntries>, mut idx_map: Map<str, u64>, sitemap: str) {
+    if idx_map.contains_str(sitemap) { return }
+    let idx = entries.len()
+    entries.push(SitemapEntries { sitemap: sitemap.clone() })
+    idx_map.insert(sitemap.clone(), idx)
+}
+
+priv fn remove_entry_in(mut entries: Vec<SitemapEntries>, mut idx_map: Map<str, u64>, sitemap: str) {
+    let .Some(idx) = idx_map.remove(sitemap) else { return }
+    let _ = entries.remove(idx) ?? SitemapEntries { sitemap: "" }
+    for j in idx..entries.len() {
+        idx_map.insert(entries[j].sitemap.clone(), j)
+    }
+}
+
+priv fn record_entry_in(mut entries: Vec<SitemapEntries>, mut idx_map: Map<str, u64>, sitemap: str, url: str) {
+    ensure_entry_in(mut entries, mut idx_map, sitemap)
+    if idx_map.get_cloned_str(sitemap) is .Some(idx) {
+        if entries[idx].seen.insert(url.clone()) {
+            entries[idx].pages.push(url.clone())
+        }
+    }
+}
+
+priv fn compact_in_progress(mut loader: SitemapRequestLoader) {
+    if loader.in_progress.len() <= loader.in_progress_gen.len() * 2 + 64 { return }
+    let kept: Vec<(str, u64)> = []
+    for entry in loader.in_progress {
+        let (url, gen) = entry
+        if loader.in_progress_gen.get_cloned_str(url) == .Some(gen) {
+            kept.push((url.clone(), gen))
+        }
+    }
+    loader.in_progress = kept
+}
+
+priv fn upsert_request(mut loader: SitemapRequestLoader, url: str, move request: Request) {
+    if !loader.request_data.contains_str(url) {
+        loader.request_data_order.push(url.clone())
+    }
+    loader.request_data.insert(url.clone(), move request)
+}
+
+priv fn remove_request(mut loader: SitemapRequestLoader, url: str) {
+    let _ = loader.request_data.remove(url)
+    if loader.request_data_order.len() <= loader.request_data.len() * 2 + 64 { return }
+    let kept: Vec<str> = []
+    for u in loader.request_data_order {
+        if loader.request_data.contains_str(u) {
+            kept.push(u.clone())
+        }
+    }
+    loader.request_data_order = kept
+}
+
+priv fn json_value<T: std.Json>(value: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(value)) ?? std.json.Value.Null
+}
+
+priv fn optional_field(object: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try object.get(key) {
+        .Ok(value) if !value.is_null() => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn decode_u64_map(value: std.json.Value, path: str, field: str, mut out: Map<str, u64>) fails { StorageError } {
+    let .Object { keys, values } = value else {
+        fail StorageError { path: path.clone(), reason: "$field must be a JSON object" }
+    }
+    for i in 0..keys.len() {
+        let encoded = values[i].encode()
+        let count = std.json.decode<u64>(encoded) catch {
+            bad => fail StorageError { path: path.clone(), reason: "$field.${keys[i]}: ${bad.format_in(encoded)}" }
+        }
+        if count > 0 { out.insert(keys[i].clone(), count) }
+    }
+}
+
+priv fn decode_str_list(value: std.json.Value, path: str, field: str) -> Vec<str> fails { StorageError } {
+    if !(value is .List { .. }) {
+        fail StorageError { path: path.clone(), reason: "$field must be a JSON array of strings" }
+    }
+    let encoded = value.encode()
+    std.json.decode<Vec<str>>(encoded) catch {
+        bad => fail StorageError { path: path.clone(), reason: "$field: ${bad.format_in(encoded)}" }
+    }
+}
+
+priv fn decode_bool(value: std.json.Value, path: str, field: str) -> bool fails { StorageError } {
+    if !(value is .Bool { .. }) {
+        fail StorageError { path: path.clone(), reason: "$field must be a JSON boolean" }
+    }
+    let encoded = value.encode()
+    std.json.decode<bool>(encoded) catch {
+        bad => fail StorageError { path: path.clone(), reason: "$field: ${bad.format_in(encoded)}" }
+    }
+}

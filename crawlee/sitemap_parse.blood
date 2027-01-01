@@ -1,0 +1,800 @@
+/// Sitemap format sniffing, gzip decompression, and XML / plain-text parsing,
+/// modeled on the sitemap design in `apify/crawlee-rs` (written from scratch in BLOOD).
+namespace crawlee
+
+/// How often a page changes, as a sitemap declares it.
+@derive(Copy, Eq, Show)
+pub enum ChangeFreq {
+    Always
+    Hourly
+    Daily
+    Weekly
+    Monthly
+    Yearly
+    Never
+}
+
+pub fn ChangeFreq.parse(text: str) -> Option<ChangeFreq> {
+    match text {
+        "always" => .Some(.Always)
+        "hourly" => .Some(.Hourly)
+        "daily" => .Some(.Daily)
+        "weekly" => .Some(.Weekly)
+        "monthly" => .Some(.Monthly)
+        "yearly" => .Some(.Yearly)
+        "never" => .Some(.Never)
+        _ => .None
+    }
+}
+
+pub fn ChangeFreq.as_str(freq: ChangeFreq) -> str {
+    match freq {
+        .Always => "always"
+        .Hourly => "hourly"
+        .Daily => "daily"
+        .Weekly => "weekly"
+        .Monthly => "monthly"
+        .Yearly => "yearly"
+        .Never => "never"
+    }
+}
+
+/// A `<url>` entry of a sitemap (or a line of a plain-text sitemap).
+@derive(Eq, Show)
+pub struct SitemapUrl {
+    pub loc: str = ""
+    pub lastmod: Option<str> = .None
+    pub changefreq: Option<ChangeFreq> = .None
+    pub priority: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub enum SitemapItem {
+    Url(SitemapUrl)
+    Sitemap(str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SitemapFormat {
+    pub gzip: bool
+    pub xml: bool
+}
+
+@derive(Eq, Show)
+pub enum SitemapParseError {
+    Xml { message: str, items_read: Vec<SitemapItem> }
+    Gzip { message: str, items_read: Vec<SitemapItem> }
+    UnsupportedContentType { content_type: str, url: str }
+}
+
+/// Number of leading body bytes inspected by `sitemap_format`: an optional 3-byte UTF-8 BOM plus `<?xml `.
+pub const SITEMAP_SNIFF_LEN: u64 = 9
+
+/// Maximum uncompressed sitemap size defined by the sitemaps.org protocol (50 MiB).
+pub const SITEMAP_PROTOCOL_MAX_BYTES: u64 = 52_428_800
+
+/// Default cap on decompressed gzip sitemap size (64 MiB).
+pub const DEFAULT_MAX_SITEMAP_BYTES: u64 = 67_108_864
+
+priv const GZIP_IN_CHUNK: u64 = 16_384
+priv const GZIP_OUT_STEP: u64 = 65_536
+
+// --- format sniffing ---
+
+priv fn mime_essence(content_type: str) -> str {
+    let bytes: [u8] = content_type
+    let semi = std.bytes.find_byte(bytes, 0, bytes.len(), ';')
+    std.text.ascii_lower_str(content_type[0..semi].trim())
+}
+
+priv fn is_xml_mime(essence: str) -> bool {
+    essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")
+}
+
+/// Strips a trailing `.gz` from the URL's path when `strip_gz` is true, returning `(updated_url, path)`.
+priv fn url_path_and_strip_gz(url: str, strip_gz: bool) -> (str, str) {
+    match try std.url.parse(url) {
+        .Ok(parsed) => {
+            if !strip_gz || !parsed.path.ends_with(".gz") {
+                return (url.clone(), parsed.path.clone())
+            }
+            let new_path = parsed.path[0..parsed.path.len() - 3].clone()
+            let tb: [u8] = parsed.text
+            let sl = parsed.scheme.len()
+            let has_authority = tb.len() >= sl + 3 && tb[sl] == ':' && tb[sl + 1] == '/' && tb[sl + 2] == '/'
+            let rebuilt = "${parsed.scheme}:"
+            if has_authority {
+                rebuilt.push("//")
+                if !parsed.userinfo.is_empty() {
+                    rebuilt.push(parsed.userinfo)
+                    rebuilt.push("@")
+                }
+                rebuilt.push(parsed.host)
+                if parsed.port is .Some(port) {
+                    rebuilt.push(":$port")
+                }
+            }
+            rebuilt.push(new_path)
+            if parsed.query is .Some(q) {
+                rebuilt.push("?$q")
+            }
+            if parsed.fragment is .Some(f) {
+                rebuilt.push("#$f")
+            }
+            (rebuilt, new_path)
+        }
+        .Err(_) => {
+            let bytes: [u8] = url
+            let q = std.bytes.find_byte(bytes, 0, bytes.len(), '?')
+            let h = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
+            let path_end = std.num.min(q, h)
+            let raw_path = url[0..path_end]
+            if strip_gz && raw_path.ends_with(".gz") {
+                let new_path = raw_path[0..raw_path.len() - 3].clone()
+                let tail = url[path_end..].clone()
+                ("$new_path$tail", new_path)
+            } else {
+                (url.clone(), raw_path.clone())
+            }
+        }
+    }
+}
+
+/// Decides whether a sitemap body is gzipped and whether it is XML or plain text.
+/// When `gzip` is detected, strips a trailing `.gz` from the URL's path and returns the updated URL.
+pub fn sitemap_format(prefix: [u8], header_content_type: Option<str>, url: str) -> (SitemapFormat, str) fails { SitemapParseError } {
+    let gzip = prefix.len() >= 3 && prefix[0] == 0x1fu8 && prefix[1] == 0x8bu8 && prefix[2] == 0x08u8
+    let xml_start: u64 = if prefix.len() >= 3 && prefix[0] == 0xefu8 && prefix[1] == 0xbbu8 && prefix[2] == 0xbfu8 { 3u64 } else { 0u64 }
+    let sniffed_xml = prefix.len() >= xml_start + 6 && std.bytes.eq(prefix[xml_start..xml_start + 6], b"<?xml ")
+    let effective: Option<str> = if gzip {
+        .Some("application/gzip")
+    } else if sniffed_xml {
+        .Some("application/xml")
+    } else {
+        header_content_type.clone()
+    }
+    let effective_str = effective ?? ""
+    let (updated_url, path) = url_path_and_strip_gz(url, gzip)
+    let essence = mime_essence(effective_str)
+    if is_xml_mime(essence) || path.ends_with(".xml") {
+        return (SitemapFormat { gzip, xml: true }, updated_url)
+    }
+    if essence == "text/plain" || path.ends_with(".txt") {
+        return (SitemapFormat { gzip, xml: false }, updated_url)
+    }
+    if essence == "application/gzip" {
+        return (SitemapFormat { gzip, xml: true }, updated_url)
+    }
+    fail SitemapParseError.UnsupportedContentType { content_type: effective_str, url: updated_url }
+}
+
+// --- trimming & plain-text parser ---
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+/// Strips ASCII whitespace and UTF-8 BOM (`\u{feff}`) from both ends.
+priv fn trim_sitemap(text: str) -> str {
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let end: u64 = bytes.len()
+    while start < end {
+        if is_ascii_ws(bytes[start]) {
+            start += 1
+        } else if start + 3 <= end && bytes[start] == 0xefu8 && bytes[start + 1] == 0xbbu8 && bytes[start + 2] == 0xbfu8 {
+            start += 3
+        } else {
+            break
+        }
+    }
+    while end > start {
+        if is_ascii_ws(bytes[end - 1]) {
+            end -= 1
+        } else if end >= start + 3 && bytes[end - 3] == 0xefu8 && bytes[end - 2] == 0xbbu8 && bytes[end - 1] == 0xbfu8 {
+            end -= 3
+        } else {
+            break
+        }
+    }
+    text[start..end].clone()
+}
+
+/// Parses a plain-text sitemap: one URL per line, skipping blank lines.
+pub fn parse_sitemap_txt(content: str) -> Vec<SitemapItem> {
+    let items: Vec<SitemapItem> = []
+    let bytes: [u8] = content
+    let len = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            let loc = trim_sitemap(content[start..i].clone())
+            if !loc.is_empty() {
+                items.push(.Url(SitemapUrl { loc }))
+            }
+            if b == '\r' && i + 1 < len && bytes[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < len {
+        let loc = trim_sitemap(content[start..len].clone())
+        if !loc.is_empty() {
+            items.push(.Url(SitemapUrl { loc }))
+        }
+    }
+    items
+}
+
+// --- XML parser ---
+
+@derive(Copy, Eq)
+priv enum XmlRoot {
+    UrlSet
+    SitemapIndex
+}
+
+@derive(Copy, Eq)
+priv enum XmlField {
+    Loc
+    Lastmod
+    Priority
+    Changefreq
+}
+
+priv struct NsBinding {
+    prefix: str
+    uri: str
+}
+
+priv struct NsScope {
+    default_ns: str
+    prefix_start: u64
+}
+
+priv struct XmlState {
+    ns_scopes: Vec<NsScope> = []
+    ns_bindings: Vec<NsBinding> = []
+    root: Option<XmlRoot> = .None
+    in_entry: bool = false
+    field: Option<XmlField> = .None
+    text: str = ""
+    url: SitemapUrl = SitemapUrl {}
+    items: Vec<SitemapItem> = []
+    tag_stack: Vec<str> = []
+}
+
+priv fn is_sitemap_namespace(uri: str) -> bool {
+    uri == "http://www.sitemaps.org/schemas/sitemap/0.9"
+        || uri == "https://www.sitemaps.org/schemas/sitemap/0.9"
+        || uri == "http://www.google.com/schemas/sitemap/0.9"
+        || uri == "http://www.google.com/schemas/sitemap/0.84"
+}
+
+priv fn field_of(name: str) -> Option<XmlField> {
+    match name {
+        "loc" => .Some(.Loc)
+        "lastmod" => .Some(.Lastmod)
+        "priority" => .Some(.Priority)
+        "changefreq" => .Some(.Changefreq)
+        _ => .None
+    }
+}
+
+/// Returns the local name if `qualified` belongs to the sitemap namespace (or no default namespace)
+/// in the innermost active XML namespace scope.
+priv fn XmlState.sitemap_name(state: XmlState, qualified: str) -> Option<str> {
+    let bytes: [u8] = qualified
+    let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+    if colon == bytes.len() {
+        let default_ns = if state.ns_scopes.is_empty() {
+            ""
+        } else {
+            state.ns_scopes[state.ns_scopes.len() - 1].default_ns.clone()
+        }
+        if default_ns.is_empty() || is_sitemap_namespace(default_ns) {
+            return .Some(qualified.clone())
+        }
+        return .None
+    }
+    let prefix = qualified[0..colon]
+    let i = state.ns_bindings.len()
+    while i > 0 {
+        i -= 1
+        if state.ns_bindings[i].prefix == prefix {
+            if is_sitemap_namespace(state.ns_bindings[i].uri) {
+                return .Some(qualified[colon + 1..].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn XmlState.pop_ns_scope(mut state: XmlState) {
+    if (try state.ns_scopes.pop()) is .Ok(scope) {
+        state.ns_bindings.truncate(scope.prefix_start)
+    }
+}
+
+priv fn XmlState.flush_text(mut state: XmlState) {
+    let raw = std.mem.replace(mut state.text, "")
+    let .Some(field) = state.field else { return }
+    let trimmed = trim_sitemap(raw)
+    match field {
+        .Loc => match state.root {
+            .Some(.SitemapIndex) => {
+                if !trimmed.is_empty() {
+                    state.items.push(.Sitemap(trimmed))
+                }
+            }
+            .Some(.UrlSet) => state.url.loc = trimmed
+            .None => ()
+        }
+        .Lastmod => {
+            if !trimmed.is_empty() {
+                state.url.lastmod = .Some(trimmed)
+            }
+        }
+        .Priority => {
+            let parsed = try std.num.parse_f64(trimmed)
+            if parsed is .Ok(p) {
+                if p == p && (p - p) == 0.0 {
+                    state.url.priority = .Some(p)
+                }
+            }
+        }
+        .Changefreq => {
+            if ChangeFreq.parse(trimmed) is .Some(cf) {
+                state.url.changefreq = .Some(cf)
+            }
+        }
+    }
+}
+
+priv fn XmlState.open(mut state: XmlState, qualified: str, depth: u64) {
+    let .Some(name) = state.sitemap_name(qualified) else { return }
+    if depth == 0 {
+        match name {
+            "urlset" => state.root = .Some(.UrlSet)
+            "sitemapindex" => state.root = .Some(.SitemapIndex)
+            _ => ()
+        }
+    } else if depth == 1 {
+        match state.root {
+            .Some(.UrlSet) if name == "url" => {
+                state.in_entry = true
+                state.url = SitemapUrl {}
+            }
+            .Some(.SitemapIndex) if name == "sitemap" => {
+                state.in_entry = true
+            }
+            _ => ()
+        }
+    } else if depth == 2 && state.in_entry {
+        match state.root {
+            .Some(.UrlSet) => {
+                if field_of(name) is .Some(field) {
+                    state.field = .Some(field)
+                }
+            }
+            .Some(.SitemapIndex) => {
+                if name == "loc" {
+                    state.field = .Some(.Loc)
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+priv fn XmlState.close(mut state: XmlState, qualified: str, depth: u64) {
+    let name = state.sitemap_name(qualified)
+    if depth == 2 {
+        state.field = .None
+    } else if depth == 1 && state.in_entry {
+        if state.root == .Some(.UrlSet) && name == .Some("url") {
+            let url = std.mem.replace(mut state.url, SitemapUrl {})
+            if !url.loc.is_empty() {
+                state.items.push(.Url(url))
+            }
+        }
+        state.in_entry = false
+    } else if depth == 0 {
+        state.root = .None
+    }
+    state.pop_ns_scope()
+}
+
+priv fn is_xml_name_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b == ':' || b >= 0x80u8
+}
+
+priv fn is_xml_name_char(b: u8) -> bool {
+    is_xml_name_start(b) || std.text.is_ascii_digit(b) || b == '-' || b == '.'
+}
+
+priv fn is_xml_char(code: u64) -> bool {
+    code == 0x9u64
+        || code == 0xau64
+        || code == 0xdu64
+        || (code >= 0x20u64 && code <= 0xd7ffu64)
+        || (code >= 0xe000u64 && code <= 0xfffdu64)
+        || (code >= 0x10000u64 && code <= 0x10ffffu64)
+}
+
+priv fn all_digits(text: view str, hex: bool) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return false }
+    for b in bytes {
+        let ok = if hex { std.text.is_ascii_hexdigit(b) } else { std.text.is_ascii_digit(b) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Decodes XML predefined entities and numeric character references in `raw`.
+/// Validates every entity even when `append` is false; returns an error message on invalid syntax.
+priv fn decode_xml_entities(raw: view str, mut out: str, append: bool) -> Option<str> {
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let at: u64 = 0
+    while at < len {
+        let amp = std.bytes.find_byte(bytes, at, len, '&')
+        if append && amp > at {
+            out.push(raw[at..amp])
+        }
+        if amp == len { break }
+        let semi = std.bytes.find_byte(bytes, amp + 1, len, ';')
+        if semi == len {
+            return .Some("unterminated entity reference")
+        }
+        let name = raw[amp + 1..semi]
+        if name.is_empty() {
+            return .Some("empty entity reference")
+        }
+        if name == "amp" {
+            if append { out.push("&") }
+        } else if name == "lt" {
+            if append { out.push("<") }
+        } else if name == "gt" {
+            if append { out.push(">") }
+        } else if name == "quot" {
+            if append { out.push("\"") }
+        } else if name == "apos" {
+            if append { out.push("'") }
+        } else if name.starts_with("#") {
+            let is_hex = name.starts_with("#x") || name.starts_with("#X")
+            let digits = if is_hex { name[2..] } else { name[1..] }
+            if !all_digits(digits, is_hex) {
+                let bad = name.clone()
+                return .Some("invalid character reference &${bad};")
+            }
+            let parsed: Option<u64> = if is_hex {
+                try std.num.parse_u64_radix(digits, 16)
+            } else {
+                try std.num.parse_u64_radix(digits, 10)
+            }
+            let .Some(code) = parsed else {
+                let bad = name.clone()
+                return .Some("invalid character reference &${bad};")
+            }
+            if !is_xml_char(code) {
+                let bad = name.clone()
+                return .Some("invalid character reference &${bad};")
+            }
+            if append {
+                std.text.push_scalar(mut out, code.to_u32())
+            }
+        } else {
+            let bad = name.clone()
+            return .Some("unknown entity &${bad};")
+        }
+        at = semi + 1
+    }
+    .None
+}
+
+priv fn xml_error(mut state: XmlState, message: str) -> SitemapParseError {
+    SitemapParseError.Xml { message: message.clone(), items_read: std.mem.replace(mut state.items, []) }
+}
+
+/// Parses a `urlset` or `sitemapindex` XML document.
+/// On malformed XML, fails with `SitemapParseError.Xml` holding every item completed before the error.
+pub fn parse_sitemap_xml(content: str) -> Vec<SitemapItem> fails { SitemapParseError } {
+    let state = XmlState {}
+    let bytes: [u8] = content
+    let len = bytes.len()
+    let pos: u64 = if content.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+
+    while pos < len {
+        let lt = std.bytes.find_byte(bytes, pos, len, '<')
+        if lt > pos {
+            if decode_xml_entities(content[pos..lt], mut state.text, state.field is .Some(_)) is .Some(message) {
+                fail xml_error(mut state, message)
+            }
+        }
+        if lt == len { break }
+        pos = lt
+
+        if pos + 1 >= len {
+            fail xml_error(mut state, "unexpected end of input after '<'")
+        }
+        let next = bytes[pos + 1]
+
+        // Processing instruction or XML declaration: <?...?>
+        if next == '?' {
+            let end = std.bytes.find(bytes, pos + 2, len, "?>")
+            if end == len {
+                fail xml_error(mut state, "unterminated processing instruction")
+            }
+            pos = end + 2
+            continue
+        }
+
+        // Comment, CDATA, or declaration: <! ... >
+        if next == '!' {
+            if pos + 4 <= len && std.bytes.eq(bytes[pos..pos + 4], b"<!--") {
+                let end = std.bytes.find(bytes, pos + 4, len, "-->")
+                if end == len {
+                    fail xml_error(mut state, "unterminated comment")
+                }
+                pos = end + 3
+                continue
+            }
+            if pos + 9 <= len && std.bytes.eq(bytes[pos..pos + 9], b"<![CDATA[") {
+                let end = std.bytes.find(bytes, pos + 9, len, "]]>")
+                if end == len {
+                    fail xml_error(mut state, "unterminated CDATA section")
+                }
+                if state.field is .Some(_) {
+                    state.text.push(content[pos + 9..end])
+                }
+                pos = end + 3
+                continue
+            }
+            // DOCTYPE or other declaration, respecting quoted strings and internal [...] subset.
+            let i = pos + 2
+            let quote: u8 = 0u8
+            let brackets: u64 = 0
+            let closed = false
+            while i < len {
+                let b = bytes[i]
+                if quote != 0u8 {
+                    if b == quote { quote = 0u8 }
+                } else if b == '"' || b == '\'' {
+                    quote = b
+                } else if b == '[' {
+                    brackets += 1
+                } else if b == ']' && brackets > 0 {
+                    brackets -= 1
+                } else if b == '>' && brackets == 0 {
+                    pos = i + 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail xml_error(mut state, "unterminated declaration")
+            }
+            continue
+        }
+
+        // End tag: </name>
+        if next == '/' {
+            state.flush_text()
+            let name_start = pos + 2
+            if name_start >= len || !is_xml_name_start(bytes[name_start]) {
+                fail xml_error(mut state, "invalid closing tag")
+            }
+            let i = name_start + 1
+            while i < len && is_xml_name_char(bytes[i]) { i += 1 }
+            let close_name = content[name_start..i].clone()
+            while i < len && is_ascii_ws(bytes[i]) { i += 1 }
+            if i >= len || bytes[i] != '>' {
+                fail xml_error(mut state, "malformed closing tag </${close_name}>")
+            }
+            let popped = try state.tag_stack.pop()
+            let .Ok(expected) = popped else {
+                fail xml_error(mut state, "unexpected closing tag </${close_name}>")
+            }
+            if expected != close_name {
+                fail xml_error(mut state, "mismatched closing tag: expected </${expected}>, found </${close_name}>")
+            }
+            let close_depth = state.tag_stack.len()
+            state.close(close_name, close_depth)
+            pos = i + 1
+            continue
+        }
+
+        // Start or self-closing tag: <name ...> or <name .../>
+        state.flush_text()
+        let name_start = pos + 1
+        if !is_xml_name_start(bytes[name_start]) {
+            fail xml_error(mut state, "invalid tag name")
+        }
+        let i = name_start + 1
+        while i < len && is_xml_name_char(bytes[i]) { i += 1 }
+        let tag_name = content[name_start..i].clone()
+        let self_closing = false
+        let scope_default_ns = if state.ns_scopes.is_empty() {
+            ""
+        } else {
+            state.ns_scopes[state.ns_scopes.len() - 1].default_ns.clone()
+        }
+        let scope_prefix_start = state.ns_bindings.len()
+
+        while true {
+            let had_ws = false
+            while i < len && is_ascii_ws(bytes[i]) {
+                i += 1
+                had_ws = true
+            }
+            if i >= len {
+                fail xml_error(mut state, "unterminated start tag <${tag_name}>")
+            }
+            if bytes[i] == '>' {
+                i += 1
+                break
+            }
+            if bytes[i] == '/' {
+                if i + 1 < len && bytes[i + 1] == '>' {
+                    self_closing = true
+                    i += 2
+                    break
+                }
+                fail xml_error(mut state, "unexpected '/' in start tag <${tag_name}>")
+            }
+            if !had_ws {
+                fail xml_error(mut state, "expected whitespace before attribute in <${tag_name}>")
+            }
+            let attr_start = i
+            if !is_xml_name_start(bytes[attr_start]) {
+                fail xml_error(mut state, "invalid attribute name in <${tag_name}>")
+            }
+            i += 1
+            while i < len && is_xml_name_char(bytes[i]) { i += 1 }
+            let attr_name = content[attr_start..i].clone()
+            while i < len && is_ascii_ws(bytes[i]) { i += 1 }
+            if i >= len || bytes[i] != '=' {
+                fail xml_error(mut state, "expected '=' after attribute ${attr_name}")
+            }
+            i += 1
+            while i < len && is_ascii_ws(bytes[i]) { i += 1 }
+            if i >= len || (bytes[i] != '"' && bytes[i] != '\'') {
+                fail xml_error(mut state, "expected quoted value for attribute ${attr_name}")
+            }
+            let quote = bytes[i]
+            let val_start = i + 1
+            let val_end = std.bytes.find_byte(bytes, val_start, len, quote)
+            if val_end == len {
+                fail xml_error(mut state, "unterminated attribute value for ${attr_name}")
+            }
+            if std.bytes.find_byte(bytes, val_start, val_end, '<') < val_end {
+                fail xml_error(mut state, "unescaped '<' in attribute ${attr_name}")
+            }
+            let is_default_xmlns = attr_name == "xmlns"
+            let is_prefixed_xmlns = attr_name.starts_with("xmlns:")
+            let decoded_val = ""
+            if decode_xml_entities(content[val_start..val_end], mut decoded_val, is_default_xmlns || is_prefixed_xmlns) is .Some(message) {
+                fail xml_error(mut state, message)
+            }
+            if is_default_xmlns {
+                scope_default_ns = trim_sitemap(decoded_val)
+            } else if is_prefixed_xmlns {
+                let prefix = attr_name[6..].clone()
+                if !prefix.is_empty() {
+                    state.ns_bindings.push(NsBinding { prefix, uri: trim_sitemap(decoded_val) })
+                }
+            }
+            i = val_end + 1
+        }
+
+        state.ns_scopes.push(NsScope { default_ns: scope_default_ns, prefix_start: scope_prefix_start })
+        let open_depth = state.tag_stack.len()
+        state.open(tag_name, open_depth)
+        if self_closing {
+            state.close(tag_name, open_depth)
+        } else {
+            state.tag_stack.push(tag_name)
+        }
+        pos = i
+    }
+
+    if !state.tag_stack.is_empty() {
+        let unclosed = state.tag_stack[state.tag_stack.len() - 1].clone()
+        fail xml_error(mut state, "unclosed tag <${unclosed}>")
+    }
+    state.items
+}
+
+// --- gzip decompression & unified decoder ---
+
+priv fn decompress_gzip_chunks(
+    mut decoder: std.compress.gzip.Decoder,
+    body: [u8],
+    mut out: Vec<u8>,
+) -> Option<std.compress.gzip.Error> {
+    let empty: [u8] = b""
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + GZIP_IN_CHUNK, body.len())
+        let (used, made) = match try decoder.push_bounded(body[at..end], GZIP_OUT_STEP, mut out) {
+            .Ok(pair) => pair
+            .Err(err) => return .Some(err)
+        }
+        at += used
+        if made >= GZIP_OUT_STEP {
+            while true {
+                match try decoder.push_bounded(empty, GZIP_OUT_STEP, mut out) {
+                    .Ok((_, n)) => if n == 0 { break }
+                    .Err(err) => return .Some(err)
+                }
+            }
+        }
+    }
+    while true {
+        match try decoder.push_bounded(empty, GZIP_OUT_STEP, mut out) {
+            .Ok((_, n)) => if n == 0 { break }
+            .Err(err) => return .Some(err)
+        }
+    }
+    match try decoder.finish(mut out) {
+        .Ok(_) => .None
+        .Err(err) => .Some(err)
+    }
+}
+
+priv fn parse_partial_sitemap(text: str, xml: bool) -> Vec<SitemapItem> {
+    if xml {
+        match try parse_sitemap_xml(text) {
+            .Ok(items) => items
+            .Err(.Xml { items_read, .. }) => items_read
+            .Err(_) => []
+        }
+    } else {
+        // On a truncated/corrupt gzip plain-text stream, only complete newline-terminated lines are safe.
+        match std.bytes.rfind_byte(text, '\n') {
+            .Some(last_nl) => parse_sitemap_txt(text[0..last_nl].clone())
+            .None => []
+        }
+    }
+}
+
+/// Sniffs format, optionally gunzips up to `max_decompressed_bytes`, decodes lossy UTF-8, and parses.
+pub fn decode_sitemap(
+    body: [u8],
+    header_content_type: Option<str>,
+    url: str,
+    max_decompressed_bytes: u64 = DEFAULT_MAX_SITEMAP_BYTES,
+) -> Vec<SitemapItem> fails { SitemapParseError } {
+    let sniff_len = std.num.min(body.len(), SITEMAP_SNIFF_LEN)
+    let (format, _) = sitemap_format(body[0..sniff_len], header_content_type, url)?
+    if !format.gzip {
+        let text = std.text.from_utf8_lossy(body)
+        if format.xml {
+            return parse_sitemap_xml(text)?
+        }
+        return parse_sitemap_txt(text)
+    }
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_decompressed_bytes })
+    let out: Vec<u8> = []
+    if decompress_gzip_chunks(mut decoder, body, mut out) is .Some(err) {
+        let partial_text = std.text.from_utf8_lossy(out)
+        let items_read = parse_partial_sitemap(partial_text, format.xml)
+        fail SitemapParseError.Gzip { message: "$err", items_read }
+    }
+    let text = std.text.from_utf8_lossy(out)
+    if format.xml {
+        return parse_sitemap_xml(text)?
+    }
+    parse_sitemap_txt(text)
+}
