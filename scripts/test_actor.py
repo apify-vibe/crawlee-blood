@@ -31,7 +31,9 @@ class LocalActorTests(unittest.TestCase):
             env["APIFY_IS_AT_HOME"] = "1"
         if input_key is not None:
             env["ACTOR_INPUT_KEY"] = input_key
-        return subprocess.run(["/tmp/actor"], cwd=self.root, env=env, timeout=15).returncode
+        result = subprocess.run(["/tmp/actor"], cwd=self.root, env=env, timeout=15, stdout=subprocess.PIPE)
+        self.progress = result.stdout.decode().splitlines()
+        return result.returncode
 
     def assert_rows(self, expected):
         metadata = self.dataset / "__metadata__.json"
@@ -55,6 +57,12 @@ class LocalActorTests(unittest.TestCase):
                     expected.append({"url": origin + path, "title": html.unescape(title)})
                 self.input.write_text(json.dumps({"startUrls": urls}))
                 self.assertEqual(self.run_actor(), 0)
+                self.assertEqual(self.progress, [
+                    "Starting page crawl",
+                    *(f"Start URL: {origin}{path}" for path in paths),
+                    f"Items saved: {len(paths)}",
+                    "Done",
+                ])
                 self.assert_rows(expected)
                 self.assertEqual(site.hits, Counter(paths))
                 site.reset()
@@ -107,12 +115,13 @@ class LocalActorTests(unittest.TestCase):
             thread.start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}/start"
-                self.input.write_text(json.dumps({"startUrls": [{"url": url}]}))
+                self.input.write_text(json.dumps({"startUrls": [{"url": url + "?filter=blue#detail"}]}))
                 self.assertGreater(self.run_actor(), 0)
+                self.assertEqual(self.progress, ["Starting page crawl", f"Start URL: {url}", "Items saved: 0"])
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(calls, ["/start"])
+        self.assertEqual(calls, ["/start?filter=blue"])
         self.assert_rows([])
 
 

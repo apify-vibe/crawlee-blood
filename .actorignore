@@ -1,0 +1,9 @@
+# Apify CLI includes .actor/ automatically. Only add the manifests and production sources.
+*
+!/.dockerignore
+!/workspace.blood
+!/package.lock
+!/crawlee/*.blood
+!/crawlee/html/*.blood
+!/examples/package.blood
+!/examples/actor.blood
