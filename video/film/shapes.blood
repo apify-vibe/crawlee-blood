@@ -1,9 +1,12 @@
-/// Two takes without a solver. Every frame is a pure function of its number, so
+/// Three takes without a solver. Every frame is a pure function of its number, so
 /// several processes can share the work.
 namespace bloodshot.crawlee_blood
 
 pub const RUSH_FRAMES: u32 = 60u32
 pub const HERO_FRAMES: u32 = 210u32
+/// The calm pool: first the end of the pour, then the end card.
+pub const CALM_FRAMES: u32 = 28u32
+pub const POOL_FRAMES: u32 = 88u32
 /// Half the thickness of the standing logo.
 pub const HALF_DEPTH: f32 = 0.018
 pub const BEAT_FRAMES: u32 = 15u32
@@ -209,5 +212,47 @@ pub fn hero_mesh(frame: u32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
         nx: 208u32, ny: 312u32, nz: 40u32, lipschitz: 1.7
     })?
     bloodshot.sdf_recompute_normals(mut res.mesh, field, 0.0007)
+    move res.mesh
+}
+
+/// Blood at rest in the mould. A solver leaves bumps the size of its particles, and a mirror
+/// shows every one of them, so the calm surface is computed.
+priv struct Pool { time: f32, card: bool }
+
+/// One ring of waves that spreads from a point, in metres of height.
+priv fn ring_wave(x: f32, z: f32, cx: f32, cz: f32, t: f32, height: f32, fade: f32) -> f32 {
+    let r = std.f32.sqrt((x - cx) * (x - cx) + (z - cz) * (z - cz))
+    let front = ui.clamp01((0.235 * t + 0.012 - r) / 0.022)
+    height * std.f32.exp(-fade * t) * front * front * (3.0 - 2.0 * front) * std.f32.cos(r * 235.0 - t * 52.0) / (1.0 + r * 16.0)
+}
+
+impl bloodshot.SdfField for Pool {
+    fn dist(f: Pool, p: bloodshot.V3) -> f32 {
+        let side = logo2(p.x, -p.z) + 0.0003
+        if side > 0.012 { return side }
+        let top = 0.0222 + 0.00016 * std.f32.sin(p.x * 47.0 + p.z * 29.0 - f.time * 2.3)
+            + 0.00012 * std.f32.sin(p.z * 71.0 - p.x * 18.0 + f.time * 3.1)
+        if f.card {
+            top += ring_wave(p.x, p.z, -0.045, 0.045, f.time, 0.0017, 1.1)
+        } else {
+            for i in 0u32..JETS {
+                let c = jet_spot(i)
+                top += ring_wave(p.x, p.z, c.x, c.z, f.time + 0.55, 0.0013, 1.9)
+            }
+        }
+        // The edge climbs the wall a little, as real liquid does.
+        top += 0.0011 * std.f32.exp(std.num.min<f32>(side, 0.0) * 420.0)
+        bloodshot.sdf_smax_quad(std.num.max<f32>(side, p.y - top), 0.0125 - p.y, 0.001)
+    }
+}
+
+pub fn pool_mesh(frame: u32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let card = frame >= CALM_FRAMES
+    let field = Pool { card, time: (if card { frame - CALM_FRAMES } else { frame }).to_f32() / 30.0 }
+    let res = bloodshot.sdf_mesh_field(field, bloodshot.SdfGrid {
+        min: v(-0.170, 0.010, -0.160), max: v(0.170, 0.028, 0.160)
+        nx: 320u32, ny: 18u32, nz: 300u32, lipschitz: 1.8
+    })?
+    bloodshot.sdf_recompute_normals(mut res.mesh, field, 0.0005)
     move res.mesh
 }

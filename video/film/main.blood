@@ -5,7 +5,7 @@ priv fn number(args: Vec<str>, at: u64, fallback: u32) -> u32 {
     if args.len() > at { (std.num.parse_u64(args[at]) ?? fallback.to_u64()).to_u32() } else { fallback }
 }
 
-/// `sim TAKE [LIMIT]` runs a solver take, `sim rush|hero [PART PARTS]` a share of the others.
+/// `sim TAKE [LIMIT]` runs a solver take, `sim rush|hero|pool [PART PARTS]` a share of the others.
 priv fn sim_main(args: Vec<str>) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks
 } {
@@ -15,7 +15,7 @@ priv fn sim_main(args: Vec<str>) -> u8 needs {
         if worst > 0.12 { fail bloodshot.err(bloodshot.ErrorKind.Verify, "the logo shape is off") }
         if args.len() > 1 {
             let cache = bloodshot.AssetCache.from_env()
-            if args[1] == "rush" || args[1] == "hero" {
+            if args[1] == "rush" || args[1] == "hero" || args[1] == "pool" {
                 sculpt(cache, args[1], number(args, 2u64, 0u32), number(args, 3u64, 1u32))?
             } else {
                 simulate(cache, args[1], number(args, 2u64, 100000u32))?

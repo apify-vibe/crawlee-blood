@@ -3,7 +3,7 @@
 namespace bloodshot.crawlee_blood
 
 pub const DROP_FRAMES: u32 = 66u32
-pub const POUR_FRAMES: u32 = 120u32
+pub const POUR_FRAMES: u32 = 92u32
 pub const FALL_FRAMES: u32 = 30u32
 
 pub fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
@@ -12,7 +12,7 @@ pub fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
 pub const DROP_Y: f32 = 0.0185
 pub const DROP_R: f32 = 0.0092
 pub const DROP_SPEED: f32 = 2.9
-pub const DROP_DT: f32 = 0.0011
+pub const DROP_DT: f32 = 0.00068
 
 pub fn mesh_key(take: str, frame: u32) -> str { "$take-${frame}" }
 
@@ -27,7 +27,7 @@ priv fn blood(origin: bloodshot.V3, nx: u32, ny: u32, nz: u32, dx: f32) -> blood
     }
 }
 
-/// A drop hits a shallow pool. 1.1 ms of real time per film frame.
+/// A drop hits a shallow pool, 49 times slower than life.
 priv fn drop_world() -> bloodshot.LiquidWorld {
     let cfg = bloodshot.LiquidConfig {
         walls: bloodshot.LiquidWalls { neg_x: true }
@@ -56,7 +56,7 @@ priv fn drop_world() -> bloodshot.LiquidWorld {
 }
 
 /// The mould: a slab with the logo cut into it. The fluid side is positive.
-pub const MOULD_TOP: f32 = 0.018
+pub const MOULD_TOP: f32 = 0.025
 pub const MOULD_FLOOR: f32 = 0.004
 pub fn mould(p: bloodshot.V3) -> f32 {
     // The logo lies on the table with its top away from the camera.
@@ -65,8 +65,25 @@ pub fn mould(p: bloodshot.V3) -> f32 {
     std.num.max<f32>(cut, p.y - MOULD_TOP)
 }
 
+/// Three streams from above the picture, one beat apart. Each thins out at the end.
+pub const JETS: u32 = 3u32
+pub const JET_Y: f32 = 0.104
+pub fn jet_spot(i: u32) -> bloodshot.V3 {
+    if i == 0u32 { v(-0.062, JET_Y, 0.098) } else if i == 1u32 { v(0.098, JET_Y, 0.112) } else { v(-0.014, JET_Y, -0.028) }
+}
+pub fn jet_radius(i: u32, frame: u32) -> f32 {
+    if frame < i * 15u32 { return 0.0 }
+    let left = ui.clamp01((84.0 - frame.to_f32()) / 16.0)
+    0.0080 * std.f32.sqrt(left)
+}
+
 priv fn pour_world() -> bloodshot.LiquidWorld {
-    let cfg = bloodshot.LiquidConfig { ..blood(v(-0.17, 0.0, -0.16), 124u32, 62u32, 116u32, 0.00275) }
+    // Thicker than real blood, so that it folds and creeps instead of spraying.
+    let cfg = bloodshot.LiquidConfig {
+        viscosity: 0.11, max_viscosity_iters: 60u32, viscosity_tol: 1.0e-3
+        walls: bloodshot.LiquidWalls { neg_x: false, pos_x: false, neg_z: false, pos_z: false }
+        ..blood(v(-0.168, 0.0, -0.156), 112u32, 37u32, 104u32, 0.003)
+    }
     let w = bloodshot.LiquidWorld.new(cfg)
     let _ = w.push_collider(bloodshot.LiquidCollider {
         shape: .Sdf { sample: { p => mould(p) } }, friction: 0.12
@@ -105,6 +122,15 @@ priv fn save(
     cache: bloodshot.AssetCache, world: bloodshot.LiquidWorld, take: str, frame: u32, voxel: f32,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bloodshot.Error } {
     let parts = world.to_surface_particles(0.0)
+    if take == "pour" {
+        // Blood that lands beside the mould would hide the logo, so it isn't shown.
+        let kept: Vec<bloodshot.LiquidParticle> = []
+        for p in parts {
+            let outside = logo2(p.position.x, -p.position.z) > 0.0005
+            if !(outside && p.position.y < MOULD_TOP + 0.007) { kept.push(p) }
+        }
+        parts = move kept
+    }
     let surf = bloodshot.surface_liquid_par(parts.view_of(), bloodshot.LiquidSurfaceOptions {
         voxel_size: voxel, smooth_radius: voxel * 3.2, isolated_neighbors: 0u32, smooth_iters: 3u32
     }, 0u32)?
@@ -116,11 +142,11 @@ priv fn save(
 pub fn sculpt(
     cache: bloodshot.AssetCache, take: str, part: u32, parts: u32,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
-    let total = if take == "rush" { RUSH_FRAMES } else { HERO_FRAMES }
+    let total = if take == "rush" { RUSH_FRAMES } else if take == "pool" { POOL_FRAMES } else { HERO_FRAMES }
     let f = part
     while f < total {
         let t0 = std.sys.Clock.now()
-        let mesh = if take == "rush" { rush_mesh(f)? } else { hero_mesh(f)? }
+        let mesh = if take == "rush" { rush_mesh(f)? } else if take == "pool" { pool_mesh(f)? } else { hero_mesh(f)? }
         cache.put_mesh(mesh_key(take, f), mesh)?
         std.sys.Stdio.eprintln("$take $f: ${(std.sys.Clock.now() - t0) / 1_000_000} ms, ${mesh.indices.len() / 3} triangles")
         f += parts
@@ -133,22 +159,19 @@ pub fn simulate(
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
     let (world, total, dt, voxel) = match take {
         "drop" => (drop_world(), DROP_FRAMES, DROP_DT, 0.0011f32)
-        "pour" => (pour_world(), POUR_FRAMES, 0.0155f32, 0.0019f32)
-        "fall" => (fall_world(), FALL_FRAMES, 0.0062f32, 0.0028f32)
+        "pour" => (pour_world(), POUR_FRAMES, 0.0165f32, 0.0020f32)
+        "fall" => (fall_world(), FALL_FRAMES, 0.0050f32, 0.0028f32)
         _ => fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "unknown take '$take'")
     }
     let frames = std.num.min<u32>(total, limit)
     for f in 0u32..frames {
         let t0 = std.sys.Clock.now()
         if f > 0u32 {
-            if take == "pour" && f < 92u32 {
-                // Three streams start one beat apart.
-                let spots = [v(-0.055, 0.155, 0.085), v(0.085, 0.155, 0.100), v(0.0, 0.155, -0.060)]
-                for s in 0u32..3u32 {
-                    if f >= s * 15u32 {
-                        world.emit_jet(bloodshot.LiquidJet {
-                            origin: spots[s.to_u64()], radius: 0.0062, speed: 1.15, jitter: 0.2
-                        }, dt)
+            if take == "pour" {
+                for s in 0u32..JETS {
+                    let r = jet_radius(s, f)
+                    if r > 0.0014 {
+                        world.emit_jet(bloodshot.LiquidJet { origin: jet_spot(s), radius: r, speed: 0.95, jitter: 0.2 }, dt)
                     }
                 }
             }

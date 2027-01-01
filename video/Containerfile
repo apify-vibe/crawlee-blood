@@ -2,14 +2,16 @@
 # packages by snapshot, bloodshot by commit, and the other downloads by SHA-256.
 FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
+# Every package comes from this snapshot, the first one included. Plain HTTP is enough: apt checks
+# the signatures with the Debian key from the pinned base image, and has no CA certificates yet.
 ARG DEBIAN_SNAPSHOT=20261218T000000Z
 RUN set -eu; \
-    apt-get update; apt-get install -y --no-install-recommends ca-certificates; \
-    printf 'Types: deb\nURIs: https://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: https://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*; \
+    printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' \
         "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/debian.sources; \
     apt-get -o Acquire::Retries=5 update; \
     apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-        clang lld curl git unzip pkg-config glslc ffmpeg \
+        ca-certificates clang lld curl git unzip pkg-config glslc ffmpeg \
         libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
         libwayland-dev libxcb1-dev libxkbcommon-dev libfontconfig-dev libharfbuzz-dev \
         libfreetype-dev libfribidi-dev libicu-dev libglu1-mesa-dev libcairo2-dev libpng-dev zlib1g-dev \

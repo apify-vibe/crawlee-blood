@@ -8,6 +8,7 @@ pub const TEXT_FACE: u8 = 17u8
 // First frame of each part. 15 frames are a beat, 60 are a bar.
 pub const HIT: u32 = 60u32
 pub const POUR: u32 = 120u32
+pub const CALM: u32 = 212u32
 pub const RUSH: u32 = 240u32
 pub const LOGO: u32 = 300u32
 pub const MACRO: u32 = 330u32
@@ -20,11 +21,12 @@ pub const NAME: u32 = 540u32
 pub fn take_at(frame: u32) -> Option<(str, u32)> {
     if frame < HIT - 1u32 { .None }
     else if frame < POUR { .Some(("drop", frame + 1u32 - HIT)) }
-    else if frame < RUSH { .Some(("pour", frame - POUR)) }
+    else if frame < CALM { .Some(("pour", frame - POUR)) }
+    else if frame < RUSH { .Some(("pool", frame - CALM)) }
     else if frame < LOGO { .Some(("rush", frame - RUSH)) }
     else if frame < FALL { .Some(("hero", frame - LOGO)) }
     else if frame < NAME { .Some(("fall", frame - FALL)) }
-    else { .Some(("pour", POUR_FRAMES - 1u32)) }
+    else { .Some(("pool", CALM_FRAMES + frame - NAME)) }
 }
 
 priv const NO_MESH: bloodshot.MeshId = bloodshot.MeshId { index: 0xFFFF_FFFFu32 }
@@ -35,6 +37,7 @@ pub struct Film {
     priv body: Vec<bloodshot.MeshId>
     priv panel: bloodshot.MeshId
     priv ball: bloodshot.MeshId
+    priv rod: bloodshot.MeshId
     priv sea: bloodshot.MeshId
     priv sea_hole: bloodshot.MeshId
     priv slab: bloodshot.MeshId
@@ -58,8 +61,8 @@ impl bloodshot.SdfField for Slab {
 pub fn slab_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
     let field = Slab {}
     let res = bloodshot.sdf_mesh_field(field, bloodshot.SdfGrid {
-        min: v(-0.222, -0.003, -0.212), max: v(0.222, 0.022, 0.212)
-        nx: 444u32, ny: 25u32, nz: 424u32, lipschitz: 1.6
+        min: v(-0.222, -0.003, -0.212), max: v(0.222, 0.029, 0.212)
+        nx: 444u32, ny: 32u32, nz: 424u32, lipschitz: 1.6
     })?
     bloodshot.sdf_recompute_normals(mut res.mesh, field, 0.0004)
     move res.mesh
@@ -179,7 +182,7 @@ priv fn draw_drop(mut s: bloodshot.Scene3D, r: Film, frame: u32) {
 priv fn draw_pour(mut s: bloodshot.Scene3D, r: Film, frame: u32) {
     let f = (frame - POUR).to_f32()
     // Low across the slab first, straight above it when the logo is full.
-    let u = glide(f, 18.0, 108.0)
+    let u = glide(f, 30.0, 112.0)
     let angle = mixf(0.42, 1.515, u)
     let turn = mixf(0.62, 0.0, u)
     let far = mixf(0.46, 0.80, u)
@@ -188,11 +191,24 @@ priv fn draw_pour(mut s: bloodshot.Scene3D, r: Film, frame: u32) {
     let eye = aim.add(v(std.f32.sin(turn) * flat, std.f32.sin(angle) * far, std.f32.cos(turn) * flat))
     let cam = bloodshot.Camera3D.photograph(eye, aim, far, 0.024, 0.050, 9.0)
     s.begin(cam, trace(1.0, 16u32))
-    mould_set(mut s, r, frame, 1.0, 0.0)
+    // The simulated streams begin at JET_Y and fall 16 mm within the first frame.
+    // Above that they run straight up, past the lens.
+    for i in 0u32..JETS {
+        let wide = jet_radius(i, frame - POUR)
+        if wide > 0.0014 {
+            s.instance(r.rod, bloodshot.Transform3D {
+                x: v(wide * 0.86, 0.0, 0.0), y: v(0.0, 3.0, 0.0), z: v(0.0, 0.0, wide * 0.86), origin: jet_spot(i).add(v(0.0, 1.474, 0.0))
+            }, blood_look())
+        }
+    }
+    mould_set(mut s, r, frame, 1.0, 0.0, mixf(-1.5, -0.10, glide(f, 70.0, 124.0)))
 }
 
-/// Slab, table, liquid and lamps of the mould. `sweep` slides the key light along.
-priv fn mould_set(mut s: bloodshot.Scene3D, r: Film, frame: u32, power: f32, sweep: f32) {
+/// Slab, table, liquid and lamps of the mould. `sweep` slides the key light along. `glint` is where a
+/// slanted strip of light hangs above the camera. Calm blood shows it as a reflection.
+priv fn mould_set(mut s: bloodshot.Scene3D, r: Film, frame: u32, power: f32, sweep: f32, glint: f32) {
+    lamp(mut s, r, v(glint, 1.75, 0.35 * glint), v(0.55 * glint, 0.0, 0.0), 0.16, 1.60, v(3.4, 3.1, 3.0))
+    lamp(mut s, r, v(glint - 0.24, 1.75, 0.35 * glint), v(0.55 * glint - 0.13, 0.0, 0.0), 0.05, 1.60, v(0.9, 0.8, 0.8))
     s.instance(r.slab, bloodshot.Transform3D {}, stone_look())
     s.instance(r.table, bloodshot.Transform3D.at(v(0.0, -0.001, 0.0)), stone_look())
     show(mut s, r, frame)
@@ -264,8 +280,8 @@ priv fn draw_logo(mut s: bloodshot.Scene3D, r: Film, frame: u32) {
 priv fn draw_fall(mut s: bloodshot.Scene3D, r: Film, frame: u32) {
     let f = (frame - FALL).to_f32()
     let u = f / 30.0
-    let eye = v(0.05, -0.055 + 0.02 * u, 0.98 + 0.05 * u)
-    let aim = v(0.0, -0.055, 0.0)
+    let eye = v(0.05, -0.050 - 0.035 * u, 0.90 - 0.10 * u)
+    let aim = v(0.0, -0.045 - 0.045 * u, 0.0)
     s.begin(bloodshot.Camera3D.photograph(eye, aim, eye.z - HALF_DEPTH, 0.024, 0.045, 8.0), trace(1.0, 20u32))
     s.instance(r.table, bloodshot.Transform3D.at(v(0.0, FLOOR_Y, 0.0)), stone_look())
     show(mut s, r, frame)
@@ -280,7 +296,7 @@ priv fn draw_name(mut s: bloodshot.Scene3D, r: Film, frame: u32) {
     let aim = v(0.0, 0.012, 0.118)
     let eye = v(0.0, far, 0.128 + 0.012 * hit)
     s.begin(bloodshot.Camera3D.photograph(eye, aim, far, 0.024, 0.045, 11.0), trace(1.0, 20u32))
-    mould_set(mut s, r, frame, 0.80 + 0.5 * hit, 0.35 * f / 60.0)
+    mould_set(mut s, r, frame, 0.80 + 0.5 * hit, 0.35 * f / 60.0, -0.30 + 0.72 * f / 60.0)
 }
 
 // ── Type ────────────────────────────────────────────────────────────────────
@@ -303,7 +319,7 @@ priv const LINES: [Line; 17] = [
     Line { text: "0.22 s", size: 34.0, face: TITLE_FACE, wide: 0.0 }
     Line { text: "5.37 s", size: 34.0, face: TITLE_FACE, wide: 0.0 }
     Line { text: "10.24 s", size: 34.0, face: TITLE_FACE, wide: 0.0 }
-    Line { text: "Median of 5 runs. Small static pages, no network,", size: 16.0, face: TEXT_FACE, wide: 0.0 }
+    Line { text: "Median of 5 runs. Small static pages over loopback HTTP,", size: 16.0, face: TEXT_FACE, wide: 0.0 }
     Line { text: "one request at a time. BLOOD's HTML parser covers", size: 16.0, face: TEXT_FACE, wide: 0.0 }
     Line { text: "much less than the other two.", size: 16.0, face: TEXT_FACE, wide: 0.0 }
     Line { text: "CRAWLEE IN BLOOD", size: 104.0, face: TITLE_FACE, wide: 560.0 }
@@ -402,10 +418,6 @@ pub fn build_film(
         if (f.to_u32() >= POUR && f.to_u32() < RUSH) || f.to_u32() >= NAME { pour = true }
         if take_at(f.to_u32()) is .Some((take, n)) {
             let key = mesh_key(take, n)
-            if f.to_u32() > NAME && body[NAME.to_u64()].index != NO_MESH.index {
-                body[f] = body[NAME.to_u64()]
-                continue
-            }
             let .Some(mesh) = cache.mesh(key)? else {
                 fail bloodshot.err(bloodshot.ErrorKind.Cache, "no mesh '$key', run the simulations first")
             }
@@ -423,7 +435,7 @@ pub fn build_film(
     }
     let film = Film {
         body, widths, sizes
-        panel: g.add(bloodshot.Mesh3D.panel()), ball: g.add(bloodshot.Mesh3D.sphere(1.0, 4))
+        panel: g.add(bloodshot.Mesh3D.panel()), ball: g.add(bloodshot.Mesh3D.sphere(1.0, 4)), rod: g.add(bloodshot.Mesh3D.cylinder(1.0, 1.0, 40, false))
         sea: g.add(sea_mesh(0.0)), sea_hole: g.add(sea_mesh(POOL_CUT))
         slab: if pour { g.add(slab_mesh()?) } else { NO_MESH }
         table: g.add(sea_mesh(0.0))

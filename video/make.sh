@@ -15,8 +15,9 @@ cd /tmp
 # Bloodshot prints an xkbcommon warning per process, because the container has no keyboard layouts.
 quiet() { grep -v -e '^xkbcommon' -e '^$' || true; }
 
-# The simulated takes: name and number of frames. A solver take starts over if it was cut short.
-declare -A solver=([drop]=66 [pour]=120 [fall]=30) shaped=([rush]=60 [hero]=210)
+# These takes come from the liquid solver. One that was cut short starts over. The others, rush,
+# hero and pool, are computed frame by frame, so several processes share them.
+declare -A solver=([drop]=1 [pour]=1 [fall]=1)
 
 meshes() {
     local take pids=() p
@@ -43,9 +44,9 @@ meshes() {
 # Which take a frame shows. Keep in step with take_at in film.blood.
 take_of() {
     local f=$1
-    if ((f < 59)); then :; elif ((f < 120)); then echo drop; elif ((f < 240)); then echo pour
-    elif ((f < 300)); then echo rush; elif ((f < 510)); then echo hero; elif ((f < 540)); then echo fall
-    else echo pour; fi
+    if ((f < 59)); then :; elif ((f < 120)); then echo drop; elif ((f < 212)); then echo pour
+    elif ((f < 240)); then echo pool; elif ((f < 300)); then echo rush; elif ((f < 510)); then echo hero; elif ((f < 540)); then echo fall
+    else echo pool; fi
 }
 
 render() { # render FRAME...: one process, which loads only the meshes of its frames
@@ -82,7 +83,7 @@ fi
 start=$SECONDS
 echo "== simulations"
 meshes drop pour fall
-meshes rush hero
+meshes rush hero pool
 echo "== simulations: $((SECONDS - start)) s"
 
 echo "== frames"

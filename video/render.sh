@@ -3,7 +3,7 @@
 #
 #   video/render.sh              simulate, render and encode. Continues where it stopped
 #   video/render.sh still 72     only the given frames (0 to 599), as PNG in video/out/<id>/frames
-#   video/render.sh image        only build the image
+#   video/render.sh image        only build the image and print its ID
 #
 # CONTAINER_ENGINE=docker|podman picks the engine. Default: the first one that answers.
 # RENDER_CPUS=4 and RENDER_MEMORY=6g limit the container.
@@ -31,13 +31,17 @@ if [[ -z "$engine" ]]; then
 fi
 [[ -n "$engine" ]] || { echo "render.sh: neither podman nor docker answers" >&2; exit 69; }
 
-image=localhost/crawlee-blood-video
-"$engine" build -t "$image" -f Containerfile . >&2
+# Everything after the build uses the ID of this very image, never the tag, which another build may
+# move. The image holds the compiled film, so its ID also names the folder for frames and meshes.
+mkdir -p out
+idfile="$(mktemp out/image-id.XXXXXX)"
+trap 'rm -f "$idfile"' EXIT
+"$engine" build --iidfile "$idfile" -t localhost/crawlee-blood-video -f Containerfile . >&2
+image="$(cat "$idfile")"
+[[ "$image" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "render.sh: the build gave no image ID" >&2; exit 1; }
+id="${image#sha256:}"; id="${id:0:12}"
+echo "image $image"
 [[ "$mode" != image ]] || exit 0
-
-# Frames and meshes belong to one version of the film. A changed film gets a new folder.
-sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; }
-id="$(cat Containerfile make.sh film/*.blood fonts/*.ttf | sum | cut -c1-12)"
 mkdir -p "out/$id"
 
 user=(--user "$(id -u):$(id -g)")
