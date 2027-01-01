@@ -42,7 +42,8 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 def cell(seen):
     done = "<br>".join(f"`{line}`" for line in seen["result"]) or "no row, no failure"
     asked = "Requests" if re.search(r"\b(POST|PUT) ", seen["gets"]) else "GET"
-    return f"{done}<br>{asked} `{seen['gets']}`".replace("|", "\\|")
+    requests = f"{asked} `{seen['gets']}`" if seen["gets"] else "no request recorded"
+    return f"{done}<br>{requests}".replace("|", "\\|")
 
 
 def render(recorded):

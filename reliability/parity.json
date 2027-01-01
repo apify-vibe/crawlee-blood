@@ -39,7 +39,7 @@
    "gets": "a"
   },
   "verdict": "split",
-  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 401": {
   "blood": {
@@ -105,7 +105,7 @@
    "gets": "a"
   },
   "verdict": "split",
-  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 410": {
   "blood": {
@@ -127,7 +127,7 @@
    "gets": "a"
   },
   "verdict": "split",
-  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 418": {
   "blood": {
@@ -149,7 +149,7 @@
    "gets": "a"
   },
   "verdict": "split",
-  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "status 500": {
   "blood": {
@@ -233,7 +233,7 @@
    "gets": "a, b"
   },
   "verdict": "split",
-  "why": "Python fails every 4xx at once. BLOOD and JavaScript give the page to the handler."
+  "why": "Python fails a page with this status at once. BLOOD and JavaScript give the page to the handler."
  },
  "empty 200": {
   "blood": {
@@ -3495,6 +3495,6 @@
    "gets": "a (refused by the proxy)"
   },
   "verdict": "choice",
-  "why": "BLOOD takes a 407 as a proxy that refuses, and retries. With more proxies the retry would use another one. Python fails the request at once, like every 4xx. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page."
+  "why": "BLOOD takes a 407 as a proxy that refuses, and retries. Python failed after one request to the refusing proxy. This crawl has only one proxy, so it doesn't show whether a retry would use another. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page."
  }
 }
