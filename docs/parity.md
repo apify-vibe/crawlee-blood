@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 78 of 123 scenarios all three did the same.
-The other 45 are below.
+and Crawlee for JavaScript 3.18.4 (`CheerioCrawler`). In 82 of 123 scenarios all three did the same.
+The other 41 are below.
 
 Every crawler ran with its defaults, apart from one retry per request, a timeout of 2 seconds and a fixed concurrency:
 four for the scenarios that share a crawl, one for those that run alone (limits, order, 429 and robots.txt).
@@ -15,17 +15,6 @@ Read `a -> b 200 "T"` as: the request for `a` ended at `b` with status 200, and 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
 It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
-
-## Not built yet
-
-BLOOD lacks the feature. 4 scenarios.
-
-| Scenario | BLOOD | Python | JavaScript | Why |
-|---|---|---|---|---|
-| link: query in another order | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>`b?y=2&x=1 200 "B"`<br>GET `a, b?x=1&y=2, b?y=2&x=1` | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>GET `a, b?x=1&y=2` | `a 200 "A"`<br>`b?x=1&y=2 200 "B"`<br>GET `a, b?x=1&y=2` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
-| link: utm parameters | `a 200 "A"`<br>`b 200 "B"`<br>`b?utm_source=x 200 "B"`<br>GET `a, b, b?utm_source=x` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
-| link: empty query | `a 200 "A"`<br>`b 200 "B"`<br>`b? 200 "B"`<br>GET `a, b, b?` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
-| link: trailing slash | `a 200 "A"`<br>`b 200 "B"`<br>`b/ 200 "B"`<br>GET `a, b, b/` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once. |
 
 ## Different on purpose
 

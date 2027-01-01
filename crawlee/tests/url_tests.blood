@@ -1,0 +1,238 @@
+namespace crawlee.tests
+
+test "normalize_url lowercases scheme and host, strips default ports and userinfo, and trims whitespace" {
+    assert crawlee.normalize_url("HTTP://EXAMPLE.ORG/Path") == "http://example.org/Path"
+    assert crawlee.normalize_url("HTTP://EXAMPLE.ORG:80/Path/") == "http://example.org/Path"
+    assert crawlee.normalize_url("HTTPS://EXAMPLE.ORG:443/Path/") == "https://example.org/Path"
+    assert crawlee.normalize_url("https://example.org:8443/Path/") == "https://example.org:8443/Path"
+    assert crawlee.normalize_url("http://example.org:443/a") == "http://example.org:443/a"
+    assert crawlee.normalize_url("https://example.org:80/a") == "https://example.org:80/a"
+    assert crawlee.normalize_url("http://example.org:0/a/") == "http://example.org:0/a"
+    assert crawlee.normalize_url("http://[::1]:80/a/") == "http://[::1]/a"
+    assert crawlee.normalize_url("http://[2001:DB8::1]:8080/a/") == "http://[2001:db8::1]:8080/a"
+    assert crawlee.normalize_url("  https://EXAMPLE.ORG/a/  ") == "https://example.org/a"
+    assert crawlee.normalize_url("https://user:pass@EXAMPLE.ORG/a/") == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/a/../b/./c/") == "https://example.org/b/c"
+}
+
+test "normalize_url strips one trailing slash while preserving path case and escapes" {
+    assert crawlee.normalize_url("https://example.org") == "https://example.org"
+    assert crawlee.normalize_url("https://example.org/") == "https://example.org"
+    assert crawlee.normalize_url("https://example.org//") == "https://example.org/"
+    assert crawlee.normalize_url("https://example.org/a/") == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/a//") == "https://example.org/a/"
+    assert crawlee.normalize_url("https://example.org/a/b/") == "https://example.org/a/b"
+    assert crawlee.normalize_url("https://example.org/?a=1") == "https://example.org?a=1"
+    assert crawlee.normalize_url("https://example.org?a=1") == "https://example.org?a=1"
+    assert crawlee.normalize_url("https://example.org/%62") == "https://example.org/%62"
+    assert crawlee.normalize_url("https://example.org/%23") == "https://example.org/%23"
+    assert crawlee.normalize_url("https://example.org/a/%2F/") == "https://example.org/a/%2F"
+    assert crawlee.normalize_url("https://example.org/český/") == "https://example.org/%C4%8Desk%C3%BD"
+    assert crawlee.normalize_url("https://example.org/B") != crawlee.normalize_url("https://example.org/b")
+    assert crawlee.normalize_url("https://example.org/%62") != crawlee.normalize_url("https://example.org/b")
+}
+
+test "normalize_url filters utm_ params, drops empty queries, sorts params and handles form encoding" {
+    assert crawlee.normalize_url("https://example.org/a?") == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/a?&&&") == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/a?utm_source=x") == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/a?utm_source=x&b=2&a=1&utm_medium=y&utm_=1")
+        == "https://example.org/a?a=1&b=2"
+    assert crawlee.normalize_url("https://example.org/a?%75tm_source=x&a=2") == "https://example.org/a?a=2"
+    assert crawlee.normalize_url("https://example.org/a?utm=1&a=2") == "https://example.org/a?a=2&utm=1"
+    assert crawlee.normalize_url("https://example.org/a?UTM_SOURCE=x&a=1") == "https://example.org/a?UTM_SOURCE=x&a=1"
+
+    // Sorting by key and value while preserving duplicates.
+    assert crawlee.normalize_url("https://example.org/a?y=2&x=1") == "https://example.org/a?x=1&y=2"
+    assert crawlee.normalize_url("https://example.org/a?b=2&a=2&a=1") == "https://example.org/a?a=1&a=2&b=2"
+    assert crawlee.normalize_url("https://example.org/a?b=2&a=1&a=2") == "https://example.org/a?a=1&a=2&b=2"
+    assert crawlee.normalize_url("https://example.org/a?a=1&a=1") == "https://example.org/a?a=1&a=1"
+
+    // Flag parameters, empty keys, redundant ampersands and form encoding.
+    assert crawlee.normalize_url("https://example.org/a?flag&other=1") == "https://example.org/a?flag=&other=1"
+    assert crawlee.normalize_url("https://example.org/a?flag=&other=1") == "https://example.org/a?flag=&other=1"
+    assert crawlee.normalize_url("https://example.org/a?=1&b=2") == "https://example.org/a?=1&b=2"
+    assert crawlee.normalize_url("https://example.org/a?x=1&&y=2") == "https://example.org/a?x=1&y=2"
+    assert crawlee.normalize_url("https://example.org/a?x=hello%20world&y=a+b")
+        == "https://example.org/a?x=hello+world&y=a+b"
+    assert crawlee.normalize_url("https://example.org/a?k=v+1&m=v%2B1") == "https://example.org/a?k=v+1&m=v%2B1"
+    assert crawlee.normalize_url("https://example.org/a?q=%62") == "https://example.org/a?q=b"
+    assert crawlee.normalize_url("https://example.org/a?a=b=c&z=1") == "https://example.org/a?a=b%3Dc&z=1"
+    assert crawlee.normalize_url("https://example.org/a?q=český") == "https://example.org/a?q=%C4%8Desk%C3%BD"
+
+    // Malformed percent-escapes and invalid UTF-8 bytes in query strings never fail.
+    assert crawlee.normalize_url("https://example.org/a?x=%ZZ&b=1") == "https://example.org/a?b=1&x=%25ZZ"
+    assert crawlee.normalize_url("https://example.org/a?x=%FF&b=1") == "https://example.org/a?b=1&x=%EF%BF%BD"
+    assert crawlee.normalize_url("https://example.org/a?x=%2&b=1") == "https://example.org/a?b=1&x=%252"
+}
+
+test "normalize_url and Request.new handle fragments and keep_url_fragment" {
+    assert crawlee.normalize_url("https://example.org/a/#frag") == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/a/#frag", true) == "https://example.org/a#frag"
+    assert crawlee.normalize_url("https://example.org/a#", true) == "https://example.org/a"
+    assert crawlee.normalize_url("https://example.org/?utm_source=x#frag") == "https://example.org"
+    assert crawlee.normalize_url("https://example.org/?utm_source=x#frag", true) == "https://example.org#frag"
+    assert crawlee.normalize_url("https://example.org/a?#frag", true) == "https://example.org/a#frag"
+
+    let raw = "HTTPS://EXAMPLE.ORG:443/Items/?b=2&utm_source=news&a=1#section"
+    let default_req = crawlee.Request.new(raw)
+    assert default_req.url == raw
+    assert default_req.unique_key == "https://example.org/Items?a=1&b=2"
+    assert default_req.unique_key == crawlee.compute_unique_key(raw)
+
+    let kept_req = crawlee.Request.new(raw, true)
+    assert kept_req.url == raw
+    assert kept_req.unique_key == "https://example.org/Items?a=1&b=2#section"
+    assert kept_req.unique_key == crawlee.compute_unique_key(raw, true)
+
+    let custom = crawlee.Request.with_key(raw, "HTTPS://EXAMPLE.ORG/Items/?utm_source=keep#custom")
+    assert custom.url == raw
+    assert custom.unique_key == "HTTPS://EXAMPLE.ORG/Items/?utm_source=keep#custom"
+}
+
+test "normalize_url falls back safely for non-HTTP and invalid URLs" {
+    assert crawlee.normalize_url("mailto:User@Example.org#frag") == "mailto:User@Example.org"
+    assert crawlee.normalize_url("mailto:User@Example.org#frag", true) == "mailto:User@Example.org#frag"
+    assert crawlee.normalize_url("ftp://EXAMPLE.ORG/a/#frag") == "ftp://EXAMPLE.ORG/a/"
+    assert crawlee.normalize_url("ftp://EXAMPLE.ORG/a/#frag", true) == "ftp://EXAMPLE.ORG/a/#frag"
+    assert crawlee.normalize_url("data:text/plain,hello#part") == "data:text/plain,hello"
+    assert crawlee.normalize_url("not a url#frag") == "not a url"
+    assert crawlee.normalize_url("not a url#frag", true) == "not a url#frag"
+    assert crawlee.normalize_url("http://[bad#frag") == "http://[bad"
+    assert crawlee.normalize_url("http://") == "http://"
+    assert crawlee.normalize_url("") == ""
+}
+
+priv fn dedup_server_reply(path: str, site: str) -> str {
+    let body = if path.starts_with("/start") {
+        let links = [
+            "/item?x=1&amp;y=2",
+            "/item?y=2&amp;x=1",
+            "/item?utm_source=mail&amp;y=2&amp;x=1&amp;utm_medium=cpc",
+            "/clean",
+            "/clean/",
+            "/clean?",
+            "/clean?utm_campaign=launch",
+            "/clean#one",
+            "/clean/#two",
+            "${site.replace("http://", "HTTP://")}/clean/",
+            "/Case",
+            "/case",
+            "/%62",
+            "/b",
+        ]
+        let anchors = ""
+        for href in links { anchors.push("<a href='$href'>link</a>") }
+        "<title>Start</title>$anchors"
+    } else {
+        "<title>Page $path</title>"
+    }
+    http_reply("200 OK", "text/html; charset=utf-8", body)
+}
+
+priv fn serve_dedup_site(listener: std.os.Fd, site: str) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    let is_stopped = false
+    while !is_stopped {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        is_stopped = path == "/stop"
+        std.sys.Net.send(peer, dedup_server_reply(path, site))?
+        if !is_stopped { hits.push(path) }
+    }
+    hits
+}
+
+priv fn record_request_and_follow(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(std.json.Value.Str("${request.url}|${request.unique_key}"))
+    let _ = context.enqueue_links()
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler deduplicates normalized-equivalent links and preserves Request.url" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let site = "http://127.0.0.1:$port"
+
+        let context = crawlee.Context.new()
+        // Seed variants of /start with trailing slash, utm_, empty query, uppercase scheme, and fragment.
+        let added = context.add_requests([
+            crawlee.Request.new("$site/start?utm_source=seed#intro"),
+            crawlee.Request.new("$site/start/"),
+            crawlee.Request.new("$site/start?"),
+            crawlee.Request.new("HTTP://127.0.0.1:$port/start#other"),
+        ])
+        assert added == 1
+
+        let crawler = local_crawler(record_request_and_follow)
+        let (stats, hits) = scope {
+            let server = fork { serve_dedup_site(listener, site)? }
+            let stats = crawler.run(mut context)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            (stats, hits)
+        }
+
+        // Only 7 distinct pages should be fetched: /start?utm_source=seed, /item?x=1&y=2, /clean, /Case, /case, /%62, /b.
+        assert stats.requests_finished == 7
+        assert stats.requests_failed == 0
+        assert hits == ["/start?utm_source=seed", "/item?x=1&y=2", "/clean", "/Case", "/case", "/%62", "/b"]
+
+        // First seed keeps its exact original Request.url while using the normalized unique_key.
+        let rows = [item.as_str() ?? "" for item in context.dataset.get_data()]
+        assert rows[0] == "$site/start?utm_source=seed#intro|$site/start"
+        assert rows[1] == "$site/item?x=1&y=2|$site/item?x=1&y=2"
+        assert rows[2] == "$site/clean|$site/clean"
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpCrawler honors Request.with_key overrides and keep_url_fragment seeds" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        let context = crawlee.Context.new()
+        let added = context.add_requests([
+            // with_key overrides bypass URL normalization so both requests run.
+            crawlee.Request.with_key("$site/override", "custom:first"),
+            crawlee.Request.with_key("$site/override/?utm_source=x", "custom:second"),
+            // keep_url_fragment distinguishes #tab1 from #tab2 while still normalizing query/slash/utm.
+            crawlee.Request.new("$site/tabs#tab1", true),
+            crawlee.Request.new("$site/tabs/?utm_source=dup#tab1", true),
+            crawlee.Request.new("$site/tabs#tab2", true),
+        ])
+        assert added == 4
+
+        let crawler = local_crawler(record_request_and_follow)
+        let (stats, hits) = scope {
+            let server = fork { serve_dedup_site(listener, site)? }
+            let stats = crawler.run(mut context)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            (stats, hits)
+        }
+
+        assert stats.requests_finished == 4
+        assert stats.requests_failed == 0
+        assert hits == ["/override", "/override/?utm_source=x", "/tabs", "/tabs"]
+
+        let rows = [item.as_str() ?? "" for item in context.dataset.get_data()]
+        assert rows == [
+            "$site/override|custom:first",
+            "$site/override/?utm_source=x|custom:second",
+            "$site/tabs#tab1|$site/tabs#tab1",
+            "$site/tabs#tab2|$site/tabs#tab2",
+        ]
+    }
+}

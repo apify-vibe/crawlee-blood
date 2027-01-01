@@ -27,11 +27,9 @@ priv fn empty_user_data() -> std.json.Value {
     data.finish()
 }
 
-/// Keep the URL intact, but deduplicate links to different fragments of one page.
-pub fn Request.new(url: str) -> Request {
-    let bytes: [u8] = url
-    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
-    Request { url: url.clone(), unique_key: url[0..end].clone() }
+/// Keep the URL intact, and compute a normalized deduplication key (dropping fragments by default).
+pub fn Request.new(url: str, keep_url_fragment: bool = false) -> Request {
+    Request { url: url.clone(), unique_key: compute_unique_key(url, keep_url_fragment) }
 }
 
 pub fn Request.with_key(url: str, unique_key: str) -> Request {

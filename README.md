@@ -62,7 +62,13 @@ for link discovery, JavaScript rendering, and queue receipts with optional event
 
 ## What works
 
-- `BasicCrawler` processes a FIFO queue with duplicate filtering, label routing,
+- `BasicCrawler` processes a FIFO queue with normalized URL deduplication (`Request.new`
+  normalizes HTTP(S) keys via `normalize_url` and `compute_unique_key`, dropping fragments,
+  default ports, trailing slashes, empty queries and `utm_*` parameters and sorting remaining
+  query parameters while keeping `Request.url` intact; pass `keep_url_fragment: true` to
+  distinguish fragments or `Request.with_key` for an exact custom key; upgrading an existing
+  persisted queue can revisit a URL once if its old raw key differs from the normalized key,
+  while explicit keys stay unchanged), label routing,
   retries, failure callbacks, and crawl statistics.
 - `HttpCrawler` supports custom HTTP requests, redirects, and same-host link discovery. It runs
   sequentially by default. `run_concurrent` fetches and parses in batches of
@@ -735,10 +741,9 @@ Chromium tab and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
-This port lacks adaptive crawling. Links that differ only in
-query order, `utm_` parameters or a trailing slash are fetched more than once.
-See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates,
-and [how the behavior differs](docs/parity.md) from Crawlee for Python and JavaScript.
+This port lacks adaptive crawling. See the [comparison with Crawlee for Rust](docs/gaps.md)
+for priorities and estimates, and [how the behavior differs](docs/parity.md) from Crawlee
+for Python and JavaScript.
 
 ## Local crawl benchmarks
 

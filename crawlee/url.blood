@@ -1,0 +1,138 @@
+namespace crawlee
+
+priv struct QueryEntry {
+    key: str
+    value: str
+}
+
+/// Normalizes an HTTP(S) URL for request deduplication, matching Crawlee's `normalizeUrl`:
+/// - Trims surrounding whitespace.
+/// - Lowercases scheme and host (including IPv6 and IDNA) and strips default ports (`:80` for
+///   `http`, `:443` for `https`) and userinfo.
+/// - Removes one trailing `/` from the path (including root `/` to empty path).
+/// - Drops `utm_*` query parameters, removes an empty `?`, sorts remaining parameters by
+///   `(key, value)` while preserving duplicates, and re-encodes them as
+///   `application/x-www-form-urlencoded`.
+/// - Drops `#fragment` unless `keep_url_fragment` is true (a bare `#` is always dropped).
+///
+/// Non-HTTP(S) and invalid URLs are returned intact (minus `#...` when `keep_url_fragment` is
+/// false).
+pub fn normalize_url(url: str, keep_url_fragment: bool = false) -> str {
+    let trimmed = url.trim()
+    let parsed = match try std.url.parse(trimmed) {
+        .Ok(u) => u
+        .Err(_) => return fallback_key(url, keep_url_fragment)
+    }
+    if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty() {
+        return fallback_key(url, keep_url_fragment)
+    }
+    let out = ""
+    out.reserve(trimmed.len())
+    out.push(parsed.scheme)
+    out.push("://")
+    out.push(parsed.host)
+    if parsed.port is .Some(port) {
+        out.push(":")
+        out.push("$port")
+    }
+    let path_end = if parsed.path.ends_with("/") { parsed.path.len() - 1 } else { parsed.path.len() }
+    out.push(parsed.path[0..path_end])
+    if parsed.query is .Some(raw_query) && !raw_query.is_empty() {
+        let params = parse_and_filter_query(raw_query)
+        if !params.is_empty() {
+            params.sort_by { a, b =>
+                match std.Ord.cmp(a.key, b.key) {
+                    .Equal => std.Ord.cmp(a.value, b.value)
+                    other => other
+                }
+            }
+            out.push("?")
+            for i in 0..params.len() {
+                if i > 0 { out.push("&") }
+                std.url.push_query(mut out, params[i].key, params[i].value, .Form)
+            }
+        }
+    }
+    if keep_url_fragment {
+        if parsed.fragment is .Some(frag) && !frag.is_empty() {
+            out.push("#")
+            out.push(frag)
+        }
+    }
+    out
+}
+
+/// Computes the default deduplication key for `url`.
+pub fn compute_unique_key(url: str, keep_url_fragment: bool = false) -> str {
+    normalize_url(url, keep_url_fragment)
+}
+
+priv fn fallback_key(url: str, keep_url_fragment: bool) -> str {
+    if keep_url_fragment { return url.clone() }
+    let bytes: [u8] = url
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '#')
+    url[0..end].clone()
+}
+
+priv fn parse_and_filter_query(raw_query: str) -> Vec<QueryEntry> {
+    let bytes: [u8] = raw_query
+    let n = bytes.len()
+    let params: Vec<QueryEntry> = []
+    let at: u64 = 0
+    while at < n {
+        let amp = std.bytes.find_byte(bytes, at, n, '&')
+        if amp > at {
+            let eq = std.bytes.find_byte(bytes, at, amp, '=')
+            let key = decode_form_lossy(raw_query, at, eq)
+            if !key.starts_with("utm_") {
+                let value = if eq < amp { decode_form_lossy(raw_query, eq + 1, amp) } else { "" }
+                params.push(QueryEntry { key, value })
+            }
+        }
+        if amp >= n { break }
+        at = amp + 1
+    }
+    params
+}
+
+/// Decodes an `application/x-www-form-urlencoded` key or value following WHATWG `URLSearchParams`:
+/// `+` becomes space, valid `%HH` becomes its byte, malformed `%` stays literal, and invalid UTF-8
+/// sequences become U+FFFD.
+priv fn decode_form_lossy(raw: str, start: u64, end: u64) -> str {
+    let bytes: [u8] = raw
+    let has_special = for i in start..end {
+        if bytes[i] == '+' || bytes[i] == '%' { break true }
+    } else { false }
+    if !has_special { return raw[start..end].clone() }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < end {
+            match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                }
+                _ => {
+                    out.push_byte('%')
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}

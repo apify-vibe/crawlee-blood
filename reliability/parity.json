@@ -1500,10 +1500,9 @@
   "blood": {
    "result": [
     "a 200 \"A\"",
-    "b?x=1&y=2 200 \"B\"",
-    "b?y=2&x=1 200 \"B\""
+    "b?x=1&y=2 200 \"B\""
    ],
-   "gets": "a, b?x=1&y=2, b?y=2&x=1"
+   "gets": "a, b?x=1&y=2"
   },
   "python": {
    "result": [
@@ -1518,18 +1517,15 @@
     "b?x=1&y=2 200 \"B\""
    ],
    "gets": "a, b?x=1&y=2"
-  },
-  "verdict": "missing",
-  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+  }
  },
  "link: utm parameters": {
   "blood": {
    "result": [
     "a 200 \"A\"",
-    "b 200 \"B\"",
-    "b?utm_source=x 200 \"B\""
+    "b 200 \"B\""
    ],
-   "gets": "a, b, b?utm_source=x"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -1544,18 +1540,15 @@
     "b 200 \"B\""
    ],
    "gets": "a, b"
-  },
-  "verdict": "missing",
-  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+  }
  },
  "link: empty query": {
   "blood": {
    "result": [
     "a 200 \"A\"",
-    "b 200 \"B\"",
-    "b? 200 \"B\""
+    "b 200 \"B\""
    ],
-   "gets": "a, b, b?"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -1570,18 +1563,15 @@
     "b 200 \"B\""
    ],
    "gets": "a, b"
-  },
-  "verdict": "missing",
-  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+  }
  },
  "link: trailing slash": {
   "blood": {
    "result": [
     "a 200 \"A\"",
-    "b 200 \"B\"",
-    "b/ 200 \"B\""
+    "b 200 \"B\""
    ],
-   "gets": "a, b, b/"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -1596,9 +1586,7 @@
     "b 200 \"B\""
    ],
    "gets": "a, b"
-  },
-  "verdict": "missing",
-  "why": "BLOOD's default key is the URL without its fragment. Both Crawlees also sort the query, and drop `utm_` parameters, an empty query and a trailing slash. BLOOD fetches such a page more than once."
+  }
  },
  "link: upper and lower case": {
   "blood": {
