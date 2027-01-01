@@ -1,0 +1,112 @@
+namespace crawlee.tests
+
+/// Reuse the linked site and its /old redirect, but serve a policy on this port.
+priv fn serve_robots_site(listener: std.os.Fd, policy: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let request = head.to_str() ?? ""
+        let words = request.split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        if path == "/stop" {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))?
+            break
+        }
+        if !std.text.ascii_lower_str(request).contains("\r\nuser-agent: crawleeblood") {
+            hits.push("unexpected user agent")
+        }
+        if path == "/robots.txt" {
+            std.sys.Net.send(peer, policy)?
+        } else {
+            std.sys.Net.send(peer, site_response(path, hits))?
+        }
+        hits.push(move path)
+    }
+    hits
+}
+
+/// The two origins differ only by port. The second site's robots.txt returns 404.
+priv fn crawl_with_robots(policy: str, parallel: bool) -> (SiteCrawl, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move second)
+    let a = "http://127.0.0.1:${std.sys.Net.local_port(first)?}"
+    let b = "http://127.0.0.1:${std.sys.Net.local_port(second)?}"
+    let urls = ["$a/data", "$a/page/0", "$a/old", "$b/data", "$b/missing"]
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new(url) for url in urls])
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_and_follow)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        respect_robots_txt: true, client: LOCAL, timeout_ms: 2000
+    })
+    crawler.on_failed(note_failure)
+    scope {
+        let restricted = fork { serve_robots_site(first, policy)? }
+        let open_site = fork { serve_site(second)? }
+        let stats = if parallel { crawler.run_concurrent(mut context, 4) } else { crawler.run(mut context) }
+        let stop_a = try crawlee.fetch("$a/stop", 2000, LOCAL)
+        let stop_b = try crawlee.fetch("$b/stop", 2000, LOCAL)
+        let paths = restricted.join()
+        let other_hits = open_site.join()?
+        let hits = paths?
+        let _ = stop_a?
+        let _ = stop_b?
+        (SiteCrawl { context, stats, hits }, other_hits)
+    }
+}
+
+@timeout(ms: 20000)
+test "robots rules skip a seed, a discovered link and a redirect target before fetching them" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let rules = "User-agent: CrawleeBlood\nDisallow: /data\nDisallow: /page/1\nDisallow: /page/7\n"
+        for parallel in [false, true] {
+            let (crawl, other) = crawl_with_robots(http_reply("200 OK", "text/plain", rules), parallel)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 3, requests_skipped: 3 }
+            assert recorded(crawl.context) == ["200 Page 0", "200 no title", "404 Nothing here"]
+            // Each origin must fetch its own policy once, before any pages, even across batches.
+            assert crawl.hits.len() == 3 && crawl.hits[0] == "/robots.txt"
+            assert other.len() == 3 && other[0] == "/robots.txt"
+            crawl.hits.sort()
+            other.sort()
+            assert crawl.hits == ["/old", "/page/0", "/robots.txt"]
+            assert other == ["/data", "/missing", "/robots.txt"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a 429 or 503 on robots.txt denies that origin while a 404 allows the other" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for status in ["503 Service Unavailable", "429 Too Many Requests"] {
+            let (crawl, other) = crawl_with_robots(http_reply(status, "text/plain", "later"), false)?
+            assert crawl.hits == ["/robots.txt"]
+            assert other == ["/robots.txt", "/data", "/missing"]
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 3 }
+            assert recorded(crawl.context) == ["200 no title", "404 Nothing here"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "robots allows a redirect and passes the destination URL to the handler" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_body)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            respect_robots_txt: true, client: LOCAL, timeout_ms: 2000
+        })
+        let crawl = crawl_site(crawler, ["/old"])?
+        assert crawl.hits == ["/robots.txt", "/old", "/page/7"]
+        assert recorded(crawl.context)[0] == "7"
+    }
+}

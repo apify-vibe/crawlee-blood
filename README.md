@@ -55,6 +55,19 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
   `load` explicitly. Use a dedicated storage directory because saving replaces
   the previous dataset and queue files.
 
+### Respect robots.txt
+
+Set `respect_robots_txt: true` in `HttpCrawlerOptions` to check seeds,
+discovered links and each redirect target. The crawler sends `CrawleeBlood`
+as its user agent and uses matching groups or the `*` fallback. The longest
+matching path rule wins, with `Allow` breaking ties. The cache lasts for
+one run, up to 24 hours per origin (scheme, host and port).
+
+If the robots file returns 404 or another 4xx except 429, the crawl proceeds.
+On 429, 5xx or a failed lookup, the crawler skips that origin. Skipped
+requests count toward `requests_skipped` and trigger no handlers or retries.
+The option defaults to off and applies only to `HttpCrawler`.
+
 ## Limits
 
 The HTML parser follows the WHATWG tree construction rules, with scripting off.
@@ -73,7 +86,7 @@ unsupported. `:nth-child()` slows down with thousands of siblings.
 HTTP assumes UTF-8 and doesn't decompress responses. `BrowserCrawler` reuses one
 Chromium tab and passes rendered body text to the handler. A URL or text over 1 MiB fails.
 
-This port lacks session pools, proxies, robots.txt handling, sitemaps,
+This port lacks session pools, proxies, sitemaps,
 throttling, autoscaling, adaptive crawling, and automatic crawl recovery.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
@@ -88,7 +101,8 @@ client CPU time and peak memory in all four comparisons.
 1.60 seconds. The ranges overlap (1.55–1.60 seconds at one, 1.55–1.62 at four).
 Client CPU time rose from 0.52 to 0.78 seconds and peak RSS from 9.54 to
 11.67 MiB. JavaScript and Python both finished the 10,000 pages sooner at four.
-BLOOD waits for each batch to finish before running its handlers.
+BLOOD waits for each batch to finish before running its handlers. We didn't
+measure what caused the flat result at four concurrent requests.
 
 All 60 runs at `8a79a74` returned the expected URL, name and price with one GET
 per page. Both limits used identical HTML for each size. Each cell shows the

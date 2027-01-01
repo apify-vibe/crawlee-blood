@@ -18,6 +18,8 @@ pub struct CrawlerOptions {
 pub struct CrawlStats {
     pub requests_finished: u64 = 0
     pub requests_failed: u64 = 0
+    /// Requests excluded by crawl policy, without retries or a failed handler.
+    pub requests_skipped: u64 = 0
     pub retries: u64 = 0
 }
 

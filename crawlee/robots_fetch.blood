@@ -1,0 +1,115 @@
+namespace crawlee
+
+priv const ROBOTS_AGENT: str = "CrawleeBlood"
+priv const ROBOTS_TTL_NS: u64 = 86_400_000_000_000
+
+priv struct CachedRobots {
+    fetched: u64
+    /// None means the server was unreachable. An empty set of rules allows all paths.
+    rules: Option<RobotsRules>
+}
+
+priv fn identified_get(url: str, timeout_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        .with_header("User-Agent", ROBOTS_AGENT)?
+}
+
+/// RFC 9309 section 2.3. Apply a redirected policy to the original origin.
+/// Treat rate limiting as temporary unavailability and skip that origin too.
+priv fn read_policy(origin: str, config: HttpCrawlerOptions) -> Option<RobotsRules>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let .Ok(request) = try identified_get("$origin/robots.txt", config.timeout_ms) else { return .None }
+    let result = provide { tls.Unaudited, http.ClientFetch(config.client) } {
+        try http.execute_with_redirects(request, http.RedirectConfig { max_redirects: config.max_redirects })
+    }
+    let .Ok(response) = result else { return .None }
+    if response.is_ok() {
+        return .Some(parse_robots(std.text.from_utf8_lossy(response.body), ROBOTS_AGENT))
+    }
+    if response.status >= 400 && response.status < 500 && response.status != 429 { return .Some(RobotsRules {}) }
+    .None
+}
+
+priv fn check_policy(url: http.Url, config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let origin = http.origin(url)
+    let now = std.sys.Clock.now()
+    if cache.get_view_str(origin) is .Some(entry) && now - entry.fetched < ROBOTS_TTL_NS {
+        let .Some(rules) = entry.rules else { return false }
+        return robots_allowed(rules, url.target)
+    }
+    let policy = read_policy(origin, config)
+    let allowed = policy is .Some(rules) && robots_allowed(rules, url.target)
+    cache.insert(origin, CachedRobots { fetched: now, rules: policy })
+    allowed
+}
+
+priv enum PageHop {
+    Page(Page)
+    Redirect(str)
+}
+
+/// Fetch one hop so the next URL goes back through the same policy check.
+priv fn page_hop(url: http.Url, config: HttpCrawlerOptions, hops: u32) -> PageHop
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let address = http.url_text(url)
+    let request = identified_get(address, config.timeout_ms) catch {
+        _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
+    }
+    let response = provide { tls.Unaudited, http.ClientFetch(config.client) } {
+        http.Client.execute(request) catch { error => fail RouteError.HandlerFailed { message: "$error" } }
+    }
+    if http.is_redirect(response.status) && response.headers.contains("Location") {
+        let locations = response.headers.get_all("Location")
+        if locations.len() != 1 || hops >= config.max_redirects {
+            fail RouteError.HandlerFailed { message: "Invalid redirect or redirect limit reached" }
+        }
+        let next = http.redirect_next_request(response.status, url.scheme, url.host, url.port, locations[0], move request) catch {
+            error => fail RouteError.HandlerFailed { message: "$error" }
+        }
+        if next is .Some(target) { return .Redirect(target.url.clone()) }
+    }
+    .Page(page_from_response(address, response)?)
+}
+
+/// Resolve policies on the caller before releasing workers. Only redirects
+/// re-enter the loop. Each result keeps its original position for dispatch.
+priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
+    -> Vec<Option<Result<Page, RouteError>>>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let pages: Vec<Option<Result<Page, RouteError>>> = [.None for _ in 0..batch.len()]
+    let pending = [(i, batch[i].url.clone()) for i in 0..batch.len()]
+    let hops: u32 = 0
+    while !pending.is_empty() {
+        let allowed: Vec<(u64, http.Url)> = []
+        for (i, address) in pending {
+            let .Ok(url) = try http.parse_url(address) else {
+                pages[i] = .Some(.Err(.HandlerFailed { message: "Invalid HTTP URL" }))
+                continue
+            }
+            if check_policy(url, config, mut cache) { allowed.push((i, url)) }
+        }
+        if allowed.is_empty() { break }
+        let replies = std.tasks.for_n_bounded<Result<PageHop, RouteError>>(allowed.len(), allowed.len()) { j =>
+            try page_hop(allowed[j].1, config, hops)
+        }
+        pending = []
+        let j: u64 = 0
+        for reply in move replies {
+            let i = allowed[j].0
+            match move reply {
+                .Err(error) => pages[i] = .Some(.Err(error))
+                .Ok(.Page(page)) => pages[i] = .Some(.Ok(page))
+                .Ok(.Redirect(address)) => pending.push((i, address))
+            }
+            j += 1
+        }
+        if !pending.is_empty() { hops += 1 }
+    }
+    pages
+}

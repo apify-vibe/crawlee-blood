@@ -1,0 +1,91 @@
+namespace crawlee
+
+test "robots merges exact groups and ignores wildcard groups before and after them" {
+    let rules = parse_robots("""
+        Disallow: /orphan
+        User-agent: *
+        Disallow: /first
+        User-agent: Other
+        User-agent: MyBot
+        Disallow: /private
+        Sitemap: https://example.org/map.xml
+        Disallow: /draft
+        User-agent: *
+        Disallow: /last
+        User-agent: MYBOT
+        Allow: /private/news
+        """, "mybot")
+    assert robots_allowed(rules, "/orphan")
+    assert robots_allowed(rules, "/first")
+    assert robots_allowed(rules, "/last")
+    assert !robots_allowed(rules, "/private")
+    assert !robots_allowed(rules, "/draft/post")
+    assert robots_allowed(rules, "/private/news")
+    assert robots_allowed(rules, "/Private")
+}
+
+test "robots respects empty groups and falls back only without an exact product token" {
+    let text = "User-agent: *\nDisallow: /\nUser-agent: Bot\nDisallow:\nUser-agent: Other\nDisallow: /"
+    assert robots_allowed(parse_robots(text, "Bot"), "/")
+    assert !robots_allowed(parse_robots(text, "BotPlus"), "/")
+    assert robots_allowed(parse_robots(text, "BotPlus"), "/robots.txt")
+    assert robots_allowed(parse_robots("User-agent: Other\nDisallow: /", "Bot"), "/")
+    assert robots_allowed(parse_robots("User-agent: *\nDisallow: /\nUser-agent: Bot", "Bot"), "/")
+}
+
+test "robots accepts a BOM, comments, tabs, mixed line endings and no final newline" {
+    let text = "\u{feff}  USER-AGENT\t: Agent # note\r\n# Ignore this\rDisAllow : /foo\t#ok\nALLOW: /foo:bar"
+    let rules = parse_robots(text, "agent")
+    assert !robots_allowed(rules, "/foo")
+    assert robots_allowed(rules, "/foo:bar")
+}
+
+test "robots ignores malformed lines but keeps valid rules and exact anchors" {
+    let rules = parse_robots("""
+        User-agent: *
+        Disallow: /exact$
+        User-agent: # no token
+        # Allow: /exact
+        Allow: relative
+        Disallow /missing-colon
+        Disallow: /next
+        """, "Bot")
+    assert !robots_allowed(rules, "/exact")
+    assert robots_allowed(rules, "/exact?x")
+    assert robots_allowed(rules, "/missing-colon")
+    assert !robots_allowed(rules, "/next")
+}
+
+test "robots chooses the longest match with Allow winning either tie order" {
+    let rules = parse_robots("User-agent: *\nAllow: /a\nDisallow: /a\nDisallow: /b\nAllow: /b\nDisallow: /abc", "Bot")
+    assert robots_allowed(rules, "/a")
+    assert robots_allowed(rules, "/b")
+    assert !robots_allowed(rules, "/abcd")
+}
+
+test "robots wildcards match zero or more bytes and the anchor includes the query" {
+    let rules = parse_robots("""
+        User-agent: *
+        Disallow: /dir/*x**y$
+        Disallow: /*?tag=*bot$
+        Disallow: /repeat*repeat$
+        Disallow: /all*$
+        """, "Bot")
+    assert !robots_allowed(rules, "/dir/xy")
+    assert !robots_allowed(rules, "/dir/a/xb/yc/y")
+    assert robots_allowed(rules, "/dir/xy?more")
+    assert !robots_allowed(rules, "/file?tag=mybot")
+    assert robots_allowed(rules, "/repeat")
+    assert !robots_allowed(rules, "/repeatrepeat")
+    assert !robots_allowed(rules, "/all/foo")
+}
+
+test "robots normalizes percent escapes without decoding separators or wildcard syntax" {
+    let rules = parse_robots("User-agent: *\nDisallow: /%7euser\nDisallow: /a%2fb\nDisallow: /ツ\nDisallow: /%2A%24", "Bot")
+    assert !robots_allowed(rules, "/~%75ser")
+    assert !robots_allowed(rules, "/a%2Fb")
+    assert robots_allowed(rules, "/a/b")
+    assert !robots_allowed(rules, "/%e3%83%84")
+    assert !robots_allowed(rules, r"/*$")
+    assert robots_allowed(rules, "/other")
+}

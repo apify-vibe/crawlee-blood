@@ -1,0 +1,116 @@
+namespace crawlee
+
+/// RFC 9309 section 2.2. Keep only the groups for this crawler's product token.
+priv struct RobotsRules {
+    entries: Vec<RobotsRule> = []
+}
+
+priv struct RobotsRule {
+    pattern: str
+    allow: bool
+}
+
+priv fn parse_robots(text: str, agent: str) -> RobotsRules {
+    let rules = RobotsRules {}
+    let found_agent = false
+    let applies = false
+    let in_rules = false
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let lines = text[start..].clone().replace("\r", "\n")
+    for line in lines.split("\n") {
+        let end = std.bytes.find_byte(line, 0, line.len(), '#')
+        let colon = std.bytes.find_byte(line, 0, end, ':')
+        if colon == end { continue }
+        let field = std.text.ascii_lower_str(line[0..colon].trim())
+        let value = line[colon + 1..end].trim()
+        if field == "user-agent" {
+            if value.is_empty() { continue }
+            if in_rules {
+                applies = false
+                in_rules = false
+            }
+            if value == "*" {
+                if !found_agent { applies = true }
+            } else if std.text.eq_ignore_ascii_case(value, agent) {
+                // Discard the wildcard fallback once, then merge exact matches.
+                if !found_agent { rules.entries = [] }
+                found_agent = true
+                applies = true
+            }
+        } else if field == "allow" || field == "disallow" {
+            in_rules = true
+            if applies && value.starts_with("/") {
+                rules.entries.push(RobotsRule { pattern: robots_normalize(value, true), allow: field == "allow" })
+            }
+        }
+    }
+    rules
+}
+
+/// Compare unreserved escapes as literal bytes. Keep %2F distinct from a path
+/// separator, and encode literal stars and dollars in URLs (RFC 9309 figure 6).
+priv fn robots_normalize(value: str, pattern: bool) -> str {
+    let bytes: [u8] = value
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        let escaped = b == '%' && i + 2 <= bytes.len()
+            && std.text.is_ascii_hexdigit(bytes[i]) && std.text.is_ascii_hexdigit(bytes[i + 1])
+        if escaped {
+            b = (std.num.parse_u64_radix(value[i..i + 2], 16) ?? 0).to_u8()
+            i += 2
+        }
+        let unreserved = std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~'
+        let special = (b == '*' && !pattern) || (b == '$' && (!pattern || i < bytes.len()))
+        if (escaped && !unreserved) || b >= 127 || b <= 32 || b == '%' || special {
+            out.push("%")
+            std.text.push_scalar(mut out, hex[b.to_u64() / 16].to_u32())
+            std.text.push_scalar(mut out, hex[b.to_u64() % 16].to_u32())
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out
+}
+
+/// Consume the prefix and then each literal between stars at its earliest
+/// position. A final dollar anchors the last literal at the end of the URL.
+priv fn robots_match(pattern: str, path: str) -> bool {
+    let anchored = pattern.ends_with(r"$")
+    let end = if anchored { pattern.len() - 1 } else { pattern.len() }
+    let at = std.bytes.find_byte(pattern, 0, end, '*')
+    if !path.starts_with(pattern[0..at]) { return false }
+    if at == end { return !anchored || at == path.len() }
+    let cursor = at
+    while at < end {
+        let start = at + 1
+        at = std.bytes.find_byte(pattern, start, end, '*')
+        let part = pattern[start..at]
+        if part.is_empty() { continue }
+        if anchored && at == end { return path[cursor..].ends_with(part) }
+        let found = std.bytes.find(path, cursor, path.len(), part)
+        if found == path.len() { return false }
+        cursor = found + part.len()
+    }
+    true
+}
+
+priv fn robots_allowed(rules: RobotsRules, path: str) -> bool {
+    if rules.entries.is_empty() { return true }
+    let target = robots_normalize(path, false)
+    if target == "/robots.txt" { return true }
+    let allowed = true
+    let longest: u64 = 0
+    for rule in rules.entries {
+        let size = rule.pattern.len()
+        if size < longest || (size == longest && !rule.allow) { continue }
+        if robots_match(rule.pattern, target) {
+            allowed = rule.allow
+            longest = size
+        }
+    }
+    allowed
+}
