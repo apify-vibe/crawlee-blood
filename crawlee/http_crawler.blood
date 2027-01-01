@@ -95,8 +95,8 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
-/// Crawls within the configured limits. Timeouts, lost connections, server errors (5xx)
-/// and a status that means blocked (401 or 403) are retried. Errors that stay, such as an invalid
+/// Crawls within the configured limits. Timeouts, lost connections, answers that aren't valid HTTP,
+/// server errors (5xx) and a status that means blocked (401 or 403) are retried. Errors that stay, such as an invalid
 /// URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
 /// see `RouteError.RateLimited`. POST and PATCH are never retried, even when
 /// rate limited. Handlers see every other status, 404 too.
@@ -352,9 +352,14 @@ priv fn load_wire(move wire: http.ClientRequest, options: HttpCrawlerOptions, mu
     }
 }
 
-/// Timeouts and lost connections can pass. An invalid URL, a refused address or a bad certificate stays.
+/// Timeouts, lost connections and answers that aren't valid HTTP can pass. An invalid URL, a refused
+/// address, a bad certificate, a bad redirect or a body that is too large stays.
 priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
-    if error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
+    let is_malformed = match error {
+        .Response { kind, .. } => kind is .Malformed(_)
+        .Request { .. } => false
+    }
+    if is_malformed || error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
 priv fn page_from_response(url: str, response: http.ClientResponse) -> Page needs { std.sys.Clock } fails { RouteError } {

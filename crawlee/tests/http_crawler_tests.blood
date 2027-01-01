@@ -346,3 +346,75 @@ test "after a redirect on the same host relative links start from the loaded pag
         for hit in crawl.hits { assert hit == "/old" || hit.starts_with("/page/") }
     }
 }
+
+/// Answers this many connections with `answer` and the next one with a page. Returns the methods.
+priv fn serve_broken(listener: std.os.Fd, answer: str, broken: u64) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let methods: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let request = head.to_str() ?? "no text"
+        if methods.len() < broken && !request.contains("/stop ") {
+            std.sys.Net.send(peer, answer)?
+        } else {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/html", "<title>Fine</title>"))?
+        }
+        if request.contains("/stop ") { break }
+        methods.push(request.split(" ")[0].clone())
+    }
+    methods
+}
+
+priv fn crawl_broken(answer: str, broken: u64, method: str = "GET", scheme: str = "http") -> (crawlee.CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let request = crawlee.Request.new("$scheme://$address/page")
+    request.method = method.clone()
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([request])
+    scope {
+        let server = fork { serve_broken(listener, answer, broken)? }
+        let stats = local_crawler(save_url_and_status, 2).run(mut context)
+        let stop = try crawlee.fetch("http://$address/stop", 2000, LOCAL)
+        let methods = server.join()?
+        let _ = stop?
+        (stats, methods)
+    }
+}
+
+@timeout(ms: 20000)
+test "an answer that isn't HTTP is retried, but not for POST and PATCH" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for answer in ["this is no HTTP\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: many\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nno size\r\n"] {
+            let (stats, methods) = crawl_broken(answer, 1)?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+            assert methods == ["GET", "GET"]
+        }
+        let (stats, methods) = crawl_broken("this is no HTTP\r\n\r\n", 9)?
+        assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 2 }
+        assert methods == ["GET", "GET", "GET"]
+        for method in ["POST", "PATCH"] {
+            let (written, sent) = crawl_broken("this is no HTTP\r\n\r\n", 9, method)?
+            assert written == crawlee.CrawlStats { requests_failed: 1 }
+            assert sent.len() == 1 && sent[0] == method
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a bad redirect and a failed TLS handshake are still not retried" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let (redirected, hits) = crawl_broken("HTTP/1.1 302 Found\r\nLocation: ftp://a.test/\r\nContent-Length: 0\r\n\r\n", 9)?
+        assert redirected == crawlee.CrawlStats { requests_failed: 1 }
+        assert hits.len() == 1
+        let (refused, handshakes) = crawl_broken("this is no TLS\r\n\r\n", 9, "GET", "https")?
+        assert refused == crawlee.CrawlStats { requests_failed: 1 }
+        assert handshakes.len() == 1
+    }
+}
