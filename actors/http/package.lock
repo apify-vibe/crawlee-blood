@@ -21,13 +21,22 @@ Lock {
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:c9bfaf604970bd77943cb8ca4060b33ce94ffdf8f4a462d05bc73d8329276c07"
+      path: "pkg/brotli"
+    }
+    LockedDep {
       name: "crawlee"
       url: "https://github.com/apify-vibe/crawlee-blood.git"
       version: "0.0.1"
-      commit: "0b22f8fccf3ac7760f84592ccb8d19d41f03dedc"
-      hash: "blake3:1e9233bb21b444c5cdb546126a6cc5dd9ea2b6e05af1b2a6d0649462ab135bd5"
+      commit: "b0ef1dfa7893e5646c921b1921bca1e3c2cd82c4"
+      hash: "blake3:3178494dc0fbeb9ad3f6789a58fe8d38973e5561acdc226c4f85800085a33bf8"
       path: "crawlee"
-      deps: ["html", "http", "jsonrpc", "tls"]
+      deps: ["brotli", "html", "http", "jsonrpc", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
@@ -91,6 +100,7 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:17013d8e5ee9376895bd42ffa3ba16ac0db2ae929e3d25e241ecf2b9fae6ba5e"
       path: "pkg/tls/io"

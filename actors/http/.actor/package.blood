@@ -5,7 +5,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "apify_sdk", source: .Git { url: "https://github.com/apify-vibe/apify-sdk-blood.git", rev: "34d57701f26fe4836e67d3de5057ab489f3372a4", path: "sdk" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "apify_client", source: .Git { url: "https://github.com/apify-vibe/apify-client-blood.git", rev: "3c3adace8d54ca2bf0901b0738a7d5f4a2517d45", path: "client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "crawlee", source: .Git { url: "https://github.com/apify-vibe/crawlee-blood.git", rev: "0b22f8fccf3ac7760f84592ccb8d19d41f03dedc", path: "crawlee" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crawlee", source: .Git { url: "https://github.com/apify-vibe/crawlee-blood.git", rev: "b0ef1dfa7893e5646c921b1921bca1e3c2cd82c4", path: "crawlee" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
