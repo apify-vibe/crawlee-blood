@@ -382,12 +382,52 @@ Set `request_handler_timeout_ms` in `HttpCrawlerOptions` or, for `BasicCrawler`
 and `BrowserCrawler`, in `CrawlerOptions`. The default is 60,000 (60 seconds),
 as in Crawlee. Zero means no limit.
 
-**A handler that never returns still stops the crawl.** BLOOD can't interrupt a
-running handler, so the crawler checks the time when it returns. If a handler
-succeeded but took longer, the attempt fails with `HandlerFailed`, and its rows,
-key-value writes and new requests are undone. The request is then retried within
-its budget and goes to `on_failed` after that. `HttpCrawler` doesn't retry POST
-and PATCH.
+Use `provide { std.sys.Clock.Live }` for real time. `BasicCrawler.run` now
+requires a clock, just like `run_timed`. Each attempt starts with a fresh limit.
+Call `context.extend_handler_timeout(500)` to add half a second, or
+`visit.crawl.extend_handler_timeout(500)` in an HTTP handler. Extensions add
+up and never carry over to a retry. Zero stays unlimited.
+
+**For a hard deadline, use `run_isolated` with a live clock.** It runs a trusted
+executable for each attempt. If the worker hangs, the crawler stops its process
+group, reaps it, and continues. A timeout counts as `HandlerFailed`. The crawler
+undoes rows, key-value writes, and queued requests, then retries within the
+request's budget. External effects such as a POST can't be undone.
+
+```blood
+let command = std.sys.command("/opt/my-crawler/handle-page")
+let stats = crawler.run_isolated(mut context, command)
+```
+
+All three crawlers accept a command in place of their usual handler.
+Supply `std.sys.SystemProcess` in addition to the usual services. HTTP also
+needs `std.tasks.Tasks` and accepts a fourth argument for concurrency.
+The browser returns a `BrowserRun` and can fail just as in `run`.
+
+The [worker protocol](crawlee/handler_process.blood) uses one JSON object
+per line. Read stdin through EOF before writing to stdout. The input has
+`request` (including headers and payload) and `body` (decoded HTTP body,
+rendered browser text, or an empty string for Basic). The executable inherits
+the caller's environment by default. Give it only data it may read.
+
+Each output line requests one operation. Flush extensions before the deadline.
+
+```jsonl
+{"extend_ms":500}
+{"row":{"title":"First page"}}
+{"set":{"lastPage":1}}
+{"enqueue":{"url":"https://example.org/2","uniqueKey":"page-2"}}
+```
+
+Exit with code 0 to commit. A nonzero exit, malformed output, a missing final
+newline, or more than 8 MiB of output fails the attempt. The crawler discards
+stderr. Keep the command's own timeout at zero so extensions can take effect.
+
+**In-process callbacks must return.** BLOOD 0.0.29 waits for cancelled tasks
+to finish. A synchronous infinite loop in a router or inline callback still
+blocks the crawl. Inline handlers with a clock can poll
+`context.handler_timed_out()`. A late success rolls back and counts as a
+timeout. `HttpCrawler` skips retries for POST and PATCH.
 
 - The limit includes extra requests made inside the handler. Fetching, parsing
   and rendering the initial page and waiting for the rest of a batch don't count.
@@ -395,8 +435,6 @@ and PATCH.
   `Skipped` still skips the request, and `Permanent` isn't retried.
 - `on_retry` and `on_failed` have no limit. Crawlee for JavaScript and Python
   stop waiting for theirs after twice the handler's limit, but at least 5 minutes.
-- `BasicCrawler.run` has no clock and never applies the limit. Use `run_timed`,
-  `run_timed_with` or `run_with_checkpoints`.
 - Crawlee for JavaScript and Python can only stop waiting while a handler awaits
   something. One that blocks for too long and then succeeds [passes there and
   fails here](docs/parity.md).
@@ -596,9 +634,23 @@ It goes on from the last checkpoint and ignores start URLs that it already knows
   between saving the key-value store and saving the request queue can cause
   replayed requests to be counted again in persisted statistics.
 
+Register `let id = options.on_persist_state(listener)` before starting a
+checkpointed run. The listener takes `(crawlee.PersistState, mut crawlee.KeyValueStore)`
+and returns `()`. Listeners run in registration order at startup, at safe
+intervals between requests or batches, and at shutdown. They can write records
+to the same checkpoint. Remove one with `options.off_persist_state(id)` and
+register listeners again after a restart.
+
+Call `context.persist_state(options)?` outside a handler to save immediately.
+Inside a handler, call `context.request_persist_state()` to save after the
+request or batch finishes. Pass `true` to pause for migration and save the
+remaining queue. The caller signals migration. Multiple requests produce one
+save, and migration takes priority even if the handler fails. Listeners can
+read `is_migrating`, `is_final`, and `requests_handled` on the event.
+
 Use `run_with_checkpoints` on `BasicCrawler`, `HttpCrawler`, or `BrowserCrawler`.
 For HTTP, pass a fixed concurrency as the last argument or use
-`run_autoscaled_with_checkpoints` to adjust it between batches. For browser
+`run_autoscaled_with_checkpoints` to adjust it as requests finish. For browser
 crawls, checkpoints work with and without robots.txt checks. Each new run
 starts Chromium with a fresh profile and checks robots.txt again if enabled. After a
 restart there are no cookies unless you [save the sessions too](#save-the-sessions-too).
@@ -730,8 +782,8 @@ repeating requests, dataset writes, and external effects also apply here.
 
 ### Adjust HTTP concurrency to load
 
-Use `run_autoscaled` to change the number of simultaneous fetches between
-batches. You can still use `run_concurrent` for a fixed limit.
+Use `run_autoscaled` to adjust the number of simultaneous fetches as the
+crawl runs. You can still use `run_concurrent` for a fixed limit.
 
 ```blood
 let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
@@ -740,8 +792,8 @@ let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
 let stats = crawler.run_autoscaled(mut context, mut pool)
 ```
 
-The pool clamps concurrency to 1 through 64. By default it samples at batch
-boundaries at least 1 second apart. On Linux, the monitor reads cgroup v2
+The pool clamps concurrency to 1 through 64. By default it samples once
+per second while requests run. On Linux, the monitor reads cgroup v2
 or v1 counters. It accounts for CPU quotas and subtracts inactive file cache
 from memory usage when the counters agree. Without cgroup readings, it can
 use CPU time from `/proc/stat` and available memory from `/proc/meminfo`.
@@ -749,10 +801,12 @@ The `/proc` readings describe the host. CPU utilization needs two samples
 from the same source. For v1, mount the memory, CPU, and CPU accounting
 controllers under `/sys/fs/cgroup`. The two CPU controllers can share a mount.
 
-Check `pool.current_status().cpu_missing` and `memory_missing` if concurrency
-stays flat. Each flag is true until the first sample and whenever the latest
-sample lacks that reading. Either gap prevents growth. On macOS, use
-`run_concurrent` for a fixed width.
+Check `pool.current_status().cpu_missing` and `memory_missing` for unavailable
+readings. By default, the pool can grow based on the other signals when CPU
+or memory readings are missing. Set `require_resources: true` to prevent this.
+Use `max_tasks_per_minute` to cap request starts, including retries. Zero
+means unlimited. While the cap blocks starts, the pool keeps sampling load
+and holds its target steady.
 
 To resume autoscaling, call `Context.load` and pass the restored context
 and a new pool to `run_autoscaled_with_checkpoints`. The queue metadata
@@ -763,17 +817,24 @@ the pool you pass in and ignores the saved target. If you then call
 `Context.save`, it records the latest target for the next checkpointed run.
 
 The pool estimates event-loop lag from timer overshoot and synchronous
-dispatch time for the **whole batch**. At 64 pages, even 0.8 ms per handler
-adds up to 51.2 ms, above the default `max_event_loop_delay_ms` of 50 ms.
-Wide batches can therefore alternate with batches at the minimum. The client
-error rate counts transient fetch failures and rate limits. It excludes
-handler errors and robots exclusions.
+dispatch time. It weighs resource readings by elapsed time and HTTP client
+errors by attempts. Handler errors and robots exclusions don't count as
+client errors.
 
-Recent overload cuts the next batch to the minimum. Every 10 seconds, the
-pool checks up to 30 seconds of samples and adjusts its target by 5%, rounded
-up. Growth requires at least 90% of the target in use. Inspect
-`pool.current_status()` and `pool.historical_status()` to see which signals
-crossed their thresholds. A slow response still holds up its batch.
+The last 20 seconds of readings control admission. Every 10 seconds, the
+pool checks up to 30 seconds of history and adjusts its target by 5%, rounded
+up. Inspect `pool.current_status()` and `pool.historical_status()` to see which
+signals crossed their thresholds.
+
+The [scheduler](crawlee/rolling_http.blood) can start another fetch while a
+slower request is still in flight. It keeps handlers in queue order and
+limits read-ahead to twice the active width. A slow page can fill that buffer.
+When a checkpoint is due, the scheduler pauses new starts and finishes the
+requests it already admitted, including redirects. This keeps session usage
+and cookies consistent with the saved queue. Migration also drains those
+requests, then saves the remaining queue and stops.
+Handlers and robots policy checks still run on the caller. A task provider
+with only one worker fetches sequentially.
 
 ### Pace HTTP requests by domain
 
@@ -875,9 +936,8 @@ or error tracking.
   and 429s from `robots.txt` and Chromium main documents, omitting normal
   `robots.txt` lookups, intermediate redirects, other Chromium statuses, and
   407/502/504 on plain HTTP pages through HTTP or HTTPS proxies, see [Use proxies](#use-proxies)),
-  and per-minute rates. `BasicCrawler.run` uses a fixed clock (`0`); use
-  `BasicCrawler.run_timed`, `run_timed_with`, or `run_with_checkpoints` for
-  request durations and throughput timings.
+  and per-minute rates. Use a live clock for request durations and throughput
+  timings, including in `BasicCrawler.run`.
 - `error_tracker` (final failures and critical stops) and `error_tracker_retry`
   (retried attempts and 429 postponements) group errors by type, optional code,
   and message, merging differing tokens in similar messages into `_`.

@@ -30,15 +30,17 @@ pub struct CheckpointOptions {
     /// Use a directory for one crawl only: what it holds is replaced. To go on with a crawl, start
     /// from `Context.load` with the same directory.
     pub storage_dir: str
-    /// The time from the end of one checkpoint to the next one. Zero saves after every request.
+    /// Time from the end of one checkpoint to the next. Zero saves after each request or concurrent batch.
     pub interval_ms: u64 = 60_000
+    pub persistence: PersistEvents = PersistEvents {}
 }
 
 priv struct Saver {
-    storage_dir: str
+    options: CheckpointOptions
     interval_ns: u64
     /// When the next one is due, by `Clock.now`.
     due: u64 = 0
+    migrated: bool = false
     /// Why the last one failed. There are no more after it.
     failure: Option<SaveFailure> = .None
 }
@@ -100,8 +102,9 @@ pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Con
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
-    let saver = open_saver(context, options)?
-    let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, current, until) }) { request, inner =>
+    let saver = open_saver(mut context, options)?
+    if saver.migrated { return CrawlStats {} }
+    let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, mut current, until) }) { request, inner =>
         call_router(crawler, request, mut inner)
     }
     raise_failure(saver)?
@@ -116,10 +119,11 @@ pub fn HttpCrawler.run_with_checkpoints(crawler: HttpCrawler, mut context: Conte
     fails { std.sys.IoError, StorageError }
 {
     let saver = open_session_saver(mut context, crawler.options.session_pool, options)?
+    if saver.migrated { return CrawlStats {} }
     let stats = if concurrency > 1 {
-        run_batches(crawler, mut context, concurrency) { current, until => save_if_due(mut saver, current, until) }
+        run_batches(crawler, mut context, concurrency) { current, until => save_if_due(mut saver, mut current, until) }
     } else {
-        run_pages(crawler, mut context) { current, until => save_if_due(mut saver, current, until) }
+        run_pages(crawler, mut context) { current, until => save_if_due(mut saver, mut current, until) }
     }
     raise_failure(saver)?
     stats
@@ -148,19 +152,22 @@ pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut con
             fail StorageError { path: path.clone(), reason: reason.clone() }
         }
     }
+    if saver.migrated { return CrawlStats {} }
     pool.desired = target
-    let stats = scale_batches(crawler, mut context, mut pool) { current, until => save_if_due(mut saver, current, until) }
+    let stats = scale_batches(crawler, mut context, mut pool) { current, until, busy =>
+        if busy { !checkpoint_due(saver, current, until) } else { save_if_due(mut saver, mut current, until) }
+    }
     raise_failure(saver)?
     stats
 }
 
 /// Writes the first checkpoint, so that a directory that can't be used fails before any request.
-priv fn open_saver(context: Context, options: CheckpointOptions) -> Saver
+priv fn open_saver(mut context: Context, options: CheckpointOptions) -> Saver
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
-    let saver = Saver { storage_dir: options.storage_dir.clone(), interval_ns: to_ns(options.interval_ms) }
-    let _ = save_if_due(mut saver, context, 0)
+    let saver = Saver { options: options.clone(), interval_ns: to_ns(options.interval_ms) }
+    let _ = save_if_due(mut saver, mut context, 0, true)
     raise_failure(saver)?
     saver
 }
@@ -174,28 +181,39 @@ priv fn open_session_saver(mut context: Context, pool: Option<SessionPoolOptions
 {
     let previous = context.sessions.is_persisted
     if pool is .Some(limits) && !context.in_transaction() { context.sessions.is_persisted = limits.persist_enabled }
-    let saver = Saver { storage_dir: options.storage_dir.clone(), interval_ns: to_ns(options.interval_ms) }
-    let _ = save_if_due(mut saver, context, 0)
+    let saver = Saver { options: options.clone(), interval_ns: to_ns(options.interval_ms) }
+    let _ = save_if_due(mut saver, mut context, 0, true)
     if saver.failure is .Some(_) { context.sessions.is_persisted = previous }
     raise_failure(saver)?
     saver
 }
 
+priv fn checkpoint_due(saver: Saver, context: Context, until: u64) -> bool needs { std.sys.Clock } {
+    context.pending_persist is .Some(_) || std.num.max(std.sys.Clock.now(), until) >= saver.due
+}
+
 /// Saves if a checkpoint is due now or comes due before `until`. The crawl loops call it after each
 /// request, before they wait, with the end of the wait, and when they are done, with the highest time.
 /// Returns whether the crawl may go on.
-priv fn save_if_due(mut saver: Saver, context: Context, until: u64) -> bool
+priv fn save_if_due(mut saver: Saver, mut context: Context, until: u64, initial: bool = false) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     if saver.failure is .Some(_) { return false }
     // A handler is running, and its writes may still be undone.
     if context.store.recording { return true }
-    if std.num.max(std.sys.Clock.now(), until) < saver.due { return true }
-    saver.failure = try { context.save(saver.storage_dir)?; .None } catch {
+    let migration = context.pending_persist == .Some(true)
+    // Let the crawler return deferred requests to the queue before the migration checkpoint.
+    if migration && !initial && until != u64.MAX { return false }
+    if !checkpoint_due(saver, context, until) { return true }
+    saver.failure = try {
+        save_event(mut context, saver.options, migration, until == u64.MAX || migration)?
+        .None
+    } catch {
         std.sys.IoError { path, kind } => .Some(.Io(std.sys.IoError { path: path.clone(), kind }))
         StorageError { path, reason } => .Some(.Format(StorageError { path: path.clone(), reason: reason.clone() }))
     }
-    saver.due = std.sys.Clock.now() + saver.interval_ns
+    saver.migrated = migration && saver.failure is .None
+    saver.due = sat_add(std.sys.Clock.now(), saver.interval_ns)
     saver.failure is .None
 }
 

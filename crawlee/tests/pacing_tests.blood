@@ -167,6 +167,30 @@ test "throttling bounds backoff and only clips Retry-After on request" {
     }
 }
 
+test "autoscaling halves the full domain window and holds the target at the minute cap" {
+    provide { std.sys.Clock.Test } {
+        let pacer = new_pacer(0, DAY_MS)
+        let siblings: std.VecDeque<str> = std.VecDeque.new()
+        for n in 1..4 { siblings.push_back("http://a.test/$n") }
+        siblings.push_back("http://b.test/1")
+        let batch = [Request.new("http://a.test/0")]
+        limit_batch(mut pacer, batch, [(0, .None, true)], siblings)
+        assert pacer.hosts[0].cap == .Some(2.0)
+        assert !predates_pause(mut pacer, "http://b.test/1")
+        for n in 1..4 { assert predates_pause(mut pacer, "http://a.test/$n") }
+        assert !predates_pause(mut pacer, "http://a.test/4")
+        let pool = AutoscaledPool.new(AutoscaleOptions { initial_concurrency: 4 })
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        observe_window(mut pool, LoadSnapshot { event_loop_delay_ms: 100 }, 4, true)
+        assert pool.current_status().overloaded()
+        assert pool.desired_concurrency() == 4
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        observe_window(mut pool, LoadSnapshot {}, 4, true)
+        assert !pool.current_status().overloaded()
+        assert pool.desired_concurrency() == 4
+    }
+}
+
 test "throttling halves only the affected group's width and recovers after later successes" {
     provide { std.sys.Clock.Test } {
         let context = queued(["http://a.site.test/0", "http://b.site.test/1", "http://a.site.test/2",

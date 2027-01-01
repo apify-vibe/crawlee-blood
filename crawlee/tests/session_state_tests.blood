@@ -762,7 +762,9 @@ priv fn run_program(site: str, program: Program) -> (crawlee.Context, crawlee.Cr
     let _ = context.add_requests([crawlee.Request.new("$site$path") for path in program.paths])
     let options = crawlee.CheckpointOptions { storage_dir: "storage", interval_ms: program.interval_ms }
     let stats = if program.is_scaled {
-        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
+            initial_concurrency: program.concurrency, max_concurrency: program.concurrency
+        })
         crawler.run_autoscaled_with_checkpoints(mut context, mut pool, options)?
     } else {
         crawler.run_with_checkpoints(mut context, options, program.concurrency)?
@@ -814,7 +816,7 @@ priv fn ways_to_crawl() -> Vec<Program> {
     let ways: Vec<Program> = []
     for robots in [false, true] {
         for interval_ms in [0u64, 3_600_000] {
-            for (concurrency, is_scaled) in [(1u64, false), (2, false), (8, false), (2, true)] {
+            for (concurrency, is_scaled) in [(1u64, false), (2, false), (8, false), (2, true), (4, true)] {
                 ways.push(Program { paths: [], concurrency, is_scaled, robots, interval_ms })
             }
         }

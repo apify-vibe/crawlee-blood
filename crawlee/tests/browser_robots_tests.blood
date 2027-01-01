@@ -131,7 +131,7 @@ test "browser robots is opt-in and retries a dropped lookup before caching a den
 priv fn provisional_browser_page(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
     context.store.set("latest", std.json.Value.Str(text.clone()))
     assert context.add_requests([keyed("discard")]) == 1
-    assert crawler_with(visit).run(mut context) == crawlee.CrawlStats {}
+    assert run_fixed(crawler_with(visit), mut context) == crawlee.CrawlStats {}
     // Writes the request key to the dataset before returning Skipped or Critical.
     browser_stop(request, text, mut context)
 }

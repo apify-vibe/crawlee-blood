@@ -8,28 +8,28 @@ priv fn saved_rows() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Storag
 test "a checkpoint is due after the interval, or before a wait that outlasts it" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let context = Context.new()
-        let saver = open_saver(context, CheckpointOptions { storage_dir: "storage", interval_ms: 10_000 })?
+        let saver = open_saver(mut context, CheckpointOptions { storage_dir: "storage", interval_ms: 10_000 })?
         let second: u64 = 1_000_000_000
         context.push_data(.Null)
-        assert save_if_due(mut saver, context, 0)
+        assert save_if_due(mut saver, mut context, 0)
         assert saved_rows()? == 0
         std.sys.Clock.Test.advance(std.time.seconds(4))
-        assert save_if_due(mut saver, context, 9 * second)
+        assert save_if_due(mut saver, mut context, 9 * second)
         assert saved_rows()? == 0
         // Nothing changes until second 12, so this is the last chance before second 10.
-        assert save_if_due(mut saver, context, 12 * second)
+        assert save_if_due(mut saver, mut context, 12 * second)
         assert saved_rows()? == 1
         // The next interval counts from second 4, when that one was written.
         context.push_data(.Null)
         std.sys.Clock.Test.advance(std.time.seconds(9))
-        assert save_if_due(mut saver, context, 0)
+        assert save_if_due(mut saver, mut context, 0)
         assert saved_rows()? == 1
         std.sys.Clock.Test.advance(std.time.seconds(1))
-        assert save_if_due(mut saver, context, 0)
+        assert save_if_due(mut saver, mut context, 0)
         assert saved_rows()? == 2
         // The end of a crawl is always saved.
         context.push_data(.Null)
-        assert save_if_due(mut saver, context, u64.MAX)
+        assert save_if_due(mut saver, mut context, u64.MAX)
         assert saved_rows()? == 3
     }
 }

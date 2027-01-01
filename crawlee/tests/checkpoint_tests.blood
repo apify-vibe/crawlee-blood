@@ -187,7 +187,7 @@ priv fn parent_fails(request: crawlee.Request, mut context: crawlee.Context) -> 
 /// Runs another crawler on the same context, which must do nothing, and then adds a request.
 priv fn runs_another_crawler(request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) {
     record(mut context, request.unique_key)
-    assert crawler_with(visit).run(mut context) == crawlee.CrawlStats {}
+    assert run_fixed(crawler_with(visit), mut context) == crawlee.CrawlStats {}
     let _ = context.add_requests([keyed("extra")])
 }
 

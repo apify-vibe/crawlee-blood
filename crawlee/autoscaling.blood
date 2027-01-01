@@ -9,9 +9,17 @@ pub struct AutoscaleOptions {
     pub scale_interval_ms: u64 = 10_000
     pub max_cpu_percent: u64 = 90
     pub max_memory_percent: u64 = 90
-    /// Applies to the entire batch's synchronous dispatch and to timer overshoot.
+    /// The short window controls admission, the long one adjusts the target.
+    pub current_history_ms: u64 = 20_000
+    pub snapshot_history_ms: u64 = 30_000
+    /// Optional stricter policy for environments with both resource counters.
+    pub require_resources: bool = false
+    /// Leave at zero for unlimited starts. A retry is a new start.
+    pub max_tasks_per_minute: u64 = 0
+    /// Applies to uninterrupted dispatch and timer overshoot.
     pub max_event_loop_delay_ms: u64 = 50
     pub max_client_error_percent: u64 = 20
+    pub max_storage_errors: u64 = 3
 }
 
 /// One interval. Only attempts with a client result contribute to the error rate.
@@ -21,31 +29,32 @@ pub struct LoadSnapshot {
     pub event_loop_delay_ms: u64 = 0
     pub client_requests: u64 = 0
     pub client_errors: u64 = 0
+    /// Storage rate-limit errors in this interval. Local storage has none.
+    pub storage_errors: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
 pub struct SystemStatus {
-    /// Both windows report missing readings from the latest sample. These block growth
-    /// even if earlier samples in the window were healthy. They do not imply overload.
+    /// Both windows report missing readings from the latest sample. They do not imply overload.
     pub cpu_missing: bool = false
     pub memory_missing: bool = false
     pub cpu_overloaded: bool = false
     pub memory_overloaded: bool = false
     pub event_loop_overloaded: bool = false
     pub client_overloaded: bool = false
+    pub storage_overloaded: bool = false
 }
 
 pub fn SystemStatus.overloaded(status: SystemStatus) -> bool {
-    status.cpu_overloaded || status.memory_overloaded || status.event_loop_overloaded || status.client_overloaded
+    status.cpu_overloaded || status.memory_overloaded || status.event_loop_overloaded || status.client_overloaded || status.storage_overloaded
 }
 
-@derive(Copy)
 priv struct Reading {
     at: u64
     load: LoadSnapshot
 }
 
-/// At most one observation per interval, so even a busy crawler retains only 30 entries.
+/// Keep one observation per interval within the longer of the two windows.
 priv struct Snapshotter {
     history: std.VecDeque<Reading>
     last: u64
@@ -74,7 +83,7 @@ pub fn AutoscaledPool.new(options: AutoscaleOptions = AutoscaleOptions {}) -> Au
 
 pub fn AutoscaledPool.desired_concurrency(pool: AutoscaledPool) -> u64 { pool.desired }
 
-/// Recent overload limits the next batch immediately, even between scaling ticks.
+/// Recent overload immediately limits new admissions, even between scaling ticks.
 pub fn AutoscaledPool.concurrency(pool: AutoscaledPool) -> u64 {
     if pool.current.overloaded() { pool.options.min_concurrency } else { pool.desired }
 }
@@ -83,39 +92,54 @@ pub fn AutoscaledPool.current_status(pool: AutoscaledPool) -> SystemStatus { poo
 
 pub fn AutoscaledPool.historical_status(pool: AutoscaledPool) -> SystemStatus { pool.historical }
 
-/// Use only known samples for each resource. Weight client errors by requests, not batches.
+/// A reading describes the time since the previous reading of this resource.
+/// With one reading its flag stands alone. With two or more the first anchors the clock.
+@derive(Copy)
+priv struct LoadWindow {
+    previous: Option<u64> = .None
+    total: u64 = 0
+    busy: u64 = 0
+}
+
+priv fn weigh(mut window: LoadWindow, at: u64, busy: bool) {
+    if window.previous is .Some(before) {
+        let weight = std.num.max(1, (at - before) / 1_000_000)
+        if window.total == 0 { window.busy = 0 }
+        window.total += weight
+        if busy { window.busy += weight }
+    } else if busy { window.busy = 1 }
+    window.previous = .Some(at)
+}
+
+priv fn overloaded_window(window: LoadWindow, percent: u64) -> bool {
+    window.busy * 100 > window.total * percent
+}
+
 priv fn system_status(samples: Snapshotter, config: AutoscaleOptions, window: u64, latest: ResourceUsage) -> SystemStatus {
-    let cpu: u64 = 0
-    let busy_cpu: u64 = 0
-    let memory: u64 = 0
-    let busy_memory: u64 = 0
-    let delayed: u64 = 0
-    let count: u64 = 0
+    let cpu = LoadWindow {}
+    let memory = LoadWindow {}
+    let lag = LoadWindow {}
+    let storage = LoadWindow {}
     let requests: f64 = 0.0
     let errors: f64 = 0.0
     for i in 0..samples.history.len() {
         let .Some(point) = samples.history.get(i) else { continue }
-        if samples.last - point.at >= window { continue }
+        if samples.last - point.at > window { continue }
         let load = point.load
-        if load.resources.cpu_percent is .Some(value) {
-            cpu += 1
-            if value > config.max_cpu_percent { busy_cpu += 1 }
-        }
-        if load.resources.memory_percent is .Some(value) {
-            memory += 1
-            if value > config.max_memory_percent { busy_memory += 1 }
-        }
-        count += 1
-        if load.event_loop_delay_ms > config.max_event_loop_delay_ms { delayed += 1 }
+        if load.resources.cpu_percent is .Some(value) { weigh(mut cpu, point.at, value > config.max_cpu_percent) }
+        if load.resources.memory_percent is .Some(value) { weigh(mut memory, point.at, value > config.max_memory_percent) }
+        weigh(mut lag, point.at, load.event_loop_delay_ms > config.max_event_loop_delay_ms)
+        weigh(mut storage, point.at, load.storage_errors > config.max_storage_errors)
         requests += load.client_requests.to_f64()
         errors += std.num.min(load.client_errors, load.client_requests).to_f64()
     }
     SystemStatus {
         cpu_missing: latest.cpu_percent is .None,
         memory_missing: latest.memory_percent is .None,
-        cpu_overloaded: busy_cpu * 100 > cpu * 40,
-        memory_overloaded: busy_memory * 100 > memory * 20,
-        event_loop_overloaded: delayed * 100 > count * 60,
+        cpu_overloaded: overloaded_window(cpu, 95),
+        memory_overloaded: overloaded_window(memory, 20),
+        event_loop_overloaded: overloaded_window(lag, 60),
+        storage_overloaded: overloaded_window(storage, 30),
         client_overloaded: errors * 100.0 > requests * config.max_client_error_percent.to_f64()
     }
 }
@@ -124,27 +148,33 @@ priv fn due(samples: Snapshotter, now: u64) -> bool {
     now >= samples.last && now - samples.last >= samples.interval
 }
 
-/// Feed a measured or synthetic interval. Grow only when the caller used at least 90%
+/// Feed a measured or synthetic interval. Grow only when the caller used at least 90% (rounded down)
 /// of the target. Each tick adjusts the target by 5% rounded up, at least one slot.
 pub fn AutoscaledPool.observe(mut pool: AutoscaledPool, load: LoadSnapshot, active: u64) needs { std.sys.Clock } {
+    observe_window(mut pool, load, active, false)
+}
+
+priv fn observe_window(mut pool: AutoscaledPool, load: LoadSnapshot, active: u64, rate_capped: bool) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if !due(pool.snapshots, now) { return }
     pool.snapshots.last = now
-    let history_ns = 30 * pool.snapshots.interval
+    let history_ns = to_ns(pool.options.snapshot_history_ms)
+    let current_ns = to_ns(pool.options.current_history_ms)
     while pool.snapshots.history.get(0) is .Some(first) {
-        if now - first.at < history_ns { break }
+        if now - first.at <= std.num.max(history_ns, current_ns) { break }
         let _ = pool.snapshots.history.pop_front()
     }
     pool.snapshots.history.push_back(Reading { at: now, load })
-    pool.current = system_status(pool.snapshots, pool.options, 5 * pool.snapshots.interval, load.resources)
+    pool.current = system_status(pool.snapshots, pool.options, current_ns, load.resources)
     pool.historical = system_status(pool.snapshots, pool.options, history_ns, load.resources)
     if now - pool.scaled_at < to_ns(pool.options.scale_interval_ms) { return }
     pool.scaled_at = now
+    if rate_capped { return }
     let step = (pool.desired + 19) / 20
     if pool.historical.overloaded() {
         pool.desired = std.num.max(pool.options.min_concurrency, pool.desired - step)
-    } else if active >= (9 * pool.desired + 9) / 10 && !pool.current.overloaded()
-        && !pool.current.cpu_missing && !pool.current.memory_missing {
+    } else if active > 0 && active >= 9 * pool.desired / 10
+        && (!pool.options.require_resources || (!pool.current.cpu_missing && !pool.current.memory_missing)) {
         pool.desired = std.num.min(pool.options.max_concurrency, pool.desired + step)
     }
 }

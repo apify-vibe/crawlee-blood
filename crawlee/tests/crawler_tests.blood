@@ -58,7 +58,7 @@ test "every request is handled once, in order" {
     let crawler = crawler_with(visit)
     let context = crawlee.Context.new()
     assert context.add_requests([keyed("a"), keyed("b"), keyed("a"), keyed("c")]) == 3
-    let stats = crawler.run(mut context)
+    let stats = run_fixed(crawler, mut context)
     assert recorded(context) == ["a", "b", "c"]
     assert stats == crawlee.CrawlStats { requests_finished: 3 }
 }
@@ -68,7 +68,7 @@ test "a failing handler is retried, then the failed handler runs once" {
     crawler.on_failed(note_failure)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    let stats = crawler.run(mut context)
+    let stats = run_fixed(crawler, mut context)
     assert recorded(context) == ["a failed: broken"]
     assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 3 }
 }
@@ -78,7 +78,7 @@ test "a request that works on a retry counts as finished" {
     crawler.on_failed(note_failure)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    let stats = crawler.run(mut context)
+    let stats = run_fixed(crawler, mut context)
     assert recorded(context) == ["a"]
     assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 2 }
 }
@@ -87,7 +87,7 @@ test "without retries a request fails the first time" {
     let crawler = crawler_with(always_fails, 0)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a"), keyed("b")])
-    let stats = crawler.run(mut context)
+    let stats = run_fixed(crawler, mut context)
     assert recorded(context).is_empty()
     assert stats == crawlee.CrawlStats { requests_failed: 2 }
 }
@@ -124,7 +124,7 @@ test "a permanent error isn't retried" {
     crawler.on_retry(prepare_second_try)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_failed: 1 }
     assert recorded(context) == ["a failed: gone"]
 }
 
@@ -133,7 +133,7 @@ test "the retry handler runs before each retry and can change the request" {
     crawler.on_retry(prepare_second_try)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
     assert recorded(context) == ["a failed: no label", "a labeled 1"]
 }
 
@@ -143,7 +143,7 @@ test "the retry handler doesn't run after the last attempt" {
     crawler.on_retry(prepare_second_try)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
     // Once before the retry, and once from `on_failed`.
     assert recorded(context) == ["a failed: broken", "a failed: broken"]
 }
@@ -154,7 +154,7 @@ test "an error from the retry handler ends the request" {
     crawler.on_retry(stops_at_the_second)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
     assert recorded(context) == ["a failed: no more"]
 }
 
@@ -162,7 +162,7 @@ test "links added during handling are crawled, each once" {
     let crawler = crawler_with(follows_links)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("home")])
-    let stats = crawler.run(mut context)
+    let stats = run_fixed(crawler, mut context)
     assert recorded(context) == ["home", "a", "b", "c"]
     assert stats == crawlee.CrawlStats { requests_finished: 4 }
 }
@@ -172,7 +172,7 @@ test "a request that no handler matches fails without retries" {
     crawler.on_failed(note_failure)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    let stats = crawler.run(mut context)
+    let stats = run_fixed(crawler, mut context)
     assert recorded(context) == ["a failed: no handler"]
     assert stats == crawlee.CrawlStats { requests_failed: 1 }
 }
@@ -180,10 +180,15 @@ test "a request that no handler matches fails without retries" {
 test "a second run handles only what is new" {
     let crawler = crawler_with(visit)
     let context = crawlee.Context.new()
-    assert crawler.run(mut context) == crawlee.CrawlStats {}
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats {}
     let _ = context.add_requests([keyed("a")])
-    let _ = crawler.run(mut context)
+    let _ = run_fixed(crawler, mut context)
     assert context.add_requests([keyed("a"), keyed("b")]) == 1
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_finished: 1 }
     assert recorded(context) == ["a", "b"]
+}
+
+/// Pure router tests and callbacks have no live clock.
+priv fn run_fixed(crawler: crawlee.BasicCrawler, mut context: crawlee.Context) -> crawlee.CrawlStats {
+    provide { std.sys.Clock.Fixed } { crawler.run(mut context) }
 }

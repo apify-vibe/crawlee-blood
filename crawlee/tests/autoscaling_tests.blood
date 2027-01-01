@@ -7,6 +7,31 @@ priv fn simulated_load(cpu: u64 = 10, memory: u64 = 10, delay_ms: u64 = 0, reque
     }
 }
 
+@timeout(ms: 20000)
+test "autoscaling keeps an over-budget 429 queued when a sibling succeeds" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/limited"), crawlee.Request.new("$site/data")])
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2 })
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, max_rate_limit_ms: 0 })
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = provide { std.tasks.Tasks.Deterministic } { crawler.run_autoscaled(mut context, mut pool) }
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, requests_postponed: 1 }
+            assert hits == ["/limited", "/data"]
+            assert std.sys.Clock.now() == 0
+        }
+    }
+}
+
 test "autoscaling waits for demand and a full tick, then grows within bounds" {
     provide { std.sys.Clock.Test } {
         let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
@@ -20,7 +45,7 @@ test "autoscaling waits for demand and a full tick, then grows within bounds" {
         pool.observe(simulated_load(), 2)
         assert pool.concurrency() == 2
         std.sys.Clock.Test.advance(std.time.seconds(1))
-        pool.observe(simulated_load(), 1)
+        pool.observe(simulated_load(), 0)
         assert pool.concurrency() == 2
         for expected in [3u64, 4, 4] {
             std.sys.Clock.Test.advance(std.time.seconds(2))
@@ -51,7 +76,7 @@ test "autoscaling reacts independently to CPU, memory, loop lag and the client e
                 pool.observe(samples[i], 2)
                 assert pool.desired_concurrency() == expected
             }
-            std.sys.Clock.Test.advance(std.time.seconds(30))
+            std.sys.Clock.Test.advance(std.time.seconds(31))
             pool.observe(simulated_load(), 2)
             assert !pool.historical_status().overloaded()
             assert pool.concurrency() == 3
@@ -61,7 +86,7 @@ test "autoscaling reacts independently to CPU, memory, loop lag and the client e
 
 test "autoscaling weights requests, separates the two histories and expires stale load" {
     provide { std.sys.Clock.Test } {
-        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 5 })
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 5, scale_interval_ms: 60_000 })
         std.sys.Clock.Test.advance(std.time.seconds(1))
         pool.observe(simulated_load(90, 90, 50, 1, 1), 5)
         assert pool.current_status() == crawlee.SystemStatus { client_overloaded: true }
@@ -71,21 +96,23 @@ test "autoscaling weights requests, separates the two histories and expires stal
         std.sys.Clock.Test.advance(std.time.seconds(1))
         pool.observe(simulated_load(20, 100), 5)
         assert pool.concurrency() == 1
-        std.sys.Clock.Test.advance(std.time.seconds(5))
+        std.sys.Clock.Test.advance(std.time.seconds(8))
+        pool.observe(simulated_load(20, 100), 1)
+        std.sys.Clock.Test.advance(std.time.seconds(21))
         pool.observe(simulated_load(), 1)
         assert pool.historical_status().memory_overloaded
         assert !pool.current_status().overloaded()
         assert pool.concurrency() == 5
-        std.sys.Clock.Test.advance(std.time.seconds(30))
-        pool.observe(crawlee.LoadSnapshot {}, 5)
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        pool.observe(crawlee.LoadSnapshot {}, 0)
         assert !pool.historical_status().overloaded()
         assert pool.desired_concurrency() == 5
     }
 }
 
-test "autoscaling reports missing readings immediately and resumes growth when both return" {
+test "autoscaling in strict mode waits for both resource readings before growing" {
     provide { std.sys.Clock.Test } {
-        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { scale_interval_ms: 1000 })
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { scale_interval_ms: 1000, require_resources: true })
         let unknown = crawlee.SystemStatus { cpu_missing: true, memory_missing: true }
         assert pool.current_status() == unknown
         std.sys.Clock.Test.advance(std.time.seconds(1))
@@ -126,7 +153,7 @@ test "autoscaling clamps configuration and scales by more than one for a large p
         std.sys.Clock.Test.advance(std.time.seconds(10))
         pool.observe(simulated_load(100), 64)
         assert pool.desired_concurrency() == 60
-        std.sys.Clock.Test.advance(std.time.seconds(30))
+        std.sys.Clock.Test.advance(std.time.seconds(31))
         pool.observe(simulated_load(), 54)
         assert pool.desired_concurrency() == 63
     }
@@ -232,5 +259,149 @@ test "autoscaling applies the narrower limit to the next HTTP batch" {
         assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1, critical_error: .Some("stop now") }
         crawl.hits.sort()
         assert crawl.hits == ["/broken", "/data", "/page/0"]
+    }
+}
+
+test "autoscaling weights elapsed time, not the number of busy intervals" {
+    provide { std.sys.Clock.Test } {
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
+            initial_concurrency: 10, sample_interval_ms: 10, scale_interval_ms: 60_000
+        })
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        pool.observe(simulated_load(), 10)
+        std.sys.Clock.Test.advance(std.time.millis(1900))
+        pool.observe(simulated_load(100), 10)
+        assert pool.current_status().cpu_overloaded
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        pool.observe(simulated_load(0, 100), 10)
+        // CPU is at exactly 95% of the window, memory 5%. Neither exceeds its threshold.
+        assert !pool.current_status().overloaded()
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        pool.observe(simulated_load(0, 100), 10)
+        assert pool.current_status().memory_overloaded
+        std.sys.Clock.Test.advance(std.time.millis(25000))
+        pool.observe(simulated_load(), 10)
+        assert !pool.current_status().overloaded()
+    }
+}
+
+test "autoscaling can grow without proc counters and still backs off on lag and storage limits" {
+    provide { std.sys.Clock.Test } {
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { scale_interval_ms: 1000 })
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        pool.observe(crawlee.LoadSnapshot {}, 1)
+        assert pool.current_status() == crawlee.SystemStatus { cpu_missing: true, memory_missing: true }
+        assert pool.desired_concurrency() == 2
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        pool.observe(crawlee.LoadSnapshot { event_loop_delay_ms: 51, storage_errors: 4 }, 2)
+        assert pool.current_status().event_loop_overloaded
+        assert pool.current_status().storage_overloaded
+        assert pool.desired_concurrency() == 1
+    }
+}
+
+@timeout(ms: 20000)
+test "autoscaling enforces starts per minute for retries and new requests" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 3, max_tasks_per_minute: 1 })
+        let crawl = crawl_autoscaled_site(local_crawler(save_url_and_status, 1), mut pool, ["/flaky", "/data"])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+        assert crawl.hits == ["/flaky", "/data", "/flaky"]
+        assert std.sys.Clock.now() == 120_000_000_000
+    }
+}
+
+/// Hold page zero until the last seed arrives. A batch barrier makes the poll expire.
+priv fn serve_held_page(
+    listener: std.os.Fd, mut poller: std.sys.Poller, mut hits: Vec<str>, last: str, mut overlapped: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut head)?
+    let words = (head.to_str() ?? "").split(" ")
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    if path == "/page/0" {
+        while !hits.contains(last) {
+            let events: Vec<std.sys.PollEvent> = []
+            if std.sys.Poll.wait(mut poller, mut events, .Some(750_000_000))? == 0 { break }
+            if serve_held_page(listener, mut poller, mut hits, last, mut overlapped)? { return true }
+        }
+        overlapped = hits.contains(last)
+    }
+    std.sys.Net.send(peer, site_response(path, hits))?
+    if path == "/stop" { return true }
+    hits.push(path)
+    false
+}
+
+priv fn held_site(listener: std.os.Fd, last: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let hits: Vec<str> = []
+    let overlapped = false
+    while !serve_held_page(listener, mut poller, mut hits, last, mut overlapped)? {}
+    overlapped
+}
+
+priv fn held_crawler(robots: bool) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_and_follow)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, respect_robots_txt: robots, max_depth: 0, timeout_ms: 2000
+    })
+}
+
+@timeout(ms: 20000)
+test "autoscaling samples and refills slots while an earlier response is still open" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for initial in [1u64, 2] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 0..(initial + 1)])
+            let crawler = held_crawler(initial == 2)
+            let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
+                initial_concurrency: initial, max_concurrency: 2, sample_interval_ms: 30, scale_interval_ms: 30
+            })
+            scope {
+                let server = fork { held_site(listener, "/page/$initial")? }
+                let stats = crawler.run_autoscaled(mut context, mut pool)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let overlapped = server.join()?
+                let _ = stop?
+                assert overlapped
+                assert stats == crawlee.CrawlStats { requests_finished: initial + 1 }
+                assert recorded(context) == ["200 Page $n" for n in 0..(initial + 1)]
+                assert pool.desired_concurrency() == 2
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "autoscaling retries a slow handler once and keeps its siblings on the live clock" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        context.store.set("rounds", std.json.Value.from_u64(rounds_for(1200)))
+        let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 0..4])
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 4, max_concurrency: 4 })
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = busy_crawler(.None).run_autoscaled(mut context, mut pool)
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert stats == crawlee.CrawlStats { requests_finished: 4, retries: 1 }
+            assert recorded(context) == ["200 Page 0", "200 Page 2", "200 Page 3", "200 Page 1"]
+            assert context.store.get("burned") is .None
+            hits.sort()
+            assert hits == ["/page/0", "/page/1", "/page/1", "/page/2", "/page/3"]
+        }
     }
 }

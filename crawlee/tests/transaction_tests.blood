@@ -28,7 +28,7 @@ test "a handler transaction keeps earlier data and commits only the successful a
     let context = crawlee.Context.new()
     context.store.set("value", std.json.Value.Null)
     let _ = context.add_requests([keyed("before"), keyed("parent"), keyed("sibling")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 4, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_finished: 4, retries: 1 }
     assert recorded(context) == ["before", "retrying", "sibling", "parent", "child"]
     assert context.store.get("value") == .Some(std.json.Value.from_u64(1))
     assert context.store.get("added") == .Some(std.json.Value.Null)
@@ -48,7 +48,7 @@ test "the retry callback has its own transaction before the final failure callba
     crawler.on_failed(note_failure)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("parent")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_failed: 1 }
     assert recorded(context) == ["parent failed: stopped"]
     assert context.store.get("value") is .None
     assert context.add_requests([keyed("unwanted")]) == 1

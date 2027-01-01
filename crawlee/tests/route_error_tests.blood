@@ -17,11 +17,11 @@ test "route errors: a session uses the normal retry budget and keeps its categor
     crawler.on_failed(note_failure)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("a")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
     assert recorded(context) == ["a failed: expired"]
     crawler.on_retry(replace_session)
     let _ = context.add_requests([keyed("b")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
     assert recorded(context) == ["a failed: expired", "b"]
 }
 
@@ -42,10 +42,10 @@ test "route errors: skip and critical work from a handler and from the retry hoo
         crawler.on_failed(note_failure)
         let context = crawlee.Context.new()
         let _ = context.add_requests([keyed("skip"), keyed("stop"), keyed("later")])
-        assert crawler.run(mut context) == crawlee.CrawlStats { requests_skipped: 1, critical_error: .Some("stop now") }
+        assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_skipped: 1, critical_error: .Some("stop now") }
         assert recorded(context).is_empty()
         assert context.add_requests([keyed("skip"), keyed("stop")]) == 0
-        assert crawler_with(visit).run(mut context) == crawlee.CrawlStats { requests_finished: 2 }
+        assert run_fixed(crawler_with(visit), mut context) == crawlee.CrawlStats { requests_finished: 2 }
         assert recorded(context) == ["stop", "later"]
     }
 }

@@ -151,13 +151,15 @@ test "a limit of more than 34 years isn't cut short" {
     }
 }
 
-/// Moves on by `step` nanoseconds with each reading, and by the whole time of a sleep.
+/// Only the caller advances the clock. Concurrent fetches can read it while a handler
+/// is running and would otherwise change how many steps that handler appears to take.
 priv layer SteppingClock(step: u64): std.sys.Clock {
+    let owner: u64 = std.perf.thread_id()
     let time: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
 
     fn now() -> u64 {
         time.with_mutex { mut at =>
-            at += step
+            if std.perf.thread_id() == owner { at += step }
             at
         }
     }
@@ -174,21 +176,17 @@ priv fn save_with_child(request: crawlee.Request, mut context: crawlee.Context) 
     visit(request, mut context)
 }
 
-test "timed runs and checkpoints apply the limit, and a run without a clock doesn't" {
+test "basic runs and checkpoints apply the same handler limit" {
     let router = crawlee.Router.new<crawlee.Context>()
     router.add_default_handler(save_with_child)
     let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 1, max_request_retries: 1, max_depth: 1 }
     let crawler = crawlee.BasicCrawler.new(move router, options)
     crawler.on_failed(note_failure)
 
-    let untimed = crawlee.Context.new()
-    let _ = untimed.add_requests([keyed("a")])
-    assert crawler.run(mut untimed) == crawlee.CrawlStats { requests_finished: 2 }
-
     provide { std.sys.MemFs, std.sys.Random.Fixed, SteppingClock(1_000_000) } {
         let on_time = crawlee.Context.new()
         let _ = on_time.add_requests([keyed("a")])
-        assert crawler.run_timed(mut on_time) == crawlee.CrawlStats { requests_finished: 2 }
+        assert crawler.run(mut on_time) == crawlee.CrawlStats { requests_finished: 2 }
     }
     provide { std.sys.MemFs, std.sys.Random.Fixed, SteppingClock(1_000_001) } {
         let late = crawlee.Context.new()

@@ -1,0 +1,88 @@
+namespace crawlee
+
+/// A checkpoint at a safe boundary, after any handler and retry callback have settled.
+@derive(Copy)
+pub struct PersistState {
+    pub is_migrating: bool
+    pub is_final: bool
+    pub requests_handled: u64
+}
+
+@derive(Copy)
+priv struct PersistListener {
+    id: u64
+    run: fn(PersistState, mut KeyValueStore) -> ()
+}
+
+pub struct PersistEvents {
+    priv listeners: Vec<PersistListener> = []
+    priv last_id: u64 = 0
+}
+
+/// Listeners run synchronously in registration order. Their records join the same checkpoint.
+/// The subscription ID belongs to these checkpoint options.
+pub fn CheckpointOptions.on_persist_state(mut options: CheckpointOptions, listener: fn(PersistState, mut KeyValueStore) -> ()) -> u64 {
+    options.persistence.last_id += 1
+    let id = options.persistence.last_id
+    options.persistence.listeners.push(PersistListener { id, run: listener })
+    id
+}
+
+pub fn CheckpointOptions.off_persist_state(mut options: CheckpointOptions, id: u64) -> bool {
+    let count = options.persistence.listeners.len()
+    options.persistence.listeners.retain { listener => listener.id != id }
+    count != options.persistence.listeners.len()
+}
+
+/// Ask a checkpointed crawl to save at the next request or batch boundary. Multiple requests
+/// coalesce. A migration stops new work and saves once after restoring the outstanding queue.
+/// Like a signal from outside the handler, the request survives a rollback.
+pub fn Context.request_persist_state(mut context: Context, is_migrating: bool = false) {
+    if context.pending_persist != .Some(true) { context.pending_persist = .Some(is_migrating) }
+}
+
+/// Emit the event and save immediately outside a handler. Inside one, use `request_persist_state`.
+pub fn Context.persist_state(mut context: Context, options: CheckpointOptions, is_migrating: bool = false)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let migration = is_migrating || context.pending_persist == .Some(true)
+    save_event(mut context, options, migration, migration)?
+}
+
+priv fn save_event(mut context: Context, options: CheckpointOptions, migrating: bool, final_save: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    if context.in_transaction() {
+        fail StorageError { path: options.storage_dir.clone(), reason: "cannot save while a handler transaction is active" }
+    }
+    if options.persistence.listeners.is_empty() {
+        context.save(options.storage_dir)?
+    } else {
+        let event = PersistState { is_migrating: migrating, is_final: final_save, requests_handled: context.statistics.requests_handled() }
+        let staged = context.store.clone()
+        for listener in options.persistence.listeners {
+            let run = listener.run
+            run(event, mut staged)
+        }
+        if context.statistics.is_persist_enabled() {
+            let key = context.statistics.persist_state_key()
+            if staged.get(key) != context.store.get(key) {
+                fail StorageError { path: options.storage_dir.clone(), reason: "a persistence listener wrote the statistics key $key" }
+            }
+        }
+        let original = std.mem.replace(mut context.store, move staged)
+        context.save(options.storage_dir) catch {
+            std.sys.IoError { path, kind } => {
+                context.store = original
+                fail std.sys.IoError { path: path.clone(), kind }
+            }
+            StorageError { path, reason } => {
+                context.store = original
+                fail StorageError { path: path.clone(), reason: reason.clone() }
+            }
+        }
+    }
+    context.pending_persist = .None
+}

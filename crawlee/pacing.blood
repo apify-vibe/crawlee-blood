@@ -35,6 +35,8 @@ priv struct Host {
     /// A 429 halves the domain's batch width. Each later success adds 1 / cap.
     cap: Option<f64> = .None
     reserved: u64 = 0
+    /// Ordered completions still due from the window that received a 429.
+    before_pause: u64 = 0
     /// When the delay between two requests is over. `NOT_STARTED` while a request is taken but
     /// hasn't started, because the delay counts from its start.
     delay_until: u64 = 0
@@ -87,12 +89,12 @@ priv fn http_pacer(config: HttpCrawlerOptions) -> Pacer {
 
 /// The next request, after waiting for it if necessary. `before_wait` gets the end of each wait, and
 /// returns whether the crawl goes on.
-priv fn next_request(mut pacer: Pacer, mut context: Context, before_wait: (Context, u64) -> bool) -> Option<Request> needs { std.sys.Clock } {
+priv fn next_request(mut pacer: Pacer, mut context: Context, before_wait: (mut Context, u64) -> bool) -> Option<Request> needs { std.sys.Clock } {
     loop {
         match take_turn(mut pacer, mut context) {
             .Go(request) => return .Some(request)
             .WaitUntil(time) => {
-                if !before_wait(context, time) { return .None }
+                if !before_wait(mut context, time) { return .None }
                 std.time.sleep(std.time.nanos(time - std.num.min(time, std.sys.Clock.now())))
             }
             .Done => return .None
@@ -301,6 +303,15 @@ priv fn pause(mut host: Host, now: u64, length: u64) {
     host.forget_at = now + 2 * length
 }
 
+/// A sibling admitted before the refusal cannot lift the pause or raise the new cap.
+priv fn predates_pause(mut pacer: Pacer, url: str) -> bool {
+    if pacer.hosts.is_empty() { return false }
+    let i = host_index(mut pacer, url)
+    if pacer.hosts[i].before_pause == 0 { return false }
+    pacer.hosts[i].before_pause -= 1
+    true
+}
+
 /// Notes that the host of this URL gave an answer other than 429.
 priv fn accept(mut pacer: Pacer, url: str, handled: bool = true) {
     if pacer.hosts.is_empty() { return }
@@ -315,7 +326,9 @@ priv fn accept(mut pacer: Pacer, url: str, handled: bool = true) {
 
 /// All requests in the batch started before the first refusal. Apply the cut after
 /// their outcomes so none of those successes can raise the new cap.
-priv fn limit_batch(mut pacer: Pacer, batch: [Request], refused: [(u64, Option<u64>, bool)]) needs { std.sys.Clock } {
+priv fn limit_batch(
+    mut pacer: Pacer, batch: [Request], refused: [(u64, Option<u64>, bool)], outstanding: std.VecDeque<str> = std.VecDeque.new(),
+) needs { std.sys.Clock } {
     if refused.is_empty() { return }
     let widths: Map<str, u64> = Map.new()
     for request in batch {
@@ -336,9 +349,17 @@ priv fn limit_batch(mut pacer: Pacer, batch: [Request], refused: [(u64, Option<u
         let hint = retry_after_ms ?? 0
         waits.insert(name, (std.num.max(longest, hint), fallback || hint == 0))
     }
+    let siblings: Map<str, u64> = Map.new()
+    for j in 0..outstanding.len() {
+        let assert .Some(url) = outstanding.get(j)
+        let name = pacing_key(pacer.options, url)
+        let count = siblings.get_cloned_str(name) ?? 0
+        siblings.insert(name, count + 1)
+    }
     for name in affected {
         let i = domain_index(mut pacer, name)
-        let width = widths.get_cloned_str(name) ?? 1
+        pacer.hosts[i].before_pause = siblings.get_cloned_str(name) ?? 0
+        let width = (widths.get_cloned_str(name) ?? 1) + pacer.hosts[i].before_pause
         pacer.hosts[i].cap = .Some(std.num.max(1, width / 2).to_f64())
         let assert .Some((longest, fallback)) = waits.get_cloned_str(name)
         pause_after_limit(mut pacer, i, .Some(longest), fallback)

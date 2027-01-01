@@ -1,0 +1,203 @@
+namespace crawlee.tests
+
+priv fn log_save(event: crawlee.PersistState, mut store: crawlee.KeyValueStore) {
+    let previous = (store.get("saves") ?? .Null).as_str() ?? ""
+    let kind = if event.is_migrating { "migrate" } else if event.is_final { "end" } else { "save" }
+    let state = (store.get("cursor") ?? .Null).as_str() ?? "-"
+    store.set("saves", .Str("$previous$kind(${event.requests_handled},$state)"))
+}
+
+priv fn copy_log(_event: crawlee.PersistState, mut store: crawlee.KeyValueStore) {
+    store.set("copy", store.get("saves") ?? .Null)
+}
+
+test "persistence events run in order at start, at intervals and on close" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("one"), keyed("two")])
+        let options = EVERY_REQUEST
+        let _ = options.on_persist_state(log_save)
+        let id = options.on_persist_state(copy_log)
+        let _ = crawler_with(visit).run_with_checkpoints(mut context, options)?
+        let expected = std.json.Value.Str("save(0,-)save(1,-)save(2,-)end(2,-)")
+        assert context.store.get("saves") == .Some(expected.clone())
+        assert context.store.get("copy") == .Some(expected.clone())
+        assert options.off_persist_state(id)
+        assert !options.off_persist_state(id)
+        context.persist_state(options, true)?
+        let loaded = crawlee.Context.load("storage")?
+        assert loaded.store.get("copy") == .Some(expected)
+        assert loaded.store.get("saves") == .Some(.Str("save(0,-)save(1,-)save(2,-)end(2,-)migrate(2,-)"))
+    }
+}
+
+priv fn signal_then_retry(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.retry_count == 0 {
+        context.store.set("cursor", .Str("discard"))
+        context.request_persist_state()
+        context.request_persist_state()
+        return .Err(.HandlerFailed { message: "retry" })
+    }
+    context.store.set("cursor", .Str("keep"))
+    visit(request, mut context)
+}
+
+test "persistence events wait for rollback and coalesce before the next retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        let options = AT_THE_END
+        let _ = options.on_persist_state(log_save)
+        let _ = context.add_requests([keyed("one")])
+        let stats = crawler_with(signal_then_retry).run_with_checkpoints(mut context, options)?
+        assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+        let loaded = crawlee.Context.load("storage")?
+        assert loaded.store.get("saves") == .Some(.Str("save(0,-)save(0,-)end(1,keep)"))
+    }
+}
+
+priv fn pause_after_first(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    context.store.set("cursor", .Str(request.unique_key.clone()))
+    context.request_persist_state(true)
+    context.request_persist_state()
+    visit(request, mut context)
+}
+
+test "persistence events stop on migration and resume outstanding requests exactly once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        let options = EVERY_REQUEST
+        let _ = options.on_persist_state(log_save)
+        let _ = context.add_requests([keyed("a"), keyed("b")])
+        let stats = crawler_with(pause_after_first).run_with_checkpoints(mut context, options)?
+        assert stats == crawlee.CrawlStats { requests_finished: 1 }
+        let loaded = crawlee.Context.load("storage")?
+        assert loaded.store.get("saves") == .Some(.Str("save(0,-)migrate(1,a)"))
+        assert recorded(loaded) == ["a"]
+        let _ = crawler_with(visit).run_with_checkpoints(mut loaded, AT_THE_END)?
+        assert recorded(loaded) == ["a", "b"]
+        assert loaded.store.get("saves") == .Some(.Str("save(0,-)migrate(1,a)"))
+    }
+}
+
+priv fn write_reserved(_event: crawlee.PersistState, mut store: crawlee.KeyValueStore) {
+    store.set("__metadata__.json", .Null)
+}
+
+priv fn write_stats(_event: crawlee.PersistState, mut store: crawlee.KeyValueStore) {
+    store.set("CRAWLEE_CRAWLER_STATISTICS_0", .Null)
+}
+
+test "manual persistence events protect active writes and the statistics key" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        let options = EVERY_REQUEST
+        let _ = options.on_persist_state(log_save)
+        let _ = context.add_requests([keyed("a")])
+        let _ = crawler_with(visit).run_timed_with(mut context) { _, inner =>
+            let reason = try { inner.persist_state(options)?; "" } catch {
+                crawlee.StorageError { reason, .. } => reason.clone()
+                std.sys.IoError { path, .. } => path.clone()
+            }
+            assert reason.contains("transaction")
+            .Ok(())
+        }
+        let _ = options.on_persist_state(write_stats)
+        let reason = try { context.persist_state(options)?; "" } catch {
+            crawlee.StorageError { reason, .. } => reason.clone()
+            std.sys.IoError { path, .. } => path.clone()
+        }
+        assert reason.contains("statistics key")
+        assert context.store.get("saves") is .None
+        assert !std.sys.Fs.exists("storage")?
+    }
+}
+
+test "persistence events keep pending requests and undo listener writes on invalid state or IO failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("a")])
+        let options = EVERY_REQUEST
+        let _ = options.on_persist_state(log_save)
+        let invalid = options.on_persist_state(write_reserved)
+        context.request_persist_state(true)
+        let crawler = crawler_with(visit)
+        let failed: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut context, options)
+        assert failed is .None
+        assert context.store.get("saves") is .None && context.store.get("__metadata__.json") is .None
+        assert !std.sys.Fs.exists("storage")?
+        assert options.off_persist_state(invalid)
+        provide { StopAfter(0) } {
+            let failed_io: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut context, options)
+            assert failed_io is .None
+        }
+        assert context.store.get("saves") is .None
+        assert crawler.run_with_checkpoints(mut context, options)? == crawlee.CrawlStats {}
+        assert context.store.get("saves") == .Some(.Str("migrate(0,-)"))
+        assert crawler.run_with_checkpoints(mut context, options)? == crawlee.CrawlStats { requests_finished: 1 }
+    }
+}
+
+priv fn migrate_batch(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/page/1") { context.crawl.request_persist_state(true) }
+    record(mut context.crawl, request.url)
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "autoscaling drains a write and redirect on migration before admitting the next seed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let options = AT_THE_END
+        let _ = options.on_persist_state(log_save)
+        let write = crawlee.Request.new("$site/page/2")
+        write.method = "POST"
+        let _ = context.add_requests([crawlee.Request.new("$site/page/1"), write, crawlee.Request.new("$site/old"), crawlee.Request.new("$site/page/4")])
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 3, max_tasks_per_minute: 3 })
+        scope {
+            let server = fork { serve_site(listener)? }
+            // Return the migration signal while both sibling slots are still occupied.
+            let first: Option<crawlee.CrawlStats> = provide { std.tasks.Tasks.Deterministic } {
+                try local_crawler(migrate_batch).run_autoscaled_with_checkpoints(mut context, mut pool, options)
+            }
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert first == .Some(crawlee.CrawlStats { requests_finished: 3 })
+            assert hits == ["/page/1", "/page/2", "/old", "/page/7"]
+        }
+        let loaded = crawlee.Context.load("storage")?
+        assert loaded.store.get("saves") == .Some(.Str("save(0,-)migrate(3,-)"))
+        assert recorded(loaded) == ["$site/page/1", "$site/page/2", "$site/old"]
+        assert crawler_with(visit).run_with_checkpoints(mut loaded, AT_THE_END)? == crawlee.CrawlStats { requests_finished: 1 }
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP persistence events finish the batch before migration and leave the next batch queued" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let options = AT_THE_END
+        let _ = options.on_persist_state(log_save)
+        let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 1..4])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let first: Option<crawlee.CrawlStats> = try local_crawler(migrate_batch).run_with_checkpoints(mut context, options, 2)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert first == .Some(crawlee.CrawlStats { requests_finished: 2 })
+            hits.sort()
+            assert hits == ["/page/1", "/page/2"]
+        }
+        let loaded = crawlee.Context.load("storage")?
+        assert loaded.store.get("saves") == .Some(.Str("save(0,-)migrate(2,-)"))
+        assert recorded(loaded) == ["$site/page/1", "$site/page/2"]
+        assert crawler_with(visit).run_with_checkpoints(mut loaded, AT_THE_END)? == crawlee.CrawlStats { requests_finished: 1 }
+    }
+}

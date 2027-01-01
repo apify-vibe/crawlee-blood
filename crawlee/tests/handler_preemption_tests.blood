@@ -1,0 +1,124 @@
+namespace crawlee.tests
+
+priv fn worker(script: str) -> std.sys.Command {
+    std.sys.argv_command(["/bin/sh", "-c", script.clone()])
+}
+
+@timeout(ms: 10000)
+test "an isolated crawler interrupts a nonreturning handler and finishes the next seed" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 200, max_request_retries: 0 }
+        let crawler = crawlee.BasicCrawler.new(move router, options)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        context.store.set("state", std.json.Value.Str("original"))
+        let _ = context.add_requests([keyed("stuck"), keyed("next")])
+        let start = std.sys.Clock.now()
+        let command = worker(r#"read -r job; case "$job" in *stuck*) echo '{"row":"discard"}'; echo '{"set":{"state":"discard"}}'; echo '{"enqueue":{"url":"https://test/","uniqueKey":"child"}}'; while :; do :; done;; *) echo '{"row":"next"}';; esac"#)
+        let stats = crawler.run_isolated(mut context, command)
+        assert context.store.get("state") == .Some(std.json.Value.Str("original"))
+        assert std.sys.Clock.now() - start >= 100_000_000
+        assert stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        let rows = recorded(context)
+        assert rows.len() == 2 && rows[0].starts_with("stuck failed: Request handler timed out")
+        assert rows[1] == "next"
+        assert !context.in_transaction()
+        assert context.add_requests([keyed("child")]) == 1
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP retries a nonreturning handler after the next page and drops its writes" {
+    provide { std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup } {
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            max_request_retries: 1, request_handler_timeout_ms: 200, client: LOCAL
+        })
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 1..3])
+        let command = worker(r#"read -r job; case "$job" in *'Page 1'* ) case "$job" in *'"retryCount":0'*) echo '{"row":"discard"}'; while :; do :; done;; *) echo '{"row":"first retry"}';; esac;; *'Page 2'*) echo '{"row":"second"}';; *) exit 2;; esac"#)
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler.run_isolated(mut context, command, 2)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+            hits.sort()
+            assert hits == ["/page/1", "/page/1", "/page/2"]
+        }
+        assert recorded(context) == ["second", "first retry"]
+        assert context.statistics.error_tracker_retry.total() == 1
+        assert !context.in_transaction()
+    }
+}
+
+@timeout(ms: 10000)
+test "an isolated worker can extend twice and commit a complete transaction" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 200, max_request_retries: 0 }
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("start")])
+        let command = worker(r#"read -r job; case "$job" in *start*) echo '{"extend_ms":200}'; echo '{"extend_ms":1000}'; sleep 0.5; echo '{"row":"first"}'; echo '{"set":{"count":2}}'; echo '{"enqueue":{"url":"https://test/","uniqueKey":"child"}}';; *) echo '{"row":"second"}';; esac"#)
+        assert crawler.run_isolated(mut context, command) == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(context) == ["first", "second"]
+        assert context.store.get("count") == .Some(std.json.Value.from_u64(2))
+    }
+}
+
+@timeout(ms: 10000)
+test "isolated workers roll back on failure, malformed messages and blocked pipes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 200, max_request_retries: 0 }
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+        for script in [
+            r#"read -r job; echo '{"row":"partial"}'; exit 3"#,
+            r#"read -r job; echo '{"row":"partial"}'; printf '{}'"#,
+            r#"read -r job; echo '{"row":"partial"}'; echo '{"extend_ms":-1}'"#,
+            r#"read -r job; echo '{"row":"partial"}'; exec 1>&-; while :; do :; done"#,
+            r#"while :; do :; done"#,
+        ] {
+            let context = crawlee.Context.new()
+            let request = keyed("blocked")
+            request.payload = .Some("x".repeat(262144))
+            let _ = context.add_requests([request])
+            let stats = crawler.run_isolated(mut context, worker(script))
+            assert stats == crawlee.CrawlStats { requests_failed: 1 }
+            assert recorded(context).is_empty()
+            assert !context.in_transaction()
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "an isolated browser worker times out without losing the next rendered page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = crawlee.BrowserCrawler.new(busy_browser_page, crawlee.CrawlerOptions {
+            max_request_retries: 0, request_handler_timeout_ms: 200
+        })
+        crawler.disable_chromium_sandbox = true
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/slow"), crawlee.Request.new("$site/other")])
+        let command = worker(r#"read -r job; case "$job" in *'rendered /slow'*) echo '{"row":"discard"}'; while :; do :; done;; *'rendered /other'*) echo '{"extend_ms":1000}'; sleep 0.3; echo '{"row":"next"}';; *) exit 2;; esac"#)
+        scope {
+            let server = fork { browser_site(listener, "", site, false)? }
+            let run: Option<crawlee.BrowserRun> = try crawler.run_isolated(mut context, command)
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stopped?
+            let assert .Some(result) = run
+            assert result.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        }
+        assert recorded(context) == ["next"]
+        assert context.statistics.error_tracker.most_popular_errors(1)[0].path[1] == "Request handler timed out"
+    }
+}

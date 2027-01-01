@@ -124,7 +124,7 @@ test "handler rollback cleanly undoes mixed forefront and regular queue addition
     let crawler = crawler_with(el_mixed_rollback_handler)
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("parent"), keyed("sibling")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 5, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_finished: 5, retries: 1 }
     // Attempt 0 of parent failed and rolled back all 5 entries; sibling runs before retried parent.
     // On parent attempt 1, front_bad_1 and front_ok jump ahead of reg_ok; front_bad_2/3 and reg_bad_1/2 never ran.
     assert recorded(context) == ["sibling:0", "parent:1", "front_bad_1:0", "front_ok:0", "reg_ok:0"]

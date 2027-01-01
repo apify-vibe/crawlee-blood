@@ -1,0 +1,257 @@
+namespace crawlee
+
+/// Only network work leaves the caller. A redirect comes back for another robots check.
+priv struct FetchSlot {
+    number: u64
+    request: Request
+    timing: RequestAttempt
+    attempt: Attempt = Attempt {}
+    hops: u32 = 0
+}
+
+priv struct FetchJob {
+    slot: FetchSlot
+    wire: http.ClientRequest
+}
+
+priv struct FetchDone {
+    slot: FetchSlot
+    redirect: Option<http.ClientRequest> = .None
+}
+
+priv fn fetch_one(config: HopOptions, move job: FetchJob) -> FetchDone
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let FetchJob { slot, wire } = move job
+    slot.attempt.started = .Some(std.sys.Clock.now())
+    let redirect: Option<http.ClientRequest> = .None
+    match move try page_hop(wire, config, slot.attempt.proxy, slot.hops, mut slot.attempt.session) {
+        .Ok(.Redirect(next)) => redirect = .Some(next)
+        .Ok(.Page(page)) => slot.attempt.loaded = .Some(.Ok(page))
+        .Err(error) => slot.attempt.loaded = .Some(.Err(error))
+    }
+    FetchDone { slot, redirect }
+}
+
+priv fn fetch_worker(config: HopOptions, jobs: std.sync.Channel<FetchJob>, results: std.sync.Channel<FetchDone>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    while (try jobs.recv()) is .Ok(job) {
+        let sent = results.send(fetch_one(config, move job))
+        if sent is .Err(_) { break }
+    }
+}
+
+/// At most one extra window of completed pages can wait for an earlier slow response.
+/// Tickets keep the handler, retry, and session-merge order independent of the network.
+priv struct FetchWindow {
+    next: u64 = 0
+    retired: u64 = 0
+    ready: Map<u64, FetchSlot> = Map.new()
+    /// A refusal must take effect before any further admission, even when it arrives out of order.
+    refusals: u64 = 0
+    waiting: std.VecDeque<str> = std.VecDeque.new()
+    starts: std.VecDeque<u64> = std.VecDeque.new()
+    failures: Map<str, RouteError> = Map.new()
+    policies: Map<str, CachedRobots> = Map.new()
+}
+
+priv fn admit_hop(
+    mut window: FetchWindow,
+    mut context: Context,
+    mut pacer: Pacer,
+    options: HttpCrawlerOptions,
+    move slot: FetchSlot,
+    move wire: http.ClientRequest,
+    jobs: std.sync.Channel<FetchJob>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if options.respect_robots_txt {
+        if !allow_page_hop(
+            mut context, slot.request, wire, options, hop_options(options), mut window.policies,
+            mut pacer, mut slot.attempt, mut window.failures, slot.hops,
+        ) {
+            if slot.attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals += 1 }
+            window.ready.insert(slot.number, move slot)
+            return
+        }
+    } else if slot.hops == 0 {
+        let Route { session, proxy } = take_route(mut context, options, slot.request.unique_key)
+        slot.attempt.session = session
+        slot.attempt.proxy = proxy
+    }
+    let sent = jobs.send(FetchJob { slot, wire })
+    assert sent is .Ok(_)
+}
+
+/// Keep the domain's cap charged for slots that have not yet retired.
+priv fn reserve_outstanding(mut pacer: Pacer, window: FetchWindow) {
+    if pacer.hosts.is_empty() { return }
+    for host in mut pacer.hosts { host.reserved = 0 }
+    for i in 0..window.waiting.len() {
+        let assert .Some(url) = window.waiting.get(i)
+        let host = host_index(mut pacer, url)
+        if pacer.hosts[host].cap is .Some(_) { pacer.hosts[host].reserved += 1 }
+    }
+}
+
+priv fn retire_pages(
+    mut window: FetchWindow, mut context: Context, mut pacer: Pacer, mut stats: CrawlStats, crawler: HttpCrawler, stopping: bool,
+) -> BatchLoad needs { std.sys.Clock } {
+    let requests: Vec<Request> = []
+    let timings: Vec<RequestAttempt> = []
+    let attempts: Vec<Attempt> = []
+    while window.ready.remove(window.retired) is .Some(slot) {
+        let FetchSlot { request, timing, attempt, .. } = move slot
+        if attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals -= 1 }
+        requests.push(move request)
+        timings.push(move timing)
+        attempts.push(move attempt)
+        let _ = window.waiting.pop_front()
+        window.retired += 1
+    }
+    let activity = dispatch_attempts(
+        crawler, mut context, mut stats, mut pacer, mut window.policies,
+        requests, timings, move attempts, true, stopping, window.waiting,
+    ) { request, visit => try crawler.router.dispatch(request, mut visit) }
+    reserve_outstanding(mut pacer, window)
+    window.failures = Map.new()
+    activity
+}
+
+priv fn minute_limit(mut starts: std.VecDeque<u64>, limit: u64, now: u64) -> u64 {
+    if limit == 0 { return 0 }
+    while starts.front() is .Some(first) {
+        if now - first < 60_000_000_000 {
+            if starts.len() >= limit { return first + 60_000_000_000 }
+            break
+        }
+        let _ = starts.pop_front()
+    }
+    0
+}
+
+priv fn run_window(
+    crawler: HttpCrawler,
+    mut context: Context,
+    mut pool: AutoscaledPool,
+    jobs: std.sync.Channel<FetchJob>,
+    results: std.sync.Channel<FetchDone>,
+    save: (mut Context, u64, bool) -> bool,
+) -> CrawlStats needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs } {
+    let options = crawler.options
+    let inline_fetch = std.tasks.Tasks.width() == 1
+    let pacer = http_pacer(options)
+    pacer.limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
+    resume_sessions(mut context, options.session_pool, options.proxies)
+    let stats = CrawlStats {}
+    let window = FetchWindow {}
+    let monitor = ResourceMonitor.new()
+    let _ = monitor.sample(std.sys.Clock.now())
+    let pending = LoadSnapshot {}
+    let stopping = false
+    let draining = false
+    let refill = true
+    let active: u64 = 0
+    begin_crawl(mut context, std.sys.Clock.now())
+    loop {
+        let dispatch = window.ready.contains(window.retired)
+        if dispatch {
+            record_batch(mut pending, retire_pages(mut window, mut context, mut pacer, mut stats, crawler, stopping))
+            if stats.critical_error is .Some(_) { stopping = true }
+            refill = true
+        }
+        let now = std.sys.Clock.now()
+        let gate = minute_limit(mut window.starts, pool.options.max_tasks_per_minute, now)
+        if (active > 0 || dispatch) && refill && due(pool.snapshots, now) {
+            pending.resources = monitor.sample(now)
+            observe_window(mut pool, pending, active, gate != 0)
+            context.requests.autoscaled_target = .Some(pool.desired_concurrency())
+            pending = LoadSnapshot {}
+        }
+        // Admission charges session usage before ordered dispatch merges the cookies.
+        // Drain the entire window before writing either half of that state.
+        if dispatch && !stopping {
+            let busy = !window.waiting.is_empty()
+            let proceed = save(mut context, 0, busy)
+            draining = busy && !proceed
+            stopping = !busy && !proceed
+        }
+        let until: u64 = 0
+        let capacity = pool.concurrency()
+        if refill && !stopping && !draining {
+            while window.refusals == 0 && window.waiting.len() - window.ready.len() < capacity && window.waiting.len() < 2 * capacity {
+                let started = std.sys.Clock.now()
+                let opens = minute_limit(mut window.starts, pool.options.max_tasks_per_minute, started)
+                if opens != 0 && !window.waiting.is_empty() { until = opens; break }
+                let request = match take_turn(mut pacer, mut context) {
+                    .Go(next) => next
+                    .Done => break
+                    .WaitUntil(time) => { until = time; break }
+                }
+                if opens > 0 {
+                    if !save(mut context, opens, false) {
+                        defer_interrupted(mut pacer.limits, mut context, request)
+                        stopping = true
+                        break
+                    }
+                    std.time.sleep(std.time.nanos(opens - std.num.min(opens, std.sys.Clock.now())))
+                    started = std.sys.Clock.now()
+                }
+                if pool.options.max_tasks_per_minute > 0 { window.starts.push_back(started) }
+                let timing = begin_request_attempt(mut context, mut request, started)
+                window.waiting.push_back(request.url.clone())
+                let number = window.next
+                window.next += 1
+                let slot = FetchSlot { number, request, timing }
+                match move try wire_request(slot.request, hop_options(options)) {
+                    .Ok(wire) => admit_hop(mut window, mut context, mut pacer, options, move slot, move wire, jobs)
+                    .Err(error) => {
+                        slot.attempt.loaded = .Some(.Err(error))
+                        window.ready.insert(number, move slot)
+                    }
+                }
+                if window.ready.contains(window.retired) { break }
+            }
+        }
+        active = window.waiting.len() - window.ready.len()
+        if window.ready.contains(window.retired) { continue }
+        if active == 0 {
+            if stopping || until == 0 || !save(mut context, until, false) { break }
+            std.time.sleep(std.time.nanos(until - std.num.min(until, std.sys.Clock.now())))
+            refill = true
+            continue
+        }
+        let start = std.sys.Clock.now()
+        let elapsed = start - std.num.min(start, pool.snapshots.last)
+        let interval = pool.snapshots.interval
+        let wait = if elapsed >= interval { interval } else { interval - elapsed }
+        if until > start { wait = std.num.min(wait, until - start) }
+        if !refill { wait = std.num.min(wait, 10_000_000) }
+        let response = if inline_fetch {
+            let assert .Ok(job) = jobs.try_recv()
+            Result<FetchDone, std.sync.RecvTimeoutError>.Ok(fetch_one(hop_options(options), move job))
+        } else { results.recv_timeout(wait) }
+        if response is .Err(.Closed) { break }
+        let .Ok(reply) = move response else {
+            let took = std.sys.Clock.now() - start
+            let lag = (took - std.num.min(took, wait)) / 1_000_000
+            pending.event_loop_delay_ms = std.num.max(pending.event_loop_delay_ms, lag)
+            refill = true
+            continue
+        }
+        let FetchDone { slot, redirect } = move reply
+        if !stopping && redirect is .Some(wire) {
+            slot.hops += 1
+            admit_hop(mut window, mut context, mut pacer, options, move slot, wire.clone(), jobs)
+        } else {
+            if slot.attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals += 1 }
+            window.ready.insert(slot.number, move slot)
+        }
+        refill = false
+    }
+    stats.requests_over_domain_limit = pacer.over_limit
+    stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
+    let _ = save(mut context, u64.MAX, false)
+    stats
+}

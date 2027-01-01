@@ -51,13 +51,13 @@ priv fn limited_basic(max_requests: u64, max_depth: u64) -> crawlee.BasicCrawler
 test "limits leave pending work for later runs, preserve depth and reset external seeds" {
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("home")])
-    assert limited_basic(1, 2).run(mut context).requests_finished == 1
+    assert run_fixed(limited_basic(1, 2), mut context).requests_finished == 1
     assert context.add_requests([keyed("seed")]) == 1
-    assert limited_basic(4, 0).run(mut context).requests_finished == 1
+    assert run_fixed(limited_basic(4, 0), mut context).requests_finished == 1
     assert recorded(context) == ["home", "seed"]
-    assert limited_basic(2, 1).run(mut context).requests_finished == 2
+    assert run_fixed(limited_basic(2, 1), mut context).requests_finished == 2
     assert recorded(context) == ["home", "seed", "a", "b"]
-    assert limited_basic(5, 5).run(mut context).requests_finished == 0
+    assert run_fixed(limited_basic(5, 5), mut context).requests_finished == 0
 }
 
 priv fn retry_child(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
@@ -76,7 +76,7 @@ test "a retry retains its depth and a later external seed starts at zero" {
     let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 1, max_requests: 2 })
     let context = crawlee.Context.new()
     let _ = context.add_requests([keyed("home")])
-    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+    assert run_fixed(crawler, mut context) == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
     assert context.add_requests([keyed("grandchild")]) == 1
-    assert limited_basic(1, 0).run(mut context).requests_finished == 1
+    assert run_fixed(limited_basic(1, 0), mut context).requests_finished == 1
 }

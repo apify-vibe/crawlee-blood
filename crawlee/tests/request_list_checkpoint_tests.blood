@@ -37,21 +37,21 @@ test "request list handoff reserves later keys and passes over links beyond the 
     let router = crawlee.Router.new<crawlee.Context>()
     router.add_default_handler(add_reserved_link)
     let first = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_requests: 1 })
-    let none = job.run(.QueueFirst) { ctx => limited_basic(0, 0).run(mut ctx) }
+    let none = job.run(.QueueFirst) { ctx => run_fixed(limited_basic(0, 0), mut ctx) }
     assert none == crawlee.CrawlStats {} && job.list.pending_count() == 2
-    let one = job.run(.QueueFirst) { ctx => first.run(mut ctx) }
+    let one = job.run(.QueueFirst) { ctx => run_fixed(first, mut ctx) }
     assert one.requests_finished == 1 && job.list.pending_count() == 1
     let router2 = crawlee.Router.new<crawlee.Context>()
     router2.add_default_handler(add_reserved_link)
     let shallow = crawlee.BasicCrawler.new(move router2, crawlee.CrawlerOptions { max_depth: 0 })
-    let two = job.run(.QueueFirst) { ctx => shallow.run(mut ctx) }
+    let two = job.run(.QueueFirst) { ctx => run_fixed(shallow, mut ctx) }
     assert two.requests_finished == 1 && job.list.pending_count() == 0
     assert recorded(job.context) == ["a", "seed data"]
-    let last = job.run(.QueueFirst) { ctx => first.run(mut ctx) }
+    let last = job.run(.QueueFirst) { ctx => run_fixed(first, mut ctx) }
     assert last.requests_finished == 1 && !job.is_finished()
     assert job.list.add_chunk([keyed("c")], "end")?
     job.list.close()
-    let more = job.run(.ListFirst) { ctx => first.run(mut ctx) }
+    let more = job.run(.ListFirst) { ctx => run_fixed(first, mut ctx) }
     assert more.requests_finished == 1 && job.is_finished()
     assert recorded(job.context) == ["a", "seed data", "child", "c"]
 }
@@ -223,7 +223,7 @@ test "request list promotes a waiting link in a later chunk and leaves handled k
     let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())
     assert job.list.add(keyed("home"))?
     assert job.refill(1) == 1
-    assert limited_basic(2, 1).run(mut job.context).requests_finished == 2
+    assert run_fixed(limited_basic(2, 1), mut job.context).requests_finished == 2
     let b = keyed("b")
     b.label = .Some("detail")
     b.payload = .Some("seed data")
@@ -233,7 +233,7 @@ test "request list promotes a waiting link in a later chunk and leaves handled k
     let router = crawlee.Router.new<crawlee.Context>()
     router.add_handler("detail", note_payload)
     let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 0 })
-    assert crawler.run(mut job.context).requests_finished == 1
+    assert run_fixed(crawler, mut job.context).requests_finished == 1
     assert recorded(job.context) == ["home", "a", "seed data"]
     assert job.is_finished()
 }
@@ -241,14 +241,14 @@ test "request list promotes a waiting link in a later chunk and leaves handled k
 test "request list fills only free seed slots even when the next depth limit drops" {
     let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([keyed("home"), keyed("x"), keyed("y"), keyed("z")])?)
     assert job.refill(1) == 1
-    assert limited_basic(1, 1).run(mut job.context).requests_finished == 1
+    assert run_fixed(limited_basic(1, 1), mut job.context).requests_finished == 1
     assert job.refill(1) == 1
     assert job.refill(2) == 1
     assert job.list.pending_count() == 1
-    assert limited_basic(100, 0).run(mut job.context).requests_finished == 2
+    assert run_fixed(limited_basic(100, 0), mut job.context).requests_finished == 2
     assert recorded(job.context) == ["home", "x", "y"]
     assert job.refill(1) == 1
-    assert limited_basic(100, 1).run(mut job.context).requests_finished == 3
+    assert run_fixed(limited_basic(100, 1), mut job.context).requests_finished == 3
     assert job.is_finished()
 }
 

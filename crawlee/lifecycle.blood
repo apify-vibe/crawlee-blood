@@ -50,40 +50,58 @@ priv fn begin_request_attempt(mut context: Context, mut request: Request, now_ns
     RequestAttempt { unique_key: request.unique_key.clone(), started_at_ns: now_ns }
 }
 
-/// One call of a request handler: where its writes begin and when it started.
 @derive(Copy)
-priv struct HandlerCall {
-    writes: Checkpoint
-    started_at_ns: u64
+priv struct HandlerWindow {
+    start_ns: u64
+    limit_ms: u64
 }
 
-/// Single point before a request handler runs, in every crawler. Call it after the page is loaded, so
-/// that fetching and waiting for other handlers don't count toward the handler's time.
-priv fn begin_handler(mut context: Context, now_ns: u64) -> HandlerCall {
-    HandlerCall { writes: begin_writes(mut context), started_at_ns: now_ns }
+/// Fetching the page and waiting for earlier handlers do not count.
+priv fn begin_handler(mut context: Context, now_ns: u64, limit_ms: u64) -> Checkpoint {
+    context.handler_window = .Some(HandlerWindow { start_ns: now_ns, limit_ms })
+    begin_writes(mut context)
 }
 
-/// Single point after a request handler returned, in every crawler. Keeps or undoes its writes, and
-/// returns what the attempt came to.
-///
-/// A handler that succeeds after more than `limit_ms` fails here. BLOOD can't stop one while it runs:
-/// `with_timeout` waits until its body returns, and a task may not borrow or take over the context. An
-/// error that comes late stays as it is, because its writes are undone anyway, and a stop or a skip
-/// that the handler asked for shouldn't turn into a retry. A limit of zero means no limit.
+/// Adds time to this attempt only. Zero is unlimited.
+pub fn Context.extend_handler_timeout(mut context: Context, extra_ms: u64) {
+    if context.handler_window is .Some(window) && window.limit_ms > 0 {
+        context.handler_window = .Some(HandlerWindow {
+            start_ns: window.start_ns, limit_ms: sat_add(window.limit_ms, extra_ms)
+        })
+    }
+}
+
+/// Cooperative check for inline handlers using the same clock as the crawler.
+pub fn Context.handler_timed_out(context: Context) -> bool needs { std.sys.Clock } {
+    if context.handler_window is .Some(window) {
+        return remaining_handler_ns(window, std.sys.Clock.now()) == 0
+    }
+    false
+}
+
+priv fn remaining_handler_ns(window: HandlerWindow, now: u64) -> u64 {
+    if window.limit_ms == 0 || window.limit_ms > u64.MAX / 1_000_000 { return u64.MAX }
+    let elapsed = now - std.num.min(now, window.start_ns)
+    let limit = window.limit_ms * 1_000_000
+    limit - std.num.min(limit, elapsed)
+}
+
+/// Keep explicit errors such as stop and skip. A late success rolls back as a failure.
 priv fn end_handler(
     mut context: Context,
-    call: HandlerCall,
+    call: Checkpoint,
     move outcome: Result<(), RouteError>,
-    limit_ms: u64,
     now_ns: u64,
 ) -> Result<(), RouteError> {
-    let took_ns = now_ns - std.num.min(now_ns, call.started_at_ns)
+    let assert .Some(window) = std.mem.replace(mut context.handler_window, .None)
+    let limit_ms = window.limit_ms
+    let took_ns = now_ns - std.num.min(now_ns, window.start_ns)
     // Rounded up, so that a part of a millisecond counts, and the message never shows a time within the limit.
     let took_ms = took_ns / 1_000_000 + (if took_ns % 1_000_000 > 0 { 1u64 } else { 0u64 })
     if outcome is .Ok(_) && limit_ms > 0 && took_ms > limit_ms {
         outcome = .Err(.HandlerFailed { message: "Request handler timed out: it took $took_ms ms, the limit is $limit_ms ms" })
     }
-    end_writes(mut context, call.writes, outcome)
+    end_writes(mut context, call, outcome)
     outcome
 }
 

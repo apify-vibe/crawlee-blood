@@ -203,7 +203,7 @@ priv fn queue_with_depth() -> crawlee.RequestQueue {
     let router = crawlee.Router.new<crawlee.Context>()
     router.add_default_handler(adds_b)
     let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_requests: 1 })
-    let _ = crawler.run(mut context)
+    let _ = run_fixed(crawler, mut context)
     context.requests.clone()
 }
 

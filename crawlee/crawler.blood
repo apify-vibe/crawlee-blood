@@ -4,10 +4,14 @@ namespace crawlee
 /// dataset appends, key-value writes and additions to the queue before callbacks run.
 pub struct Context {
     priv requests: RequestQueue
+    /// Whether a queued persistence event asks for migration.
+    priv pending_persist: Option<bool> = .None
     /// External seeds start at zero. None blocks additions at the depth limit.
     priv child_depth: Option<u64> = .Some(0)
     /// With a request cap, stop searching the FIFO once no retry is waiting.
     priv queued_retries: u64 = 0
+    /// Only the active request handler can add time to its own attempt.
+    priv handler_window: Option<HandlerWindow> = .None
     /// Stays empty unless a crawler has a `session_pool`. Later runs go on with it, and a
     /// failed handler's rollback leaves it alone.
     priv sessions: SessionPool = SessionPool {}
@@ -26,9 +30,8 @@ pub struct CrawlerOptions {
     pub max_requests: u64 = u64.MAX
     /// Seeds are at depth zero. Each handler adds requests one level deeper.
     pub max_depth: u64 = u64.MAX
-    /// How long a request handler may take. A handler can't be interrupted, so the crawler checks the
-    /// time when it returns. If it took longer, its writes are undone and the attempt counts as
-    /// `HandlerFailed`. Zero means no limit. `BasicCrawler.run` has no clock and never applies it.
+    /// How long a request handler may take before any `Context.extend_handler_timeout` calls.
+    /// An expired attempt rolls back its writes and counts as `HandlerFailed`. Zero means no limit.
     pub request_handler_timeout_ms: u64 = 60_000
 }
 
@@ -134,14 +137,11 @@ pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request,
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
-/// Crawls queued requests and handler additions within this run's limits. Its clock stands still, so
-/// `request_handler_timeout_ms` has no effect. Use `run_timed` to apply it.
-pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
-    provide { std.sys.Clock.Fixed } {
-        crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
-            call_router(crawler, request, mut inner)
-        }
-    }
+/// Crawls queued requests and measures each handler with the caller's clock.
+pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats
+    needs { std.sys.Clock }
+{
+    crawler.run_timed(mut context)
 }
 
 /// Crawls queued requests using `std.sys.Clock` for request durations, the time limit of handlers,
@@ -157,9 +157,9 @@ pub fn BasicCrawler.run_timed(crawler: BasicCrawler, mut context: Context) -> Cr
 priv fn call_router(crawler: BasicCrawler, request: Request, mut context: Context) -> Result<(), RouteError>
     needs { std.sys.Clock }
 {
-    let call = begin_handler(mut context, std.sys.Clock.now())
+    let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
     let outcome = try crawler.router.dispatch(request, mut context)
-    end_handler(mut context, call, move outcome, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
+    end_handler(mut context, call, move outcome, std.sys.Clock.now())
 }
 
 /// Crawls queued requests with an inline handler closure that may use `std.sys.Clock`.
@@ -180,10 +180,10 @@ pub fn BasicCrawler.run_timed_with(
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, crawler.options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let call = begin_handler(mut context, std.sys.Clock.now())
+        let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
         let returned = handle(request, mut context)
         let outcome = end_handler(
-            mut context, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now(),
+            mut context, call, move returned, std.sys.Clock.now(),
         )
         finish_attempt(
             mut context, mut stats, mut limits, crawler.options.max_request_retries, crawler.on_failure,
@@ -202,7 +202,7 @@ priv fn crawl_timed(
     mut context: Context,
     options: CrawlerOptions,
     on_failure: FailureHandlers,
-    save: (Context, u64) -> bool,
+    save: (mut Context, u64) -> bool,
     handle: (Request, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats
     needs { std.sys.Clock }
@@ -222,11 +222,11 @@ priv fn crawl_timed(
             request, attempt, .None, outcome, std.sys.Clock.now(),
         )
         if stats.critical_error is .Some(_) { break }
-        if !save(context, 0) { break }
+        if !save(mut context, 0) { break }
     }
     restore_pending(mut limits, mut context)
     end_crawl(mut context, std.sys.Clock.now())
-    let _ = save(context, u64.MAX)
+    let _ = save(mut context, u64.MAX)
     stats
 }
 

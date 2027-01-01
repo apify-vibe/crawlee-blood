@@ -109,44 +109,9 @@ priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawl
     while !pending.is_empty() {
         let allowed: Vec<(u64, http.ClientRequest)> = []
         for (i, wire) in move pending {
-            let .Ok(url) = try http.parse_url(wire.url) else {
-                attempts[i].loaded = .Some(.Err(.Permanent { message: "Invalid HTTP URL" }))
-                continue
-            }
-            let origin = http.origin(url)
-            let key = batch[i].unique_key.clone()
-            let proxy = if hops > 0 { attempts[i].proxy.clone() } else { lookup_proxy(context, options, key) }
-            // Two logins at one address are two proxies. This key never leaves the function.
-            let route = "$origin ${proxy_key(proxy)}"
-            let verdict = match failures.get_cloned_str(route) {
-                .Some(error) => {
-                    attempts[i].reused_robots_error = true
-                    Result<bool, RouteError>.Err(error)
-                }
-                .None => try check_policy(url, config, proxy, mut cache)
-            }
-            if hops == 0 && pacer.options.respect_crawl_delay && verdict is .Ok(_) {
-                if cache.get_view_str(origin) is .Some(entry) && entry.rules is .Some(rules) {
-                    raise_crawl_delay(mut pacer, batch[i].url, rules.crawl_delay_ms)
-                }
-            }
-            match verdict {
-                .Ok(true) => {
-                    if hops == 0 {
-                        let Route { session, proxy: taken } = take_route(mut context, options, key)
-                        attempts[i].session = session
-                        attempts[i].proxy = taken
-                    }
-                    allowed.push((i, wire))
-                }
-                .Ok(false) => ()
-                .Err(error) => {
-                    let loaded = Result<Page, RouteError>.Err(error.clone())
-                    if hops == 0 { note_proxy(mut context, options, key, proxy, loaded) }
-                    attempts[i].loaded = .Some(loaded)
-                    failures.insert(route, error.clone())
-                }
-            }
+            if allow_page_hop(
+                mut context, batch[i], wire, options, config, mut cache, mut pacer, mut attempts[i], mut failures, hops,
+            ) { allowed.push((i, wire)) }
         }
         if allowed.is_empty() { break }
         let replies = std.tasks.for_n_bounded<HopReply>(allowed.len(), allowed.len()) { j =>
@@ -172,4 +137,58 @@ priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawl
         if !pending.is_empty() { hops += 1 }
     }
     attempts
+}
+
+/// Both scheduling modes check redirects on the caller, which owns the policy and route caches.
+priv fn allow_page_hop(
+    mut context: Context,
+    request: Request,
+    wire: http.ClientRequest,
+    options: HttpCrawlerOptions,
+    config: HopOptions,
+    mut cache: Map<str, CachedRobots>,
+    mut pacer: Pacer,
+    mut attempt: Attempt,
+    mut failures: Map<str, RouteError>,
+    hops: u32,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Ok(url) = try http.parse_url(wire.url) else {
+        attempt.loaded = .Some(.Err(.Permanent { message: "Invalid HTTP URL" }))
+        return false
+    }
+    let origin = http.origin(url)
+    let key = request.unique_key.clone()
+    let proxy = if hops > 0 { attempt.proxy.clone() } else { lookup_proxy(context, options, key) }
+    // Two logins at one address are two proxies. This key never leaves the function.
+    let route = "$origin ${proxy_key(proxy)}"
+    let verdict = match failures.get_cloned_str(route) {
+        .Some(error) => {
+            attempt.reused_robots_error = true
+            Result<bool, RouteError>.Err(error)
+        }
+        .None => try check_policy(url, config, proxy, mut cache)
+    }
+    if hops == 0 && pacer.options.respect_crawl_delay && verdict is .Ok(_) {
+        if cache.get_view_str(origin) is .Some(entry) && entry.rules is .Some(rules) {
+            raise_crawl_delay(mut pacer, request.url, rules.crawl_delay_ms)
+        }
+    }
+    match verdict {
+        .Ok(true) => {
+            if hops == 0 {
+                let Route { session, proxy: taken } = take_route(mut context, options, key)
+                attempt.session = session
+                attempt.proxy = taken
+            }
+            true
+        }
+        .Ok(false) => false
+        .Err(error) => {
+            let loaded = Result<Page, RouteError>.Err(error.clone())
+            if hops == 0 { note_proxy(mut context, options, key, proxy, loaded) }
+            attempt.loaded = .Some(loaded)
+            failures.insert(route, error.clone())
+            false
+        }
+    }
 }

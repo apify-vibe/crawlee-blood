@@ -1,0 +1,149 @@
+namespace crawlee
+
+/// Run a trusted executable for each attempt instead of calling the router.
+/// The parent owns the transaction and can reap a worker even in a tight loop.
+pub fn BasicCrawler.run_isolated(crawler: BasicCrawler, mut context: Context, command: std.sys.Command) -> CrawlStats
+    needs { std.sys.Process, std.sys.Clock }
+{
+    crawler.run_timed_with(mut context) { request, inner =>
+        supervise(command, request, "", mut inner)
+    }
+}
+
+/// Pass the decoded body to the worker. Fetching and session management stay in the parent.
+pub fn HttpCrawler.run_isolated(
+    crawler: HttpCrawler, mut context: Context, command: std.sys.Command, concurrency: u64 = 1,
+) -> CrawlStats
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    crawler.run_with_handler(mut context, concurrency) { request, visit =>
+        supervise(command, request, visit.page.body, mut visit.crawl)
+    }
+}
+
+/// Pass the rendered text to the worker after navigation.
+pub fn BrowserCrawler.run_isolated(crawler: BrowserCrawler, mut context: Context, command: std.sys.Command) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    run_browser(crawler, mut context, { _, _ => true }, .Some(command.clone()))?
+}
+
+@derive(std.Json)
+priv struct HandlerInput {
+    request: Request
+    body: str
+}
+
+priv fn worker_error(message: str) -> RouteError {
+    .HandlerFailed { message: message.clone() }
+}
+
+priv fn supervise(command: std.sys.Command, request: Request, body: str, mut context: Context) -> Result<(), RouteError>
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let input = std.json.encode(HandlerInput { request: request.clone(), body: body.clone() })
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    options.stderr = .Null
+    let child = std.sys.spawn_io(command, options) catch {
+        _ => return .Err(worker_error("Cannot launch request handler"))
+    }
+    defer std.sys.IoChild.abort(move child)
+    try exchange(mut child, mut context, "$input\n")
+}
+
+priv fn worker_wait(context: Context) -> u64 needs { std.sys.Clock } fails { RouteError } {
+    let assert .Some(window) = context.handler_window
+    let remaining = remaining_handler_ns(window, std.sys.Clock.now())
+    if remaining == 0 { fail worker_error("Request handler timed out") }
+    // A finite poll interval also works with unlimited or saturated deadlines.
+    std.num.min(remaining, 1_000_000_000)
+}
+
+priv fn exchange(mut child: std.sys.IoChild, mut context: Context, input: str)
+    needs { std.sys.Clock, std.sys.Process } fails { RouteError }
+{
+    // A worker can stop before reading even one byte. Never block on a full pipe.
+    let bytes: [u8] = input
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let _ = worker_wait(context)?
+        let sent = child.write_some(bytes[offset..bytes.len()]) catch {
+            err => {
+                if err.kind is .WouldBlock {
+                    std.time.sleep(std.time.millis(1))
+                    continue
+                }
+                fail worker_error("Request handler closed its input")
+            }
+        }
+        offset += sent
+    }
+    child.close_stdin()
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let total: u64 = 0
+    loop {
+        chunk.clear()
+        let wait = worker_wait(context)?
+        let count = child.read_stdout_within(mut chunk, wait) catch {
+            err => {
+                let _ = worker_wait(context)?
+                if err.kind is .TimedOut { continue }
+                fail worker_error("Cannot read request handler output")
+            }
+        }
+        if count == 0 { break }
+        total += count
+        if total > 8_388_608 { fail worker_error("Request handler output exceeds 8 MiB") }
+        for i in 0..chunk.len() {
+            let byte = chunk.byte(i)
+            if byte == 10 {
+                let _ = worker_wait(context)?
+                let text = line.to_str() catch { _ => fail worker_error("Invalid handler output") }
+                apply_message(mut context, text)?
+                line.clear()
+            } else {
+                line.push_byte(byte)
+            }
+        }
+    }
+    if !line.is_empty() { fail worker_error("Truncated handler output") }
+    loop {
+        let wait = worker_wait(context)?
+        let exit = child.wait_within(wait) catch {
+            _ => fail worker_error("Cannot wait for request handler")
+        }
+        if exit is .Some(status) {
+            if status != (.Code { code: 0 }) { fail worker_error("Request handler exited unsuccessfully") }
+            break
+        }
+    }
+}
+
+/// Each newline-delimited object has exactly one operation. All writes go through the
+/// same transaction as local handlers, including the depth and deduplication checks.
+priv fn apply_message(mut context: Context, text: str) fails { RouteError } {
+    let invalid = worker_error("Invalid request handler message")
+    let value = std.json.Value.parse(text) catch { _ => fail invalid.clone() }
+    let .Object { keys, values } = value else { fail invalid.clone() }
+    if keys.len() != 1 { fail invalid.clone() }
+    match keys[0] {
+        "row" => context.push_data(values[0].clone())
+        "extend_ms" => {
+            let .Some(ms) = values[0].as_u64() else { fail invalid.clone() }
+            context.extend_handler_timeout(ms)
+        }
+        "set" => {
+            let .Object { keys: names, values: entries } = values[0] else { fail invalid.clone() }
+            if names.len() != 1 { fail invalid.clone() }
+            context.store.set(names[0], entries[0].clone())
+        }
+        "enqueue" => {
+            let next = Request.decode(std.json.encode(values[0])) catch { _ => fail invalid.clone() }
+            let _ = context.add_requests([next])
+        }
+        _ => fail invalid.clone()
+    }
+}

@@ -106,12 +106,13 @@ pub fn BrowserCrawler.run_with_checkpoints(crawler: BrowserCrawler, mut context:
     fails { std.sys.IoError, StorageError, CdpError }
 {
     let saver = open_session_saver(mut context, crawler.session_pool, options)?
-    let run = run_browser(crawler, mut context, { current, until => save_if_due(mut saver, current, until) })?
+    if saver.migrated { return BrowserRun { stats: CrawlStats {}, pid: 0 } }
+    let run = run_browser(crawler, mut context, { current, until => save_if_due(mut saver, mut current, until) })?
     raise_failure(saver)?
     run
 }
 
-priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (Context, u64) -> bool) -> BrowserRun
+priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (mut Context, u64) -> bool, worker: Option<std.sys.Command> = .None) -> BrowserRun
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
 {
@@ -131,13 +132,13 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (Contex
     }
     // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
     resume_sessions(mut context, config.session_pool, config.proxies)
-    let stats = crawl_browser(crawler, config, port, mut context, save)
+    let stats = crawl_browser(crawler, config, port, mut context, save, worker)
     BrowserRun { stats, pid: child.pid() }
 }
 
 /// A 429 pauses the host of the queued URL, including when a redirect led to the refusal.
-priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port: u16, mut context: Context, save: (Context, u64) -> bool) -> CrawlStats
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port: u16, mut context: Context, save: (mut Context, u64) -> bool, worker: Option<std.sys.Command>) -> CrawlStats
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
 {
     let policies = BrowserPolicies { config: config.clone() }
     let pacer = new_pacer(0, crawler.max_rate_limit_ms, ThrottlingOptions { group_by_registrable_domain: false })
@@ -182,7 +183,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
                     retry_count
                     error: .Some(err.clone())
                 })
-                if !save(context, 0) { break }
+                if !save(mut context, 0) { break }
                 continue
             }
         }
@@ -191,9 +192,12 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         let outcome = match move page {
             .Ok(.None) => Result<(), RouteError>.Err(.Skipped { message: "Disallowed by robots.txt" })
             .Ok(.Some(text)) => {
-                let call = begin_handler(mut context, std.sys.Clock.now())
-                let returned = handler(request, text, mut context).clone()
-                end_handler(mut context, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
+                let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
+                let returned = match worker {
+                    .Some(command) => supervise(command, request, text, mut context)
+                    .None => handler(request, text, mut context).clone()
+                }
+                end_handler(mut context, call, move returned, std.sys.Clock.now())
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }
@@ -203,10 +207,10 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
             crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(),
         )
         if stats.critical_error is .Some(_) { break }
-        if !save(context, 0) { break }
+        if !save(mut context, 0) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
     end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
-    let _ = save(context, u64.MAX)
+    let _ = save(mut context, u64.MAX)
     stats
 }

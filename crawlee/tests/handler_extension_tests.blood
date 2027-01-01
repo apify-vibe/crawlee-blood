@@ -1,0 +1,108 @@
+namespace crawlee.tests
+
+test "handler extensions add up for one attempt and reset before retry" {
+    provide { std.sys.Clock.Test } {
+        let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 100, max_request_retries: 1 }
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("exact"), keyed("over")])
+        let stats = crawler.run_timed_with(mut context) { request, inner =>
+            record(mut inner, request.unique_key)
+            if request.retry_count == 0 {
+                inner.extend_handler_timeout(30)
+                std.time.sleep(std.time.millis(60))
+                inner.extend_handler_timeout(20)
+                std.time.sleep(std.time.millis(90))
+                if request.unique_key == "over" { std.time.sleep(std.time.nanos(1)) }
+            } else {
+                std.time.sleep(std.time.millis(101))
+            }
+            .Ok(())
+        }
+        assert stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1, retries: 1 }
+        assert recorded(context) == ["exact", "over failed: ${timed_out(101, 100)}"]
+        let errors = context.statistics.error_tracker_retry.most_popular_errors(1)
+        assert errors.len() == 1 && errors[0].path[1] == timed_out(151, 150)
+    }
+}
+
+test "handler extensions saturate and leave unlimited handlers unlimited" {
+    provide { std.sys.Clock.Test } {
+        for limit in [0u64, 1, u64.MAX] {
+            let options = crawlee.CrawlerOptions { request_handler_timeout_ms: limit, max_request_retries: 0 }
+            let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([keyed("a")])
+            let stats = crawler.run_timed_with(mut context) { _, inner =>
+                inner.extend_handler_timeout(1)
+                if limit > 0 { inner.extend_handler_timeout(u64.MAX) }
+                std.time.sleep(std.time.seconds(1))
+                .Ok(())
+            }
+            assert stats.requests_finished == 1
+        }
+    }
+}
+
+priv fn extend_or_run_late(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    if request.unique_key == "extended" { context.extend_handler_timeout(3_000) }
+    stay_busy(mut context)
+    .Ok(())
+}
+
+@timeout(ms: 10000)
+test "BasicCrawler.run measures real time and only honors an extension for its own request" {
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(extend_or_run_late)
+    let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 100, max_request_retries: 0 }
+    let crawler = crawlee.BasicCrawler.new(move router, options)
+    let context = crawlee.Context.new()
+    provide { std.sys.Clock.Live } {
+        context.store.set("rounds", std.json.Value.from_u64(rounds_for(500)))
+        let _ = context.add_requests([keyed("extended"), keyed("busy")])
+        assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+    }
+    assert recorded(context) == ["extended"]
+    assert context.store.get("burned") is .Some(_)
+}
+
+priv fn extend_first_page(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/page/1") { context.crawl.extend_handler_timeout(1) }
+    save_and_follow(request, mut context)
+}
+
+@timeout(ms: 10000)
+test "an HTTP handler extension applies to just one page of a batch" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, SteppingClock(1_000_001), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(extend_first_page)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            max_request_retries: 0, max_depth: 0, client: LOCAL, request_handler_timeout_ms: 1
+        })
+        let crawl = crawl_site(crawler, ["/page/1", "/page/2"], 2)?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+        assert recorded(crawl.context) == ["200 Page 1"]
+    }
+}
+
+test "inline handlers can check the current deadline" {
+    provide { std.sys.Clock.Test } {
+        let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), crawlee.CrawlerOptions {
+            request_handler_timeout_ms: 20, max_request_retries: 0
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("one")])
+        let stats = crawler.run_timed_with(mut context) { _, inner =>
+            inner.extend_handler_timeout(10)
+            std.time.sleep(std.time.millis(25))
+            assert !inner.handler_timed_out()
+            std.time.sleep(std.time.millis(10))
+            assert inner.handler_timed_out()
+            .Ok(())
+        }
+        assert stats.requests_failed == 1
+        assert !context.handler_timed_out()
+    }
+}
