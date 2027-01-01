@@ -266,6 +266,8 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
             created_at: now
             earlier_ns: (now_ms - std.num.min(now_ms, old.created_at_ms)) * 1_000_000
             proxy_number
+            // Without it a session that isn't used before the next save would lose its proxy there.
+            proxy_label: if old.proxy is .Some(proxy) { .Some(proxy.label.clone()) } else { .None }
             wall_secs: 0
         }
         update_age(mut session)
@@ -328,6 +330,8 @@ priv fn number_of_proxy(old: SavedSession, proxies: Option<ProxyConfiguration>, 
         if now != .Some(proxy.label.clone()) { fail std.NotFound {} }
         return .Some(proxy.number)
     }
-    let .Some(.Some(number)) = numbers.get_cloned_str(proxy.label) else { fail std.NotFound {} }
-    .Some(number)
+    let .Some(.Some(position)) = numbers.get_cloned_str(proxy.label) else { fail std.NotFound {} }
+    // In the same list the number stays, so that the turns go on from it.
+    let is_same = config.urls[proxy.number % config.urls.len()] == config.urls[position]
+    .Some(if is_same { proxy.number } else { position })
 }

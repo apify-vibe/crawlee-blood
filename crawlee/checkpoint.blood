@@ -115,7 +115,7 @@ pub fn HttpCrawler.run_with_checkpoints(crawler: HttpCrawler, mut context: Conte
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, StorageError }
 {
-    let saver = open_saver(context, options)?
+    let saver = open_session_saver(mut context, crawler.options.session_pool, options)?
     let stats = if concurrency > 1 {
         run_batches(crawler, mut context, concurrency) { current, until => save_if_due(mut saver, current, until) }
     } else {
@@ -138,7 +138,7 @@ pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut con
     let desired = previous ?? pool.desired_concurrency()
     let target = std.num.max(pool.options.min_concurrency, std.num.min(desired, pool.options.max_concurrency))
     context.requests.autoscaled_target = .Some(target)
-    let saver = open_saver(context, options) catch {
+    let saver = open_session_saver(mut context, crawler.options.session_pool, options) catch {
         std.sys.IoError { path, kind } => {
             context.requests.autoscaled_target = previous
             fail std.sys.IoError { path: path.clone(), kind }
@@ -161,6 +161,22 @@ priv fn open_saver(context: Context, options: CheckpointOptions) -> Saver
 {
     let saver = Saver { storage_dir: options.storage_dir.clone(), interval_ns: to_ns(options.interval_ms) }
     let _ = save_if_due(mut saver, context, 0)
+    raise_failure(saver)?
+    saver
+}
+
+/// Like `open_saver`, for a crawler that can have sessions. Whether its pool wants them on disk counts
+/// from this first checkpoint on. If that one fails, the context is as it was. `resume_sessions` comes
+/// after it. Without a pool the loaded sessions are passed on. Inside a handler nothing is saved or run.
+priv fn open_session_saver(mut context: Context, pool: Option<SessionPoolOptions>, options: CheckpointOptions) -> Saver
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let previous = context.sessions.is_persisted
+    if pool is .Some(limits) && !context.in_transaction() { context.sessions.is_persisted = limits.persist_enabled }
+    let saver = Saver { storage_dir: options.storage_dir.clone(), interval_ns: to_ns(options.interval_ms) }
+    let _ = save_if_due(mut saver, context, 0)
+    if saver.failure is .Some(_) { context.sessions.is_persisted = previous }
     raise_failure(saver)?
     saver
 }

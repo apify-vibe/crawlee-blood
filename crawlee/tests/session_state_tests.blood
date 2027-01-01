@@ -7,6 +7,11 @@ priv fn lasting(limits: SessionPoolOptions) -> HttpCrawlerOptions {
     HttpCrawlerOptions { session_pool: .Some(SessionPoolOptions { persist_enabled: true, ..limits }) }
 }
 
+/// A pool whose sessions stay out of the checkpoints.
+priv fn opted_out(max_pool_size: u64) -> HttpCrawlerOptions {
+    HttpCrawlerOptions { session_pool: .Some(SessionPoolOptions { max_pool_size }) }
+}
+
 priv fn lasting_through(config: ProxyConfiguration) -> HttpCrawlerOptions {
     HttpCrawlerOptions { proxies: .Some(config.clone()), ..lasting(SessionPoolOptions { max_pool_size: 6 }) }
 }
@@ -41,6 +46,35 @@ priv fn crawl_with_cookies(count: u64) -> Context needs { std.sys.Clock, std.sys
         context.sessions.sessions[i] = session
     }
     context
+}
+
+/// A crawl whose sessions have a cookie of every kind that is saved in its own way.
+priv fn crawl_with_many_cookies(count: u64, options: HttpCrawlerOptions) -> Context needs { std.sys.Clock, std.sys.Random } {
+    let context = crawl_with(count, options)
+    for i in 0..count {
+        let session = context.sessions.sessions[i].clone()
+        update_age(mut session)
+        for (url, header) in [
+            ("http://a.test/", "plain=$i"), ("https://www.a.test/", "wide=1; Domain=a.test; Secure"), ("https://www.a.test/a;b//c", "folder=1; HttpOnly"),
+            ("https://www.a.test/", "__Host-h=1; Path=/; Secure"), ("https://www.0.0.1/", "number=1; Domain=0.0.1"), ("http://[::1]/x/y", "six=1"),
+            ("http://a.test/", "until=1; Max-Age=86400; SameSite=Lax"), ("http://a.test/", "plain2=č; Path=/shop/"),
+        ] { let _ = session.set_cookie(url, header) }
+        context.sessions.sessions[i] = session
+    }
+    context
+}
+
+/// Starts the crawler's sessions and uses this many, successfully. Returns how many it used.
+priv fn use_sessions(mut context: Context, options: HttpCrawlerOptions, count: u64) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    if count == 0 { return 0 }
+    resume_sessions(mut context, options.session_pool, options.proxies)
+    for n in 0..count {
+        let Route { session, .. } = take_route(mut context, options, "key")
+        let used = return_session(mut context, move session)
+        if used is .None { return n }
+        keep_session(mut context, move used, .Ok(()))
+    }
+    count
 }
 
 priv fn ids_in(context: Context) -> Vec<str> {
@@ -290,7 +324,7 @@ test "a resumed session has the same proxy or is dropped, and no login gets into
                     }
                     assert after.sessions.sessions.len() == expected
                     // The next new session doesn't start at the first proxy again.
-                    if expected == 6 && shift == 0 { assert after.proxies.next == (if count > 6 { 6 } else { count }) }
+                    if expected == 6 && shift == 0 { assert after.proxies.next == context.proxies.next }
                 }
                 assert resumed(lasting(limits))?.sessions.sessions.is_empty()
                 let other = ProxyConfiguration { urls: ["http://other.example"] }
@@ -898,6 +932,141 @@ test "a first save that fails leaves the loaded sessions for another try" {
                     assert context.sessions.is_persisted && context.sessions.sessions.is_empty()
                     context.save("storage")?
                     assert saved_content()? == before
+                }
+            }
+        }
+    }
+}
+
+/// Starts and ends a crawl that has nothing to fetch, in each of the three ways.
+priv fn run_empty(mut context: crawlee.Context, options: crawlee.HttpCrawlerOptions, way: str, storage_dir: str)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), options)
+    let saves = crawlee.CheckpointOptions { storage_dir: storage_dir.clone() }
+    let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+    let _ = match way {
+        "autoscaled" => crawler.run_autoscaled_with_checkpoints(mut context, mut pool, saves)?
+        "concurrent" => crawler.run_with_checkpoints(mut context, saves, 2)?
+        _ => crawler.run_with_checkpoints(mut context, saves)?
+    }
+}
+
+priv fn saved_in(context: crawlee.Context) -> Vec<str> { [std.json.encode(session) for session in context.sessions.saved] }
+
+test "a pool that opts out writes no session, not even in the first checkpoint, wherever that stops" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for way in ["sequential", "concurrent", "autoscaled"] {
+            for storage_dir in ["storage", "other"] {
+                let cut: u64 = 0
+                let failed_first: u64 = 0
+                while !(provide { std.sys.MemFs } {
+                    crawlee.crawl_with_cookies(1).save("storage")?
+                    let context = crawlee.Context.load("storage")?
+                    let before = saved_in(context)
+                    assert before.len() == 1
+                    let run: Option<()> = provide { CutFs(cut) } { try run_empty(mut context, crawlee.opted_out(1), way, storage_dir) }
+                    let found = saved_in(crawlee.Context.load(storage_dir)?)
+                    // The record of the earlier crawl can only still be there if the save stopped before it.
+                    assert found.is_empty() || (storage_dir == "storage" && found == before && run is .None)
+                    if storage_dir == "other" {
+                        for file in crawlee.files_in("other")? { assert !file.contains("session_") && !file.contains("n=0") }
+                    }
+                    // Only the first save leaves everything as it was. After it the crawler has let go of them.
+                    assert context.sessions.is_persisted == (saved_in(context) == before)
+                    if context.sessions.is_persisted {
+                        failed_first += 1
+                        context.save("again")?
+                        assert saved_in(crawlee.Context.load("again")?) == before
+                    } else {
+                        assert saved_in(context).is_empty()
+                    }
+                    run is .Some(_)
+                }) { cut += 1 }
+                assert failed_first > 5 && cut > failed_first
+            }
+        }
+    }
+}
+
+test "a crawler without a pool passes the sessions on, and one that opts in saves those of the run before" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for way in ["sequential", "concurrent", "autoscaled"] {
+            provide { std.sys.MemFs } {
+                crawlee.crawl_with_cookies(2).save("storage")?
+                let context = crawlee.Context.load("storage")?
+                run_empty(mut context, crawlee.HttpCrawlerOptions {}, way, "other")?
+                assert saved_in(crawlee.Context.load("other")?) == saved_content()?
+                // Here the sessions are in memory only, and the program is killed after its first checkpoint.
+                let unsaved = crawlee.crawl_with(2, crawlee.opted_out(2))
+                let run: Option<()> = provide { StopAfter(1) } { try run_empty(mut unsaved, crawlee.lasting(crawlee.SessionPoolOptions {}), way, "third") }
+                assert run is .None
+                assert crawlee.Context.load("third")?.sessions.saved.len() == 2
+            }
+        }
+    }
+}
+
+test "a run that a handler starts on its own crawl changes nothing about the saved sessions" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for way in ["sequential", "concurrent", "autoscaled"] {
+            provide { std.sys.MemFs } {
+                crawlee.crawl_with_cookies(1).save("storage")?
+                let context = crawlee.Context.load("storage")?
+                let _ = context.add_requests([keyed("seed")])
+                let basic = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+                let _ = basic.run_timed_with(mut context) { _request, inner =>
+                    let _: Option<()> = try run_empty(mut inner, crawlee.opted_out(1), way, "storage")
+                    .Ok(())
+                }
+                assert context.sessions.is_persisted && saved_in(context) == saved_content()?
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "round after round an unused session is saved as it was, and a used one keeps its proxy and its cookies" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        std.time.sleep(std.time.seconds(1_000_000))
+        let twice = crawlee.ProxyConfiguration.new(["http://a:secret@p0.example", "http://b:secret@p1.example", "http://a:secret@p0.example"])?
+        for (name, options) in [
+            ("none", crawlee.lasting(crawlee.SessionPoolOptions { max_pool_size: 6 })),
+            ("one", crawlee.lasting_through(crawlee.secret_proxies(1, 1))),
+            ("list", crawlee.lasting_through(crawlee.secret_proxies(4, 4))),
+            ("twice", crawlee.lasting_through(twice)),
+            ("function", crawlee.lasting_through(crawlee.ProxyConfiguration.from_function(crawlee.proxy_of_user))),
+        ] {
+            for uses in [0u64, 2] {
+                provide { std.sys.MemFs } {
+                    crawlee.crawl_with_many_cookies(6, options).save("storage")?
+                    let first = crawlee.Context.load("storage")?
+                    for _ in 0..3 {
+                        let context = crawlee.Context.load("storage")?
+                        let used = crawlee.use_sessions(mut context, options, uses)
+                        run_empty(mut context, options, "sequential", "storage")?
+                        let after = crawlee.Context.load("storage")?
+                        assert after.sessions.saved.len() == 6
+                        for i in 0u64..6 {
+                            let old = first.sessions.saved[i].clone()
+                            let new = [session.clone() for session in after.sessions.saved if session.id == old.id]
+                            assert new.len() == 1
+                            if new.len() != 1 { continue }
+                            assert std.json.encode(new[0].proxy) == std.json.encode(old.proxy)
+                            assert (old.proxy is .None) == (name == "none")
+                            assert new[0].cookies == old.cookies && old.cookies.len() == 8
+                            assert new[0].created_at_ms == old.created_at_ms
+                            if uses == 0 { assert std.json.encode(new[0]) == std.json.encode(old) }
+                        }
+                        assert used == uses
+                        std.time.sleep(std.time.seconds(60))
+                    }
+                    if name == "none" { continue }
+                    // None of them goes out without its proxy.
+                    let direct = crawlee.Context.load("storage")?
+                    run_empty(mut direct, crawlee.lasting(crawlee.SessionPoolOptions {}), "sequential", "other")?
+                    assert direct.sessions.sessions.is_empty() && crawlee.Context.load("other")?.sessions.saved.is_empty()
                 }
             }
         }
