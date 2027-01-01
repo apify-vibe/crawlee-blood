@@ -102,6 +102,10 @@ def problems(rows, site, origin, alive, failed, job):
             asked = len(hits[row["url"].removeprefix(origin)]) + len(hits.get("/robots.txt", ()))
             if row["retries"] >= asked:
                 found.append(f"rows: {row['url']} says {row['retries']} retries, the server was asked {asked} times")
+            # Without this a probe that ignores the mark would pass, because the extra request is only allowed.
+            page = site.pages.get(row["url"].removeprefix(origin))
+            if page and page.handler_fails and row["retries"] == 0:
+                found.append(f"rows: {row['url']} was saved at the first attempt, but its handler has to fail there")
     for i in alive:
         path = f"/p/{i}"
         if not any(hit.complete for hit in hits[path]):

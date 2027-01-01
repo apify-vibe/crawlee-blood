@@ -80,6 +80,10 @@ class ProblemTests(unittest.TestCase):
         path = self.site.hits[0].path
         self.site.pages[path].handler_fails = True
         self.site.hits.append(Hit(path, None, 1, 1.01, True))
+        self.assert_found("its handler has to fail there")
+        row = next(row for row in self.rows if row["url"] == self.origin + path)
+        row["retries"] = 1
+        self.rows[-1]["retries"] += 1
         self.assertEqual(self.found(), [])
         self.site.hits.append(Hit(path, None, 2, 2.01, True))
         self.assert_found("times after it worked")
