@@ -19,11 +19,17 @@ The first command runs the validator tests and one 31-page crawl per client.
 The second records five runs per client at each size. Run it alone. The
 default and `--concurrency 1` use the original small pages and serial server.
 
-## Threaded shop at 06b22b7
+## Threaded shop at 1920f0a
 
 All 30 runs reached four simultaneous requests and passed the row and GET
-checks. At 10,000 pages, BLOOD took 1.61 seconds of wall time, JavaScript
-11.02 seconds, and Python 15.98 seconds (medians). See the
+checks. At 10,000 pages, BLOOD took 1.56 seconds of wall time, JavaScript
+10.77 seconds, and Python 15.05 seconds (medians). See the
+[table](results/2027-01-01T004013Z-1920f0ab3e2c.md),
+[raw samples](results/2027-01-01T004013Z-1920f0ab3e2c.json), and
+[host and VM checks](results/2027-01-01T004013Z-1920f0ab3e2c.load.md).
+
+This rerun replaces the first threaded run at `06b22b7`. Two Playwright
+jobs and four film compiles shared the VM during that run. See its
 [table](results/2027-01-01T000500Z-06b22b7e1b4d.md),
 [raw samples](results/2027-01-01T000500Z-06b22b7e1b4d.json), and
 [host load](results/2027-01-01T000500Z-06b22b7e1b4d.load.md).
