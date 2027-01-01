@@ -9,6 +9,8 @@ pub struct ThrottlingOptions {
     /// With no list, leave further domains queued for another run.
     pub max_throttled_domains: u64 = u64.MAX
     pub min_crawl_delay_ms: u64 = 0
+    /// With respect_robots_txt, read Crawl-delay and admit one page per domain per batch.
+    pub respect_crawl_delay: bool = false
     /// Exponential backoff without a positive Retry-After. Both values have a 1 ms minimum.
     pub base_delay_ms: u64 = 2000
     pub max_delay_ms: u64 = 60_000
@@ -26,6 +28,8 @@ priv struct Host {
     /// Requests taken from the queue that may not go out yet.
     waiting: std.VecDeque<Request>
     delay_ns: u64
+    last_start: Option<u64> = .None
+    check_delay: bool = false
     /// A 429 halves the domain's batch width. Each later success adds 1 / cap.
     cap: Option<f64> = .None
     reserved: u64 = 0
@@ -73,6 +77,12 @@ priv fn to_ns(ms: u64) -> u64 {
     std.num.min(ms, MAX_WAIT_MS) * 1_000_000
 }
 
+priv fn http_pacer(config: HttpCrawlerOptions) -> Pacer {
+    let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms, config.throttling)
+    if !config.respect_robots_txt { pacer.options.respect_crawl_delay = false }
+    pacer
+}
+
 /// The next request, after waiting for it if necessary. `before_wait` gets the end of each wait, and
 /// returns whether the crawl goes on.
 priv fn next_request(mut pacer: Pacer, mut context: Context, before_wait: (Context, u64) -> bool) -> Option<Request> needs { std.sys.Clock } {
@@ -98,7 +108,8 @@ priv fn take_turn(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sy
 
 priv fn choose_request(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sys.Clock } {
     // Without a delay and before the first 429 there is nothing to look up.
-    if pacer.delay_ns == 0 && pacer.hosts.is_empty() && pacer.options.max_throttled_domains == u64.MAX {
+    if pacer.delay_ns == 0 && pacer.hosts.is_empty() && pacer.options.max_throttled_domains == u64.MAX
+        && !pacer.options.respect_crawl_delay {
         return match next_candidate(mut pacer.limits, mut context) {
             .Some(request) => .Go(request)
             .None => .Done
@@ -165,7 +176,7 @@ priv fn opens_at(host: Host) -> u64 {
 }
 
 priv fn reserve_host(mut host: Host) {
-    if host.delay_ns > 0 { host.delay_until = NOT_STARTED }
+    if host.delay_ns > 0 || host.check_delay { host.delay_until = NOT_STARTED }
     if host.cap is .Some(_) { host.reserved += 1 }
 }
 
@@ -201,14 +212,18 @@ priv fn host_index(mut pacer: Pacer, url: str) -> u64 {
 priv fn domain_index(mut pacer: Pacer, name: str) -> u64 {
     if pacer.host_by_name.get_cloned_str(name) is .Some(i) { return i }
     let i = pacer.hosts.len()
-    let delay_ns = pacer.delay_ns
+    let listed = true
     if pacer.options.domains is .Some(domains) {
-        delay_ns = 0
+        listed = false
         for domain in domains {
-            if pacing_group(pacer.options, domain) == name { delay_ns = pacer.delay_ns; break }
+            if pacing_group(pacer.options, domain) == name { listed = true; break }
         }
     }
-    pacer.hosts.push(Host { waiting: std.VecDeque.new(), delay_ns })
+    pacer.hosts.push(Host {
+        waiting: std.VecDeque.new()
+        delay_ns: if listed { pacer.delay_ns } else { 0 }
+        check_delay: listed && pacer.options.respect_crawl_delay
+    })
     pacer.host_by_name.insert(name.clone(), i)
     i
 }
@@ -219,8 +234,23 @@ priv fn note_start(mut pacer: Pacer, url: str, started: u64) {
     let i = host_index(mut pacer, url)
     // All workers in this batch have returned by the time the caller records their starts.
     pacer.hosts[i].reserved = 0
-    if pacer.hosts[i].delay_ns > 0 {
+    if pacer.hosts[i].delay_ns > 0 || pacer.hosts[i].check_delay {
+        pacer.hosts[i].last_start = .Some(started)
         pacer.hosts[i].delay_until = started + pacer.hosts[i].delay_ns
+    }
+}
+
+/// A sibling origin can declare a longer delay after the scheduler selected this
+/// page. Finish that extra wait before the first hop, counting from the prior start.
+priv fn raise_crawl_delay(mut pacer: Pacer, url: str, delay_ms: u64) needs { std.sys.Clock } {
+    if delay_ms == 0 { return }
+    let i = host_index(mut pacer, url)
+    let delay = to_ns(delay_ms)
+    if !pacer.hosts[i].check_delay || delay <= pacer.hosts[i].delay_ns { return }
+    pacer.hosts[i].delay_ns = delay
+    if pacer.hosts[i].last_start is .Some(started) {
+        let now = std.sys.Clock.now()
+        if started + delay > now { std.time.sleep(std.time.nanos(started + delay - now)) }
     }
 }
 

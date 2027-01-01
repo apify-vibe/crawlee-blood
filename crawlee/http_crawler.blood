@@ -72,6 +72,7 @@ priv struct HopOptions {
     timeout_ms: u64
     max_redirects: u32
     respect_robots_txt: bool
+    respect_crawl_delay: bool = false
     has_proxies: bool
     max_decoded_bytes: u64
     client: http.ClientFetchConfig
@@ -82,6 +83,7 @@ priv fn hop_options(options: HttpCrawlerOptions) -> HopOptions {
         timeout_ms: options.timeout_ms,
         max_redirects: options.max_redirects,
         respect_robots_txt: options.respect_robots_txt,
+        respect_crawl_delay: options.throttling.respect_crawl_delay,
         has_proxies: options.proxies is .Some(_),
         max_decoded_bytes: options.max_decoded_bytes,
         client: options.client
@@ -153,7 +155,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
     if crawler.options.respect_robots_txt {
         provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1, save) }
     }
-    let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms, crawler.options.throttling)
+    let pacer = http_pacer(crawler.options)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
     let policies: Map<str, CachedRobots> = Map.new()
@@ -306,7 +308,7 @@ priv fn drive_with_handler(
     let config = crawler.options
     let policies: Map<str, CachedRobots> = Map.new()
     let limit = initial
-    let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms, config.throttling)
+    let pacer = http_pacer(config)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())
@@ -322,7 +324,7 @@ priv fn drive_with_handler(
             req_attempts.push(begin_request_attempt(mut context, mut batch[idx], batch_started))
         }
         let attempts = if config.respect_robots_txt {
-            checked_pages(mut context, batch, config, mut policies)
+            checked_pages(mut context, batch, config, mut policies, mut pacer)
         } else {
             unchecked_pages(mut context, batch, config)
         }
@@ -372,7 +374,7 @@ priv fn drive_with_handler(
                 i += 1
                 continue
             }
-            note_start(mut pacer, batch[i].url, started ?? 0)
+            note_start(mut pacer, batch[i].url, started ?? batch_started)
             match move loaded {
                 .Some(page) => {
                     if measure {

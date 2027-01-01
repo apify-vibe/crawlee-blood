@@ -70,11 +70,9 @@ for link discovery, JavaScript rendering, and queue receipts with optional event
 - Handlers return `RouteError.Permanent` for a failure that no retry can fix.
   `on_retry` runs before each retry and can change the request or stop it.
   `HttpCrawler` doesn't retry an invalid URL, a refused address or a bad certificate.
-- `HttpCrawler` can keep a delay between requests to one host. Status 429 pauses
-  the host for the time in `Retry-After`, or for 2 seconds, doubling up to 60. It
-  doesn't count as a retry. After 15 minutes of nothing but 429, the host's
-  requests stay in the queue and the crawl ends without them. Both go by the host
-  of the queued URL, also if it redirects elsewhere.
+- `HttpCrawler` can [pace requests by domain](#pace-http-requests-by-domain).
+  HTTP 429 pauses that domain and cuts its concurrency. Other domains can
+  continue, and the pause doesn't spend a retry.
 - Datasets, key-value stores, and request queues run in memory. Call `save` and
   `load` explicitly, or [crawl with checkpoints](#continue-after-a-crash). Use a
   dedicated storage directory because saving replaces the previous dataset and queue files.
@@ -463,6 +461,50 @@ pool checks up to 30 seconds of samples and adjusts its target by 5%, rounded
 up. Growth requires at least 90% of the target in use. Inspect
 `pool.current_status()` and `pool.historical_status()` to see which signals
 crossed their thresholds. A slow response still holds up its batch.
+
+### Pace HTTP requests by domain
+
+Set `same_domain_delay_ms` in `HttpCrawlerOptions` to space out page starts
+by hostname. Ports share a clock. To share it across subdomains too, name
+their parent domain explicitly. The most specific parent wins.
+
+```blood
+let options = crawlee.HttpCrawlerOptions {
+    respect_robots_txt: true
+    same_domain_delay_ms: 250
+    throttling: crawlee.ThrottlingOptions {
+        group_subdomains_of: ["example.co.uk"]
+        respect_crawl_delay: true
+        max_throttled_domains: 100
+    }
+}
+```
+
+With both robots options on, the crawler admits one page per domain per
+batch while it checks for `Crawl-delay`. It reads decimal seconds, rounds
+up to milliseconds, and caps each declaration at 24 hours. The longest
+of the matching declarations, `min_crawl_delay_ms`, and `same_domain_delay_ms`
+wins for the run. A longer declaration on another origin can delay the
+current batch, counting from the prior page start.
+
+By default all domains qualify. Set `max_throttled_domains` to leave
+further domains queued and check `stats.requests_over_domain_limit`.
+Alternatively, set `domains: .Some(["example.org"])` to apply regular
+delays only to listed hosts or groups. A list disables the domain count
+limit. Even unlisted hosts still get 429 protection.
+
+A positive `Retry-After` sets the pause. Otherwise, waits start at
+`base_delay_ms` (2 seconds) and double up to `max_delay_ms` (60 seconds).
+Both settings have a 1 ms minimum. Only `cap_retry_after: true` shortens
+a server's requested wait to that maximum. If the pause would take a run
+of 429s past `max_rate_limit_ms` (15 minutes), the crawler leaves that
+domain's pending requests queued and counts them in `requests_postponed`.
+
+After a 429, the domain can use half its previous batch width, rounded
+down to at least one request. Each later success adds `1 / cap` to that
+limit. The crawler rounds down when filling a batch. All pacing uses the
+queued URL, including when a page redirects. Checkpoints keep queued
+requests. Each run starts with fresh delays, domain counts, and caps.
 
 ### Respect robots.txt
 

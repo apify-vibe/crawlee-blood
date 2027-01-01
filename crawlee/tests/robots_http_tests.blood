@@ -1,5 +1,35 @@
 namespace crawlee.tests
 
+@timeout(ms: 20000)
+test "throttling respects robots crawl-delay from the first concurrent batch" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            respect_robots_txt: true, client: LOCAL, timeout_ms: 2000,
+            throttling: crawlee.ThrottlingOptions { respect_crawl_delay: true }
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 0..3])
+        let policy = http_reply("200 OK", "text/plain", "User-agent: *\nCrawl-delay: 0.125\n")
+        scope {
+            let server = fork { serve_robots_site(listener, policy)? }
+            let started = std.sys.Clock.now()
+            let stats = crawler.run_concurrent(mut context, 4)
+            let elapsed = std.sys.Clock.now() - started
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits == ["/robots.txt", "/page/0", "/page/1", "/page/2"]
+            assert elapsed >= 250_000_000
+            assert stats == crawlee.CrawlStats { requests_finished: 3 }
+        }
+    }
+}
+
 /// Reuse the linked site and its /old redirect, but serve a policy on this port.
 priv fn serve_robots_site(listener: std.os.Fd, policy: str, drops: u64 = 0, limited: u64 = 0) -> Vec<str>
     needs { std.sys.Net } fails { std.sys.IoError }

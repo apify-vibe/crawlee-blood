@@ -30,6 +30,38 @@ priv fn pause_after_refusal(mut pacer: Pacer, mut context: Context, retry_after_
 
 priv const DAY_MS: u64 = 86_400_000
 
+test "throttling reads the longest matching crawl delay and stretches the prior wait" {
+    let rules = parse_robots("""
+        User-agent: *
+        Crawl-delay: 50
+        User-agent: Bot
+        Crawl-delay: 6.0001
+        User-agent: Bot
+        Crawl-delay: 5
+        Crawl-delay: 7s
+        User-agent: Other
+        Crawl-delay: 60
+        """, "Bot", true)
+    assert parse_robots("User-agent: *\nCrawl-delay: 5", "Bot").crawl_delay_ms == 0
+    assert rules.crawl_delay_ms == 6001
+    assert robots_delay_ms("99999999999999999999999999") == DAY_MS
+    assert robots_delay_ms("1.2.3") == 0
+    provide { std.sys.Clock.Test } {
+        let context = queued(["https://a.site.test/1", "https://b.site.test/2", "https://a.site.test/3"])
+        let pacer = new_pacer(3000, DAY_MS, ThrottlingOptions {
+            group_subdomains_of: ["site.test"], min_crawl_delay_ms: 1000, respect_crawl_delay: true
+        })
+        assert next_at(mut pacer, mut context) == "https://a.site.test/1 at 0"
+        let assert .Some(second) = next_request(mut pacer, mut context, { _, _ => true })
+        assert std.sys.Clock.now() == 3_000_000_000
+        raise_crawl_delay(mut pacer, second.url, rules.crawl_delay_ms)
+        assert std.sys.Clock.now() == 6_001_000_000
+        note_start(mut pacer, second.url, std.sys.Clock.now())
+        raise_crawl_delay(mut pacer, second.url, 2000)
+        assert next_at(mut pacer, mut context) == "https://a.site.test/3 at 12"
+    }
+}
+
 test "throttling groups only complete suffixes, with a list and a minimum delay" {
     provide { std.sys.Clock.Test } {
         let context = queued(["https://a.example.co.uk/1", "http://b.example.co.uk:81/2",

@@ -3,6 +3,7 @@ namespace crawlee
 /// RFC 9309 section 2.2. Keep only the groups for this crawler's product token.
 priv struct RobotsRules {
     entries: Vec<RobotsRule> = []
+    crawl_delay_ms: u64 = 0
 }
 
 priv struct RobotsRule {
@@ -10,7 +11,7 @@ priv struct RobotsRule {
     allow: bool
 }
 
-priv fn parse_robots(text: str, agent: str) -> RobotsRules {
+priv fn parse_robots(text: str, agent: str, read_delay: bool = false) -> RobotsRules {
     let rules = RobotsRules {}
     let found_agent = false
     let applies = false
@@ -33,9 +34,14 @@ priv fn parse_robots(text: str, agent: str) -> RobotsRules {
                 if !found_agent { applies = true }
             } else if std.text.eq_ignore_ascii_case(value, agent) {
                 // Discard the wildcard fallback once, then merge exact matches.
-                if !found_agent { rules.entries = [] }
+                if !found_agent { rules = RobotsRules {} }
                 found_agent = true
                 applies = true
+            }
+        } else if read_delay && field == "crawl-delay" {
+            in_rules = true
+            if applies {
+                rules.crawl_delay_ms = std.num.max(rules.crawl_delay_ms, robots_delay_ms(value))
             }
         } else if field == "allow" || field == "disallow" {
             in_rules = true
@@ -45,6 +51,29 @@ priv fn parse_robots(text: str, agent: str) -> RobotsRules {
         }
     }
     rules
+}
+
+/// Decimal seconds, rounded up to milliseconds. Ignore malformed values and
+/// limit one wait to a day, the lifetime of the cached policy.
+priv fn robots_delay_ms(value: str) -> u64 {
+    let bytes: [u8] = value
+    let decimal = false
+    let delay: u64 = 0
+    let scale: u64 = 100
+    let round_up = false
+    for b in bytes {
+        if b == '.' && !decimal { decimal = true; continue }
+        if b < '0' || b > '9' { return 0 }
+        let digit = (b - '0').to_u64()
+        if !decimal {
+            delay = std.num.min(86_400_000, delay * 10 + digit * 1000)
+        } else if scale > 0 {
+            delay += scale * digit
+            scale /= 10
+        } else if digit != 0 { round_up = true }
+    }
+    if round_up { delay += 1 }
+    std.num.min(86_400_000, delay)
 }
 
 /// Compare unreserved escapes as literal bytes. Keep %2F distinct from a path

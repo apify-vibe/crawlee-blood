@@ -32,7 +32,7 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Op
     }
     if response.is_ok() {
         let policy = decoded(move response, config.max_decoded_bytes)?
-        return .Some(parse_robots(std.text.from_utf8_lossy(policy.body), ROBOTS_AGENT))
+        return .Some(parse_robots(std.text.from_utf8_lossy(policy.body), ROBOTS_AGENT, config.respect_crawl_delay))
     }
     if response.status >= 400 && response.status < 500 { return .Some(RobotsRules {}) }
     .None
@@ -86,7 +86,7 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
 /// Resolve policies on the caller before releasing workers. Only redirects
 /// re-enter the loop, with the session and proxy of their first hop. A page that is forbidden at once takes no
 /// session. Each result keeps its original position for dispatch.
-priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>)
+priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>, mut pacer: Pacer)
     -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -120,6 +120,11 @@ priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawl
                     Result<bool, RouteError>.Err(error)
                 }
                 .None => try check_policy(url, config, proxy, mut cache)
+            }
+            if hops == 0 && pacer.options.respect_crawl_delay && verdict is .Ok(_) {
+                if cache.get_view_str(origin) is .Some(entry) && entry.rules is .Some(rules) {
+                    raise_crawl_delay(mut pacer, batch[i].url, rules.crawl_delay_ms)
+                }
             }
             match verdict {
                 .Ok(true) => {
