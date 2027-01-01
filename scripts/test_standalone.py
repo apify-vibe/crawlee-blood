@@ -63,6 +63,23 @@ class HttpTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in rows], [title for _, title in cases])
         self.assertEqual([row["heading"] for row in rows], ["Heading"] * len(cases))
 
+    def assert_heading(self, html, expected):
+        site = Site(1)
+        site.pages["/p/0"] = html
+        with serve(site) as origin:
+            result, rows = self.run_actor({"startUrls": [{"url": origin + "/p/0"}], "maxRequests": 1})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["heading"] for row in rows], [expected])
+
+    def test_heading_prefers_first_h1_even_after_h2(self):
+        self.assert_heading(b"<h2>Intro</h2><h1>Blog</h1><h1>News</h1>", "Blog")
+
+    def test_heading_uses_first_h2_without_h1(self):
+        self.assert_heading(b"<h2>First post</h2><h2>Second post</h2>", "First post")
+
+    def test_heading_is_empty_without_h1_or_h2(self):
+        self.assert_heading(b"<title>Blog</title><h3>Archive</h3>", "")
+
     def test_dead_link_is_permanent_and_only_failed_seeds_fail_the_run(self):
         for start_bad in (False, True):
             site = Site(1)

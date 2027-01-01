@@ -48,6 +48,7 @@ priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> 
     }
     let title = page_title(page)
     let headings = page.document.select("h1") ?? []
+    if headings.is_empty() { headings = page.document.select("h2") ?? [] }
     let heading = if headings.is_empty() { "" } else { page.document.text(headings[0]) }
     let row = std.json.object()
     row.push("url", .Str(page.url.clone()))
