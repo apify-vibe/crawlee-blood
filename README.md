@@ -199,6 +199,16 @@ which describe the compressed bytes. An answer without a body keeps both. An
 
 The statistics count the status of these answers too.
 
+Crawlee for Python and JavaScript misread some pages that `HttpCrawler` reads. With `crawlee_compat`
+it makes the same mistakes:
+
+| Page | By default | With `crawlee_compat` |
+|---|---|---|
+| A `gzip` file in several parts | All parts are read | Only the first part is read, so the page ends early |
+| `Content-Encoding: x-gzip`, `GZIP` or `identity, gzip` | The same as `gzip` | The handler gets the compressed bytes as text |
+| Several codings, such as `deflate, gzip` | Up to five are undone, and more are refused | The handler gets the compressed bytes as text, however many there are |
+| `deflate` without the zlib header | It is read | The attempt fails and is retried |
+
 Sitemap requests ask for the same codings. `max_decompressed_bytes` is their limit, and a
 sitemap with an unknown or malformed coding is read as it came.
 

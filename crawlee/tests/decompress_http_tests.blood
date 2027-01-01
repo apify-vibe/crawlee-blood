@@ -25,10 +25,14 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
         "/robots.txt" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress("User-agent: *\nDisallow: /hidden\n"))
         "/gzip" => packed_answer("200 OK", gzip_line, gzip)
         "/zlib" => packed_answer("200 OK", "Content-Encoding: deflate\r\n", unpacked(ZLIB))
-        "/raw" => packed_answer("200 OK", "content-encoding: Deflate\r\n", unpacked(RAW))
+        "/raw" => packed_answer("200 OK", "content-encoding: deflate\r\n", unpacked(RAW))
         "/brotli" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI))
         "/zstd" => packed_answer("200 OK", "Content-Encoding: zstd\r\n", unpacked(ZSTD))
         "/zstd-bomb" => packed_answer("200 OK", "Content-Encoding: zstd\r\n", std.compress.zstd.compress(Vec.zeroed_u8(20_000_000)))
+        "/members" => packed_answer("200 OK", gzip_line, unpacked(TWO_MEMBERS))
+        "/old-name" => packed_answer("200 OK", "Content-Encoding: X-GZIP\r\n", gzip)
+        "/upper" => packed_answer("200 OK", "Content-Encoding: GZIP\r\n", gzip)
+        "/identity" => packed_answer("200 OK", "Content-Encoding: identity, gzip\r\n", gzip)
         "/stacked" => packed_answer("200 OK", "Content-Encoding: deflate\r\nContent-Encoding: gzip\r\n", unpacked(ZLIB_IN_GZIP))
         "/trailing" => packed_answer("200 OK", gzip_line, joined(gzip, "<!-- served by x -->"))
         "/missing" => packed_answer("404 Not Found", gzip_line, gzip)
@@ -124,6 +128,7 @@ priv fn crawl_packed(
     respect_robots_txt: bool = false,
     max_decoded_bytes: u64 = 1_000_000,
     proxied: bool = false,
+    crawlee_compat: bool = false,
 ) -> PackedCrawl
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.ClientError, InvalidProxy }
@@ -134,7 +139,7 @@ priv fn crawl_packed(
     let router = Router.new<HttpContext>()
     router.add_default_handler(save_page)
     let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
-        max_request_retries: 1, timeout_ms: 5000, client: ON_LOOPBACK, respect_robots_txt, max_decoded_bytes,
+        max_request_retries: 1, timeout_ms: 5000, client: ON_LOOPBACK, respect_robots_txt, max_decoded_bytes, crawlee_compat,
         proxies: if proxied { .Some(own_proxy(site)?) } else { .None }
     })
     crawler.on_failed(save_error)
@@ -226,15 +231,50 @@ test "a page with an unknown or malformed coding reaches the handler as it came,
     }
 }
 
+@timeout(ms: 30000)
+test "compressed pages that both Crawlees misread are read by default, and misread the same way with crawlee_compat" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let paths = ["/identity", "/members", "/old-name", "/raw", "/stacked", "/upper"]
+        for concurrency in [1u64, 4] {
+            let safe = crawl_packed([Request.new(path) for path in paths], concurrency)?
+            assert safe.stats == CrawlStats { requests_finished: 6 }
+            assert safe.rows == ["${path[1..]} 200 Compressed page, 10 links, decoded" for path in paths]
+            let compat = crawl_packed([Request.new(path) for path in paths], concurrency, false, 1_000_000, false, true)?
+            assert compat.stats == CrawlStats { requests_finished: 5, requests_failed: 1, retries: 1 }
+            // The first part of the file ends inside the page. Only the exact name of a coding counts.
+            assert compat.rows[0] == "identity 200 no title, 0 links, sized"
+            assert compat.rows[1].starts_with("members 200 ") && compat.rows[1].ends_with(", decoded")
+            assert !compat.rows[1].contains(" 10 links")
+            assert compat.rows[2..] == [
+                "old-name 200 no title, 0 links, sized"
+                "raw broken after 1 retries"
+                "stacked 200 no title, 0 links, sized"
+                "upper 200 no title, 0 links, sized"
+            ]
+        }
+        // Everything else works the same.
+        let usual = ["/brotli", "/cut", "/gzip", "/trailing", "/zlib", "/zstd"]
+        for crawlee_compat in [false, true] {
+            let crawl = crawl_packed([Request.new(path) for path in usual], 4, false, 1_000_000, false, crawlee_compat)?
+            assert crawl.stats == CrawlStats { requests_finished: 6, retries: 1 }
+            assert crawl.rows == ["${path[1..]} 200 Compressed page, 10 links, decoded" for path in usual]
+        }
+    }
+}
+
 test "more than five codings are refused whether all are known or not, and an unknown one among five is not" {
     provide { std.sys.Clock.Live } {
         for (codings, is_read) in [("gzip, gzip, gzip, gzip, compress", true), ("gzip, gzip, gzip, gzip, gzip, compress", false), ("gzip, gzip, gzip, gzip, gzip, gzip", false)] {
             let response = http.ClientResponse { status: 200, body: bytes_of("plain"), url: "http://a.example/" }
             response.headers.append("Content-Encoding", codings)?
-            match try page_from_response("http://a.example/", move response, 500, false) {
+            let same = response.clone()
+            match try page_from_response("http://a.example/", move response, 500, false, false) {
                 .Ok(page) => assert is_read && page.body == "plain"
                 .Err(error) => assert !is_read && error is .Permanent(_)
             }
+            // Both Crawlees leave every stack packed, so there is nothing to limit.
+            let compat = page_from_response("http://a.example/", move same, 500, false, true)?
+            assert compat.body == "plain" && compat.headers.contains("Content-Encoding")
         }
     }
 }

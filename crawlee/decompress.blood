@@ -62,6 +62,25 @@ priv fn has_unknown_coding(response: http.ClientResponse) -> bool {
     false
 }
 
+/// What both Crawlees make of a compressed page, mistakes included, for `HttpCrawlerOptions.crawlee_compat`.
+/// They unpack a page only if the header is exactly one of the names that `decode_coding` knows, in lower case.
+/// Everything else stays as it came, so the handler gets unreadable text. Of a gzip file in several parts they
+/// read the first. A `deflate` page without the zlib header counts as damaged.
+priv fn decoded_like_crawlee(move response: http.ClientResponse, max_bytes: u64) -> http.ClientResponse fails { RouteError } {
+    if response.body.is_empty() { return response }
+    let coding = response.headers.get("Content-Encoding") ?? ""
+    let named: Option<Vec<str>> = try content_codings(response.url, response.headers)
+    if !is_known_coding(coding) || (named ?? []).len() != 1 { return response }
+    match coding {
+        "gzip" => if member_end(response.body, 0, max_bytes) is .Some(end) { response.body.truncate(end) }
+        "deflate" => if !is_zlib(response.body) {
+            fail RouteError.HandlerFailed { message: "${response.url} has a broken deflate body: no zlib header" }
+        }
+        _ => {}
+    }
+    decoded(move response, max_bytes)?
+}
+
 priv fn is_known_coding(coding: str) -> bool {
     coding == "gzip" || coding == "deflate" || coding == "br" || coding == "zstd"
 }
@@ -126,14 +145,9 @@ priv fn gunzip(body: [u8], max_bytes: u64) -> Vec<u8> fails { std.compress.gzip.
 /// member is complete, or if the other bytes share two of the three bytes that begin every member. Then they
 /// are more likely a damaged member, and without it the page would miss a part.
 priv fn end_of_members(body: [u8], max_bytes: u64) -> Option<u64> {
-    let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
     let at: u64 = 0
     while magic_bytes(body, at) == 3 {
-        let .Some(start) = member_data(body, at) else { return .None }
-        let .Ok(data) = try std.compress.deflate.inflate_consumed(body[start..body.len()], options, std.compress.deflate.WINDOW) else { return .None }
-        // The checksum and the size follow the data.
-        let end = start + data.consumed + 8
-        if end > body.len() { return .None }
+        let .Some(end) = member_end(body, at, max_bytes) else { return .None }
         // Zeros may fill the space between two members.
         at = end
         while at < body.len() && body[at] == 0 { at += 1 }
@@ -143,6 +157,17 @@ priv fn end_of_members(body: [u8], max_bytes: u64) -> Option<u64> {
         }
     }
     .None
+}
+
+/// Where the gzip member that begins at this position ends, or `.None` if it isn't complete.
+priv fn member_end(body: [u8], at: u64, max_bytes: u64) -> Option<u64> {
+    if magic_bytes(body, at) != 3 { return .None }
+    let .Some(start) = member_data(body, at) else { return .None }
+    let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
+    let .Ok(data) = try std.compress.deflate.inflate_consumed(body[start..body.len()], options, std.compress.deflate.WINDOW) else { return .None }
+    // The checksum and the size follow the data.
+    let end = start + data.consumed + 8
+    if end <= body.len() { .Some(end) } else { .None }
 }
 
 /// How many of the three bytes that begin every gzip member are at this position.
@@ -170,15 +195,17 @@ priv fn member_data(body: [u8], at: u64) -> Option<u64> {
     if start < body.len() { .Some(start) } else { .None }
 }
 
+priv fn is_zlib(body: [u8]) -> bool {
+    body.len() >= 2 && (body[0] & 0x0f) == 8 && body[0] >> 4 <= 7 && std.bytes.load_u16_be(body, 0) % 31 == 0
+}
+
 /// HTTP's `deflate` is a zlib stream, but some servers send the raw one without its header and checksum.
 /// The first two bytes decide: method 8, a window of at most 32 KiB and a multiple of 31 make a header.
 /// A raw stream can begin like that too, with a stored block whose padding isn't zero. The format allows
 /// that, but compressors write zeros. Such a stream is taken for zlib and fails as broken.
 priv fn inflate_body(body: [u8], max_bytes: u64) -> Vec<u8> fails { std.compress.deflate.Error } {
     let options = std.compress.deflate.Options { max_out: max_bytes, max_blocks: u64.MAX }
-    let is_zlib = body.len() >= 2 && (body[0] & 0x0f) == 8 && body[0] >> 4 <= 7
-        && std.bytes.load_u16_be(body, 0) % 31 == 0
-    if is_zlib { return std.compress.deflate.inflate_zlib(body, options)? }
+    if is_zlib(body) { return std.compress.deflate.inflate_zlib(body, options)? }
     let raw = std.compress.deflate.inflate_consumed(body, options, std.compress.deflate.WINDOW)?
     // Nothing checks a raw stream, so bytes after its end are the only other sign of damage.
     if raw.consumed != body.len() { fail .Malformed }

@@ -37,6 +37,7 @@ pub struct HttpCrawlerOptions {
     /// Match Crawlee's POST retries, synchronous deadlines and queued redirects.
     /// May repeat writes, forward custom headers across origins and follow
     /// redirects to paths that robots.txt disallows.
+    /// Also misreads the compressed pages that both Crawlees misread.
     pub crawlee_compat: bool = false
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
@@ -705,7 +706,7 @@ priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
     if is_malformed || error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
-priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool) -> Page
+priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool) -> Page
     needs { std.sys.Clock } fails { RouteError }
 {
     let status = response.status
@@ -715,7 +716,9 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     if (status >= 500 && !return_server_errors) || status == 401 || status == 403 {
         fail RouteError.HandlerFailed { message: "$url responded with status $status" }
     }
-    let answer = if has_unknown_coding(response) { response } else {
+    let answer = if crawlee_compat {
+        decoded_like_crawlee(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
+    } else if has_unknown_coding(response) { response } else {
         decoded(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
     }
     let body = decode_body(answer)
