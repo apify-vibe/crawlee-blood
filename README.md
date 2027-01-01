@@ -445,11 +445,16 @@ uses, ages and cookies.
 - The limits of the new crawler count, not the saved ones. The time between the
   programs counts toward the age. Expired sessions and cookies don't come back,
   and neither do blocked and retired sessions.
-- Logins of proxies aren't saved, only the address. A session goes on if its
-  address belongs to exactly one proxy in the new list, and is dropped otherwise,
+- Logins of proxies aren't saved, only the scheme, host and port. A session goes on
+  if exactly one proxy in the new list or tiers has its address, and is dropped otherwise,
   because a site can tie its cookies to the proxy. So if all your proxies have the same
   address and only the logins differ, no session goes on. A proxy function gets
   the same id and number again. If its answer has another address, the session is dropped.
+- With `ProxyConfiguration.from_apify`, sessions go on with the same Apify Proxy session.
+  The groups and the country are saved too, and the sessions are dropped if you change
+  them. **A changed Apify account goes unnoticed**, because nothing of the login is saved.
+- The turns of proxy tiers and the proxies that failed for a request aren't saved. After a
+  restart each tier begins with its first proxy, and each request in the first tier.
 - If the record is damaged, `Context.load` fails with a `StorageError`. Delete the
   file to start with new sessions.
 - To remove saved sessions, run a crawler whose `session_pool` doesn't have

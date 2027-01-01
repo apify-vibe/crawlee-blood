@@ -32,9 +32,11 @@ priv struct SavedSession {
 /// What may be known about a proxy on disk: its URL can hold a login.
 @derive(std.Json)
 priv struct SavedProxy {
-    /// `http://host:port`
+    /// `scheme://host:port`
     label: str
     number: u64
+    /// The groups and the country of a `from_apify` proxy, see `apify_settings`. `None` for others.
+    apify: Option<str> = .None
 }
 
 @derive(Eq, std.Json)
@@ -81,16 +83,12 @@ priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.C
         update_age(mut session)
         // JSON has no place for an infinite score.
         if session.state() != .Usable || !std.f64.is_finite(session.error_score) { continue }
-        let proxy: Option<SavedProxy> = match (session.proxy_label, session.proxy_number) {
-            (.Some(label), .Some(number)) => .Some(SavedProxy { label: label.clone(), number })
-            _ => .None
-        }
         saved.push(SavedSession {
             id: session.id()
             error_score: session.error_score
             usage_count: session.usage_count
             created_at_ms: now_ms - std.num.min(now_ms, session.age_ms())
-            proxy
+            proxy: session.known_proxy.clone()
             // A cookie that a load refuses would take the whole crawl with it.
             cookies: [cookie.clone() for cookie in saved_cookies(session) if is_restorable(cookie)]
         })
@@ -118,6 +116,14 @@ priv fn cookies_of(session: Session) -> Vec<http.StoredCookie> {
     }
     found.sort_by_key { cookie => cookie.creation_seq }
     found
+}
+
+priv fn to_saved_proxy(config: ProxyConfiguration, session_id: str, number: u64) -> SavedProxy {
+    SavedProxy {
+        label: "${proxy_at(config, .Some(session_id.clone()), number)}"
+        number
+        apify: if config.apify is .Some(parts) { .Some(apify_settings(parts)) } else { .None }
+    }
 }
 
 priv fn to_saved_cookie(cookie: http.StoredCookie) -> SavedCookie {
@@ -267,7 +273,10 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
             earlier_ns: (now_ms - std.num.min(now_ms, old.created_at_ms)) * 1_000_000
             proxy_number
             // Without it a session that isn't used before the next save would lose its proxy there.
-            proxy_label: if old.proxy is .Some(proxy) { .Some(proxy.label.clone()) } else { .None }
+            known_proxy: match (old.proxy, proxy_number) {
+                (.Some(proxy), .Some(number)) => .Some(SavedProxy { number, ..proxy.clone() })
+                _ => .None
+            }
             wall_secs: 0
         }
         update_age(mut session)
@@ -316,7 +325,8 @@ priv fn numbers_by_label(proxies: Option<ProxyConfiguration>) -> Map<str, Option
 
 /// A session goes out as before or not at all: a site can tie its cookies to the address. Fails if that
 /// isn't certain. A proxy function gives the same answer for the same arguments, so there the number is
-/// enough, and the label shows whether the function changed.
+/// enough, and the label shows whether the function changed. With Apify Proxy all sessions share one
+/// address, so the groups and the country have to be the same too.
 priv fn number_of_proxy(old: SavedSession, proxies: Option<ProxyConfiguration>, numbers: Map<str, Option<u64>>) -> Option<u64>
     fails { std.NotFound }
 {
@@ -325,13 +335,13 @@ priv fn number_of_proxy(old: SavedSession, proxies: Option<ProxyConfiguration>, 
         return .None
     }
     let .Some(config) = proxies else { fail std.NotFound {} }
-    if config.choose is .Some(_) {
-        let now = proxy_label(.Some(proxy_at(config, .Some(old.id.clone()), proxy.number)))
-        if now != .Some(proxy.label.clone()) { fail std.NotFound {} }
-        return .Some(proxy.number)
+    let number = proxy.number
+    if config.choose is .None {
+        let .Some(.Some(position)) = numbers.get_cloned_str(proxy.label) else { fail std.NotFound {} }
+        // In the same list the number stays, so that the turns go on from it.
+        if config.urls[number % config.urls.len()] != config.urls[position] { number = position }
     }
-    let .Some(.Some(position)) = numbers.get_cloned_str(proxy.label) else { fail std.NotFound {} }
-    // In the same list the number stays, so that the turns go on from it.
-    let is_same = config.urls[proxy.number % config.urls.len()] == config.urls[position]
-    .Some(if is_same { proxy.number } else { position })
+    let now = to_saved_proxy(config, old.id, number)
+    if now.label != proxy.label || now.apify != proxy.apify { fail std.NotFound {} }
+    .Some(number)
 }

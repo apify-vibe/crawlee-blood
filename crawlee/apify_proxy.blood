@@ -54,3 +54,13 @@ priv fn apify_session_url(parts: ApifySessionUrl, id: str) -> str {
     if id.len() > 50 || !valid_proxy_component(id) { return "" }
     "${parts.prefix}session-$id${parts.suffix}"
 }
+
+/// The groups and the country in the user name, such as `groups-A+B,country-US`, without the rest of the
+/// login. Empty if the SDK chose neither.
+priv fn apify_settings(parts: ApifySessionUrl) -> str {
+    let groups = parts.prefix["http://".len()..].clone()
+    let suffix: [u8] = parts.suffix
+    let country = parts.suffix[0..std.bytes.find_byte(suffix, 0, suffix.len(), ':')].clone()
+    if !groups.is_empty() { return "${groups[0..groups.len() - 1]}$country" }
+    if country.is_empty() { "" } else { country[1..].clone() }
+}

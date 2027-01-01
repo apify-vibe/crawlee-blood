@@ -367,6 +367,121 @@ test "a session of a proxy function keeps its number, unless the function now na
     }
 }
 
+/// An Apify Proxy of the SDK for this user name, without a session.
+priv fn apify_proxy(user: str, password: str = "secret") -> ProxyConfiguration fails { InvalidProxy } {
+    ProxyConfiguration.from_apify("http://$user:$password@proxy.example:8000")?
+}
+
+priv fn always_apify_address(_session_id: Option<str>, _number: u64) -> str { "http://user:secret@proxy.example:8000" }
+
+/// How many of three sessions go on when the proxies change from one configuration to the other.
+priv fn kept_after(before: ProxyConfiguration, after: ProxyConfiguration) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, StorageError }
+{
+    let context = crawl_with(3, lasting_through(before))
+    context.save("storage")?
+    let again = resumed(lasting_through(after))?
+    for id in ids_in(again) { assert ids_in(context).contains(id) }
+    again.sessions.sessions.len()
+}
+
+test "a changed group or country of Apify Proxy drops the sessions, and only those settings are saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let users = ["auto", "groups-A", "groups-A+B", "groups-B", "country-US", "country-DE", "groups-A,country-US", "groups-A,country-DE"]
+        for before in users {
+            for after in users { assert kept_after(apify_proxy(before)?, apify_proxy(after)?)? == (if before == after { 3u64 } else { 0u64 }) }
+            // Nobody can tell another account without saving something about the login.
+            assert kept_after(apify_proxy(before)?, apify_proxy(before, "other")?)? == 3
+            for file in files_in("storage")? { assert !file.contains("secret") && !file.contains("auto") && !file.contains(",session-") }
+        }
+        let options = lasting_through(apify_proxy("groups-A+B,country-US")?)
+        let context = crawl_with(3, options)
+        context.save("storage")?
+        let .Some(config) = options.proxies else { assert false; return }
+        assert proxies_by_id(resumed(options)?, config) == proxies_by_id(context, config)
+        for id in ids_in(context) {
+            assert proxy_at(config, .Some(id.clone()), 0).url == "http://groups-A+B,session-$id,country-US:secret@proxy.example:8000"
+        }
+    }
+}
+
+test "a session goes on through the same address in a list, a tier or a function, but not with another scheme or kind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let url = "http://user:secret@proxy.example:8000"
+        let plain = [ProxyConfiguration.new([url.clone()])?, ProxyConfiguration.from_tiers([[url.clone()]])?, ProxyConfiguration.from_function(always_apify_address)]
+        for before in plain {
+            for after in plain { assert kept_after(before, after)? == 3 }
+            assert kept_after(before, apify_proxy("auto")?)? == 0
+            assert kept_after(apify_proxy("auto")?, before)? == 0
+        }
+        let schemes = ["http", "https", "socks5"]
+        for before in schemes {
+            for after in schemes {
+                let kept = kept_after(ProxyConfiguration.new(["$before://a:secret@p.example:8000"])?, ProxyConfiguration.new(["$after://a:secret@p.example:8000"])?)?
+                assert kept == (if before == after { 3u64 } else { 0u64 })
+            }
+        }
+        assert kept_after(ProxyConfiguration.new(["http://p.example"])?, ProxyConfiguration.new(["http://p.example:80"])?)? == 3
+    }
+}
+
+/// Saves `count` sessions of a request for which these proxies failed.
+priv fn save_after_failures(count: u64, config: ProxyConfiguration, failed: [str]) -> Context
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let options = HttpCrawlerOptions { proxies: .Some(config.clone()), ..lasting(SessionPoolOptions { max_pool_size: count }) }
+    let context = Context.new()
+    resume_sessions(mut context, options.session_pool, options.proxies)
+    context.proxies.failed.insert("retry", failed.to_vec())
+    for _ in 0..count { let _ = take_route(mut context, options, "retry") }
+    context.save("storage")?
+    context
+}
+
+test "a resumed session stays in its tier, or follows its proxy, unless two logins share the address" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let (a, b, c) = ("http://a.example", "http://b.example", "http://c.example")
+        let config = ProxyConfiguration.from_tiers([[a.clone(), b.clone()], [c.clone(), b.clone()]])?
+        let context = save_after_failures(1, config, [a.clone(), b.clone()])?
+        assert [session.proxy_number ?? 99 for session in context.sessions.sessions] == [2u64]
+        for (tiers, expected) in [
+            ([[a.clone(), b.clone()], [c.clone(), b.clone()]], 2u64),
+            ([[c.clone(), b.clone()], [a.clone(), b.clone()]], 0),
+            ([[a.clone(), b.clone()], [b.clone(), c.clone()]], 3),
+        ] {
+            let after = resumed(lasting_through(ProxyConfiguration.from_tiers([tier.to_vec() for tier in tiers])?))?
+            assert [session.proxy_number ?? 99 for session in after.sessions.sessions] == [expected]
+        }
+        let logins = ProxyConfiguration.from_tiers([["http://x:secret@b.example", a.clone()], ["http://y:secret@b.example"]])?
+        let _ = save_after_failures(3, logins, [])?
+        // One of the three has proxy a, whose address is unique.
+        assert resumed(lasting_through(logins))?.sessions.sessions.len() == 1
+    }
+}
+
+test "a request starts in the first tier although the pool is full of resumed sessions of a later one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for size in 1u64..5 {
+            let first = ["http://a.example", "http://b.example"]
+            let config = ProxyConfiguration.from_tiers([first.to_vec(), ["http://c.example"]])?
+            let _ = save_after_failures(size, config, first)?
+            assert Context.load("storage")?.sessions.saved.len() == size
+            let options = HttpCrawlerOptions { proxies: .Some(config.clone()), ..lasting(SessionPoolOptions { max_pool_size: size }) }
+            let context = resumed(options)?
+            assert context.sessions.sessions.len() == size
+            // The turns of the tier begin again, and nothing of the failures was saved.
+            for attempt in 0..3 {
+                let Route { proxy, .. } = take_route(mut context, options, "retry")
+                let .Some(used) = proxy else { assert false; return }
+                assert used.url == "http://a.example" || (attempt > 0 && used.url == "http://b.example")
+                assert context.sessions.sessions.len() <= size
+            }
+        }
+    }
+}
+
 /// A record with one session, as JSON fields.
 priv struct RecordFields {
     id: str = "\"session_1\""
@@ -582,7 +697,11 @@ priv fn run_program(site: str, program: Program) -> (crawlee.Context, crawlee.Cr
     fails { std.sys.IoError, crawlee.StorageError }
 {
     let router = crawlee.Router.new<crawlee.HttpContext>()
-    if program.proxies is .Some(_) { router.add_default_handler(save_session_and_proxy) } else { router.add_default_handler(note_session) }
+    match (program.proxies, program.pool) {
+        (.Some(_), .Some(_)) => router.add_default_handler(save_session_and_proxy)
+        (.Some(_), .None) => router.add_default_handler(save_title_and_proxy)
+        _ => router.add_default_handler(note_session)
+    }
     let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
         client: LOCAL, timeout_ms: 2000, respect_robots_txt: program.robots
         max_request_retries: program.retries, request_handler_timeout_ms: program.handler_timeout_ms
@@ -858,6 +977,127 @@ test "a resumed session loads its pages through the same proxy, also when the li
     }
 }
 
+/// Runs a program through a proxy, and stops it there if it has to be killed.
+priv fn run_through(program: Program) -> Option<(crawlee.Context, crawlee.CrawlStats)>
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if program.stop_after > 0 {
+        provide { StopAfter(program.stop_after) } { try run_program("http://shop.example", program) }
+    } else {
+        try run_program("http://shop.example", program)
+    }
+}
+
+/// The logins that came with the requests, each once.
+priv fn logins_in(requests: [str]) -> Set<str> {
+    let logins: Set<str> = Set.new()
+    for request in requests {
+        for line in request.split("\r\n") {
+            if line.starts_with("Proxy-Authorization: Basic ") { let _ = logins.insert(line["Proxy-Authorization: Basic ".len()..].clone()) }
+        }
+    }
+    logins
+}
+
+@timeout(ms: 60000)
+test "after a restart a session has the same Apify Proxy login, and another country gets new ones" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for concurrency in [1u64, 2, 8] {
+            for pool_size in [1u64, 2] {
+                provide { std.sys.MemFs } {
+                    let proxies = crawlee.ProxyConfiguration.from_apify("http://groups-A+B,country-US:secret@127.0.0.1:$port")?
+                    proxies.allow_private_ips = true
+                    let moved = crawlee.ProxyConfiguration.from_apify("http://groups-A+B,country-DE:secret@127.0.0.1:$port")?
+                    moved.allow_private_ips = true
+                    let first = Program { paths: ["/page/$n" for n in 1..5], concurrency, pool: lasting_pool(pool_size), proxies: .Some(proxies) }
+                    let second = Program { paths: ["/page/$n" for n in 5..9], ..first.clone() }
+                    let third = Program { paths: ["/page/$n" for n in 9..13], proxies: .Some(moved), ..first.clone() }
+                    let logins: Vec<Set<str>> = []
+                    let ids: Vec<Vec<str>> = []
+                    for program in [first, second, third] {
+                        scope {
+                            let proxy = fork { run_proxy(listener, .Serve)? }
+                            let crawl = run_through(program)
+                            stop_proxy(port)
+                            logins.push(logins_in(proxy.join()?))
+                            let assert .Some((context, stats)) = crawl
+                            assert stats == crawlee.CrawlStats { requests_finished: 4 }
+                            ids.push(crawlee.ids_in(context))
+                        }
+                        for file in crawlee.files_in("storage")? {
+                            assert !has_login(file) && !file.contains(",session-")
+                            for login in logins[logins.len() - 1].items_view() { assert !file.contains(login) }
+                        }
+                    }
+                    for (run, country) in [(0u64, "US"), (1, "US"), (2, "DE")] {
+                        assert ids[run].len() == pool_size && logins[run].len() <= pool_size
+                        let known = [std.enc.base64_str("groups-A+B,session-$id,country-$country:secret", .Standard) for id in ids[run]]
+                        for login in logins[run].items_view() { assert known.contains(login) }
+                    }
+                    for id in ids[0] { assert ids[1].contains(id) && !ids[2].contains(id) }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "after a restart the turns of each proxy tier begin again, and no page is lost or saved twice" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let left = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move left)
+        let right = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move right)
+        let (a, b) = (std.sys.Net.local_port(left)?, std.sys.Net.local_port(right)?)
+        let tier = ["http://127.0.0.1:$a", "http://127.0.0.1:$b"]
+        let dead = closed_port()?
+        // In the second case the first tier always fails, so each page has to find the second one anew.
+        for is_escalated in [false, true] {
+            let tiers = if is_escalated { [["http://127.0.0.1:$dead"].to_vec(), tier.to_vec()] } else { [tier.to_vec(), ["http://127.0.0.1:$dead"].to_vec()] }
+            let proxies = crawlee.ProxyConfiguration.from_tiers(tiers)?
+            proxies.allow_private_ips = true
+            for stop_after in 1u64..6 {
+                provide { std.sys.MemFs } {
+                    let first = Program { paths: ["/page/$n" for n in 0..5], proxies: .Some(proxies.clone()), stop_after }
+                    let second = Program { stop_after: 0, ..first.clone() }
+                    scope {
+                        let one = fork { run_proxy(left, .Serve)? }
+                        let two = fork { run_proxy(right, .Serve)? }
+                        let _ = run_through(first)
+                        let killed: Option<crawlee.Context> = try crawlee.Context.load("storage")
+                        let resumed = run_through(second)
+                        stop_proxy(a)
+                        stop_proxy(b)
+                        let served = one.join()
+                        let _ = two.join()?
+                        let _ = served?
+                        let assert .Some(saved) = killed
+                        let assert .Some((context, _)) = resumed
+                        let done = recorded(saved).len()
+                        assert done <= stop_after
+                        assert is_escalated || done == stop_after - 1
+                        let expected = ["Page $n via ${tier[(if n < done { n } else { n - done }) % 2]}" for n in 0u64..5]
+                        let rows = recorded(context)
+                        // A retry goes to the end of the queue, so there the pages come in another order.
+                        if is_escalated {
+                            let pages = [row.split(" via ")[0].clone() for row in rows]
+                            pages.sort()
+                            assert pages == ["Page $n" for n in 0u64..5]
+                            for row in rows { assert row.ends_with(tier[0]) || row.ends_with(tier[1]) }
+                        } else {
+                            assert rows == expected
+                        }
+                        assert context.requests.is_finished() && context.proxies.failed.len() == 0
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What the next program finds of the sessions.
 priv fn saved_content() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, crawlee.StorageError } {
     [std.json.encode(session) for session in crawlee.Context.load("storage")?.sessions.saved]
@@ -1037,6 +1277,9 @@ test "round after round an unused session is saved as it was, and a used one kee
             ("list", crawlee.lasting_through(crawlee.secret_proxies(4, 4))),
             ("twice", crawlee.lasting_through(twice)),
             ("function", crawlee.lasting_through(crawlee.ProxyConfiguration.from_function(crawlee.proxy_of_user))),
+            ("tiers", crawlee.lasting_through(crawlee.ProxyConfiguration.from_tiers([["http://a:secret@p0.example", "http://p1.example"], ["http://b:secret@p2.example"]])?)),
+            ("schemes", crawlee.lasting_through(crawlee.ProxyConfiguration.new(["https://a:secret@p.example", "socks5://a:secret@p.example", "http://a:secret@p.example"])?)),
+            ("Apify", crawlee.lasting_through(crawlee.apify_proxy("groups-A+B,country-US")?)),
         ] {
             for uses in [0u64, 2] {
                 provide { std.sys.MemFs } {
@@ -1059,6 +1302,7 @@ test "round after round an unused session is saved as it was, and a used one kee
                             assert new[0].created_at_ms == old.created_at_ms
                             if uses == 0 { assert std.json.encode(new[0]) == std.json.encode(old) }
                         }
+                        for file in crawlee.files_in("storage")? { assert !file.contains("secret") }
                         assert used == uses
                         std.time.sleep(std.time.seconds(60))
                     }
