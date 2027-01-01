@@ -187,6 +187,28 @@ priv fn save_url_and_status(_request: crawlee.Request, mut context: crawlee.Http
     .Ok(())
 }
 
+priv fn stop_after_limit(request: crawlee.Request, mut _context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/limited") { return .Err(.Critical { message: "recovered" }) }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "throttling sends half a batch after a 429 even with three successes in the first batch" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(stop_after_limit)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_request_retries: 0,
+            throttling: crawlee.ThrottlingOptions { max_delay_ms: 50, cap_retry_after: true }
+        })
+        let crawl = crawl_site(crawler, ["/limited", "/page/1", "/page/2", "/page/3", "/page/4", "/page/5", "/page/6"], 4)?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 3, critical_error: .Some("recovered") }
+        let hits = crawl.hits.clone()
+        hits.sort()
+        assert hits == ["/limited", "/limited", "/page/1", "/page/2", "/page/3", "/page/4"]
+    }
+}
+
 @timeout(ms: 20000)
 test "status 429 pauses the host for as long as the site asks, without counting as a retry" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {

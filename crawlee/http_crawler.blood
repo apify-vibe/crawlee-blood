@@ -51,6 +51,7 @@ pub struct HttpCrawlerOptions {
     /// after a 429 go by the host of the queued URL: a page that redirects to another host counts
     /// for the first one.
     pub same_domain_delay_ms: u64 = 0
+    pub throttling: ThrottlingOptions = ThrottlingOptions {}
     /// How long a host may answer nothing but 429, including the pause it asks for. After that its
     /// requests stay in the queue, and the crawl ends without them.
     pub max_rate_limit_ms: u64 = 900_000
@@ -152,7 +153,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
     if crawler.options.respect_robots_txt {
         provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1, save) }
     }
-    let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms)
+    let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms, crawler.options.throttling)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
     let policies: Map<str, CachedRobots> = Map.new()
@@ -198,10 +199,15 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (Context, u6
                 continue
             }
         }
+        if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+            let host = host_index(mut pacer, request.url)
+            pause_after_limit(mut pacer, host, retry_after_ms)
+        }
         settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended)
         if stats.critical_error is .Some(_) { break }
         if !save(context, 0) { break }
     }
+    stats.requests_over_domain_limit = pacer.over_limit
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
     end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
     let _ = save(context, u64.MAX)
@@ -230,12 +236,9 @@ priv fn settle(
     outcome: Result<(), RouteError>,
     ended_at_ns: u64,
     extra_write: Option<str> = .None,
-) needs { std.sys.Clock } {
-    if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
-        let host = host_index(mut pacer, request.url)
-        pause_after_limit(mut pacer, host, retry_after_ms)
-    } else {
-        accept(mut pacer, request.url)
+) {
+    if !(outcome is .Err(.RateLimited { .. })) {
+        accept(mut pacer, request.url, outcome is .Ok(_))
     }
     let can_retry = replayable(request) && extra_write is .None
     if !can_retry && outcome is .Err(.Critical(message)) {
@@ -303,7 +306,7 @@ priv fn drive_with_handler(
     let config = crawler.options
     let policies: Map<str, CachedRobots> = Map.new()
     let limit = initial
-    let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms)
+    let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms, config.throttling)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())
@@ -326,7 +329,7 @@ priv fn drive_with_handler(
         let i: u64 = 0
         let activity = BatchLoad {}
         let dispatch_start = if measure { std.sys.Clock.now() } else { 0u64 }
-        let refused: Vec<(u64, Option<u64>)> = []
+        let refused: Vec<(u64, Option<u64>, bool)> = []
         for attempt in move attempts {
             let Attempt { started, session, proxy, loaded, reused_robots_error } = move attempt
             let req_attempt = req_attempts[i].clone()
@@ -384,9 +387,11 @@ priv fn drive_with_handler(
                         crawler, batch[i], mut context, move page, move session, move proxy, mut policies, handler,
                     )
                     let ended = std.sys.Clock.now()
-                    if write is .None && replayable(batch[i]) && outcome is .Err(err) {
-                        if err is .RateLimited { retry_after_ms, .. } {
-                            refused.push((i, retry_after_ms))
+                    if outcome is .Err(err) && err is .RateLimited { retry_after_ms, .. } {
+                        // A completed extra write still pauses the domain, but must never run again.
+                        let replay = write is .None && replayable(batch[i])
+                        refused.push((i, retry_after_ms, replay))
+                        if replay {
                             complete_request_attempt(mut context, RequestOutcome {
                                 request: batch[i].clone()
                                 attempt: req_attempt
@@ -425,7 +430,7 @@ priv fn drive_with_handler(
         }
         // Each goes in front of the others, so from last to first they keep their order.
         refused.reverse()
-        for (position, retry_after_ms) in refused { refuse(mut pacer, batch[position].clone(), retry_after_ms) }
+        limit_batch(mut pacer, batch, refused)
         if stats.critical_error is .Some(_) { break }
         if measure {
             activity.dispatch_ns = std.sys.Clock.now() - dispatch_start
@@ -433,6 +438,7 @@ priv fn drive_with_handler(
         }
         if !save(context, 0) { break }
     }
+    stats.requests_over_domain_limit = pacer.over_limit
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
     end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
     let _ = save(context, u64.MAX)

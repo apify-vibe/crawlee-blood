@@ -1,11 +1,21 @@
-/// How long requests wait: between two to the same host, and after a host answered 429.
-/// The rules follow the `ThrottlingRequestManager` of Crawlee for Python and for Rust. Different
-/// here: every host is watched, a long `Retry-After` isn't cut short, and a host that refuses for
-/// too long is given up for the run.
+/// Per-domain scheduling for HttpCrawler. All times use the monotonic clock.
 namespace crawlee
 
-priv const FIRST_BACKOFF_NS: u64 = 2_000_000_000
-priv const MAX_BACKOFF_NS: u64 = 60_000_000_000
+pub struct ThrottlingOptions {
+    /// Bare domain names whose subdomains share one clock. Longest match wins.
+    pub group_subdomains_of: Vec<str> = []
+    /// Restrict regular delays to these hosts or groups. Every 429 still pauses its domain.
+    pub domains: Option<Vec<str>> = .None
+    /// With no list, leave further domains queued for another run.
+    pub max_throttled_domains: u64 = u64.MAX
+    pub min_crawl_delay_ms: u64 = 0
+    /// Exponential backoff without a positive Retry-After. Both values have a 1 ms minimum.
+    pub base_delay_ms: u64 = 2000
+    pub max_delay_ms: u64 = 60_000
+    /// Also apply max_delay_ms to a server's explicit wait.
+    pub cap_retry_after: bool = false
+}
+
 /// About 35 years. Longer waits count as this long, so that adding them up can't overflow.
 priv const MAX_WAIT_MS: u64 = 1_099_511_627_776
 
@@ -15,6 +25,10 @@ priv const NOT_STARTED: u64 = 18_446_744_073_709_551_615
 priv struct Host {
     /// Requests taken from the queue that may not go out yet.
     waiting: std.VecDeque<Request>
+    delay_ns: u64
+    /// A 429 halves the domain's batch width. Each later success adds 1 / cap.
+    cap: Option<f64> = .None
+    reserved: u64 = 0
     /// When the delay between two requests is over. `NOT_STARTED` while a request is taken but
     /// hasn't started, because the delay counts from its start.
     delay_until: u64 = 0
@@ -33,6 +47,8 @@ priv struct Host {
 priv struct Pacer {
     limits: RunLimits = RunLimits {}
     delay_ns: u64
+    options: ThrottlingOptions
+    over_limit: u64 = 0
     max_refusal_ns: u64
     hosts: Vec<Host> = []
     host_by_name: Map<str, u64> = Map.new()
@@ -45,8 +61,12 @@ priv enum Turn {
     Done
 }
 
-priv fn new_pacer(same_domain_delay_ms: u64, max_rate_limit_ms: u64) -> Pacer {
-    Pacer { delay_ns: to_ns(same_domain_delay_ms), max_refusal_ns: to_ns(max_rate_limit_ms) }
+priv fn new_pacer(same_domain_delay_ms: u64, max_rate_limit_ms: u64, options: ThrottlingOptions = ThrottlingOptions {}) -> Pacer {
+    Pacer {
+        delay_ns: to_ns(std.num.max(same_domain_delay_ms, options.min_crawl_delay_ms))
+        max_refusal_ns: to_ns(max_rate_limit_ms)
+        options: options.clone()
+    }
 }
 
 priv fn to_ns(ms: u64) -> u64 {
@@ -78,7 +98,7 @@ priv fn take_turn(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sy
 
 priv fn choose_request(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sys.Clock } {
     // Without a delay and before the first 429 there is nothing to look up.
-    if pacer.delay_ns == 0 && pacer.hosts.is_empty() {
+    if pacer.delay_ns == 0 && pacer.hosts.is_empty() && pacer.options.max_throttled_domains == u64.MAX {
         return match next_candidate(mut pacer.limits, mut context) {
             .Some(request) => .Go(request)
             .None => .Done
@@ -103,15 +123,22 @@ priv fn choose_request(mut pacer: Pacer, mut context: Context) -> Turn needs { s
     if first is .Some(i) {
         if opens_at(pacer.hosts[i]) <= now {
             if pacer.hosts[i].waiting.pop_front() is .Some(request) {
-                if pacer.delay_ns > 0 { pacer.hosts[i].delay_until = NOT_STARTED }
+                reserve_host(mut pacer.hosts[i])
                 return .Go(request)
             }
         }
     }
     while next_candidate(mut pacer.limits, mut context) is .Some(request) {
-        let i = host_index(mut pacer, request.url)
+        let name = pacing_key(pacer.options, request.url)
+        if pacer.options.domains is .None && pacer.hosts.len() >= pacer.options.max_throttled_domains
+            && !pacer.host_by_name.contains_str(name) {
+            defer_interrupted(mut pacer.limits, mut context, request)
+            pacer.over_limit += 1
+            continue
+        }
+        let i = domain_index(mut pacer, name)
         if !pacer.hosts[i].given_up && opens_at(pacer.hosts[i]) <= now {
-            if pacer.delay_ns > 0 { pacer.hosts[i].delay_until = NOT_STARTED }
+            reserve_host(mut pacer.hosts[i])
             return .Go(request)
         }
         pacer.hosts[i].waiting.push_back(request)
@@ -133,27 +160,68 @@ priv fn earlier_host(pacer: Pacer, found: Option<u64>, i: u64) -> Option<u64> {
 }
 
 priv fn opens_at(host: Host) -> u64 {
+    if host.cap is .Some(cap) && host.reserved >= cap.to_u64() { return NOT_STARTED }
     std.num.max(host.delay_until, host.backoff_until)
 }
 
-/// Hosts are told apart by name, without the port, as in Crawlee.
-priv fn host_index(mut pacer: Pacer, url: str) -> u64 {
-    let name = match try std.url.parse(url) {
-        .Ok(parsed) => parsed.host.clone()
+priv fn reserve_host(mut host: Host) {
+    if host.delay_ns > 0 { host.delay_until = NOT_STARTED }
+    if host.cap is .Some(_) { host.reserved += 1 }
+}
+
+priv fn pacing_name(value: str) -> str {
+    let name = std.text.ascii_lower_str(value)
+    if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name }
+}
+
+priv fn pacing_group(options: ThrottlingOptions, host: str) -> str {
+    let name = pacing_name(host)
+    let group = ""
+    for domain in options.group_subdomains_of {
+        let root = pacing_name(domain)
+        if root.len() > group.len() && (name == root || name.ends_with(".$root")) {
+            group = root
+        }
+    }
+    if group.is_empty() { name } else { group }
+}
+
+priv fn pacing_key(options: ThrottlingOptions, url: str) -> str {
+    match try std.url.parse(url) {
+        .Ok(parsed) => pacing_group(options, parsed.host)
         .Err(_) => ""
     }
+}
+
+priv fn host_index(mut pacer: Pacer, url: str) -> u64 {
+    let name = pacing_key(pacer.options, url)
+    domain_index(mut pacer, name)
+}
+
+priv fn domain_index(mut pacer: Pacer, name: str) -> u64 {
     if pacer.host_by_name.get_cloned_str(name) is .Some(i) { return i }
     let i = pacer.hosts.len()
-    pacer.hosts.push(Host { waiting: std.VecDeque.new() })
-    pacer.host_by_name.insert(name, i)
+    let delay_ns = pacer.delay_ns
+    if pacer.options.domains is .Some(domains) {
+        delay_ns = 0
+        for domain in domains {
+            if pacing_group(pacer.options, domain) == name { delay_ns = pacer.delay_ns; break }
+        }
+    }
+    pacer.hosts.push(Host { waiting: std.VecDeque.new(), delay_ns })
+    pacer.host_by_name.insert(name.clone(), i)
     i
 }
 
 /// Starts the delay for the host of a request that was taken, from the time at which it started.
 priv fn note_start(mut pacer: Pacer, url: str, started: u64) {
-    if pacer.delay_ns == 0 { return }
+    if pacer.hosts.is_empty() { return }
     let i = host_index(mut pacer, url)
-    pacer.hosts[i].delay_until = started + pacer.delay_ns
+    // All workers in this batch have returned by the time the caller records their starts.
+    pacer.hosts[i].reserved = 0
+    if pacer.hosts[i].delay_ns > 0 {
+        pacer.hosts[i].delay_until = started + pacer.hosts[i].delay_ns
+    }
 }
 
 /// Puts a request back in front after its host answered 429. `retry_after_ms` is what the host asked
@@ -170,14 +238,20 @@ priv fn pause_after_limit(mut pacer: Pacer, i: u64, retry_after_ms: Option<u64>)
     let since = pacer.hosts[i].refused_since ?? now
     pacer.hosts[i].refused_since = .Some(since)
 
+    let maximum = to_ns(std.num.max(1, pacer.options.max_delay_ms))
     let asked = to_ns(retry_after_ms ?? 0)
+    if pacer.options.cap_retry_after { asked = std.num.min(asked, maximum) }
     // Requests that were out together are refused together, and that counts as one time.
     let is_new = now >= pacer.hosts[i].backoff_until
     if is_new {
         if now >= pacer.hosts[i].forget_at { pacer.hosts[i].pauses = 0 }
-        let doubled = FIRST_BACKOFF_NS << std.num.min(pacer.hosts[i].pauses, 5).to_u32()
+        let delay = to_ns(std.num.max(1, pacer.options.base_delay_ms))
+        for _ in 0..pacer.hosts[i].pauses {
+            if delay >= maximum { break }
+            delay *= 2
+        }
         pacer.hosts[i].pauses += 1
-        pause(mut pacer.hosts[i], now, if asked > 0 { asked } else { std.num.min(doubled, MAX_BACKOFF_NS) })
+        pause(mut pacer.hosts[i], now, if asked > 0 { asked } else { std.num.min(delay, maximum) })
     } else if now + asked > pacer.hosts[i].backoff_until {
         pause(mut pacer.hosts[i], now, asked)
     }
@@ -190,11 +264,35 @@ priv fn pause(mut host: Host, now: u64, length: u64) {
 }
 
 /// Notes that the host of this URL gave an answer other than 429.
-priv fn accept(mut pacer: Pacer, url: str) {
+priv fn accept(mut pacer: Pacer, url: str, handled: bool = true) {
     if pacer.hosts.is_empty() { return }
     let i = host_index(mut pacer, url)
     pacer.hosts[i].refused_since = .None
     pacer.hosts[i].given_up = false
+    if handled {
+        pacer.hosts[i].pauses = 0
+        if pacer.hosts[i].cap is .Some(cap) { pacer.hosts[i].cap = .Some(cap + 1.0 / cap) }
+    }
+}
+
+/// All requests in the batch started before the first refusal. Apply the cut after
+/// their outcomes so none of those successes can raise the new cap.
+priv fn limit_batch(mut pacer: Pacer, batch: [Request], refused: [(u64, Option<u64>, bool)]) needs { std.sys.Clock } {
+    if refused.is_empty() { return }
+    let widths: Map<str, u64> = Map.new()
+    for request in batch {
+        let name = pacing_key(pacer.options, request.url)
+        let width = widths.get_cloned_str(name) ?? 0
+        widths.insert(name, width + 1)
+    }
+    for (position, retry_after_ms, replay) in refused {
+        let name = pacing_key(pacer.options, batch[position].url)
+        let i = domain_index(mut pacer, name)
+        let width = widths.get_cloned_str(name) ?? 1
+        pacer.hosts[i].cap = .Some(std.num.max(1, width / 2).to_f64())
+        if replay { pacer.hosts[i].waiting.push_front(batch[position].clone()) }
+        pause_after_limit(mut pacer, i, retry_after_ms)
+    }
 }
 
 /// Return every waiting request, including delays interrupted by a critical error.

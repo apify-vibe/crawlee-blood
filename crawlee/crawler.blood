@@ -45,6 +45,8 @@ pub struct CrawlStats {
     /// Requests left queued after a prolonged 429 on an HTTP page or a robots.txt lookup.
     /// Another `run` tries them again.
     pub requests_postponed: u64 = 0
+    /// Requests left queued because max_throttled_domains was reached.
+    pub requests_over_domain_limit: u64 = 0
 }
 
 /// What runs when an attempt fails: before the next one, or after the last one.

@@ -30,6 +30,81 @@ priv fn pause_after_refusal(mut pacer: Pacer, mut context: Context, retry_after_
 
 priv const DAY_MS: u64 = 86_400_000
 
+test "throttling groups only complete suffixes, with a list and a minimum delay" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["https://a.example.co.uk/1", "http://b.example.co.uk:81/2",
+            "https://notexample.co.uk/1", "https://notexample.co.uk/2", "https://img.example.co.uk/1"])
+        let pacer = new_pacer(2000, DAY_MS, ThrottlingOptions {
+            group_subdomains_of: ["EXAMPLE.co.uk.", "img.example.co.uk"]
+            domains: .Some(["a.example.co.uk"])
+            min_crawl_delay_ms: 5000
+        })
+        assert next_at(mut pacer, mut context) == "https://a.example.co.uk/1 at 0"
+        assert next_at(mut pacer, mut context) == "https://notexample.co.uk/1 at 0"
+        assert next_at(mut pacer, mut context) == "https://notexample.co.uk/2 at 0"
+        assert next_at(mut pacer, mut context) == "https://img.example.co.uk/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://b.example.co.uk:81/2 at 5"
+    }
+}
+
+test "throttling leaves excess domains queued without spending a request slot" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://b.test/1", "http://a.test/2"])
+        let pacer = new_pacer(0, DAY_MS, ThrottlingOptions { max_throttled_domains: 1 })
+        pacer.limits = RunLimits { remaining: 2 }
+        assert next_at(mut pacer, mut context) == "http://a.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://a.test/2 at 0"
+        assert pacer.over_limit == 1
+        assert return_to_queue(mut pacer, mut context) == 0
+        let again = new_pacer(0, DAY_MS)
+        assert next_at(mut again, mut context) == "http://b.test/1 at 0"
+    }
+}
+
+test "throttling bounds backoff and only clips Retry-After on request" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1"])
+        let pacer = new_pacer(0, DAY_MS, ThrottlingOptions {
+            base_delay_ms: 3000, max_delay_ms: 5000, cap_retry_after: true
+        })
+        assert pause_after_refusal(mut pacer, mut context) == 3
+        assert pause_after_refusal(mut pacer, mut context) == 5
+        assert pause_after_refusal(mut pacer, mut context, .Some(8000)) == 5
+        accept(mut pacer, "http://a.test/0")
+        assert pause_after_refusal(mut pacer, mut context) == 3
+    }
+}
+
+test "throttling halves only the affected group's width and recovers after later successes" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.site.test/0", "http://b.site.test/1", "http://a.site.test/2",
+            "http://b.site.test/3", "http://a.site.test/4", "http://b.site.test/5", "http://other.test/0"])
+        let pacer = new_pacer(0, DAY_MS, ThrottlingOptions { group_subdomains_of: ["site.test"] })
+        let batch: Vec<Request> = []
+        for _ in 0..4 {
+            let assert .Go(request) = take_turn(mut pacer, mut context)
+            batch.push(request)
+        }
+        limit_batch(mut pacer, batch, [(1, .Some(3000), true), (0, .None, true)])
+        assert pacer.hosts[0].pauses == 1
+        assert next_at(mut pacer, mut context) == "http://other.test/0 at 0"
+        let assert .Some(first) = next_request(mut pacer, mut context, { _, _ => true })
+        let assert .Go(second) = take_turn(mut pacer, mut context)
+        assert first.url == batch[0].url && second.url == batch[1].url
+        assert std.sys.Clock.now() == 3_000_000_000
+        assert !(take_turn(mut pacer, mut context) is .Go(_))
+        note_start(mut pacer, first.url, std.sys.Clock.now())
+        accept(mut pacer, first.url)
+        accept(mut pacer, second.url, false)
+        let assert .Some(cap) = pacer.hosts[0].cap
+        assert cap == 2.5
+        accept(mut pacer, second.url)
+        let assert .Some(raised) = pacer.hosts[0].cap
+        assert raised > 2.89 && raised < 2.91
+        assert take_turn(mut pacer, mut context) is .Go(_)
+    }
+}
+
 test "route errors: a critical stop returns delayed requests without counting them as 429s" {
     provide { std.sys.Clock.Test } {
         let context = queued(["http://a.test/1", "http://a.test/2", "http://b.test/1"])
