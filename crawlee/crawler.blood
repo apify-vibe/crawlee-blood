@@ -23,8 +23,10 @@ pub struct CrawlerOptions {
 }
 
 /// The result of one `run`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct CrawlStats {
+    /// Set when a handler stopped the run. Interrupted requests stay queued when safe to replay.
+    pub critical_error: Option<str> = .None
     pub requests_finished: u64 = 0
     pub requests_failed: u64 = 0
     /// Requests excluded by crawl policy, without retries or a failed handler.
@@ -88,7 +90,8 @@ pub fn BasicCrawler.on_failed(mut crawler: BasicCrawler, handler: fn(Request, Ro
 
 /// Sets what runs before each retry, with the error of the last attempt. It can change the request,
 /// such as its URL or label, but not its `unique_key` and `retry_count`. An error that it returns
-/// rolls back its own writes and ends the request. The final `on_failed` callback keeps its writes.
+/// rolls back its own writes. The final callback keeps its writes. `Skipped` and `Critical`
+/// bypass that callback to skip the request or stop the run, respectively.
 pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
@@ -117,7 +120,8 @@ priv fn crawl(
         let start = begin_writes(mut context)
         let outcome = handle(request, mut context)
         end_writes(mut context, start, outcome)
-        finish_attempt(mut context, mut stats, options, on_failure, request, outcome)
+        finish_attempt(mut context, mut stats, mut limits, options.max_request_retries, on_failure, request, outcome)
+        if stats.critical_error is .Some(_) { break }
     }
     restore_pending(mut limits, mut context)
     stats
@@ -127,7 +131,8 @@ priv fn crawl(
 priv fn finish_attempt(
     mut context: Context,
     mut stats: CrawlStats,
-    options: CrawlerOptions,
+    mut limits: RunLimits,
+    max_request_retries: u64,
     on_failure: FailureHandlers,
     request: Request,
     outcome: Result<(), RouteError>,
@@ -138,7 +143,7 @@ priv fn finish_attempt(
             stats.requests_finished += 1
         }
         .Err(error) => {
-            let retry = if can_retry(error) && request.retry_count < options.max_request_retries {
+            let retry = if can_retry(error) && request.retry_count < max_request_retries {
                 prepare_retry(mut context, on_failure, request, error)
             } else {
                 Result<Request, RouteError>.Err(error.clone())
@@ -147,8 +152,16 @@ priv fn finish_attempt(
                 .Ok(next) => {
                     let reclaimed = try context.requests.reclaim(next.clone())
                     assert reclaimed is .Ok(_)
-                    if options.max_requests != u64.MAX { context.queued_retries += 1 }
+                    if limits.remaining != u64.MAX { context.queued_retries += 1 }
                     stats.retries += 1
+                }
+                .Err(.Skipped(_)) => {
+                    finish(mut context, request)
+                    stats.requests_skipped += 1
+                }
+                .Err(.Critical(message)) => {
+                    defer_interrupted(mut limits, mut context, request)
+                    stats.critical_error = .Some(message.clone())
                 }
                 .Err(last_error) => {
                     if on_failure.failed is .Some(handler) {
@@ -193,7 +206,7 @@ priv fn finish(mut context: Context, request: Request) {
 /// Whether another attempt can work. No handler will match an unknown label the next time either.
 priv fn can_retry(error: RouteError) -> bool {
     match error {
-        .HandlerFailed(_) | .RateLimited { .. } => true
-        .NoHandler(_) | .Permanent(_) => false
+        .HandlerFailed(_) | .Session(_) | .RateLimited { .. } => true
+        .NoHandler(_) | .Permanent(_) | .Skipped(_) | .Critical(_) => false
     }
 }

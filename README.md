@@ -98,11 +98,31 @@ and runs outside the queue, pacing and retry loop.
 All three crawlers roll back a failed handler's in-memory dataset appends,
 key-value writes and newly queued requests. The handler can read its writes
 while it runs. A successful sibling in the same HTTP batch keeps its results.
-The `on_retry` callback has its own transaction. Writes from `on_failed` stay.
+The `on_retry` callback has its own transaction. Returning `Skipped` or
+`Critical` also rolls back the handler or callback's writes, so resuming
+a stopped request won't duplicate a row. Writes from `on_failed` stay.
 
 Use the storage methods on the supplied context. Replacing the whole context
 or a storage object bypasses this protection. File writes, API calls and other
 external effects need their own safeguards against duplicates.
+
+### Handle a failed attempt
+
+All three crawlers accept these `RouteError` variants from a request handler.
+
+- `Session` uses the request's retry budget. Use `on_retry` to replace session
+  information before the next attempt. This version has no session pool.
+- `Skipped` marks the request handled and increments `requests_skipped`.
+- `Critical` stops dispatch and sets `CrawlStats.critical_error` to the message.
+  Interrupted requests stay queued unless the HTTP crawler already started a
+  POST or PATCH. Those writes may have reached the server. The crawler counts
+  each as failed and calls `on_failed` with `Permanent`. Check the server
+  before resubmitting them.
+
+You can also return `Skipped` or `Critical` from `on_retry`. Both bypass
+`on_failed`. Other errors from `on_retry` end the request and go to `on_failed`.
+If you match every variant, add the three new cases. `CrawlStats` and
+`BrowserRun` now own the error message, so they no longer implement `Copy`.
 
 ### Limit a crawl
 

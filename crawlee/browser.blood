@@ -10,7 +10,6 @@ pub struct BrowserCrawler {
     pub disable_chromium_sandbox: bool = false
 }
 
-@derive(Copy)
 pub struct BrowserRun {
     pub stats: CrawlStats
     /// The PID has already been reaped by the time run returns.

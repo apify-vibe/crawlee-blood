@@ -125,7 +125,7 @@ priv fn checked_pages(batch: [Request], config: HttpCrawlerOptions, mut cache: M
         for reply in move replies {
             let i = allowed[j].0
             let HopReply { started, hop } = move reply
-            attempts[i].started = started
+            attempts[i].started = .Some(started)
             match move hop {
                 .Err(error) => attempts[i].loaded = .Some(.Err(error))
                 .Ok(.Page(page)) => attempts[i].loaded = .Some(.Ok(page))

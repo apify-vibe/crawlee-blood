@@ -36,6 +36,14 @@ priv fn next_candidate(mut limits: RunLimits, mut context: Context) -> Option<Re
     .None
 }
 
+/// Restore the interrupted request and any unprocessed batch members in dispatch order.
+/// The queue entry still holds the request and depth from before the attempt.
+priv fn defer_interrupted(mut limits: RunLimits, mut context: Context, request: Request) {
+    let assert .Ok(index) = try entry_in_progress(context.requests, request.unique_key)
+    context.requests.entries[index].state = .Pending
+    limits.deferred.push(index)
+}
+
 priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
     limits.deferred.reverse()
     for index in limits.deferred { context.requests.pending.push_front(index) }

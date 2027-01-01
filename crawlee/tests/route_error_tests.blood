@@ -1,0 +1,149 @@
+namespace crawlee.tests
+
+priv fn needs_session(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.label is .None { return .Err(.Session { message: "expired" }) }
+    assert request.retry_count == 1
+    visit(request, mut context)
+}
+
+priv fn replace_session(mut request: crawlee.Request, error: crawlee.RouteError, mut _context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    assert error == crawlee.RouteError.Session { message: "expired" }
+    request.label = .Some("new session")
+    .Ok(())
+}
+
+test "route errors: a session uses the normal retry budget and keeps its category" {
+    let crawler = crawler_with(needs_session, 1)
+    crawler.on_failed(note_failure)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("a")])
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+    assert recorded(context) == ["a failed: expired"]
+    crawler.on_retry(replace_session)
+    let _ = context.add_requests([keyed("b")])
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+    assert recorded(context) == ["a failed: expired", "b"]
+}
+
+priv fn skip_or_stop(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    record(mut context, request.unique_key)
+    if request.unique_key == "skip" { return .Err(.Skipped { message: "unwanted" }) }
+    .Err(.Critical { message: "stop now" })
+}
+
+priv fn stop_retry(mut request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    skip_or_stop(request, mut context)
+}
+
+test "route errors: skip and critical work from a handler and from the retry hook" {
+    for in_retry in [false, true] {
+        let crawler = if in_retry { crawler_with(needs_session) } else { crawler_with(skip_or_stop) }
+        if in_retry { crawler.on_retry(stop_retry) } else { crawler.on_retry(replace_session) }
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([keyed("skip"), keyed("stop"), keyed("later")])
+        assert crawler.run(mut context) == crawlee.CrawlStats { requests_skipped: 1, critical_error: .Some("stop now") }
+        assert recorded(context).is_empty()
+        assert context.add_requests([keyed("skip"), keyed("stop")]) == 0
+        assert crawler_with(visit).run(mut context) == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(context) == ["stop", "later"]
+    }
+}
+
+priv fn stop_on_data(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if context.page.status == 404 { return .Err(.Skipped { message: "missing" }) }
+    if context.page.url.ends_with("/data") { return .Err(.Critical { message: "stop now" }) }
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "route errors: critical stops HTTP dispatch and restores the whole interrupted batch" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let crawler = local_crawler(stop_on_data)
+            crawler.on_failed(note_failure)
+            let paths = ["/missing", "/data", "/page/1", "/page/2", "/page/3"]
+            let crawl = crawl_site(crawler, paths, concurrency)?
+            assert crawl.stats == crawlee.CrawlStats { requests_skipped: 1, critical_error: .Some("stop now") }
+            assert crawl.hits.len() == (if concurrency == 1 { 2u64 } else { 4u64 })
+            assert crawler_with(visit).run(mut crawl.context) == crawlee.CrawlStats { requests_finished: 4 }
+            let resumed = recorded(crawl.context)
+            assert resumed.len() == 4
+            for i in 0..4 { assert resumed[i].ends_with(paths[i + 1]) }
+        }
+        let paused = crawl_site(local_crawler(stop_on_data), ["/closed", "/data", "/page/1"], 4)?
+        assert paused.stats == crawlee.CrawlStats { requests_postponed: 1, critical_error: .Some("stop now") }
+        assert crawler_with(visit).run(mut paused.context) == crawlee.CrawlStats { requests_finished: 3 }
+    }
+}
+
+priv fn browser_stop(request: crawlee.Request, _text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    skip_or_stop(request, mut context)
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "route errors: a critical browser stop leaves the skipped page handled" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("/usr/bin/chromium")? { return }
+        let crawler = crawlee.BrowserCrawler.new(browser_stop)
+        crawler.disable_chromium_sandbox = true
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.with_key("data:text/html,$key", key) for key in ["skip", "stop", "later"]])
+        let run = crawler.run(mut context)?
+        assert run.stats == crawlee.CrawlStats { requests_skipped: 1, critical_error: .Some("stop now") }
+        assert crawler_with(visit).run(mut context) == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(context) == ["stop", "later"]
+    }
+}
+
+priv fn report_interruption(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    let assert .Permanent(message) = error
+    assert message.contains("may have reached the server")
+    record(mut context, request.method)
+}
+
+priv fn stop_writes_crawler(robots: bool) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(stop_on_data)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, respect_robots_txt: robots, timeout_ms: 2000
+    })
+    crawler.on_failed(report_interruption)
+    crawler
+}
+
+@timeout(ms: 20000)
+test "route errors: critical stops never replay a started POST or PATCH" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for robots in [false, true] {
+            for concurrency in [1u64, 3] {
+                let crawler = stop_writes_crawler(robots)
+                let context = crawlee.Context.new()
+                let post = crawlee.Request.new("$site/data")
+                post.method = "POST"
+                let patch = crawlee.Request.new("$site/page/1")
+                patch.method = "PATCH"
+                let _ = context.add_requests([post, patch, crawlee.Request.new("$site/page/2")])
+                scope {
+                    let server = fork { serve_site(listener)? }
+                    let stopped = crawler.run_concurrent(mut context, concurrency)
+                    let resumed = crawler.run(mut context)
+                    let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                    let hits = server.join()?
+                    let _ = stop?
+                    let failures = if concurrency == 1 { 1u64 } else { 2u64 }
+                    assert stopped == crawlee.CrawlStats { requests_failed: failures, critical_error: .Some("stop now") }
+                    assert resumed == crawlee.CrawlStats { requests_finished: 3 - failures }
+                    assert recorded(context) == (if concurrency == 1 { ["POST"] } else { ["POST", "PATCH"] })
+                    assert hits.count { path => path == "/data" } == 1
+                    assert hits.count { path => path == "/page/1" } == 1
+                }
+            }
+        }
+    }
+}

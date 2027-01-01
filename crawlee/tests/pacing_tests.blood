@@ -30,6 +30,23 @@ priv fn pause_after_refusal(mut pacer: Pacer, mut context: Context, retry_after_
 
 priv const DAY_MS: u64 = 86_400_000
 
+test "route errors: a critical stop returns delayed requests without counting them as 429s" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://a.test/2", "http://b.test/1"])
+        let pacer = new_pacer(5000, DAY_MS)
+        let assert .Some(first) = next_request(mut pacer, mut context)
+        note_start(mut pacer, first.url, std.sys.Clock.now())
+        finish(mut context, first)
+        let assert .Some(second) = next_request(mut pacer, mut context)
+        assert second.url == "http://b.test/1"
+        defer_interrupted(mut pacer.limits, mut context, second)
+        assert return_to_queue(mut pacer, mut context) == 0
+        let again = new_pacer(0, DAY_MS)
+        assert next_at(mut again, mut context) == "http://b.test/1 at 0"
+        assert next_at(mut again, mut context) == "http://a.test/2 at 0"
+    }
+}
+
 test "a delay holds back only requests to the same host" {
     provide { std.sys.Clock.Test } {
         let context = queued(["http://a.test/1", "http://a.test/2", "http://a.test:81/3", "http://b.test/1"])

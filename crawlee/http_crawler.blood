@@ -110,6 +110,7 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
             refuse(mut pacer, request, retry_after_ms)
         } else {
             settle(mut pacer, mut context, mut stats, crawler, request, outcome)
+            if stats.critical_error is .Some(_) { break }
         }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
@@ -118,6 +119,12 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
 
 priv fn replayable(request: Request) -> bool {
     request.method != "POST" && request.method != "PATCH"
+}
+
+/// A critical stop can interrupt a write after the server has already applied it.
+/// Report that uncertainty once, without offering the request for automatic replay.
+priv fn interrupted_write(request: Request) -> Result<(), RouteError> {
+    .Err(.Permanent { message: "Interrupted ${request.method} may have reached the server. Check before resubmitting." })
 }
 
 /// Finishes an attempt that wasn't put back at the front of the host queue.
@@ -135,13 +142,14 @@ priv fn settle(
     } else {
         accept(mut pacer, request.url)
     }
-    let options = CrawlerOptions {
-        // A redirect or a failed handler can follow a successful write.
-        max_request_retries: if replayable(request) { crawler.options.max_request_retries } else { 0 },
-        max_requests: crawler.options.max_requests,
-        max_depth: crawler.options.max_depth
+    if !replayable(request) && outcome is .Err(.Critical(message)) {
+        stats.critical_error = .Some(message.clone())
+        finish_attempt(mut context, mut stats, mut pacer.limits, 0, crawler.on_failure, request, interrupted_write(request))
+        return
     }
-    finish_attempt(mut context, mut stats, options, crawler.on_failure, request, outcome)
+    // A redirect or a failed handler can follow a successful write.
+    let retries = if replayable(request) { crawler.options.max_request_retries } else { 0u64 }
+    finish_attempt(mut context, mut stats, mut pacer.limits, retries, crawler.on_failure, request, outcome)
 }
 
 /// Fetches and parses in batches of up to `concurrency` pages (clamped to 1 through 64).
@@ -178,7 +186,17 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
         let refused: Vec<(u64, Option<u64>)> = []
         for attempt in move attempts {
             let Attempt { started, loaded } = move attempt
-            note_start(mut pacer, batch[i].url, started)
+            if stats.critical_error is .Some(_) {
+                if started is .Some(_) && !replayable(batch[i]) {
+                    prepare_children(mut context, batch[i], config.max_depth)
+                    finish_attempt(mut context, mut stats, mut pacer.limits, 0, crawler.on_failure, batch[i], interrupted_write(batch[i]))
+                } else {
+                    defer_interrupted(mut pacer.limits, mut context, batch[i])
+                }
+                i += 1
+                continue
+            }
+            note_start(mut pacer, batch[i].url, started ?? 0)
             match move loaded {
                 .Some(page) => {
                     prepare_children(mut context, batch[i], config.max_depth)
@@ -199,6 +217,7 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
         // Each goes in front of the others, so from last to first they keep their order.
         refused.reverse()
         for (position, retry_after_ms) in refused { refuse(mut pacer, batch[position].clone(), retry_after_ms) }
+        if stats.critical_error is .Some(_) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
     stats
@@ -208,14 +227,17 @@ priv fn unchecked_pages(batch: [Request], config: HttpCrawlerOptions) -> Vec<Att
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     std.tasks.for_n_bounded<Attempt>(batch.len(), batch.len()) { i =>
-        Attempt { started: std.sys.Clock.now(), loaded: .Some(try load_page(batch[i], config)) }
+        match try wire_request(batch[i], config) {
+            .Err(error) => Attempt { loaded: .Some(.Err(error)) }
+            .Ok(wire) => Attempt { started: .Some(std.sys.Clock.now()), loaded: .Some(try load_wire(move wire, config)) }
+        }
     }
 }
 
 /// What came of one request in a batch.
 priv struct Attempt {
-    /// When its last hop began, by `Clock.now`, or 0 if it never went out.
-    started: u64 = 0
+    /// The last hop's start time. None until the transport takes the request.
+    started: Option<u64> = .None
     /// `None` if robots.txt forbids the page.
     loaded: Option<Result<Page, RouteError>> = .None
 }
@@ -245,7 +267,13 @@ priv fn load_page(request: Request, options: HttpCrawlerOptions) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let wire = wire_request(request, options)?
+    load_wire(wire_request(request, options)?, options)?
+}
+
+priv fn load_wire(move wire: http.ClientRequest, options: HttpCrawlerOptions) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
     let hops: u32 = 0
     loop {
         match move page_hop(wire, options, hops)? {

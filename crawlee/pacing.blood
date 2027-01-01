@@ -193,7 +193,8 @@ priv fn accept(mut pacer: Pacer, url: str) {
     pacer.hosts[i].given_up = false
 }
 
-/// Puts the requests of given up hosts back into the queue, for a later run, and returns how many.
+/// Return every waiting request, including delays interrupted by a critical error.
+/// Only hosts that exceeded the 429 limit count toward `requests_postponed`.
 priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
     restore_pending(mut pacer.limits, mut context)
     let returned: u64 = 0
@@ -201,7 +202,7 @@ priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
         while pacer.hosts[i].waiting.pop_front() is .Some(request) {
             let reclaimed = try context.requests.reclaim(request)
             assert reclaimed is .Ok(_)
-            returned += 1
+            if pacer.hosts[i].given_up { returned += 1 }
         }
     }
     returned

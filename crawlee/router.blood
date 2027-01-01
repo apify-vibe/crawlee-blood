@@ -6,6 +6,13 @@ pub enum RouteError {
     NoHandler { label: Option<str> }
     /// Another attempt may work, so the request is retried.
     HandlerFailed { message: str }
+    /// Retry within the normal request budget. A session owner can rotate it in `on_retry`.
+    Session { message: str }
+    /// Mark this request handled without retrying it or calling the failed handler.
+    Skipped { message: str }
+    /// Stop the run. `CrawlStats.critical_error` gives the cause. HTTP writes that may have
+    /// reached the server fail if replaying them could duplicate the write.
+    Critical { message: str }
     /// Every other attempt would fail too, so the request fails at once.
     Permanent { message: str }
     /// The site asks for fewer requests. `HttpCrawler` then pauses all requests to the host, for
