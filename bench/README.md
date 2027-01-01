@@ -22,6 +22,26 @@ has no external network. The launcher saves the raw JSON and Markdown under
 
 ## Same shop at both limits
 
+At `1c46844`, with Crawlee 4.0.2 for JavaScript and 1.11.9 for Python, all 60
+runs passed the row, GET and request peak checks. The SHA-256 digests match
+across limits at each size, and those of `8a79a74`. Pages range from 6,267 to
+6,638 bytes. The [host and VM checks](results/2027-01-01T190355Z-1c46844a341b.load.md)
+found no competing jobs in the log or live samples.
+
+| Request limit | Median and range | Five samples per client and size |
+|---:|---|---|
+| 1 | [Report](results/2027-01-01T190355Z-1c46844a341b.md) | [JSON](results/2027-01-01T190355Z-1c46844a341b.json) |
+| 4 | [Report](results/2027-01-01T190721Z-1c46844a341b.md) | [JSON](results/2027-01-01T190721Z-1c46844a341b.json) |
+
+At 10,000 pages, raising the limit from one to four reduced median wall
+time for JavaScript (9.86 to 7.10 seconds) and Python (18.47 to 17.29). BLOOD
+showed no clear speedup: its median was 1.64 and then 1.65 seconds, and the
+ranges overlap. Its median CPU time rose from 0.53 to 0.81 seconds.
+At 1,000 pages BLOOD's median rounded to 0.17 seconds at both limits. These runs
+came in sequence, with the single-request runs first.
+
+## Same shop at 8a79a74 with Crawlee 3.18.4
+
 At `8a79a74`, all 60 runs passed the row, GET and request peak checks.
 The SHA-256 digests match across limits at each size. Pages range from
 6,267 to 6,638 bytes. The [host and VM checks](results/2027-01-01T110410Z-8a79a745900b.load.md)

@@ -843,35 +843,52 @@ for Python and JavaScript.
 ## Local crawl benchmarks
 
 On 10,000 local product pages with one request at a time, BLOOD took
-**1.58 seconds**, JavaScript 12.77 seconds and Python 18.02 seconds.
-BLOOD had the highest median throughput and the lowest median wall time,
-client CPU time and peak memory in all four comparisons.
+**1.64 seconds**, Crawlee for JavaScript 4.0.2 took 9.86 seconds and Crawlee
+for Python 1.11.9 took 18.47 seconds. In all four comparisons below BLOOD had the
+lowest wall time, client CPU time, peak memory and install size. No range of
+its five runs overlaps with one of the other two.
 
-**Four concurrent requests didn't speed up BLOOD.** On 10,000 pages its median rose to
-1.60 seconds. The ranges overlap (1.55–1.60 seconds at one, 1.55–1.62 at four).
-Client CPU time rose from 0.52 to 0.78 seconds and peak RSS from 9.54 to
-11.67 MiB. JavaScript and Python both finished the 10,000 pages sooner at four.
-BLOOD waits for each batch to finish before running its handlers. We didn't
-measure what caused the flat result at four concurrent requests.
+Where BLOOD does badly:
 
-All 60 runs at `8a79a74` returned the expected URL, name and price with one GET
+- **Four concurrent requests gave BLOOD no clear speedup on this fixture.** On
+  10,000 pages its median wall time was 1.64 seconds with one request and 1.65 with
+  four, and the ranges overlap (1.62–1.70 and 1.59–1.66). The medians of JavaScript
+  and Python fell by 28% and 6%. BLOOD waits for each batch to finish before running
+  its handlers. We haven't measured whether that is the cause.
+- **Four requests cost it more.** On 10,000 pages its median client CPU time rose
+  by 54% and its median peak memory by 14%.
+- **Its lead over JavaScript shrinks.** By median wall time on 10,000 pages BLOOD was
+  6.0 times as fast with one request and 4.3 times with four.
+
+All 60 runs at `1c46844` returned the expected URL, name and price with one GET
 per page. Both limits used identical HTML for each size. Each cell shows the
 median of five fresh processes, including startup, output and shutdown.
 
 | Request limit | Pages | Client | Pages/s | Wall (s) | Client CPU (s) | Peak RSS (MiB) | Install (MiB) |
 |---:|---:|:---|---:|---:|---:|---:|---:|
-| 1 | 1,000 | BLOOD | 5,909.97 | 0.17 | 0.05 | 3.16 | 1.56 |
-| 1 | 1,000 | JavaScript | 383.56 | 2.61 | 2.17 | 292.19 | 23.50 |
-| 1 | 1,000 | Python | 492.18 | 2.03 | 1.85 | 69.09 | 36.90 |
-| 1 | 10,000 | BLOOD | 6,330.96 | 1.58 | 0.52 | 9.54 | 1.56 |
-| 1 | 10,000 | JavaScript | 783.13 | 12.77 | 13.78 | 337.48 | 23.50 |
-| 1 | 10,000 | Python | 555.03 | 18.02 | 16.41 | 102.33 | 36.90 |
-| 4 | 1,000 | BLOOD | 5,805.40 | 0.17 | 0.08 | 4.42 | 1.75 |
-| 4 | 1,000 | JavaScript | 402.02 | 2.49 | 2.13 | 296.13 | 23.50 |
-| 4 | 1,000 | Python | 429.09 | 2.33 | 1.93 | 70.34 | 36.90 |
-| 4 | 10,000 | BLOOD | 6,232.07 | 1.60 | 0.78 | 11.67 | 1.75 |
-| 4 | 10,000 | JavaScript | 888.67 | 11.25 | 13.45 | 353.43 | 23.50 |
-| 4 | 10,000 | Python | 594.28 | 16.83 | 17.82 | 103.72 | 36.90 |
+| 1 | 1,000 | BLOOD | 5,920.26 | 0.17 | 0.05 | 4.66 | 2.56 |
+| 1 | 1,000 | JavaScript | 441.48 | 2.27 | 1.58 | 255.32 | 48.77 |
+| 1 | 1,000 | Python | 491.16 | 2.04 | 1.86 | 68.98 | 36.90 |
+| 1 | 10,000 | BLOOD | 6,106.82 | 1.64 | 0.53 | 16.04 | 2.56 |
+| 1 | 10,000 | JavaScript | 1,013.86 | 9.86 | 9.93 | 1,268.12 | 48.77 |
+| 1 | 10,000 | Python | 541.33 | 18.47 | 16.87 | 102.36 | 36.90 |
+| 4 | 1,000 | BLOOD | 5,967.45 | 0.17 | 0.08 | 5.92 | 2.75 |
+| 4 | 1,000 | JavaScript | 503.28 | 1.99 | 1.52 | 257.32 | 48.77 |
+| 4 | 1,000 | Python | 542.75 | 1.84 | 1.94 | 70.86 | 36.90 |
+| 4 | 10,000 | BLOOD | 6,065.54 | 1.65 | 0.81 | 18.29 | 2.75 |
+| 4 | 10,000 | JavaScript | 1,407.73 | 7.10 | 9.35 | 1,262.46 | 48.77 |
+| 4 | 10,000 | Python | 578.33 | 17.29 | 17.96 | 103.86 | 36.90 |
+
+Before you compare the clients:
+
+- Crawlee 4 always has a session pool, so JavaScript ran with one. BLOOD and
+  Python ran without. We didn't measure what the pool costs.
+- JavaScript's peak memory on 10,000 pages was between 1,261.57 and 1,269.69 MiB in
+  all ten runs. We don't know the reason.
+- The install size for JavaScript includes `impit`, the default HTTP client of
+  Crawlee 4. Install sizes exclude Node.js and Python themselves.
+- The runs with four requests came after those with one, so the order and the
+  load of the Mac may have had an effect.
 
 The static shop tests nested text, encoded links, character references,
 script and comment decoys, and a few missing or stray end tags. It tests
@@ -882,13 +899,13 @@ or tables. See the [separate Chromium comparisons](crawlee/tests/markup/README.m
 
 The crawler and threaded Python server shared four CPUs and 4 GiB. Waiting
 for the server counts toward wall time. CPU and peak RSS cover only the
-client. BLOOD's executable was smaller than either dependency directory,
-but install sizes exclude Node.js and Python themselves. These runs exclude
-public network latency, TLS handshakes and browser execution.
+client. These runs exclude public network latency, TLS handshakes and browser
+execution. On a real site the wait for the server would be a larger part
+of the time for all three.
 
-See the [single-request ranges](bench/results/2027-01-01T110410Z-8a79a745900b.md),
-[four-request ranges](bench/results/2027-01-01T110744Z-8a79a745900b.md),
-[host and VM checks](bench/results/2027-01-01T110410Z-8a79a745900b.load.md) and
+See the [single-request ranges](bench/results/2027-01-01T190355Z-1c46844a341b.md),
+[four-request ranges](bench/results/2027-01-01T190721Z-1c46844a341b.md),
+[host and VM checks](bench/results/2027-01-01T190355Z-1c46844a341b.load.md) and
 [method, raw samples and commands](bench/README.md).
 
 ## What it is based on
