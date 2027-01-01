@@ -1,0 +1,150 @@
+namespace crawlee.tests
+
+priv layer FixedHostLookup(expected: str, answers: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host != expected { fail http.FetchError.NoAddress { host: host.clone() } }
+        answers.clone()
+    }
+}
+
+priv layer RecordingConnectNet(dialed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(dialed, |mut list: Vec<str>| { list.push("$addr") })
+        fail std.sys.io_of(std.os.ECONNREFUSED, "mock refused")
+    }
+    ..
+}
+
+priv fn fetch_dial_attempts(answers: Vec<str>) -> (Vec<str>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let dialed = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move dialed)
+    let is_private_err = false
+    provide { RecordingConnectNet(dialed), FixedHostLookup("api.example", answers) } {
+        let result = try crawlee.fetch("https://api.example/page", 1000, http.ClientFetchConfig {}, 0)
+        is_private_err = result is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+        assert result is .Err(_)
+    }
+    let list = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(dialed, |mut items: Vec<str>| -> Vec<str> { items.clone() })
+    (list, is_private_err)
+}
+
+priv fn proxy_dial_attempts(answers: Vec<str>) -> (Vec<str>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let dialed = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move dialed)
+    let is_private_err = false
+    provide { RecordingConnectNet(dialed), FixedHostLookup("proxy.example", answers) } {
+        let .Ok(cfg) = try crawlee.ProxyConfiguration.new(["http://proxy.example:8080"]) else { assert false; return ([], false) }
+        let rotation = crawlee.ProxyRotation.new()
+        let proxy = rotation.pick(cfg)
+        let result = try crawlee.fetch("http://target.example/", 1000, http.ClientFetchConfig { allow_http: true }, 0, .Some(proxy))
+        is_private_err = result is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+        assert result is .Err(_)
+    }
+    let list = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(dialed, |mut items: Vec<str>| -> Vec<str> { items.clone() })
+    (list, is_private_err)
+}
+
+@timeout(ms: 10000)
+test "IANA 100.64.0.0/10 boundary treats 100.63.57.80 as public and rejects CGNAT" {
+    assert !http.is_private("100.63.57.80")
+    assert !http.is_private("100.63.255.255")
+    assert http.is_private("100.64.0.0")
+    assert http.is_private("100.64.0.1")
+    assert http.is_private("100.127.255.255")
+    assert !http.is_private("100.128.0.0")
+    assert !http.is_private("100.128.0.1")
+    assert http.is_private("::ffff:100.63.57.80")
+    assert http.is_private("64:ff9b::643f:3950")
+    assert http.is_private("fc00::1")
+    assert http.is_private("fe80::1%eth0")
+    assert !http.is_private("2606:4700::1")
+}
+
+@timeout(ms: 10000)
+test "fetch and proxy dialing try 100.63.57.80 and public fallbacks when DNS mixes non-global entries" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty } {
+        let (single, single_priv) = fetch_dial_attempts(["100.63.57.80"])
+        assert !single_priv && single == ["100.63.57.80:443"]
+
+        let (mixed, mixed_priv) = fetch_dial_attempts(["100.64.0.1", "100.63.57.80", "100.128.0.1"])
+        assert !mixed_priv && mixed == ["100.63.57.80:443", "100.128.0.1:443"]
+
+        let (v6mix, v6mix_priv) = fetch_dial_attempts(["::ffff:100.63.57.80", "64:ff9b::643f:3950", "fe80::1%eth0", "100.63.57.80"])
+        assert !v6mix_priv && v6mix == ["100.63.57.80:443"]
+
+        let (all_priv, refused_priv) = fetch_dial_attempts(["100.64.0.1", "127.0.0.1", "::1"])
+        assert refused_priv && all_priv == []
+
+        let (proxy_mixed, proxy_mixed_priv) = proxy_dial_attempts(["100.64.0.1", "100.63.57.80", "100.128.0.1"])
+        assert !proxy_mixed_priv && proxy_mixed == ["100.63.57.80:8080", "100.128.0.1:8080"]
+
+        let (proxy_all_priv, proxy_refused_priv) = proxy_dial_attempts(["100.64.0.1", "127.0.0.1"])
+        assert proxy_refused_priv && proxy_all_priv == []
+
+        let (sitemap_mixed, sitemap_mixed_err) = sitemap_dial_attempts(["100.64.0.1", "100.63.57.80"])
+        assert !sitemap_mixed_err && sitemap_mixed == ["100.63.57.80:443"]
+
+        let (sitemap_all_priv, sitemap_refused_priv) = sitemap_dial_attempts(["100.64.0.1", "127.0.0.1"])
+        assert sitemap_refused_priv && sitemap_all_priv == []
+
+        let (crawler_mixed, crawler_mixed_priv) = crawler_dial_attempts(["100.64.0.1", "100.63.57.80", "100.128.0.1"])
+        assert !crawler_mixed_priv && crawler_mixed == ["100.63.57.80:443", "100.128.0.1:443"]
+
+        let (crawler_all_priv, crawler_refused_priv) = crawler_dial_attempts(["100.64.0.1", "127.0.0.1"])
+        assert crawler_refused_priv && crawler_all_priv == []
+    }
+}
+
+priv fn crawler_dial_attempts(answers: Vec<str>) -> (Vec<str>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let dialed = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move dialed)
+    let saw_permanent = false
+    provide { RecordingConnectNet(dialed), FixedHostLookup("crawler.example", answers) } {
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            max_request_retries: 0
+            timeout_ms: 1000
+        })
+        crawler.on_failed(|_req, error, mut ctx| {
+            let tag = if error is .Permanent { .. } { "permanent" } else { "other" }
+            ctx.push_data(.Str("$tag:$error"))
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("https://crawler.example/page")])
+        let stats = crawler.run(mut context)
+        assert stats.requests_failed == 1
+        for item in context.dataset.get_data() {
+            if item is .Str(text) && text.starts_with("permanent:") && (text.contains("private") || text.contains("Private")) {
+                saw_permanent = true
+            }
+        }
+    }
+    let list = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(dialed, |mut items: Vec<str>| -> Vec<str> { items.clone() })
+    (list, saw_permanent)
+}
+
+priv fn sitemap_dial_attempts(answers: Vec<str>) -> (Vec<str>, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let dialed = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move dialed)
+    let saw_private = false
+    provide { RecordingConnectNet(dialed), FixedHostLookup("sitemap.example", answers) } {
+        let options = crawlee.SitemapOptions { retries: 0, timeout_ms: 1000, max_redirects: 0 }
+        let out = crawlee.Sitemap.load(["https://sitemap.example/sitemap.xml"], options)
+        for err in out.errors {
+            if err.message.contains("private") || err.message.contains("Private") {
+                saw_private = true
+            }
+        }
+    }
+    let list = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(dialed, |mut items: Vec<str>| -> Vec<str> { items.clone() })
+    (list, saw_private)
+}

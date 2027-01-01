@@ -19,6 +19,26 @@ pub fn fetch(
     send_with_redirects(move request, config, max_redirects, proxy)?
 }
 
+/// Drops non-global addresses from a mixed DNS answer so a single private or CGNAT
+/// entry alongside public addresses does not refuse the whole request. When every
+/// resolved address is non-global, returns the original list unchanged so SSRF
+/// checks still fail with `PrivateAddress`.
+priv fn filter_public_addresses(addresses: Vec<str>) -> Vec<str> {
+    let public: Vec<str> = []
+    for address in addresses {
+        if !http.is_private(address) {
+            public.push(address.clone())
+        }
+    }
+    if public.is_empty() { addresses } else { public }
+}
+
+priv layer PublicHostLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        filter_public_addresses(http.HostLookup.resolve(host)?)
+    }
+}
+
 /// Sends one request without following redirects, through `proxy` if there is one.
 priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy> = .None) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -28,7 +48,12 @@ priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, pr
     if proxy is .Some(_) || untyped_text(request) || request.method is .Get | .Head {
         return provide { tls.Unaudited } { send_through(request, config, proxy)? }
     }
-    provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
+    if config.allow_private_ips {
+        return provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
+    }
+    provide { PublicHostLookup } {
+        provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
+    }
 }
 
 priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>)
@@ -37,8 +62,15 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
     fails { http.ClientError }
 {
     if proxy is .None {
-        return provide { tls.Unaudited, http.ClientFetch(config) } {
-            http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?
+        if config.allow_private_ips {
+            return provide { tls.Unaudited, http.ClientFetch(config) } {
+                http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?
+            }
+        }
+        return provide { PublicHostLookup } {
+            provide { tls.Unaudited, http.ClientFetch(config) } {
+                http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?
+            }
         }
     }
     let hops: u32 = 0

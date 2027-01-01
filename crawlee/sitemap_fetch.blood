@@ -630,6 +630,22 @@ priv fn sitemap_retry_delay_ns(attempt: u64, status: Option<u16>, headers: Optio
     (std.num.min(FIRST_TRANSIENT_BACKOFF_NS << shift, MAX_TRANSIENT_BACKOFF_NS), .None)
 }
 
+priv fn sitemap_execute(request: http.ClientRequest, client: http.ClientFetchConfig, max_redirects: u32)
+    -> Result<http.ClientResponse, http.ClientError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if client.allow_private_ips {
+        return provide { tls.Unaudited, http.ClientFetch(client) } {
+            try http.execute_with_redirects(request, http.RedirectConfig { max_redirects })
+        }
+    }
+    provide { PublicHostLookup } {
+        provide { tls.Unaudited, http.ClientFetch(client) } {
+            try http.execute_with_redirects(request, http.RedirectConfig { max_redirects })
+        }
+    }
+}
+
 /// Discover sitemap URLs for each distinct origin in `urls`, returning both found URLs and any
 /// failed origins/errors so callers can distinguish a site without sitemaps from a network outage.
 pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions = SitemapDiscoverOptions {}) -> SitemapDiscovery
@@ -667,9 +683,7 @@ pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions =
         let robots_url = "${group.origin}/robots.txt"
         if (try identified_get(robots_url, options.request_timeout_ms)) is .Ok(req) {
             accept_compressed(mut req)
-            let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
-                try http.execute_with_redirects(req, http.RedirectConfig { max_redirects: options.max_redirects })
-            }
+            let resp_res = sitemap_execute(req, options.client, options.max_redirects)
             match move resp_res {
                 .Ok(resp) => {
                     if resp.is_ok() {
@@ -730,9 +744,7 @@ pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions =
                 let canon = canonical_url(candidate)
                 if given_canonical.contains_str(canon) { continue }
                 let .Ok(req) = try identified_head(candidate, options.request_timeout_ms) else { continue }
-                let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
-                    try http.execute_with_redirects(req, http.RedirectConfig { max_redirects: options.max_redirects })
-                }
+                let resp_res = sitemap_execute(req, options.client, options.max_redirects)
                 match move resp_res {
                     .Ok(resp) => {
                         if resp.status >= 200 && resp.status < 400 {
@@ -871,9 +883,7 @@ priv fn fetch_single_sitemap_detailed(url: str, options: SitemapOptions, mut wai
                 }
             }
         }
-        let resp_res = provide { tls.Unaudited, http.ClientFetch(options.client) } {
-            try http.execute_with_redirects(request, http.RedirectConfig { max_redirects: options.max_redirects })
-        }
+        let resp_res = sitemap_execute(request, options.client, options.max_redirects)
         let retry_status: Option<u16> = .None
         let retry_headers: Option<http.ClientHeaders> = .None
         let retryable = false

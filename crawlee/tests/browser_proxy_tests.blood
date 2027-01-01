@@ -428,3 +428,19 @@ test "a browser refuses proxies that it can't use, without showing the login" {
         }
     }
 }
+
+@timeout(ms: 10000)
+test "browser proxy checks refuse mixed private and public DNS answers unless private IPs are allowed" {
+    provide { std.sys.Dns.Memory } {
+        let restricted = Proxy { url: "http://ann:secret@browser-proxy.example:8080" }
+        std.sys.DnsTable.set("browser-proxy.example", ["100.64.0.1", "100.63.57.80"])
+        let refused = try check_browser_proxy("https://shop.example/", restricted)
+        assert refused is .Err(.Permanent { message }) && message.contains("private") && !message.contains("secret")
+
+        let allowed = Proxy { url: "http://ann:secret@browser-proxy.example:8080", allow_private_ips: true }
+        assert (try check_browser_proxy("https://shop.example/", allowed)) is .Ok(_)
+
+        std.sys.DnsTable.set("browser-proxy.example", ["100.63.57.80"])
+        assert (try check_browser_proxy("https://shop.example/", restricted)) is .Ok(_)
+    }
+}

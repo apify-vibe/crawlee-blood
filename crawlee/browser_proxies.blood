@@ -20,7 +20,8 @@ priv fn check_browser_proxies(proxies: Option<ProxyConfiguration>) fails { CdpEr
     }
 }
 
-/// The same address rules as in `HttpCrawler`. Chromium itself has none.
+/// Validates every resolved address of the proxy. Chromium resolves the host name itself,
+/// so private entries next to public ones are still refused unless `allow_private_ips` is set.
 priv fn check_browser_proxy(url: str, proxy: Proxy) needs { std.sys.Dns } fails { RouteError } {
     let request = http.ClientRequest.get(url)
     let endpoint = usable_in_browser(proxy) catch {

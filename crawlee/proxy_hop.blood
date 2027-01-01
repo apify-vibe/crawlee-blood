@@ -48,8 +48,8 @@ priv fn send_through(request: http.ClientRequest, config: http.ClientFetchConfig
     http.ClientResponse { status: reply.status, headers: reply.headers.clone(), body, method: request.method, url: request.url.clone() }
 }
 
-/// With a proxy, only resolve the proxy itself. Without one, check every address of
-/// the page's host before connecting to any of them.
+/// With a proxy, only resolve the proxy itself. Without one, check the resolved addresses
+/// of the page's host before connecting, skipping non-global entries when public ones exist.
 priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>) -> ProxyReply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { http.ClientError }
@@ -438,23 +438,33 @@ priv fn handshake_error(request: http.ClientRequest, proxy: Option<Proxy>, error
     unreachable_by(failure)
 }
 
+/// Validates every resolved address of the proxy without skipping private entries.
+/// Callers that pass the host name to another process (such as Chromium) must use this.
 priv fn proxy_targets(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint) -> Vec<std.sys.SocketAddr>
     needs { http.HostLookup }
     fails { http.ClientError }
 {
-    peer_targets(request, endpoint, proxy.allow_private_ips, "proxy $proxy")?
+    peer_targets(request, endpoint, proxy.allow_private_ips, "proxy $proxy", false)?
 }
 
-/// Validate the entire answer before dialing any address.
-priv fn peer_targets(request: http.ClientRequest, endpoint: ProxyEndpoint, allow_private: bool, peer: str) -> Vec<std.sys.SocketAddr>
+/// Validate the resolved addresses before dialing. When `filter_mixed` is true and private
+/// addresses aren't allowed, non-global entries are skipped if at least one public address exists.
+priv fn peer_targets(
+    request: http.ClientRequest,
+    endpoint: ProxyEndpoint,
+    allow_private: bool,
+    peer: str,
+    filter_mixed: bool = false,
+) -> Vec<std.sys.SocketAddr>
     needs { http.HostLookup }
     fails { http.ClientError }
 {
     let addresses = http.HostLookup.resolve(endpoint.host) catch {
         _ => fail hop_error(request, .Dns { host: endpoint.host.clone(), detail: "no address for $peer" })
     }
+    let chosen = if allow_private || !filter_mixed { addresses } else { filter_public_addresses(addresses) }
     let targets: Vec<std.sys.SocketAddr> = []
-    for address in addresses {
+    for address in chosen {
         if !allow_private && http.is_private(address) {
             fail hop_error(request, .PrivateAddress { host: peer.clone(), addr: address.clone() })
         }
@@ -472,7 +482,7 @@ priv fn dial_peer(request: http.ClientRequest, proxy: Option<Proxy>, endpoint: P
     fails { http.ClientError }
 {
     let peer = if proxy is .Some(through) { "proxy $through" } else { endpoint.host.clone() }
-    let targets = peer_targets(request, endpoint, allow_private, peer)?
+    let targets = peer_targets(request, endpoint, allow_private, peer, true)?
     for i in 0..targets.len() {
         let now = std.sys.Clock.now()
         if now >= deadline { break }
