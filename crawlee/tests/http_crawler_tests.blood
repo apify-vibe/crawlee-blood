@@ -15,7 +15,8 @@ priv fn site_response(path: str, earlier_hits: Vec<str>) -> str {
         "/broken" => http_reply("500 Internal Server Error", "text/html", "broken")
         "/blocked" => http_reply("403 Forbidden", "text/html", "no")
         "/missing" => http_reply("404 Not Found", "text/html", "<title>Nothing here</title>")
-        "/data" => http_reply("200 OK", "application/json", r#"{"html":"<title>No</title>"}"#)
+        "/data" => http_reply("200 OK", "application/json", r#"{"name":"No markup"}"#)
+        "/json-page" => http_reply("200 OK", "application/json", "<title>Sent as JSON</title>")
         "/old" => "HTTP/1.1 302 Found\r\nLocation: /page/7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         "/flaky" => if earlier_hits.contains(path) {
             http_reply("200 OK", "text/html", "<title>Up again</title>")
@@ -153,15 +154,15 @@ test "server errors and blocked requests are retried, a 404 reaches the handler"
 }
 
 @timeout(ms: 20000)
-test "the page has the URL after redirects, and other content types keep their body" {
+test "the page has the URL after redirects, and JSON keeps its body and is parsed like a page" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let redirected = crawl_site(local_crawler(save_url_and_body), ["/old"])?
         assert redirected.hits == ["/old", "/page/7"]
         assert recorded(redirected.context)[0] == "7"
         let json = crawl_site(local_crawler(save_url_and_body), ["/data"])?
-        assert recorded(json.context)[1] == r#"{"html":"<title>No</title>"}"#
-        let parsed = crawl_site(local_crawler(save_and_follow), ["/data"])?
-        assert recorded(parsed.context) == ["200 no title"]
+        assert recorded(json.context)[1] == r#"{"name":"No markup"}"#
+        let parsed = crawl_site(local_crawler(save_and_follow), ["/data", "/json-page"])?
+        assert recorded(parsed.context) == ["200 no title", "200 Sent as JSON"]
     }
 }
 

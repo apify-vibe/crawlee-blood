@@ -51,6 +51,17 @@ priv fn decoded(move response: http.ClientResponse, max_bytes: u64) -> http.Clie
     http.ClientResponse { status, headers, body, method, url }
 }
 
+/// Whether the header is malformed or names a coding that `decode_coding` can't undo. A page or a sitemap is
+/// then read as it came, like in both Crawlees, because the header is often wrong. A robots.txt isn't: rules
+/// that can't be read must not count as no rules, so `decoded` refuses it. It also refuses too many codings,
+/// known or not.
+priv fn has_unknown_coding(response: http.ClientResponse) -> bool {
+    let .Ok(codings) = try content_codings(response.url, response.headers) else { return true }
+    if codings.len() > MAX_CODINGS { return false }
+    for coding in codings { if !is_known_coding(coding) { return true } }
+    false
+}
+
 priv fn is_known_coding(coding: str) -> bool {
     coding == "gzip" || coding == "deflate" || coding == "br" || coding == "zstd"
 }

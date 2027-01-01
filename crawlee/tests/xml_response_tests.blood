@@ -11,9 +11,15 @@ test "XML response mode depends on the media type including XHTML" {
     assert response_document(html, body).to_text() == "one\ntwo"
     html.headers.append("Content-Type", "text/html; profile=xml")?
     assert response_document(html, body).to_text() == "one\ntwo"
-    let plain = http.ClientResponse { status: 200, body: [] }
-    plain.headers.append("Content-Type", "text/plain; profile=xml")?
-    assert response_document(plain, body).to_text() == ""
+}
+
+test "every type that isn't XML is parsed as HTML" {
+    let body = "<root><body>one<BR/>two</body></root>"
+    for mime in ["text/plain; profile=xml", "application/json", "image/png", "application/octet-stream", "bogus", ""] {
+        let response = http.ClientResponse { status: 200, body: [], url: "http://a.example/page" }
+        response.headers.append("Content-Type", mime)?
+        assert response_document(response, body).to_text() == "one\ntwo"
+    }
 }
 
 test "XML falls back to the file extension when the media type is missing or invalid" {

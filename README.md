@@ -179,7 +179,8 @@ which describe the compressed bytes. An answer without a body keeps both. An
 | Cut off or damaged | The attempt fails and is retried |
 | Other bytes after a complete `gzip` page | They are ignored, unless they look like another, damaged part of the page |
 | Larger than `max_decoded_bytes` after unpacking | The request fails at once. Unpacking stops at the limit |
-| Another coding, such as `compress`, more than five at once, or a malformed `Content-Encoding` | The request fails at once |
+| More than five codings at once | The request fails at once |
+| Another coding, such as `compress`, or a malformed `Content-Encoding` | The handler gets the body as it came, with both headers. A `robots.txt` like that allows nothing, and the request fails at once |
 
 The statistics count the status of these answers too.
 
@@ -270,6 +271,8 @@ and leave the TLS handshake, HTTP transport, and Chromium unchanged.
 ### Extract text and structured data
 
 Use the [parsed document](crawlee/html/html.blood) in an `HttpCrawler` handler.
+XML types are parsed as XML and every other `Content-Type` as HTML, like in Crawlee for
+Python. Check `context.page.headers` if a handler should skip JSON or images.
 For saved HTML, start with `crawlee.html.parse(source)`.
 
 ```blood

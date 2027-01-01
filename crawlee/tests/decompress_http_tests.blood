@@ -40,6 +40,8 @@ priv fn packed_site(path: str, is_first: bool) -> std.bytes.Bytes {
         "/bomb" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress(Vec.zeroed_u8(20_000_000)))
         "/brotli-bomb" => packed_answer("200 OK", "Content-Encoding: br\r\n", unpacked(BROTLI_BOMB))
         "/unknown" => packed_answer("200 OK", "Content-Encoding: compress\r\n", gzip)
+        "/unknown-plain" => packed_answer("200 OK", "Content-Encoding: gzip, compress\r\n", packed_page())
+        "/malformed-plain" => packed_answer("200 OK", malformed, packed_page())
         "/empty" => packed_answer("200 OK", gzip_line, "")
         "/no-content" => packed_answer("204 No Content", gzip_line, "")
         "/not-modified" => packed_answer("304 Not Modified", gzip_line, "")
@@ -186,25 +188,53 @@ test "compressed pages reach the handler as text, one at a time, in parallel and
 }
 
 @timeout(ms: 30000)
-test "a cut-off or damaged compressed page is tried again, a bomb or an unknown coding isn't" {
+test "a cut-off or damaged compressed page is tried again, and a bomb isn't" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         for concurrency in [1u64, 4] {
-            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/unknown", "/malformed", "/missing-cut", "/zstd-bomb"]
+            let paths = ["/cut", "/damaged", "/always-cut", "/bomb", "/brotli-bomb", "/missing-cut", "/zstd-bomb"]
             let crawl = crawl_packed([Request.new(path) for path in paths], concurrency)?
-            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 7, retries: 4 }
+            assert crawl.stats == CrawlStats { requests_finished: 2, requests_failed: 5, retries: 4 }
             assert crawl.rows == [
                 "always-cut broken after 1 retries"
                 "bomb refused after 0 retries"
                 "brotli-bomb refused after 0 retries"
                 "cut 200 Compressed page, 10 links, decoded"
                 "damaged 200 Compressed page, 10 links, decoded"
-                "malformed refused after 0 retries"
                 "missing-cut broken after 1 retries"
-                "unknown refused after 0 retries"
                 "zstd-bomb refused after 0 retries"
             ]
             // Every answer counts, whether its body could be unpacked or not.
-            assert crawl.statuses == counted(11, 2)
+            assert crawl.statuses == counted(9, 2)
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a page with an unknown or malformed coding reaches the handler as it came, with its headers" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let paths = ["/unknown-plain", "/malformed-plain", "/unknown", "/malformed"]
+            let crawl = crawl_packed([Request.new(path) for path in paths], concurrency)?
+            assert crawl.stats == CrawlStats { requests_finished: 4 }
+            assert crawl.rows == [
+                "malformed 200 no title, 0 links, sized"
+                "malformed-plain 200 Compressed page, 10 links, sized"
+                "unknown 200 no title, 0 links, sized"
+                "unknown-plain 200 Compressed page, 10 links, sized"
+            ]
+        }
+    }
+}
+
+test "more than five codings are refused whether all are known or not, and an unknown one among five is not" {
+    provide { std.sys.Clock.Live } {
+        for (codings, is_read) in [("gzip, gzip, gzip, gzip, compress", true), ("gzip, gzip, gzip, gzip, gzip, compress", false), ("gzip, gzip, gzip, gzip, gzip, gzip", false)] {
+            let response = http.ClientResponse { status: 200, body: bytes_of("plain"), url: "http://a.example/" }
+            response.headers.append("Content-Encoding", codings)?
+            match try page_from_response("http://a.example/", move response, 500, false) {
+                .Ok(page) => assert is_read && page.body == "plain"
+                .Err(error) => assert !is_read && error is .Permanent(_)
+            }
         }
     }
 }

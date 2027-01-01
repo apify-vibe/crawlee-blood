@@ -77,7 +77,7 @@ test "HTTP handler transactions roll back both retries and rate-limited link dis
             // A successful sibling in the same batch keeps its row while the 404 retries.
             let retry = crawl_site(crawler, ["/data", "/missing"], concurrency)?
             assert retry.stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
-            assert recorded(retry.context) == [r#"{"html":"<title>No</title>"}"#, "<title>Nothing here</title>"]
+            assert recorded(retry.context) == [r#"{"name":"No markup"}"#, "<title>Nothing here</title>"]
             let paused = crawl_site(crawler, ["/page/0"], concurrency)?
             assert paused.hits == ["/page/0"]
             assert paused.stats == crawlee.CrawlStats { requests_postponed: 1 }

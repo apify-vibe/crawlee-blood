@@ -19,8 +19,10 @@ priv fn concat_bytes(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
     out
 }
 
+/// An empty type leaves the header out.
 priv fn raw_http_reply(content_type: str, body: [u8]) -> Vec<u8> {
-    let head: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let type_line = if content_type.is_empty() { "" } else { "Content-Type: $content_type\r\n" }
+    let head: [u8] = "HTTP/1.1 200 OK\r\n${type_line}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
     concat_bytes(head, body, [])
 }
 
@@ -542,6 +544,51 @@ test "charset loopback HTTP crawler sniffs HTML meta charset and http-equiv decl
             assert items[i * 3] == .Str(name.clone())
             assert items[i * 3 + 1] == .Str(expected_title.clone())
             assert items[i * 3 + 2] == .Str("<!doctype html>$meta_tag<title>$expected_title</title>")
+        }
+    }
+}
+
+/// The cases of docs/parity.md where the two Crawlees disagree. BLOOD does the same as Crawlee for Python.
+@timeout(ms: 20000)
+test "content types and charsets that Crawlee for JavaScript refuses or garbles are read like in Crawlee for Python" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let cafe_wide: Vec<u8> = [0xff, 0xfe]
+        for b in b"<title>Caf" { cafe_wide.push(b); cafe_wide.push(0) }
+        cafe_wide.push_bytes([0xe9, 0x00])
+        for b in b"</title>" { cafe_wide.push(b); cafe_wide.push(0) }
+        let cases: [(str, str, Vec<u8>, str)] = [
+            ("json", "application/json", bytes_of("<title>T</title>"), "T")
+            ("plain", "text/plain", bytes_of("<title>T</title>"), "T")
+            ("png", "image/png", bytes_of("<title>T</title>"), "T")
+            ("octets", "application/octet-stream", bytes_of("<title>T</title>"), "T")
+            ("no-type", "", bytes_of("<title>T</title>"), "T")
+            ("iso-2022-jp", "text/html; charset=iso-2022-jp", concat_bytes(b"<title>", [0x1b, 0x24, 0x42, 0x45, 0x6c, 0x35, 0x7e, 0x1b, 0x28, 0x42], b"</title>"), "東京")
+            ("utf-8-mark", "text/html; charset=iso-8859-1", concat_bytes([0xef, 0xbb, 0xbf], bytes_of("<title>Café</title>"), []), "Café")
+            ("utf-16-mark", "text/html", cafe_wide, "Café")
+            ("unknown-label", "text/html; charset=no-such-charset", bytes_of("<title>Café</title>"), "Café")
+            ("euro", "text/html; charset=iso-8859-1", concat_bytes(b"<title>5 ", [0x80], b"</title>"), "5 €")
+        ]
+        let routes: Vec<(str, str, Vec<u8>)> = []
+        for (name, content_type, body, _) in cases { routes.push(("/$name", content_type.clone(), body.clone())) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = Router.new<HttpContext>()
+        router.add_default_handler(save_charset_title_and_body)
+        let crawler = HttpCrawler.new(move router, HttpCrawlerOptions { max_request_retries: 0, timeout_ms: 5000, client: CHARSET_LOCAL })
+        let context = Context.new()
+        let _ = context.add_requests([Request.new("$site/$name") for (name, _, _, _) in cases])
+        scope {
+            let server = fork { serve_raw_routes(listener, routes)? }
+            let stats = crawler.run(mut context)
+            server.join()?
+            assert stats == CrawlStats { requests_finished: cases.len() }
+        }
+        let items = context.dataset.get_data()
+        assert items.len() == cases.len() * 3
+        for i in 0..cases.len() {
+            let (name, _, _, expected_title) = cases[i]
+            assert items[i * 3] == .Str(name.clone()) && items[i * 3 + 1] == .Str(expected_title.clone())
         }
     }
 }

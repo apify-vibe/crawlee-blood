@@ -565,10 +565,9 @@ priv fn route_error_text(error: RouteError) -> str {
 /// The bytes behind a compressed answer, or `.None` if it should be read as it came. That holds for a header
 /// with an unknown or malformed coding, and for `gzip` on a body that isn't, because such files are readable.
 priv fn undo_codings(response: http.ClientResponse, max_bytes: u64) -> Option<Vec<u8>> fails { RouteError } {
-    let named: Option<Vec<str>> = try content_codings(response.url, response.headers)
-    let codings = named ?? []
+    if has_unknown_coding(response) { return .None }
+    let codings = content_codings(response.url, response.headers)?
     if codings.is_empty() || codings.len() > MAX_CODINGS { return .None }
-    for coding in codings { if !is_known_coding(coding) { return .None } }
     if codings[codings.len() - 1] == "gzip" && !is_gzip(response.body) { return .None }
     .Some(decoded(response.clone(), max_bytes)?.body)
 }
