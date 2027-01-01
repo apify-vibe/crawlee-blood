@@ -55,7 +55,8 @@ priv fn rounds_for(ms: u64) -> u64 needs { std.sys.Clock } {
         let _ = burn(sample)
         fastest = std.num.min(fastest, std.sys.Clock.now() - start)
     }
-    sample * ms / std.num.max(fastest / 1000, 1) * 1000
+    // At least a millisecond, so that a wrong reading can't make the count endless.
+    sample * ms / std.num.max(fastest / 1000, 1000) * 1000
 }
 
 /// Slow handlers save everything first. In the other two crawlers `slow` waits and `busy` blocks.

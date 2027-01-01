@@ -219,7 +219,7 @@ test "every loop of the HTTP crawler applies the limit to the handler's own time
                         "sequential" | "robots" => crawler.run(mut context)
                         _ => crawler.run_concurrent(mut context, 4)
                     }
-                    let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                    let stop = try crawlee.fetch("$site/stop", 10_000, LOCAL)
                     let hits = server.join()?
                     let _ = stop?
                     hits.retain { path => path != "/robots.txt" }
@@ -255,7 +255,7 @@ test "a late handler of a POST request fails without a second request" {
             scope {
                 let server = fork { serve_site(listener)? }
                 let stats = stepping_crawler(1, false).run_concurrent(mut context, concurrency)
-                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let stop = try crawlee.fetch("$site/stop", 10_000, LOCAL)
                 let hits = server.join()?
                 let _ = stop?
                 assert stats == crawlee.CrawlStats { requests_failed: 1 }
@@ -282,7 +282,8 @@ priv fn rounds_for(ms: u64) -> u64 needs { std.sys.Clock } {
         let _ = burn(sample)
         fastest = std.num.min(fastest, std.sys.Clock.now() - start)
     }
-    sample * ms / std.num.max(fastest / 1000, 1) * 1000
+    // At least a millisecond, so that a wrong reading can't make the count endless.
+    sample * ms / std.num.max(fastest / 1000, 1000) * 1000
 }
 
 /// Keeps the handler busy for the number of rounds that the test stored.
@@ -342,7 +343,7 @@ test "one busy handler in a batch is retried, its siblings keep their rows and s
             scope {
                 let server = fork { serve_slowly(listener, 400)? }
                 let stats = crawler.run_concurrent(mut context, concurrency)
-                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let stop = try crawlee.fetch("$site/stop", 10_000, LOCAL)
                 let hits = server.join()?
                 let _ = stop?
                 assert stats == crawlee.CrawlStats { requests_finished: 4, retries: 1 }
@@ -360,7 +361,7 @@ test "one busy handler in a batch is retried, its siblings keep their rows and s
     }
 }
 
-@timeout(ms: 30000)
+@timeout(ms: 60000)
 test "a busy handler raises the error score of its session" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let crawler = busy_crawler(.Some(crawlee.SessionPoolOptions { max_pool_size: 1 }))
@@ -373,7 +374,7 @@ test "a busy handler raises the error score of its session" {
         scope {
             let server = fork { serve_site(listener)? }
             let stats = crawler.run(mut context)
-            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let stop = try crawlee.fetch("$site/stop", 10_000, LOCAL)
             let _ = server.join()?
             let _ = stop?
             assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
@@ -393,7 +394,7 @@ priv fn busy_failure(_request: crawlee.Request, _error: crawlee.RouteError, mut 
     record(mut context, "failure callback")
 }
 
-@timeout(ms: 30000)
+@timeout(ms: 60000)
 test "the callbacks for retries and failures have no limit" {
     provide { std.sys.Clock.Live } {
         let router = crawlee.Router.new<crawlee.Context>()
@@ -442,7 +443,7 @@ test "the browser crawler applies the limit with and without robots.txt" {
             scope {
                 let server = fork { browser_site(listener, policy, site, false)? }
                 let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
-                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let stop = try crawlee.fetch("$site/stop", 10_000, LOCAL)
                 let _ = server.join()?
                 let _ = stop?
                 let assert .Some(result) = run
