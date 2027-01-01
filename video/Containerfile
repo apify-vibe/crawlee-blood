@@ -1,0 +1,52 @@
+# Bloodshot with the film compiled in. Everything is pinned: the base image by digest, the Debian
+# packages by snapshot, bloodshot by commit, and the other downloads by SHA-256.
+FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+ARG DEBIAN_SNAPSHOT=20261218T000000Z
+RUN set -eu; \
+    apt-get update; apt-get install -y --no-install-recommends ca-certificates; \
+    printf 'Types: deb\nURIs: https://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: https://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nCheck-Valid-Until: no\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' \
+        "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/debian.sources; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        clang lld curl git unzip pkg-config glslc ffmpeg \
+        libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+        libwayland-dev libxcb1-dev libxkbcommon-dev libfontconfig-dev libharfbuzz-dev \
+        libfreetype-dev libfribidi-dev libicu-dev libglu1-mesa-dev libcairo2-dev libpng-dev zlib1g-dev \
+        mesa-vulkan-drivers libvulkan1 fontconfig fonts-noto-core fonts-dejavu-core fonts-liberation; \
+    rm -rf /var/lib/apt/lists/*; \
+    useradd --create-home --uid 1000 film; \
+    install -d -o film -g film /opt/bloodshot /opt/wgpu
+
+USER film
+
+# wgpu-native is only linked. The film renders with bloodshot's CPU tracer.
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+        arm64) arch=aarch64; sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;; \
+        amd64) arch=x86_64; sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;; \
+        *) echo "no wgpu-native for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --proto '=https' --retry 3 -o /tmp/wgpu.zip \
+        "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-${arch}-release.zip"; \
+    echo "$sha  /tmp/wgpu.zip" | sha256sum -c -; \
+    unzip -q /tmp/wgpu.zip -d /opt/wgpu; rm /tmp/wgpu.zip
+ENV WGPU_HOME=/opt/wgpu
+
+ARG BLOODSHOT_COMMIT=b3410cf13dd76f8be7ca1764714662fd9fe2e0d2
+WORKDIR /opt/bloodshot
+# setup checks the SHA-256 of the BLOOD 0.0.29 compiler and its packages.
+RUN set -eu; \
+    git init -q .; \
+    git fetch -q --depth 1 https://github.com/anomalyco/bloodshot.git "$BLOODSHOT_COMMIT"; \
+    git checkout -q FETCH_HEAD; \
+    test "$(git rev-parse HEAD)" = "$BLOODSHOT_COMMIT"; \
+    rm -rf .git; \
+    ./scripts/bloodshot setup --no-oidn
+
+COPY --chown=film:film fonts/Anton-Regular.ttf fonts/Barlow-Medium.ttf ./assets/
+COPY --chown=film:film film ./src/examples/studies/crawlee_blood
+RUN ./scripts/bloodshot build crawlee_blood && test -x target/crawlee_blood
+
+COPY --chown=film:film make.sh /opt/make.sh
+ENTRYPOINT ["bash", "/opt/make.sh"]

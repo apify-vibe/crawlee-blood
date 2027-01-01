@@ -1,0 +1,57 @@
+/// Crawlee in BLOOD: the launch film. The Crawlee logo, literally in blood.
+namespace bloodshot.crawlee_blood
+
+priv fn number(args: Vec<str>, at: u64, fallback: u32) -> u32 {
+    if args.len() > at { (std.num.parse_u64(args[at]) ?? fallback.to_u64()).to_u32() } else { fallback }
+}
+
+/// `sim TAKE [LIMIT]` runs a solver take, `sim rush|hero [PART PARTS]` a share of the others.
+priv fn sim_main(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks
+} {
+    try {
+        let worst = shape_error()?
+        std.sys.Stdio.eprintln("logo: at most $worst SVG units off the original outline")
+        if worst > 0.12 { fail bloodshot.err(bloodshot.ErrorKind.Verify, "the logo shape is off") }
+        if args.len() > 1 {
+            let cache = bloodshot.AssetCache.from_env()
+            if args[1] == "rush" || args[1] == "hero" {
+                sculpt(cache, args[1], number(args, 2u64, 0u32), number(args, 3u64, 1u32))?
+            } else {
+                simulate(cache, args[1], number(args, 2u64, 100000u32))?
+            }
+        }
+        0u8
+    } catch {
+        e => { std.sys.Stdio.eprintln("crawlee_blood sim: ${e.detail}"); 1u8 }
+    }
+}
+
+priv fn film_main(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let fonts = std.sys.Env.var("CRAWLEE_FONTS") ?? "assets"
+        // Stills name their frames. Anything else gets the type, the cameras and the sound, without blood.
+        let frames = opts.still_frames(bloodshot.Fps(30u32), bloodshot.ms(LENGTH_MS))? ?? []
+        if opts.render is .Some(_) {
+            fail bloodshot.err(bloodshot.ErrorKind.Cli, "render with --stills, so that every frame loads its blood")
+        }
+        let wav: Option<str> = if opts.uses_audio() { .Some(std.sys.Env.var("CRAWLEE_WAV") ?? "target/crawlee_blood_mix.wav") } else { .None }
+        bloodshot.run_scene_cli(build_film(bloodshot.AssetCache.from_env(), frames.view_of(), wav, fonts)?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("crawlee_blood: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "sim" { return sim_main(args) }
+        film_main(args)
+    }
+}

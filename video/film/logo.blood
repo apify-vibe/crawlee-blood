@@ -1,0 +1,83 @@
+/// The Crawlee logo as a signed distance, in metres, centred, Y up.
+///
+/// The numbers are the path data of `website/static/img/crawlee-logo.svg` in
+/// apify/crawlee (Apache-2.0). `shape_error` compares this shape with the same
+/// paths read by Bloodshot's SVG parser, so a typo here can't go unnoticed.
+namespace bloodshot.crawlee_blood
+
+/// One SVG unit in metres. The logo is 32 x 30 units.
+pub const UNIT: f32 = 0.01
+priv const MID_X: f32 = 16.0
+priv const MID_Y: f32 = 15.0
+
+priv const LOGO_SVG: str = "<svg viewBox=\"0 0 32 30\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M30.6981 28.616H1.2986C0.877995 28.616 0.615118 28.1429 0.82542 27.7617L8.17611 14.5226L15.5268 1.28341C15.7371 0.905529 16.2629 0.905529 16.4732 1.28341L21.2017 9.80062C18.3593 10.5038 16.253 13.0702 16.253 16.1294C16.253 19.7308 19.1709 22.6487 22.7724 22.6487C24.5369 22.6487 26.1405 21.9488 27.3136 20.8053L31.1746 27.7617C31.3849 28.1396 31.122 28.616 30.7014 28.616H30.6981Z\" fill=\"#000000\" stroke=\"#000000\" stroke-width=\"1.03929\"/><path d=\"M28.7101 18.8239C27.6848 21.0814 25.411 22.6488 22.7723 22.6488C19.1709 22.6488 16.253 19.7309 16.253 16.1295C16.253 12.528 19.1709 9.61011 22.7723 9.61011C23.7844 9.61011 24.7406 9.84012 25.595 10.2509\" fill=\"none\" stroke=\"#000000\" stroke-width=\"2\"/></svg>"
+
+priv const HALF_STROKE: f32 = 0.519645
+priv const EYE_X: f32 = 22.7724
+priv const EYE_Y: f32 = 16.1294
+priv const EYE_R: f32 = 6.5194
+
+priv fn seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let ex = bx - ax; let ey = by - ay
+    let wx = px - ax; let wy = py - ay
+    let h = ui.clamp01((wx * ex + wy * ey) / (ex * ex + ey * ey))
+    let dx = wx - ex * h; let dy = wy - ey * h
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// Distance to the triangle with its notch, in SVG units, Y down.
+priv fn body(x: f32, y: f32) -> f32 {
+    // Ends and middles of the three rounded corners, clockwise. The shape is convex.
+    let px: [f32; 9] = [0.82542, 15.5268, 16.0, 16.4732, 31.1746, 31.1746, 30.7014, 1.2986, 0.82542]
+    let py: [f32; 9] = [27.7617, 1.28341, 1.0, 1.28341, 27.7617, 28.331, 28.616, 28.616, 28.332]
+    let d: f32 = 1.0e9
+    let inside = true
+    for i in 0u64..9u64 {
+        let j = (i + 1u64) % 9u64
+        d = std.num.min<f32>(d, seg(x, y, px[i], py[i], px[j], py[j]))
+        if (px[j] - px[i]) * (y - py[i]) - (py[j] - py[i]) * (x - px[i]) < 0.0 { inside = false }
+    }
+    let tri = (if inside { -d } else { d }) - HALF_STROKE
+    let ex = x - EYE_X; let ey = y - EYE_Y
+    let notch = (EYE_R - HALF_STROKE) - std.f32.sqrt(ex * ex + ey * ey)
+    std.num.max<f32>(tri, notch)
+}
+
+/// Distance to the open ring, in SVG units, Y down.
+priv fn ring(x: f32, y: f32) -> f32 {
+    let ex = x - EYE_X; let ey = y - EYE_Y
+    // The gap faces up and right, between the two ends of the stroke.
+    let a = std.f32.atan2(ey, ex)
+    if a > -1.1236 && a < 0.4257 {
+        let d1 = std.f32.sqrt((x - 28.7101) * (x - 28.7101) + (y - 18.8239) * (y - 18.8239))
+        let d2 = std.f32.sqrt((x - 25.595) * (x - 25.595) + (y - 10.2509) * (y - 10.2509))
+        return std.num.min<f32>(d1, d2) - 1.0
+    }
+    std.f32.abs(std.f32.sqrt(ex * ex + ey * ey) - EYE_R) - 1.0
+}
+
+/// Signed distance to the logo outline in metres, negative inside.
+pub fn logo2(x: f32, y: f32) -> f32 {
+    let sx = x / UNIT + MID_X
+    let sy = MID_Y - y / UNIT
+    std.num.min<f32>(body(sx, sy), ring(sx, sy)) * UNIT
+}
+
+/// Largest distance, in SVG units, between this shape and the real SVG outline.
+pub fn shape_error() -> f32 fails { bloodshot.Error } {
+    let doc = bloodshot.parse_svg(LOGO_SVG)?
+    let worst: f32 = 0.0
+    let edge = doc.paths[0].flatten(0.01)?
+    for c in edge {
+        for p in c.points {
+            worst = std.num.max<f32>(worst, std.f32.abs(body(p.x, p.y) + HALF_STROKE))
+        }
+    }
+    let arc = doc.paths[1].flatten(0.01)?
+    for c in arc {
+        for p in c.points {
+            worst = std.num.max<f32>(worst, std.f32.abs(ring(p.x, p.y) + 1.0))
+        }
+    }
+    worst
+}

@@ -1,0 +1,213 @@
+/// Two takes without a solver. Every frame is a pure function of its number, so
+/// several processes can share the work.
+namespace bloodshot.crawlee_blood
+
+pub const RUSH_FRAMES: u32 = 60u32
+pub const HERO_FRAMES: u32 = 210u32
+/// Half the thickness of the standing logo.
+pub const HALF_DEPTH: f32 = 0.018
+pub const BEAT_FRAMES: u32 = 15u32
+
+/// A fixed random number in 0..1 for an index and a use.
+@overflow(wrap)
+pub fn rnd(i: u32, salt: u32) -> f32 {
+    let x = i.to_u64() * 0x9E37_79B9_7F4A_7C15u64 + salt.to_u64() * 0xBF58_476D_1CE4_E5B9u64 + 0x1234_5678u64
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EBu64
+    x = x ^ (x >> 31)
+    (x >> 40).to_f32() / 16777216.0
+}
+
+priv const BLOBS: u32 = 230u32
+
+/// Where blob `n` comes from: outward, with its own speed, toward the lens or away from it.
+priv fn flight(seed: bloodshot.V3, n: u32) -> (bloodshot.V3, f32) {
+    let dir = v(seed.x * 3.2 + (rnd(n, 11u32) - 0.5) * 1.1,
+                seed.y * 3.2 + (rnd(n, 12u32) - 0.5) * 1.1,
+                (rnd(n, 13u32) - 0.38) * 1.5).unit()
+    (dir, 0.30 + 0.75 * rnd(n, 14u32) * rnd(n, 15u32) + 0.15 * rnd(n, 16u32))
+}
+
+/// Blood that becomes the logo on the last frame: an explosion, shown backwards.
+pub fn rush_mesh(frame: u32) -> bloodshot.Mesh3D needs { std.tasks.Tasks } fails { bloodshot.Error } {
+    // Seconds before the blobs meet, and how far they still have to go.
+    let u = (RUSH_FRAMES - frame).to_f32() / 30.0
+    let far = (1.0 - std.f32.exp(-1.25 * u)) * 0.95 + 0.10 * u
+    let seeds: Vec<bloodshot.V3> = []
+    let i = 0u32
+    while seeds.len() < BLOBS.to_u64() {
+        let p = v((rnd(i, 1u32) - 0.5) * 0.33, (rnd(i, 2u32) - 0.5) * 0.31, (rnd(i, 3u32) - 0.5) * 2.0 * HALF_DEPTH)
+        if logo2(p.x, p.y) < 0.002 { seeds.push(p) }
+        i += 1u32
+    }
+    // A blob far outside the picture costs time and shows nothing.
+    let gone = Vec.filled<bool>(seeds.len(), false)
+    for s in 0u64..seeds.len() {
+        let (dir, speed) = flight(seeds[s], s.to_u32())
+        let c = seeds[s].add(dir.mul(speed * far))
+        gone[s] = std.f32.abs(c.x) > 0.62 || std.f32.abs(c.y) > 0.42 || c.z > 0.80 || c.z < -0.85
+    }
+    let step: f32 = 0.0026
+    let pieces: Vec<Vec<bloodshot.V3>> = []
+    for _ in 0u64..seeds.len() { pieces.push([]) }
+    for k in 0u32..14u32 {
+        let z = (k.to_f32() - 6.5) * step
+        for j in 0u32..118u32 {
+            let y = -0.153 + (j.to_f32() + 0.5) * step
+            for h in 0u32..128u32 {
+                let x = -0.166 + (h.to_f32() + 0.5) * step
+                if logo2(x, y) > -0.0008 { continue }
+                let p = v(x, y, z)
+                let best = 0u64
+                let near: f32 = 1.0e9
+                for s in 0u64..seeds.len() {
+                    let d = p.distance_sq(seeds[s])
+                    if d < near { near = d; best = s }
+                }
+                if !gone[best] { pieces[best].push(p) }
+            }
+        }
+    }
+    // In flight each piece is a round drop of the same volume, a little long in its
+    // direction. In the last third of a second it takes the shape it has in the logo.
+    let fit = 1.0 - ui.clamp01(u / 0.36)
+    let fitted = fit * fit * (3.0 - 2.0 * fit)
+    let parts: Vec<bloodshot.LiquidParticle> = []
+    for s in 0u64..seeds.len() {
+        let n = pieces[s].len()
+        if n == 0 { continue }
+        let (dir, speed) = flight(seeds[s], s.to_u32())
+        let mid = v(0.0, 0.0, 0.0)
+        for p in pieces[s] { mid = mid.add(p) }
+        mid = mid.mul(1.0 / n.to_f32())
+        let ball = std.f64.pow(n.to_f64() * 0.2387, 1.0 / 3.0).to_f32() * step
+        for p in pieces[s] {
+            let local = p.sub(mid)
+            let size = local.length()
+            // The share of the piece that lies closer to its middle decides the radius in the ball.
+            let inside = 0u64
+            for q in pieces[s] { if q.distance_sq(mid) < size * size { inside += 1 } }
+            let r = ball * std.f64.pow((inside.to_f64() + 0.5) / n.to_f64(), 1.0 / 3.0).to_f32()
+            let round = if size > 1.0e-6 { local.mul(r / size) } else { local }
+            let long = round.add(dir.mul(round.dot(dir) * 0.45))
+            parts.push(bloodshot.LiquidParticle {
+                position: mid.add(dir.mul(speed * far)).add(long.mul(1.0 - fitted)).add(local.mul(fitted))
+                radius: step * 0.62
+            })
+        }
+    }
+    let surf = bloodshot.surface_liquid_par(parts.view_of(), bloodshot.LiquidSurfaceOptions {
+        voxel_size: 0.0021, smooth_radius: 0.0080, isolated_neighbors: 0u32, smooth_iters: 3u32
+    }, 0u32)?
+    move surf.mesh
+}
+
+priv struct Drip {
+    x: f32, y: f32, z: f32
+    length: f32, tip: f32, stem: f32
+    fall: f32
+}
+
+priv struct Hero {
+    drips: Vec<Drip>
+    runs: Vec<bloodshot.V3>
+    time: f32
+    kick: f32
+}
+
+priv fn smin(a: f32, b: f32, k: f32) -> f32 { bloodshot.sdf_smin_quad(a, b, k) }
+
+impl bloodshot.SdfField for Hero {
+    fn dist(f: Hero, p: bloodshot.V3) -> f32 {
+        // A rounded slab of the logo. The round edge makes it read as liquid.
+        let r: f32 = 0.0125
+        let a = logo2(p.x, p.y) + r - 0.0012 * f.kick
+        let b = std.f32.abs(p.z) - HALF_DEPTH + r - 0.0022 * f.kick
+        let oa = std.num.max<f32>(a, 0.0)
+        let ob = std.num.max<f32>(b, 0.0)
+        let d = std.f32.sqrt(oa * oa + ob * ob) + std.num.min<f32>(std.num.max<f32>(a, b), 0.0) - r
+        if d < 0.02 {
+            // Rings run outward from the middle after each hit, on top of a slow swell.
+            let q = std.f32.sqrt(p.x * p.x + (p.y + 0.04) * (p.y + 0.04))
+            let bend = 0.35 * std.f32.sin(p.y * 31.0 + f.time * 1.3)
+            d -= 0.00115 * std.f32.sin(p.x * 58.0 + p.y * 44.0 + bend * 3.0 - f.time * 3.1)
+            d -= 0.00085 * std.f32.sin(p.y * 92.0 - p.x * 27.0 + bend * 2.0 + f.time * 4.3)
+            d -= 0.00040 * std.f32.sin(p.x * 171.0 + p.y * 60.0 + f.time * 6.7)
+            // The rings stay on the faces, so the outline keeps its shape.
+            let face = ui.clamp01(-logo2(p.x, p.y) / 0.014)
+            d -= 0.0015 * f.kick * face * std.f32.sin(q * 170.0 - f.time * 46.0)
+        }
+        for c in f.runs {
+            let e = p.sub(c)
+            let tail = ui.clamp01(e.y / 0.045)
+            let w = std.f32.sqrt(e.x * e.x + e.z * e.z + (e.y - 0.045 * tail) * (e.y - 0.045 * tail))
+            d = smin(d, w - 0.0068 * (1.0 - 0.66 * tail), 0.007)
+        }
+        for c in f.drips {
+            let ex = p.x - c.x; let ez = p.z - c.z
+            if ex * ex + ez * ez > 0.0009 { continue }
+            let h = ui.clamp01((c.y - p.y) / std.num.max<f32>(c.length, 0.001))
+            let ey = p.y - (c.y - c.length * h)
+            let w = std.f32.sqrt(ex * ex + ez * ez + ey * ey)
+            // Wide at the root, thin in the middle, round at the tip.
+            let root = (1.0 - h) * (1.0 - h) * (1.0 - h)
+            let bulb = h * h * h * h
+            d = smin(d, w - (c.stem + (0.0078 - c.stem) * root + (c.tip - c.stem) * bulb), 0.0055)
+            if c.fall > 0.0 {
+                let yy = (p.y - (c.y - c.length - c.fall)) * 0.84
+                d = std.num.min<f32>(d, std.f32.sqrt(ex * ex + ez * ez + yy * yy) - c.tip * 0.92)
+            }
+        }
+        d
+    }
+}
+
+/// Strength of the last hit, 1 on the beat and gone before the next one.
+pub fn kick(frame: u32) -> f32 {
+    std.f32.exp(-(frame % BEAT_FRAMES).to_f32() * 0.30)
+}
+
+pub fn hero_mesh(frame: u32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let t = frame.to_f32() / 30.0
+    let drips: Vec<Drip> = []
+    for i in 0u32..17u32 {
+        // Most hang from the foot, four from the upper lip of the notch.
+        let lip = i >= 13u32
+        let x = if lip { 0.038 + (i - 13u32).to_f32() * 0.016 + 0.006 * rnd(i, 21u32) }
+            else { -0.140 + i.to_f32() * 0.0228 + 0.010 * (rnd(i, 22u32) - 0.5) }
+        let y: f32 = if lip { 0.036 } else { -0.136 }
+        let begin = 0.15 + 1.6 * rnd(i, 23u32)
+        let age = std.num.max<f32>(t - begin, 0.0)
+        let most = (if lip { 0.022f32 } else { 0.040f32 }) + 0.085 * rnd(i, 24u32) * (if lip { 0.3f32 } else { 1.0f32 })
+        let length = most * (1.0 - std.f32.exp(-age * (0.55 + 0.5 * rnd(i, 25u32))))
+        // The tip lets go of a drop every now and then.
+        let period = 1.5 + 1.4 * rnd(i, 26u32)
+        let since = age - 1.1
+        let phase = if since > 0.0 { since - std.f32.floor(since / period) * period } else { 0.0 }
+        let fall = if since > 0.0 { 0.012 * phase + 1.25 * phase * phase } else { 0.0 }
+        let refill = if since > 0.0 { 0.72 + 0.28 * ui.clamp01(phase / period) } else { 0.72 + 0.28 * ui.clamp01(age / 1.1) }
+        if age > 0.0 {
+            drips.push(Drip {
+                x, y, z: 0.010 * (rnd(i, 27u32) - 0.35)
+                length, tip: (0.0046 + 0.0022 * rnd(i, 28u32)) * refill, stem: 0.0022 + 0.0012 * rnd(i, 29u32)
+                fall: if fall < 0.5 { fall } else { 0.0 }
+            })
+        }
+    }
+    let runs: Vec<bloodshot.V3> = []
+    for i in 0u32..11u32 {
+        let x = -0.105 + i.to_f32() * 0.021 + 0.008 * rnd(i, 31u32)
+        let y = 0.13 - (t * (0.030 + 0.045 * rnd(i, 32u32)) + 0.24 * rnd(i, 33u32))
+        // Only where the front face is under it.
+        if y > -0.13 && logo2(x, y) < -0.010 && logo2(x, y + 0.045) < -0.008 && logo2(x, y + 0.022) < -0.008 {
+            runs.push(v(x + 0.0025 * std.f32.sin(y * 80.0 + i.to_f32()), y, HALF_DEPTH - 0.0015))
+        }
+    }
+    let field = Hero { drips, runs, time: t, kick: kick(frame) }
+    let res = bloodshot.sdf_mesh_field(field, bloodshot.SdfGrid {
+        min: v(-0.176, -0.37, -0.034), max: v(0.176, 0.162, 0.034)
+        nx: 208u32, ny: 312u32, nz: 40u32, lipschitz: 1.7
+    })?
+    bloodshot.sdf_recompute_normals(mut res.mesh, field, 0.0007)
+    move res.mesh
+}

@@ -1,0 +1,167 @@
+/// The simulated takes. Each one runs once, and every film frame is saved as a
+/// mesh, so a render process only loads the frames it draws.
+namespace bloodshot.crawlee_blood
+
+pub const DROP_FRAMES: u32 = 66u32
+pub const POUR_FRAMES: u32 = 120u32
+pub const FALL_FRAMES: u32 = 30u32
+
+pub fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// The falling drop at the moment the simulation takes over: height, radius, speed.
+pub const DROP_Y: f32 = 0.0185
+pub const DROP_R: f32 = 0.0092
+pub const DROP_SPEED: f32 = 2.9
+pub const DROP_DT: f32 = 0.0011
+
+pub fn mesh_key(take: str, frame: u32) -> str { "$take-${frame}" }
+
+/// Blood with its real density and tension. The viscosity is its high-shear value.
+priv fn blood(origin: bloodshot.V3, nx: u32, ny: u32, nz: u32, dx: f32) -> bloodshot.LiquidConfig {
+    bloodshot.LiquidConfig {
+        origin, nx, ny, nz, dx
+        density: 1060.0, surface_tension: 0.058, viscosity: 0.0
+        flip_blend: 0.35, narrow_band_cells: 3.0, max_particles: 700_000
+        max_substeps: 24u32, pressure_tol: 1.0e-3, max_pressure_iters: 80u32
+        seed: 0xB100Du64
+    }
+}
+
+/// A drop hits a shallow pool. 1.1 ms of real time per film frame.
+priv fn drop_world() -> bloodshot.LiquidWorld {
+    let cfg = bloodshot.LiquidConfig {
+        walls: bloodshot.LiquidWalls { neg_x: true }
+        ..blood(v(-0.0935, 0.0, -0.0935), 110u32, 50u32, 110u32, 0.0017)
+    }
+    let w = bloodshot.LiquidWorld.new(cfg)
+    w.push_box(v(-0.0935, 0.0, -0.0935), v(0.0935, 0.0075, 0.0935), v(0.0, 0.0, 0.0))
+    // The drop falls a little unevenly around its axis. That breaks the rim into fingers.
+    let step: f32 = 0.00085
+    let n = (DROP_R / step).to_i64() + 1
+    for k in -n..(n + 1) {
+        for j in -n..(n + 1) {
+            for i in -n..(n + 1) {
+                let p = v(i.to_f32() * step, j.to_f32() * step, k.to_f32() * step)
+                if p.length() > DROP_R { continue }
+                let a = std.f32.atan2(p.z, p.x)
+                let wide = std.f32.sqrt(p.x * p.x + p.z * p.z) / DROP_R
+                let rough = wide * (0.24 * std.f32.sin(a * 13.0 + 0.6) + 0.14 * std.f32.sin(a * 7.0 + 2.1))
+                w.push_particle(bloodshot.ApicParticle {
+                    position: p.add(v(0.0, DROP_Y, 0.0)), velocity: v(0.0, -DROP_SPEED * (1.0 + rough), 0.0)
+                })
+            }
+        }
+    }
+    w
+}
+
+/// The mould: a slab with the logo cut into it. The fluid side is positive.
+pub const MOULD_TOP: f32 = 0.018
+pub const MOULD_FLOOR: f32 = 0.004
+pub fn mould(p: bloodshot.V3) -> f32 {
+    // The logo lies on the table with its top away from the camera.
+    let wall = -logo2(p.x, -p.z)
+    let cut = std.num.min<f32>(wall, p.y - MOULD_FLOOR)
+    std.num.max<f32>(cut, p.y - MOULD_TOP)
+}
+
+priv fn pour_world() -> bloodshot.LiquidWorld {
+    let cfg = bloodshot.LiquidConfig { ..blood(v(-0.17, 0.0, -0.16), 124u32, 62u32, 116u32, 0.00275) }
+    let w = bloodshot.LiquidWorld.new(cfg)
+    let _ = w.push_collider(bloodshot.LiquidCollider {
+        shape: .Sdf { sample: { p => mould(p) } }, friction: 0.12
+    })
+    w
+}
+
+/// The standing logo lets go and bursts on a bare floor. Liquid may leave at the sides.
+pub const FLOOR_Y: f32 = -0.19
+priv fn fall_world() -> bloodshot.LiquidWorld {
+    let dx: f32 = 0.005
+    let cfg = bloodshot.LiquidConfig {
+        walls: bloodshot.LiquidWalls { neg_x: false, pos_x: false, neg_z: false, pos_z: false }
+        ..blood(v(-0.40, FLOOR_Y, -0.27), 160u32, 74u32, 108u32, dx)
+    }
+    let w = bloodshot.LiquidWorld.new(cfg)
+    let step = dx * 0.5
+    for k in 0u32..14u32 {
+        let z = (k.to_f32() - 6.5) * step
+        for j in 0u32..126u32 {
+            let y = -0.155 + (j.to_f32() + 0.5) * step
+            for i in 0u32..136u32 {
+                let x = -0.17 + (i.to_f32() + 0.5) * step
+                if logo2(x, y) < 0.0 {
+                    // Thrown down, not dropped. The uneven push tears the sheet when it lands.
+                    let push = -1.9 - 0.5 * std.f32.sin(x * 74.0 + 0.4) - 0.3 * std.f32.sin(x * 171.0 + 1.9)
+                    w.push_particle(bloodshot.ApicParticle { position: v(x, y, z), velocity: v(0.0, push, 0.35 * std.f32.sin(x * 53.0)) })
+                }
+            }
+        }
+    }
+    w
+}
+
+priv fn save(
+    cache: bloodshot.AssetCache, world: bloodshot.LiquidWorld, take: str, frame: u32, voxel: f32,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bloodshot.Error } {
+    let parts = world.to_surface_particles(0.0)
+    let surf = bloodshot.surface_liquid_par(parts.view_of(), bloodshot.LiquidSurfaceOptions {
+        voxel_size: voxel, smooth_radius: voxel * 3.2, isolated_neighbors: 0u32, smooth_iters: 3u32
+    }, 0u32)?
+    cache.put_mesh(mesh_key(take, frame), surf.mesh)?
+    surf.mesh.indices.len() / 3
+}
+
+/// Save every `parts`-th frame of a take that needs no solver, from `part` on.
+pub fn sculpt(
+    cache: bloodshot.AssetCache, take: str, part: u32, parts: u32,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
+    let total = if take == "rush" { RUSH_FRAMES } else { HERO_FRAMES }
+    let f = part
+    while f < total {
+        let t0 = std.sys.Clock.now()
+        let mesh = if take == "rush" { rush_mesh(f)? } else { hero_mesh(f)? }
+        cache.put_mesh(mesh_key(take, f), mesh)?
+        std.sys.Stdio.eprintln("$take $f: ${(std.sys.Clock.now() - t0) / 1_000_000} ms, ${mesh.indices.len() / 3} triangles")
+        f += parts
+    }
+}
+
+/// Run one take and save its meshes. `limit` stops early, for timing.
+pub fn simulate(
+    cache: bloodshot.AssetCache, take: str, limit: u32,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
+    let (world, total, dt, voxel) = match take {
+        "drop" => (drop_world(), DROP_FRAMES, DROP_DT, 0.0011f32)
+        "pour" => (pour_world(), POUR_FRAMES, 0.0155f32, 0.0019f32)
+        "fall" => (fall_world(), FALL_FRAMES, 0.0062f32, 0.0028f32)
+        _ => fail bloodshot.err(bloodshot.ErrorKind.InvalidInput, "unknown take '$take'")
+    }
+    let frames = std.num.min<u32>(total, limit)
+    for f in 0u32..frames {
+        let t0 = std.sys.Clock.now()
+        if f > 0u32 {
+            if take == "pour" && f < 92u32 {
+                // Three streams start one beat apart.
+                let spots = [v(-0.055, 0.155, 0.085), v(0.085, 0.155, 0.100), v(0.0, 0.155, -0.060)]
+                for s in 0u32..3u32 {
+                    if f >= s * 15u32 {
+                        world.emit_jet(bloodshot.LiquidJet {
+                            origin: spots[s.to_u64()], radius: 0.0062, speed: 1.15, jitter: 0.2
+                        }, dt)
+                    }
+                }
+            }
+            let stats = world.step(dt)
+            if f % 10u32 == 1u32 {
+                std.sys.Stdio.eprintln("$take $f: ${stats.particle_count} particles, ${stats.substeps} substeps, ${stats.pressure_iters} iterations, ${stats.max_speed} m/s")
+            }
+        }
+        let t1 = std.sys.Clock.now()
+        let tris = save(cache, world, take, f, voxel)?
+        let t2 = std.sys.Clock.now()
+        if f % 10u32 == 1u32 {
+            std.sys.Stdio.eprintln("$take $f: step ${(t1 - t0) / 1_000_000} ms, surface ${(t2 - t1) / 1_000_000} ms, $tris triangles")
+        }
+    }
+}
