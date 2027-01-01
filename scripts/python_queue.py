@@ -27,7 +27,9 @@ async def populate():
     await queue.add_request(root + "list")
     await queue.add_request(Request.from_url(root + "1", label="DETAIL", user_data={"page": 1}))
     await queue.add_request(root + "2")
-    await queue.add_request(root + "3")
+    deeper = Request.from_url(root + "3")
+    deeper.crawl_depth = 2
+    await queue.add_request(deeper)
     await queue.mark_request_as_handled(await queue.fetch_next_request())
     retry = await queue.fetch_next_request()
     retry.retry_count += 1

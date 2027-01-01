@@ -195,6 +195,66 @@ test "a request file has Crawlee's fields, with the label in user_data" {
     }
 }
 
+/// The queue of a crawl: `a` at depth zero, then `b` at depth one with Crawlee's data and a label.
+priv fn queue_with_depth() -> crawlee.RequestQueue {
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("a")])
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(adds_b)
+    let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_requests: 1 })
+    let _ = crawler.run(mut context)
+    context.requests.clone()
+}
+
+priv fn adds_b(_request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    let child = keyed("b")
+    child.label = .Some("detail")
+    child.user_data = json(r#"{"__crawlee":{"state":6},"page":1}"#) ?? std.json.Value.Null
+    let _ = context.add_requests([child])
+    .Ok(())
+}
+
+/// The file name of `b`, which starts with the SHA-256 of the key like `FILE_OF_A`.
+priv const FILE_OF_B: str = "3e23e8160039594.json"
+
+test "the depth is Crawlee's crawlDepth, and a loaded request doesn't show it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let queue = queue_with_depth()
+        queue.save("storage")?
+        let seed = json(std.sys.Fs.read_text("$QUEUE/$FILE_OF_A")?)?
+        assert seed.get("user_data")? == json("{}")?
+        let child = json(std.sys.Fs.read_text("$QUEUE/$FILE_OF_B")?)?
+        assert child.get("user_data")? == json(r#"{"__crawlee":{"state":6,"crawlDepth":1},"label":"detail","page":1}"#)?
+        let loaded = crawlee.RequestQueue.load("storage")?
+        assert [entry.depth for entry in loaded.entries] == [0u64, 1]
+        assert loaded.fetch_next() == queue.fetch_next()
+
+        // As crawlee-python writes a request that has nothing else.
+        std.sys.write_text("$QUEUE/$FILE_OF_B", r#"{"unique_key":"b","url":"https://example.org/","user_data":{"__crawlee":{"crawlDepth":7}}}"#)?
+        let from_python = crawlee.RequestQueue.load("storage")?
+        assert from_python.entries[1].depth == 7
+        assert from_python.entries[1].request == keyed("b")
+        from_python.save("storage")?
+        let again = json(std.sys.Fs.read_text("$QUEUE/$FILE_OF_B")?)?
+        assert again.get("user_data")? == json(r#"{"__crawlee":{"crawlDepth":7}}"#)?
+    }
+}
+
+test "a depth that isn't a whole number is an error that names the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        queue_of(["a"]).save("storage")?
+        for depth in ["-1", "1.5", "null", r#""1""#] {
+            let user_data = "{\"__crawlee\":{\"crawlDepth\":$depth}}"
+            std.sys.write_text("$QUEUE/$FILE_OF_A", "{\"unique_key\":\"a\",\"url\":\"https://example.org/\",\"user_data\":$user_data}")?
+            let queue = try { let _ = crawlee.RequestQueue.load("storage")?; "" } catch {
+                crawlee.StorageError { path, reason } => "$path: $reason"
+                std.sys.IoError { .. } => "I/O error"
+            }
+            assert queue.starts_with("$QUEUE/$FILE_OF_A: user_data.__crawlee.crawlDepth")
+        }
+    }
+}
+
 /// Whether a queue with a good request and then this one can be saved. A refusal leaves no files.
 priv fn can_save(label: Option<str>, user_data: str) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
@@ -216,6 +276,9 @@ test "requests that would come back changed are refused before anything is writt
         // And here one of the two would be lost.
         assert !can_save(.Some("detail"), r#"{"label":"mine"}"#)?
         assert !can_save(.Some("detail"), r#"{"label":7}"#)?
+        // The queue keeps the depth there, so a handler can't.
+        assert !can_save(.None, r#"{"__crawlee":{"crawlDepth":1}}"#)?
+        assert !can_save(.None, r#"{"__crawlee":1}"#)?
     }
 }
 
@@ -516,6 +579,9 @@ test "load a queue written by crawlee-python 1.11.9" {
         assert queue.handled_count() == 1
         assert queue.pending_count() == 5
         assert !queue.add(crawlee.Request.new("https://example.org/list"))
+
+        // Page 3 was found two links away from the start.
+        for entry in queue.entries { assert entry.depth == if entry.request.url.ends_with("/3") { 2 } else { 0 } }
 
         // Front requests come first, then the interrupted page, the pending page and the retry.
         for page in ["newest", "first", "2", "3"] {

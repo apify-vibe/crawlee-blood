@@ -2,8 +2,9 @@
 /// crawlee-python, `src/crawlee/storage_clients/_file_system`: file names, snake_case metadata and
 /// two-space JSON are the same. A missing directory loads as an empty storage.
 ///
-/// Every file is written next to its target and then renamed, so a crash leaves the old file or
-/// the new one, never half of one.
+/// Every file is written next to its target and then renamed, so a crash of the program leaves the
+/// old file or the new one, never half of one. Nothing waits for the disk (`fsync`), so this doesn't
+/// cover a power cut or a crash of the operating system.
 namespace crawlee
 
 /// A file that isn't valid, or a value that Crawlee's format has no place for.
@@ -20,6 +21,9 @@ priv const QUEUE_STATE_PREFIX: str = "__RQ_STATE_"
 priv const JSON_TYPE: str = "application/json; charset=utf-8"
 priv const TEXT_TYPE: str = "text/plain; charset=utf-8"
 priv const NULL_TYPE: str = "application/x-none"
+/// Crawlee's own part of `user_data`, and the field in it for the depth of a request.
+priv const CRAWLEE_DATA: str = "__crawlee"
+priv const CRAWL_DEPTH: str = "crawlDepth"
 
 /// What the metadata files of all storages share. A key-value store has nothing else.
 @derive(std.Json)
@@ -61,7 +65,7 @@ priv struct Record {
 }
 
 /// Crawlee's own request file. Fields that `Request` doesn't have are written with their defaults
-/// and ignored when read. The label is part of `user_data`.
+/// and ignored when read. The label and the depth are part of `user_data`.
 @derive(std.Json)
 priv struct StoredRequest {
     unique_key: str
@@ -200,8 +204,18 @@ priv fn record_path(folder: str, key: str) -> str needs { std.sys.Fs } fails { s
     std.path.join(folder, name)
 }
 
+/// If the type of a record changes, its old metadata goes first. After a crash the record is then
+/// missing for a moment, and not text that is read as JSON.
 priv fn save_record(folder: str, key: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_record(record_path(folder, key)?, key, to_record(value))?
+    let path = record_path(folder, key)?
+    let record = to_record(value)
+    let metadata = "$path$RECORD_METADATA_SUFFIX"
+    if std.sys.Fs.exists(metadata)? {
+        let old: Option<RecordMetadata> = try read_json<RecordMetadata>(metadata)
+        let is_same = old is .Some(known) && known.content_type == record.content_type
+        if !is_same { std.sys.Fs.remove(metadata)? }
+    }
+    write_record(path, key, record)?
 }
 
 /// Metadata files and the order of a queue live in the same folder as the records.
@@ -245,7 +259,8 @@ priv fn read_record(path: str, content_type: str) -> Option<std.json.Value>
 // --- request queue ---
 
 /// Makes `request_queues/default` hold exactly these requests, one file each, and writes their order
-/// to the key-value store. Request files come first: a crash before the order is written loses none.
+/// to the key-value store. The handled requests come after all others, because one of them may have
+/// added the others, and the order comes last. So a crash in between loses no request.
 /// A request that the format can't hold fails before anything is written.
 pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
@@ -253,29 +268,38 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
 {
     let folder = queue_folder(storage_dir)
     for entry in queue.entries {
-        let _ = to_stored(entry.request, .None, request_path(folder, entry.request.unique_key))?
+        let _ = stored_entry(entry, .None, request_path(folder, entry.request.unique_key))?
     }
     let base = open_metadata(folder)?
-    let state = QueueState {}
     let saved: Set<str> = Set.new()
     for entry in queue.entries {
-        let key = entry.request.unique_key
-        let path = request_path(folder, key)
-        let handled_at: Option<str> = match entry.state {
-            .Handled => {
-                state.handled_requests.push(key.clone())
-                .Some(first_handled_at(path)?)
-            }
+        let path = request_path(folder, entry.request.unique_key)
+        if entry.state != .Handled { write_json(path, stored_entry(entry, .None, path)?)? }
+        let _ = saved.insert(path)
+    }
+    for entry in queue.entries {
+        if entry.state != .Handled { continue }
+        let path = request_path(folder, entry.request.unique_key)
+        let handled_at = first_handled_at(path)?
+        write_json(path, stored_entry(entry, .Some(handled_at), path)?)?
+    }
+    let is_waiting = Vec.filled<bool>(queue.entries.len(), false)
+    for position in 0..queue.pending.len() {
+        if queue.pending.get(position) is .Some(entry) { is_waiting[entry] = true }
+    }
+    let state = QueueState {}
+    for index in 0..queue.entries.len() {
+        let key = queue.entries[index].request.unique_key
+        match queue.entries[index].state {
+            .Handled => state.handled_requests.push(key.clone())
             .InProgress => {
                 // It was fetched before everything that still waits, so it goes first again.
                 state.in_progress_requests.push(key.clone())
                 add_to_order(mut state, key)
-                .None
             }
-            .Pending => .None
+            // A running crawl took it from the front because of its limits, and puts it back there.
+            .Pending => if !is_waiting[index] { add_to_order(mut state, key) }
         }
-        write_json(path, to_stored(entry.request, move handled_at, path)?)?
-        let _ = saved.insert(path)
     }
     for position in 0..queue.pending.len() {
         if queue.pending.get(position) is .Some(entry) {
@@ -300,17 +324,19 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
 }
 
 /// Handled requests stay handled. All others wait again in their old order, also those that were in
-/// progress. Requests without a known position come last.
+/// progress. Requests without a known position come last. Each keeps its depth, which is zero if the
+/// file has none.
 pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     let queue = RequestQueue.new()
     let folder = queue_folder(storage_dir)
-    let waiting: Vec<Request> = []
+    let waiting: Vec<(Request, u64)> = []
     for path in request_files(folder)? {
         let stored = read_json<StoredRequest>(path)?
+        let depth = take_depth(mut stored, path)?
         let request = from_stored(stored)
         if stored.handled_at is .None {
-            waiting.push(request)
-        } else if queue.add(request.clone()) {
+            waiting.push((request, depth))
+        } else if add_at_depth(mut queue, request.clone(), depth) {
             // Nothing else waits yet, so this fetches the request that was just added.
             let _ = queue.fetch_next()
             let handled = try queue.mark_handled(request)
@@ -318,8 +344,8 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
         }
     }
     let order = load_order(storage_dir)?
-    waiting.sort_by_key { request => order.get_cloned_str(request.unique_key) ?? (2, 0) }
-    for request in move waiting { let _ = queue.add(move request) }
+    waiting.sort_by_key { item => order.get_cloned_str(item.0.unique_key) ?? (2, 0) }
+    for (request, depth) in move waiting { let _ = add_at_depth(mut queue, move request, depth) }
     queue
 }
 
@@ -373,6 +399,12 @@ priv fn first_handled_at(path: str) -> str needs { std.sys.Fs, std.sys.Clock } f
     read_json<StoredRequest>(path)?.handled_at ?? timestamp()
 }
 
+priv fn stored_entry(entry: QueuedRequest, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
+    let stored = to_stored(entry.request, move handled_at, path)?
+    put_depth(mut stored, entry.depth, path)?
+    stored
+}
+
 /// The file keeps the label in `user_data.label`. A request that has its own text there, or both,
 /// would come back changed, so it is refused.
 priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> StoredRequest fails { StorageError } {
@@ -424,6 +456,59 @@ priv fn from_stored(stored: StoredRequest) -> Request {
         user_data: user_data.finish()
         retry_count: stored.retry_count
     }
+}
+
+/// Adds the depth to `user_data.__crawlee`, where Crawlee keeps it. Like Crawlee, it leaves out zero.
+/// A request that has its own value there would come back changed, so it is refused.
+priv fn put_depth(mut stored: StoredRequest, depth: u64, path: str) fails { StorageError } {
+    let crawlee_data = std.json.object()
+    if stored.user_data.get_view(CRAWLEE_DATA) is .Some(data) {
+        let .Object { keys, values } = data else {
+            fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${stored.unique_key} isn't a JSON object" }
+        }
+        for index in 0..keys.len() {
+            if keys[index] == CRAWL_DEPTH {
+                fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${stored.unique_key} has a $CRAWL_DEPTH of its own" }
+            }
+            crawlee_data.push(keys[index], values[index])
+        }
+    }
+    if depth == 0 { return }
+    crawlee_data.push(CRAWL_DEPTH, std.json.Value.from_u64(depth))
+    stored.user_data = with_crawlee_data(stored.user_data, crawlee_data.finish())
+}
+
+/// Takes the depth out again, so that a loaded request is the one that was saved.
+priv fn take_depth(mut stored: StoredRequest, path: str) -> u64 fails { StorageError } {
+    let crawlee_data = std.json.object()
+    let depth: Option<u64> = .None
+    if stored.user_data.get_view(CRAWLEE_DATA) is .Some(data) && data is .Object { keys, values } {
+        for index in 0..keys.len() {
+            if keys[index] != CRAWL_DEPTH {
+                crawlee_data.push(keys[index], values[index])
+                continue
+            }
+            depth = values[index].as_u64()
+            if depth is .None {
+                fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$CRAWL_DEPTH isn't a whole number" }
+            }
+        }
+    }
+    let .Some(found) = depth else { return 0 }
+    stored.user_data = with_crawlee_data(stored.user_data, crawlee_data.finish())
+    found
+}
+
+/// `user_data` with this as its `__crawlee`, or without one if that is empty.
+priv fn with_crawlee_data(user_data: std.json.Value, crawlee_data: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if crawlee_data.len() > 0 { out.push(CRAWLEE_DATA, crawlee_data) }
+    if user_data is .Object { keys, values } {
+        for index in 0..keys.len() {
+            if keys[index] != CRAWLEE_DATA { out.push(keys[index], values[index]) }
+        }
+    }
+    out.finish()
 }
 
 // --- files ---

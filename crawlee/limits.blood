@@ -47,12 +47,14 @@ priv fn defer_interrupted(mut limits: RunLimits, mut context: Context, request: 
 priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
     limits.deferred.reverse()
     for index in limits.deferred { context.requests.pending.push_front(index) }
+    limits.deferred = []
     context.child_depth = .Some(0)
     context.queued_retries = 0
 }
 
 /// Keep the depth on the queue entry so retry handlers and failed handlers
-/// inherit it too, without changing the public Request or its JSON format.
+/// inherit it too, without changing the public Request or its JSON format. A
+/// saved queue has the depth in the request files.
 priv fn prepare_children(mut context: Context, request: Request, max_depth: u64) {
     let .Some(index) = context.requests.entry_by_key.get_cloned_str(request.unique_key) else { assert false; return }
     let depth = context.requests.entries[index].depth
