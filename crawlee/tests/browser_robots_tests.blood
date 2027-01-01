@@ -1,0 +1,206 @@
+namespace crawlee.tests
+
+priv fn browser_site(listener: std.os.Fd, policy: str, other: str, checked: bool = true) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let request = head.to_str() ?? ""
+        let words = request.split(" ")
+        if words.len() < 2 { continue }
+        let path = words[1].clone()
+        if path == "/stop" {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "done"))?
+            break
+        }
+        if path == "/robots.txt" {
+            std.sys.Net.send(peer, policy)?
+        } else {
+            let body = "<link rel=icon href='data:,'><body><script>document.body.textContent='rendered $path'</script>"
+            let response = match path {
+                "/blocked-hop" => "HTTP/1.1 302 Found\r\nLocation: $other/hidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "/go" => "HTTP/1.1 302 Found\r\nLocation: $other/allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                _ => http_reply("200 OK", "text/html", body)
+            }
+            let _ = try std.sys.Net.send(peer, response)
+        }
+        if path == "/favicon.ico" { continue }
+        if checked && !std.text.ascii_lower_str(request).contains("\r\nuser-agent: crawleeblood\r\n") {
+            hits.push("unexpected user agent")
+        }
+        hits.push(move path)
+    }
+    hits
+}
+
+priv fn save_browser_page(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    context.push_data(std.json.Value.Str(text.clone()))
+    if text == "rendered /visit" {
+        let _ = context.add_requests([crawlee.Request.new("${request.url}/child")])
+    }
+    .Ok(())
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "browser robots checks seeds, discoveries and cross-origin redirects before fetching" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move second)
+        let a = "http://127.0.0.1:${std.sys.Net.local_port(first)?}"
+        let b = "http://127.0.0.1:${std.sys.Net.local_port(second)?}"
+        let rules = "User-agent: CrawleeBlood\nDisallow: /seed\nDisallow: /visit/child\nDisallow: /allowed\n"
+        let other = "User-agent: *\nDisallow: /hidden\n"
+        let context = crawlee.Context.new()
+        let paths = ["/seed", "/blocked-hop", "/visit", "/go"]
+        let _ = context.add_requests([crawlee.Request.new("$a$path") for path in paths])
+        let crawler = crawlee.BrowserCrawler.new(save_browser_page)
+        crawler.disable_chromium_sandbox = true
+        crawler.respect_robots_txt = true
+        crawler.robots_client = LOCAL
+        crawler.on_failed(note_failure)
+        scope {
+            let origin = fork { browser_site(first, http_reply("200 OK", "text/plain", rules), b)? }
+            let target = fork { browser_site(second, http_reply("200 OK", "text/plain", other), a)? }
+            let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
+            let stop_a = try crawlee.fetch("$a/stop", 2000, LOCAL)
+            let stop_b = try crawlee.fetch("$b/stop", 2000, LOCAL)
+            let first_hits = origin.join()
+            let redirected = target.join()?
+            let hits = first_hits?
+            let _ = stop_a?
+            let _ = stop_b?
+            let assert .Some(result) = run
+            let stats = result.stats
+            assert stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 3 }
+            assert recorded(context) == ["rendered /visit", "rendered /allowed"]
+            assert hits == ["/robots.txt", "/blocked-hop", "/visit", "/go"]
+            assert redirected == ["/robots.txt", "/allowed"]
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "browser robots is opt-in and retries a dropped lookup before caching a denial" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let policy = http_reply("503 Service Unavailable", "text/plain", "later")
+        let crawler = crawlee.BrowserCrawler.new(save_browser_page)
+        crawler.disable_chromium_sandbox = true
+        crawler.on_failed(note_failure)
+        crawler.robots_client = LOCAL
+        for enabled in [false, true] {
+            crawler.respect_robots_txt = enabled
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new("$site/a"), crawlee.Request.new("$site/b")])
+            scope {
+                let server = fork {
+                    if enabled {
+                        // Two dropped connections exhaust pkg/http's internal GET retry.
+                        serve_robots_site(listener, policy, 2)?
+                    } else { browser_site(listener, policy, site, false)? }
+                }
+                let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                let assert .Some(result) = run
+                if enabled {
+                    assert hits == ["/robots.txt", "/robots.txt", "/robots.txt"]
+                    assert result.stats == crawlee.CrawlStats { requests_skipped: 2, retries: 1 }
+                    assert recorded(context).is_empty()
+                } else {
+                    assert hits == ["/a", "/b"]
+                    assert result.stats == crawlee.CrawlStats { requests_finished: 2 }
+                    assert recorded(context) == ["rendered /a", "rendered /b"]
+                }
+            }
+        }
+    }
+}
+
+priv fn provisional_browser_page(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    context.store.set("latest", std.json.Value.Str(text.clone()))
+    assert context.add_requests([keyed("discard")]) == 1
+    assert crawler_with(visit).run(mut context) == crawlee.CrawlStats {}
+    // Writes the request key to the dataset before returning Skipped or Critical.
+    browser_stop(request, text, mut context)
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "browser robots rolls back skipped and interrupted writes before resuming once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let policy = http_reply("200 OK", "text/plain", "User-agent: *\nDisallow: /denied\n")
+        let context = crawlee.Context.new()
+        context.store.set("latest", std.json.Value.Str("before"))
+        let _ = context.add_requests([crawlee.Request.with_key("$site/$key", key) for key in ["denied", "skip", "stop-now", "later"]])
+        let crawler = crawlee.BrowserCrawler.new(provisional_browser_page)
+        crawler.disable_chromium_sandbox = true
+        crawler.respect_robots_txt = true
+        crawler.robots_client = LOCAL
+        crawler.on_failed(note_failure)
+        scope {
+            let server = fork { browser_site(listener, policy, site)? }
+            let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
+            let done = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = done?
+            let assert .Some(result) = run
+            assert hits == ["/robots.txt", "/skip", "/stop-now"]
+            assert result.stats == crawlee.CrawlStats { requests_skipped: 2, critical_error: .Some("stop now") }
+        }
+        assert recorded(context).is_empty()
+        assert context.store.get("latest") == .Some(std.json.Value.Str("before"))
+        assert crawler_with(visit).run(mut context) == crawlee.CrawlStats { requests_finished: 2 }
+        assert recorded(context) == ["stop-now", "later"]
+        assert context.add_requests([keyed("discard")]) == 1
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "browser robots postpones long 429 responses and checks the policy again next run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/a")])
+        let crawler = crawlee.BrowserCrawler.new(save_browser_page, crawlee.CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.respect_robots_txt = true
+        crawler.robots_client = LOCAL
+        for limited in [true, false] {
+            let policy = if limited { limited_reply("3600") } else { http_reply("404 Not Found", "text/plain", "") }
+            scope {
+                let server = fork { browser_site(listener, policy, site)? }
+                let run: Option<crawlee.BrowserRun> = try crawler.run(mut context)
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                let assert .Some(result) = run
+                if limited {
+                    assert hits == ["/robots.txt"]
+                    assert result.stats == crawlee.CrawlStats { requests_postponed: 1 }
+                } else {
+                    assert hits == ["/robots.txt", "/a"]
+                    assert result.stats == crawlee.CrawlStats { requests_finished: 1 }
+                    assert recorded(context) == ["rendered /a"]
+                }
+            }
+        }
+    }
+}

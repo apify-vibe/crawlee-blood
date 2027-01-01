@@ -1,0 +1,19 @@
+namespace crawlee
+
+priv fn unexpected_visit(_request: Request, _text: str, mut _context: Context) -> Result<(), RouteError> {
+    .Err(.Critical { message: "Visited a page inside another handler" })
+}
+
+test "browser robots and unchecked runs refuse an active transaction before launching Chromium" {
+    provide { std.sys.Host } {
+        let context = Context.new()
+        let crawler = BrowserCrawler.new(unexpected_visit)
+        let start = begin_writes(mut context)
+        for enabled in [true, false] {
+            crawler.respect_robots_txt = enabled
+            let result = crawler.run(mut context)?
+            assert result.pid == 0 && result.stats == CrawlStats {}
+        }
+        end_writes(mut context, start, .Ok(()))
+    }
+}

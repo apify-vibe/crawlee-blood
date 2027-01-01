@@ -1,0 +1,72 @@
+namespace crawlee
+
+/// The origin cache lasts one run. The decision is for one navigation,
+/// including redirects that Chromium would otherwise follow on its own.
+priv struct BrowserPolicies {
+    config: HttpCrawlerOptions = HttpCrawlerOptions {}
+    cache: Map<str, CachedRobots> = Map.new()
+    frame: str = ""
+    decision: Result<bool, RouteError> = .Ok(true)
+    extra_ns: u64 = 0
+    command: i64 = 10
+}
+
+priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    let url = http.parse_url(address) catch {
+        _ => fail RouteError.Permanent { message: "Invalid HTTP URL" }
+    }
+    provide { std.sys.Dns.Live, http.DnsLookup } {
+        check_policy(url, policies.config, mut policies.cache)?
+    }
+}
+
+priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    // Same-document navigations need not emit a network event.
+    if !document_allowed(address, mut policies)? { return .None }
+    policies.decision = .Ok(true)
+    policies.extra_ns = 0
+    let page = try render_page(port, address, mut policies)
+    match policies.decision {
+        .Err(error) => fail error.clone()
+        .Ok(false) => return .None
+        .Ok(true) => ()
+    }
+    match move page {
+        .Ok(text) => .Some(text)
+        .Err(error) => fail RouteError.HandlerFailed { message: error.message.clone() }
+    }
+}
+
+/// Check the actual URL Chromium will fetch. A denied child frame doesn't
+/// change the outcome of its parent. Subresources aren't crawl requests.
+priv fn resume_document(mut socket: http.WsConn, deadline: u64, params: std.json.Value, mut policies: BrowserPolicies)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    let url = cdp_field(cdp_field(params, "request"), "url").as_str() ?? ""
+    let frame = cdp_field(params, "frameId").as_str() ?? ""
+    let id = cdp_field(params, "requestId").as_str() ?? ""
+    let start = std.sys.Clock.now()
+    let decision = try document_allowed(url, mut policies)
+    // Each policy lookup has its own HTTP timeout.
+    policies.extra_ns += std.sys.Clock.now() - start
+    let reply = std.json.object()
+    reply.push("requestId", std.json.Value.Str(id))
+    let method = "Fetch.continueRequest"
+    if !(decision is .Ok(true)) {
+        if frame == policies.frame { policies.decision = decision.clone() }
+        method = "Fetch.failRequest"
+        reply.push("errorReason", std.json.Value.Str("BlockedByClient"))
+    }
+    policies.command += 1
+    let payload = cdp_command(policies.command, method, reply.finish().encode())?
+    socket.send_text(payload, deadline + policies.extra_ns) catch {
+        err => fail CdpError { message: "$method send failed: $err" }
+    }
+}

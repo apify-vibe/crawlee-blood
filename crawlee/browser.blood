@@ -6,13 +6,18 @@ pub struct BrowserCrawler {
     priv handler: fn(Request, str, mut Context) -> Result<(), RouteError>
     priv options: CrawlerOptions
     priv on_failure: FailureHandlers = FailureHandlers {}
+    /// Check HTTP(S) documents against CrawleeBlood rules before each hop.
+    pub respect_robots_txt: bool = false
+    /// Permissions for fetching robots.txt. These do not sandbox Chromium.
+    pub robots_client: http.ClientFetchConfig = http.ClientFetchConfig {}
     /// Only for trusted local fixtures in a locked-down, offline container.
     pub disable_chromium_sandbox: bool = false
 }
 
 pub struct BrowserRun {
     pub stats: CrawlStats
-    /// The PID has already been reaped by the time run returns.
+    /// The PID has already been reaped by the time run returns. Zero if a
+    /// nested run on the same context was declined before launching Chromium.
     pub pid: u32
 }
 
@@ -59,6 +64,7 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
 {
+    if context.store.recording { return BrowserRun { stats: CrawlStats {}, pid: 0 } }
     let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
     let profile = "/tmp/crawlee-chromium-$owner-$nonce"
     std.sys.Fs.create_dir_mode(profile, 0o700)?
@@ -77,6 +83,10 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
     // Abort terminates the entire process group and reaps the leader, including on startup failure.
     defer std.sys.IoChild.abort(move child)
     let port = devtools_port(profile, mut child)?
+    if crawler.respect_robots_txt {
+        let checked = crawl_browser(crawler, port, mut context)
+        return BrowserRun { stats: checked, pid: child.pid() }
+    }
     let handler = crawler.handler
     let stats = crawl(mut context, crawler.options, crawler.on_failure) { request, inner =>
         match try rendered_text(port, request.url) {
@@ -85,4 +95,40 @@ pub fn BrowserCrawler.run(crawler: BrowserCrawler, mut context: Context) -> Brow
         }
     }
     BrowserRun { stats, pid: child.pid() }
+}
+
+/// Only policy lookups can pause the host on a 429. Chromium doesn't report
+/// the page's HTTP status to the crawler.
+priv fn crawl_browser(crawler: BrowserCrawler, port: u16, mut context: Context) -> CrawlStats
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let config = HttpCrawlerOptions { respect_robots_txt: true, client: crawler.robots_client }
+    let policies = BrowserPolicies { config }
+    let pacer = new_pacer(0, config.max_rate_limit_ms)
+    pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
+    let stats = CrawlStats {}
+    let handler = crawler.handler
+    while next_request(mut pacer, mut context) is .Some(request) {
+        let page = try checked_text(port, request.url, mut policies)
+        if page is .Err(.RateLimited { retry_after_ms, .. }) {
+            refuse(mut pacer, request, retry_after_ms)
+            continue
+        }
+        accept(mut pacer, request.url)
+        prepare_children(mut context, request, crawler.options.max_depth)
+        let outcome = match move page {
+            .Ok(.None) => Result<(), RouteError>.Err(.Skipped { message: "Disallowed by robots.txt" })
+            .Ok(.Some(text)) => {
+                let start = begin_writes(mut context)
+                let result = handler(request, text, mut context).clone()
+                end_writes(mut context, start, result)
+                result
+            }
+            .Err(error) => Result<(), RouteError>.Err(error)
+        }
+        finish_attempt(mut context, mut stats, mut pacer.limits, crawler.options.max_request_retries, crawler.on_failure, request, outcome)
+        if stats.critical_error is .Some(_) { break }
+    }
+    stats.requests_postponed = return_to_queue(mut pacer, mut context)
+    stats
 }

@@ -32,8 +32,8 @@ pub struct CrawlStats {
     /// Requests excluded by crawl policy, without retries or a failed handler.
     pub requests_skipped: u64 = 0
     pub retries: u64 = 0
-    /// Requests that are still in the queue because their host answered 429 for too long. Another
-    /// `run` tries them again. Only `HttpCrawler` gives up on a host.
+    /// Requests left queued after a prolonged 429 on an HTTP page or a robots.txt lookup.
+    /// Another `run` tries them again.
     pub requests_postponed: u64 = 0
 }
 

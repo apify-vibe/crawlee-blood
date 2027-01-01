@@ -141,17 +141,24 @@ visits up to 50 distinct request keys across the seeds and their direct links.
 
 ### Respect robots.txt
 
-Set `respect_robots_txt: true` in `HttpCrawlerOptions` to check seeds,
-discovered links and each redirect target. The crawler sends `CrawleeBlood`
+Set `respect_robots_txt: true` in `HttpCrawlerOptions` or set
+`crawler.respect_robots_txt = true` on a `BrowserCrawler`. Both default
+to off. The crawler checks seeds, queued links, and each redirect target
+before fetching the document. It sends `CrawleeBlood`
 as its user agent and uses matching groups or the `*` fallback. The longest
 matching path rule wins, with `Allow` breaking ties. The cache lasts for
 one run, up to 24 hours per origin (scheme, host and port).
 
 If the robots file returns 404 or another 4xx except 429, the crawl proceeds.
-On 5xx, the crawler skips that origin. A 429 pauses the host, as for a page.
+On 5xx, the crawler skips that origin. A 429 on robots.txt pauses the host.
 A network failure during the lookup uses the page's normal retries and failure
 callback. Skipped requests count toward `requests_skipped` and trigger no handlers or retries.
-The option defaults to off and applies only to `HttpCrawler`.
+
+With checks enabled, `BrowserCrawler` accepts HTTP and HTTPS documents.
+`crawler.robots_client` controls access to robots.txt and defaults to public
+HTTPS. Chromium handles page requests separately. The check covers document
+navigation while DevTools is attached. It doesn't filter images, scripts,
+or later background traffic. Use trusted URLs and an isolated browser.
 
 ## Limits
 
