@@ -69,8 +69,8 @@ The crawler library itself needs neither package.
   requests stay in the queue and the crawl ends without them. Both go by the host
   of the queued URL, also if it redirects elsewhere.
 - Datasets, key-value stores, and request queues run in memory. Call `save` and
-  `load` explicitly. Use a dedicated storage directory because saving replaces
-  the previous dataset and queue files.
+  `load` explicitly, or [crawl with checkpoints](#continue-after-a-crash). Use a
+  dedicated storage directory because saving replaces the previous dataset and queue files.
 
 ### Send a request or stream a download
 
@@ -128,6 +128,30 @@ You can also return `Skipped` or `Critical` from `on_retry`. Both bypass
 `on_failed`. Other errors from `on_retry` end the request and go to `on_failed`.
 If you match every variant, add the three new cases. `CrawlStats` and
 `BrowserRun` now own the error message, so they no longer implement `Copy`.
+
+### Continue after a crash
+
+```blood
+let context = crawlee.Context.load("storage")?
+let _ = context.add_requests([crawlee.Request.new("https://example.org/")])
+let options = crawlee.CheckpointOptions { storage_dir: "storage" }
+let stats = crawler.run_with_checkpoints(mut context, options)?
+```
+
+This saves the crawl when it starts, every 60 seconds (`interval_ms`) and when
+it ends, also after a critical error. After a crash, run the same program again.
+It goes on from the last checkpoint and ignores start URLs that it already knows.
+
+- Requests handled since that checkpoint run again, including POST and PATCH.
+- If the program stopped while saving, some rows can appear twice. None are lost.
+  A power cut or a crash of the operating system isn't covered.
+- Each checkpoint rewrites all files. Choose a longer interval for large crawls.
+- `max_requests`, the statistics and the pauses of hosts start anew with each run.
+
+`BasicCrawler` and `HttpCrawler` have `run_with_checkpoints`. For `HttpCrawler` it
+takes the concurrency as its last argument, and `run_autoscaled_with_checkpoints`
+adjusts it to the load. `BrowserCrawler` has no checkpoints. Call `context.save`
+after its run.
 
 ### Limit a crawl
 
@@ -230,7 +254,7 @@ connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
 This port lacks session pools, proxies, sitemaps,
-adaptive crawling, and automatic crawl recovery.
+and adaptive crawling.
 See the [comparison with Crawlee for Rust](docs/gaps.md) for priorities and estimates.
 
 ## Local crawl benchmarks
