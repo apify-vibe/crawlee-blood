@@ -1,0 +1,11 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Pages",
+    "properties": {
+        "dataset": {
+            "type": "string",
+            "title": "Pages",
+            "template": "{{links.apiDefaultDatasetUrl}}/items"
+        }
+    }
+}

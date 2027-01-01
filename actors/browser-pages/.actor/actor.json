@@ -1,0 +1,16 @@
+{
+    "actorSpecification": 1,
+    "name": "crawlee-blood-browser-pages",
+    "title": "BLOOD Browser Page Text",
+    "description": "Crawl public HTTPS pages and use Chromium to extract text from simplified HTML snapshots without running page scripts.",
+    "version": "0.1",
+    "meta": {
+        "generatedBy": "Codex GPT-6"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "./Dockerfile"
+}

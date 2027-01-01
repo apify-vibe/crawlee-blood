@@ -24,6 +24,20 @@ priv fn note_failure(request: crawlee.Request, _error: crawlee.RouteError, mut c
     if request.label is .None { context.store.set("failedStart", .Bool(true)) }
 }
 
+priv fn page_title(page: crawlee.Page) -> str {
+    for element in page.document.select("head > title") ?? [] {
+        let text = page.document.text(element)
+        if !text.trim().is_empty() { return text.trim().clone() }
+    }
+    for selector in ["head > meta[property='og:title' i]", "head > meta[name='twitter:title' i]"] {
+        for element in page.document.select(selector) ?? [] {
+            let content = page.document.attribute(element, "content") ?? ""
+            if !content.trim().is_empty() { return content.trim().clone() }
+        }
+    }
+    ""
+}
+
 priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
     let page = context.page
     if page.status >= 400 && page.status < 500 {
@@ -32,8 +46,7 @@ priv fn collect(_request: crawlee.Request, mut context: crawlee.HttpContext) -> 
     if page.status < 200 || page.status >= 300 {
         return .Err(crawlee.RouteError.HandlerFailed { message: "Page returned HTTP ${page.status}" })
     }
-    let titles = page.document.select("head > title") ?? []
-    let title = if titles.is_empty() { "" } else { page.document.text(titles[0]) }
+    let title = page_title(page)
     let headings = page.document.select("h1") ?? []
     let heading = if headings.is_empty() { "" } else { page.document.text(headings[0]) }
     let row = std.json.object()

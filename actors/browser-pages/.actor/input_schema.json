@@ -1,0 +1,46 @@
+{
+    "title": "Pages to crawl",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "startUrls": {
+            "title": "Start URLs",
+            "type": "array",
+            "description": "Supply 1 to 10 public HTTPS page URLs.",
+            "editor": "requestListSources",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "title": "Page URL",
+                        "description": "A public HTTPS page to visit.",
+                        "type": "string",
+                        "pattern": "^https://"
+                    }
+                },
+                "required": [
+                    "url"
+                ]
+            },
+            "prefill": [
+                {
+                    "url": "https://example.com/"
+                }
+            ]
+        },
+        "maxRequests": {
+            "title": "Maximum requests",
+            "type": "integer",
+            "description": "Limit the number of distinct start URLs and same-host links to fetch.",
+            "minimum": 1,
+            "maximum": 10,
+            "prefill": 1
+        }
+    },
+    "required": [
+        "startUrls",
+        "maxRequests"
+    ]
+}

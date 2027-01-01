@@ -1,0 +1,44 @@
+{
+    "actorSpecification": 1,
+    "fields": {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "description": "Final URL."
+            },
+            "text": {
+                "type": "string",
+                "description": "Text after Chromium lays out the simplified page."
+            }
+        },
+        "required": [
+            "url",
+            "text"
+        ]
+    },
+    "views": {
+        "overview": {
+            "title": "Pages",
+            "transformation": {
+                "fields": [
+                    "url",
+                    "text"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "url": {
+                        "label": "Final URL",
+                        "format": "link"
+                    },
+                    "text": {
+                        "label": "Rendered text",
+                        "format": "text"
+                    }
+                }
+            }
+        }
+    }
+}

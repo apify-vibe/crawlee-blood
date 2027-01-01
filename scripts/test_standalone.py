@@ -39,6 +39,30 @@ class HttpTests(unittest.TestCase):
             result, rows = self.run_actor(data, loopback)
         return result, site, origin, rows
 
+    def test_page_title_prefers_nonblank_head_text_then_metadata(self):
+        cases = [
+            # The blog's server HTML includes both a Docusaurus title and Open Graph metadata.
+            (b'<title data-rh=true>Blog &amp; guides</title><meta property=og:title content="Card">', "Blog & guides"),
+            (b'<title> </title><title>Page</title><meta property=og:title content="Card">', "Page"),
+            (b'<title>\n</title><meta name=twitter:title content="Tweet">'
+             b'<meta property=og:title content=" Blog &amp; news ">', "Blog & news"),
+            (b'<meta property=og:title content=" "><meta name=twitter:title content="Card">', "Card"),
+            (b'<meta property=og:title content="Blog">', "Blog"),
+            (b'<script>document.title = "Dynamic"</script>', ""),
+        ]
+        site = Site(len(cases))
+        for i, (head, _) in enumerate(cases):
+            site.pages[f"/p/{i}"] = (
+                b"<!doctype html><head>" + head + b"</head><body>"
+                b"<svg><title>Icon</title></svg><h1>Heading</h1></body>"
+            )
+        with serve(site) as origin:
+            starts = [{"url": origin + path} for path in site.pages]
+            result, rows = self.run_actor({"startUrls": starts, "maxRequests": len(cases)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row["title"] for row in rows], [title for _, title in cases])
+        self.assertEqual([row["heading"] for row in rows], ["Heading"] * len(cases))
+
     def test_dead_link_is_permanent_and_only_failed_seeds_fail_the_run(self):
         for start_bad in (False, True):
             site = Site(1)

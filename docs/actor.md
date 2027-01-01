@@ -9,7 +9,7 @@ The [example](../examples/actor.blood) accepts the following input in
 
 The Actor accepts 1 to 100 individual public HTTPS URLs. It visits only the
 start URLs, removes duplicate requests by URL without the fragment, and
-extracts the first `head > title` from static HTML. Each successful page adds one
+extracts the title from static HTML. Each successful page adds one
 object to the default dataset. For example, a page titled “Example Domain”
 would produce this row.
 
@@ -17,10 +17,14 @@ would produce this row.
 {"url": "https://example.com/", "title": "Example Domain"}
 ```
 
-The URL reflects redirects. If the head has no title, the Actor saves an
-empty string even when the page contains an SVG icon with a title. When
-a page fails, the Actor saves successful rows and returns a nonzero exit
-code. A storage error stops the run. Repeating a run appends new rows,
+Both HTTP Actors use the first nonblank `head > title`. If none exists,
+they check `og:title` and then `twitter:title` metadata in the head.
+They trim surrounding whitespace and save an empty string if all three
+are missing or blank. They ignore SVG icon titles and don't run JavaScript.
+
+The URL reflects redirects. When a page fails, the Actor saves
+successful rows and returns a nonzero exit code. A storage error stops
+the run. Repeating a run appends new rows,
 including rows for URLs seen in previous runs.
 
 The root Actor is named `crawlee-blood-example`. It logs each start URL
@@ -32,7 +36,7 @@ metadata. Keep private values out of URL paths and dataset rows.
 
 Each directory has its own `.actor/`, workspace, lockfile, and upload filter.
 Use that directory as the build context. From the repository root, run
-`scripts/test-actors.sh` to build the three images and test them offline.
+`scripts/test-actors.sh` to build the four images and test them offline.
 Only the builds need network access for dependencies.
 
 ### [HTTP link crawler](../actors/http/.actor/main.blood)
@@ -65,6 +69,30 @@ Chromium runs the cart's JavaScript. The Actor reads the rendered body
 and saves `{"summary":"Total: 750 cents"}`. Chromium's sandbox is disabled
 for this built-in page. The Actor accepts only bounded integers for the
 calculation. Keep external URLs, scripts, and HTML out of this example.
+
+### [Browser page text](../actors/browser-pages/.actor/main.blood)
+
+```json
+{"startUrls":[{"url":"https://example.com/"}],"maxRequests":1}
+```
+
+Supply 1 to 10 public HTTPS URLs. `maxRequests` limits the crawl to 1 to 10
+distinct requests across the start URLs and links on the original host.
+`HttpCrawler` checks robots.txt, rejects private destinations on each hop
+and waits at least 500 ms between request starts on a host.
+
+`BrowserCrawler` uses Chromium to lay out simplified copies of the pages.
+It saves the final `url` and rendered `text` for each successful request.
+The Actor rejects decoded pages larger than 1 MiB. It saves successful
+rows before reporting failed or postponed requests with a nonzero exit
+code. It also fails if it has no pages to render.
+
+Chromium runs without its sandbox. It opens only a built-in renderer that
+parses the downloaded HTML in an inert template. The renderer copies text
+and selected structural elements into the document, dropping attributes.
+It skips hidden elements and never runs page scripts or loads external
+resources. Pages that need JavaScript or stylesheets may have missing
+or extra text. Use this experimental example only in an isolated container.
 
 ### [Queue receipt](../actors/storage/.actor/main.blood)
 
