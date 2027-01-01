@@ -59,6 +59,21 @@ test "a batch never holds two requests to one host, however long it takes to fil
     }
 }
 
+test "the request limit counts dispatches and leaves delayed work for the next run" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["http://a.test/1", "http://a.test/2", "http://b.test/1", "http://b.test/2"])
+        let pacer = new_pacer(5000, DAY_MS)
+        pacer.limits = RunLimits { remaining: 2 }
+        assert next_at(mut pacer, mut context) == "http://a.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://b.test/1 at 0"
+        assert next_at(mut pacer, mut context) == "nothing at 0"
+        assert return_to_queue(mut pacer, mut context) == 0
+        let again = new_pacer(0, DAY_MS)
+        assert next_at(mut again, mut context) == "http://a.test/2 at 0"
+        assert next_at(mut again, mut context) == "http://b.test/2 at 0"
+    }
+}
+
 test "without a delay the order is the queue's" {
     provide { std.sys.Clock.Test } {
         let context = queued(["http://a.test/1", "http://b.test/1", "http://a.test/2"])

@@ -16,6 +16,7 @@ priv enum RequestState {
 priv struct QueuedRequest {
     request: Request
     state: RequestState
+    depth: u64
 }
 
 /// Requests in first-in, first-out order, each `unique_key` once. Handled requests stay known, so
@@ -34,10 +35,14 @@ pub fn RequestQueue.new() -> RequestQueue {
 
 /// Adds a request to the end. Returns `false` if its `unique_key` is already known.
 pub fn RequestQueue.add(mut queue: RequestQueue, move request: Request) -> bool {
+    add_at_depth(mut queue, move request, 0)
+}
+
+priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64) -> bool {
     if queue.entry_by_key.contains_str(request.unique_key) { return false }
     let entry = queue.entries.len()
     queue.entry_by_key.insert(request.unique_key.clone(), entry)
-    queue.entries.push(QueuedRequest { request, state: .Pending })
+    queue.entries.push(QueuedRequest { request, state: .Pending, depth })
     queue.pending.push_back(entry)
     true
 }
@@ -59,7 +64,8 @@ pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fail
 /// Puts a fetched request back at the end, with its changes, such as a higher `retry_count`.
 pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fails { NotInProgress } {
     let entry = entry_in_progress(queue, request.unique_key)?
-    queue.entries[entry] = QueuedRequest { request, state: .Pending }
+    queue.entries[entry].request = request
+    queue.entries[entry].state = .Pending
     queue.pending.push_back(entry)
 }
 

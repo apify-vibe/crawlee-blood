@@ -1,0 +1,82 @@
+namespace crawlee.tests
+
+priv fn limited_crawler(max_requests: u64, max_depth: u64, robots: bool = false) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_and_follow)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        max_requests, max_depth, respect_robots_txt: robots,
+        max_request_retries: 1, timeout_ms: 2000, client: LOCAL
+    })
+}
+
+@timeout(ms: 20000)
+test "request limit stops before a partial batch overflows and retries use their own slots" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let paths = ["/flaky", "/broken", "/data", "/missing", "/page/0"]
+            let crawl = crawl_site(limited_crawler(3, 5), paths, concurrency)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 1, retries: 2 }
+            crawl.hits.sort()
+            assert crawl.hits == ["/broken", "/broken", "/data", "/flaky", "/flaky"]
+            let none = crawl_site(limited_crawler(0, 5, true), paths, concurrency)?
+            assert none.hits.is_empty() && none.stats == crawlee.CrawlStats {}
+            let paused = crawl_site(limited_crawler(1, 0), ["/limited", "/data"], concurrency)?
+            assert paused.hits == ["/limited", "/limited"]
+            assert paused.stats == crawlee.CrawlStats { requests_finished: 1 }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "depth limit counts from seeds, with redirects and robots lookups staying on the same level" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for concurrency in [1u64, 4] {
+            let seed = crawl_site(limited_crawler(1, 0, true), ["/old"], concurrency)?
+            assert seed.hits == ["/robots.txt", "/old", "/page/7"]
+            assert seed.stats == crawlee.CrawlStats { requests_finished: 1 }
+            let crawl = crawl_site(limited_crawler(100, 2), ["/page/0"], concurrency)?
+            assert recorded(crawl.context) == ["200 Page 0", "200 Page 1", "200 Page 2", "200 Page 3"]
+            crawl.hits.sort()
+            assert crawl.hits == ["/page/0", "/page/1", "/page/2", "/page/3"]
+        }
+    }
+}
+
+priv fn limited_basic(max_requests: u64, max_depth: u64) -> crawlee.BasicCrawler {
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(follows_links)
+    crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_requests, max_depth })
+}
+
+test "limits leave pending work for later runs, preserve depth and reset external seeds" {
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("home")])
+    assert limited_basic(1, 2).run(mut context).requests_finished == 1
+    assert context.add_requests([keyed("seed")]) == 1
+    assert limited_basic(4, 0).run(mut context).requests_finished == 1
+    assert recorded(context) == ["home", "seed"]
+    assert limited_basic(2, 1).run(mut context).requests_finished == 2
+    assert recorded(context) == ["home", "seed", "a", "b"]
+    assert limited_basic(5, 5).run(mut context).requests_finished == 0
+}
+
+priv fn retry_child(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.unique_key == "home" {
+        assert context.add_requests([keyed("child")]) == 1
+    } else {
+        if request.retry_count == 0 { return .Err(.HandlerFailed { message: "retry" }) }
+        assert context.add_requests([keyed("grandchild")]) == 0
+    }
+    .Ok(())
+}
+
+test "a retry retains its depth and a later external seed starts at zero" {
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(retry_child)
+    let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 1, max_requests: 2 })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([keyed("home")])
+    assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+    assert context.add_requests([keyed("grandchild")]) == 1
+    assert limited_basic(1, 0).run(mut context).requests_finished == 1
+}

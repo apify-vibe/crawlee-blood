@@ -3,6 +3,10 @@ namespace crawlee
 /// What a crawl reads and writes. Handlers get it with every request.
 pub struct Context {
     priv requests: RequestQueue
+    /// External seeds start at zero. None blocks additions at the depth limit.
+    priv child_depth: Option<u64> = .Some(0)
+    /// With a request cap, stop searching the FIFO once no retry is waiting.
+    priv queued_retries: u64 = 0
     pub dataset: Dataset
     pub store: KeyValueStore
 }
@@ -11,6 +15,10 @@ pub struct Context {
 pub struct CrawlerOptions {
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
+    /// Distinct requests dispatched per run. Retries keep their original slot.
+    pub max_requests: u64 = u64.MAX
+    /// Seeds are at depth zero. Each handler adds requests one level deeper.
+    pub max_depth: u64 = u64.MAX
 }
 
 /// The result of one `run`.
@@ -56,9 +64,10 @@ pub fn Context.new() -> Context {
 
 /// Queues requests and returns how many were new. Known keys are skipped, handled ones too.
 pub fn Context.add_requests(mut context: Context, move requests: Vec<Request>) -> u64 {
+    let .Some(depth) = context.child_depth else { return 0 }
     let added: u64 = 0
     for request in move requests {
-        if context.requests.add(move request) { added += 1 }
+        if add_at_depth(mut context.requests, move request, depth) { added += 1 }
     }
     added
 }
@@ -83,7 +92,7 @@ pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request,
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
-/// Crawls until the queue in `context` is finished, including the requests that handlers add.
+/// Crawls queued requests and handler additions within this run's limits.
 pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats {
     crawl(mut context, crawler.options, crawler.on_failure) { request, inner =>
         try crawler.router.dispatch(request, mut inner)
@@ -98,10 +107,14 @@ priv fn crawl(
     handle: (Request, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats {
     let stats = CrawlStats {}
-    while context.requests.fetch_next() is .Some(request) {
+    let limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
+    while next_candidate(mut limits, mut context) is .Some(request) {
+        count_dispatch(mut limits, request)
+        prepare_children(mut context, request, options.max_depth)
         let outcome = handle(request, mut context)
         finish_attempt(mut context, mut stats, options, on_failure, request, outcome)
     }
+    restore_pending(mut limits, mut context)
     stats
 }
 
@@ -129,6 +142,7 @@ priv fn finish_attempt(
                 .Ok(next) => {
                     let reclaimed = try context.requests.reclaim(next.clone())
                     assert reclaimed is .Ok(_)
+                    if options.max_requests != u64.MAX { context.queued_retries += 1 }
                     stats.retries += 1
                 }
                 .Err(last_error) => {

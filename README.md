@@ -63,6 +63,21 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
   `load` explicitly. Use a dedicated storage directory because saving replaces
   the previous dataset and queue files.
 
+### Limit a crawl
+
+Set `max_requests` and `max_depth` in `HttpCrawlerOptions` or, for
+`BasicCrawler` and `BrowserCrawler`, in `CrawlerOptions`. Both default
+to unlimited. For example, `HttpCrawlerOptions { max_requests: 50, max_depth: 1 }`
+visits up to 50 distinct request keys across the seeds and their direct links.
+
+- `max_requests` counts a key at dispatch, even if it fails or robots.txt
+  blocks it. Retries, redirects and robots lookups cost no extra slots.
+  Zero dispatches nothing. Pending requests stay in the context for the
+  next run, which gets a fresh budget.
+- Seeds start at depth zero. Each request a handler adds, including through
+  `enqueue_links`, is one level deeper. At the limit the handler still runs,
+  but additions return zero. Set `max_depth: 0` to visit only seeds.
+
 ### Respect robots.txt
 
 Set `respect_robots_txt: true` in `HttpCrawlerOptions` to check seeds,

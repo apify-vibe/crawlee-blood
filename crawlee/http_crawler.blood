@@ -22,6 +22,10 @@ pub struct HttpContext {
 pub struct HttpCrawlerOptions {
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
+    /// Distinct queued requests per run, including failed and skipped requests.
+    pub max_requests: u64 = u64.MAX
+    /// Zero visits only seeds. Redirects and retries stay at the same depth.
+    pub max_depth: u64 = u64.MAX
     /// Counts for each redirect hop, see `fetch`.
     pub timeout_ms: u64 = 30_000
     pub max_redirects: u32 = 10
@@ -56,6 +60,7 @@ pub fn HttpContext.push_data(mut context: HttpContext, move item: std.json.Value
 /// Queues the page's links that stay on the same host, as Crawlee does by default, and returns how
 /// many were new. The requests get `label`.
 pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = .None) -> u64 {
+    if context.crawl.child_depth is .None { return 0 }
     let requests: Vec<Request> = []
     let links = context.page.document.links(context.page.url) ?? []
     for link in links {
@@ -82,7 +87,7 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
 
-/// Crawls until the queue in `context` is finished. Timeouts, lost connections, server errors (5xx)
+/// Crawls within the configured limits. Timeouts, lost connections, server errors (5xx)
 /// and a status that means blocked (401 or 403) are retried. Errors that stay, such as an invalid
 /// URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
 /// see `RouteError.RateLimited`. Handlers see every other status, 404 too.
@@ -93,10 +98,12 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
         provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1) }
     }
     let pacer = new_pacer(crawler.options.same_domain_delay_ms, crawler.options.max_rate_limit_ms)
+    pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
     while next_request(mut pacer, mut context) is .Some(request) {
         note_start(mut pacer, request.url, std.sys.Clock.now())
         let loaded = try load_page(request.url, crawler.options)
+        prepare_children(mut context, request, crawler.options.max_depth)
         let outcome = dispatch_page(crawler, request, mut context, move loaded)
         if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
             refuse(mut pacer, request, retry_after_ms)
@@ -118,7 +125,11 @@ priv fn settle(
     outcome: Result<(), RouteError>,
 ) {
     accept(mut pacer, request.url)
-    let options = CrawlerOptions { max_request_retries: crawler.options.max_request_retries }
+    let options = CrawlerOptions {
+        max_request_retries: crawler.options.max_request_retries,
+        max_requests: crawler.options.max_requests,
+        max_depth: crawler.options.max_depth
+    }
     finish_attempt(mut context, mut stats, options, crawler.on_failure, request, outcome)
 }
 
@@ -139,6 +150,7 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
     let policies: Map<str, CachedRobots> = Map.new()
     let limit = if concurrency > 64 { 64u64 } else { concurrency }
     let pacer = new_pacer(config.same_domain_delay_ms, config.max_rate_limit_ms)
+    pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     let stats = CrawlStats {}
     while next_request(mut pacer, mut context) is .Some(first) {
         let batch: Vec<Request> = [first]
@@ -149,9 +161,7 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
         let attempts = if config.respect_robots_txt {
             checked_pages(batch, config, mut policies)
         } else {
-            std.tasks.for_n_bounded<Attempt>(batch.len(), limit) { i =>
-                Attempt { started: std.sys.Clock.now(), loaded: .Some(try load_page(batch[i].url, config)) }
-            }
+            unchecked_pages(batch, config)
         }
         let i: u64 = 0
         let refused: Vec<(u64, Option<u64>)> = []
@@ -160,6 +170,7 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
             note_start(mut pacer, batch[i].url, started)
             match move loaded {
                 .Some(page) => {
+                    prepare_children(mut context, batch[i], config.max_depth)
                     let outcome = dispatch_page(crawler, batch[i], mut context, move page)
                     if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
                         refused.push((i, retry_after_ms))
@@ -180,6 +191,14 @@ priv fn run_batches(crawler: HttpCrawler, mut context: Context, concurrency: u64
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
     stats
+}
+
+priv fn unchecked_pages(batch: [Request], config: HttpCrawlerOptions) -> Vec<Attempt>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    std.tasks.for_n_bounded<Attempt>(batch.len(), batch.len()) { i =>
+        Attempt { started: std.sys.Clock.now(), loaded: .Some(try load_page(batch[i].url, config)) }
+    }
 }
 
 /// What came of one request in a batch.

@@ -31,6 +31,7 @@ priv struct Host {
 
 /// Hands out the requests of a queue, each when its host may be asked again.
 priv struct Pacer {
+    limits: RunLimits = RunLimits {}
     delay_ns: u64
     max_refusal_ns: u64
     hosts: Vec<Host> = []
@@ -66,9 +67,15 @@ priv fn next_request(mut pacer: Pacer, mut context: Context) -> Option<Request> 
 /// The next request that may go out now. Those of other hosts pass the ones that have to wait. With a
 /// delay the host gives out no other request until `note_start`.
 priv fn take_turn(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sys.Clock } {
+    let turn = choose_request(mut pacer, mut context)
+    if turn is .Go(request) { count_dispatch(mut pacer.limits, request) }
+    turn
+}
+
+priv fn choose_request(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sys.Clock } {
     // Without a delay and before the first 429 there is nothing to look up.
     if pacer.delay_ns == 0 && pacer.hosts.is_empty() {
-        return match context.requests.fetch_next() {
+        return match next_candidate(mut pacer.limits, mut context) {
             .Some(request) => .Go(request)
             .None => .Done
         }
@@ -76,6 +83,17 @@ priv fn take_turn(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sy
     let now = std.sys.Clock.now()
     let first: Option<u64> = .None
     for i in 0..pacer.hosts.len() {
+        // A delayed request can lose the last slot to another host. Keep it
+        // pending for the next run without making this one sleep for it.
+        if pacer.limits.remaining == 0 && !pacer.hosts[i].given_up {
+            while pacer.hosts[i].waiting.get(0) is .Some(request) {
+                if can_dispatch(pacer.limits, request) { break }
+                let .Some(index) = context.requests.entry_by_key.get_cloned_str(request.unique_key) else { assert false; break }
+                context.requests.entries[index].state = .Pending
+                pacer.limits.deferred.push(index)
+                let _ = pacer.hosts[i].waiting.pop_front()
+            }
+        }
         if !pacer.hosts[i].waiting.is_empty() { first = earlier_host(pacer, first, i) }
     }
     if first is .Some(i) {
@@ -86,7 +104,7 @@ priv fn take_turn(mut pacer: Pacer, mut context: Context) -> Turn needs { std.sy
             }
         }
     }
-    while context.requests.fetch_next() is .Some(request) {
+    while next_candidate(mut pacer.limits, mut context) is .Some(request) {
         let i = host_index(mut pacer, request.url)
         if !pacer.hosts[i].given_up && opens_at(pacer.hosts[i]) <= now {
             if pacer.delay_ns > 0 { pacer.hosts[i].delay_until = NOT_STARTED }
@@ -172,6 +190,7 @@ priv fn accept(mut pacer: Pacer, url: str) {
 
 /// Puts the requests of given up hosts back into the queue, for a later run, and returns how many.
 priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
+    restore_pending(mut pacer.limits, mut context)
     let returned: u64 = 0
     for i in 0..pacer.hosts.len() {
         while pacer.hosts[i].waiting.pop_front() is .Some(request) {

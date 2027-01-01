@@ -1,0 +1,52 @@
+namespace crawlee
+
+/// A run counts keys at dispatch. A request held for a host delay has no
+/// slot yet. Retry attempts share the first attempt's slot, even in a batch.
+priv struct RunLimits {
+    remaining: u64 = u64.MAX
+    max_depth: u64 = u64.MAX
+    admitted: Map<str, bool> = Map.new()
+    deferred: Vec<u64> = []
+}
+
+priv fn can_dispatch(limits: RunLimits, request: Request) -> bool {
+    limits.remaining > 0 || limits.admitted.contains_str(request.unique_key)
+}
+
+priv fn count_dispatch(mut limits: RunLimits, request: Request) {
+    if limits.remaining == u64.MAX || limits.admitted.contains_str(request.unique_key) { return }
+    limits.admitted.insert(request.unique_key.clone(), true)
+    limits.remaining -= 1
+}
+
+/// Leave over-budget requests pending while looking for an admitted retry.
+/// A later run may also use a shallower limit than the one that queued a link.
+priv fn next_candidate(mut limits: RunLimits, mut context: Context) -> Option<Request> {
+    if limits.remaining == 0 && context.queued_retries == 0 { return .None }
+    if limits.remaining == u64.MAX && limits.max_depth == u64.MAX { return context.requests.fetch_next() }
+    while context.requests.pending.get(0) is .Some(index) {
+        let retry = limits.admitted.contains_str(context.requests.entries[index].request.unique_key)
+        if context.requests.entries[index].depth <= limits.max_depth && (limits.remaining > 0 || retry) {
+            if retry { context.queued_retries -= 1 }
+            return context.requests.fetch_next()
+        }
+        let _ = context.requests.pending.pop_front()
+        limits.deferred.push(index)
+    }
+    .None
+}
+
+priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
+    limits.deferred.reverse()
+    for index in limits.deferred { context.requests.pending.push_front(index) }
+    context.child_depth = .Some(0)
+    context.queued_retries = 0
+}
+
+/// Keep the depth on the queue entry so retry handlers and failed handlers
+/// inherit it too, without changing the public Request or its JSON format.
+priv fn prepare_children(mut context: Context, request: Request, max_depth: u64) {
+    let .Some(index) = context.requests.entry_by_key.get_cloned_str(request.unique_key) else { assert false; return }
+    let depth = context.requests.entries[index].depth
+    context.child_depth = if depth < max_depth { .Some(depth + 1) } else { .None }
+}
