@@ -1,0 +1,162 @@
+namespace example
+
+@derive(std.Json)
+priv struct Start {
+    url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Input {
+    start_urls: Vec<Start>
+    max_requests: u64
+}
+
+priv layer LoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" { return [host.clone()] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+// Chromium may have no sandbox in a container. Give it only a fixed document.
+// Parse downloaded bytes in an inert template. Never insert the template or
+// copy a URL, script, style, event handler or other attribute into the page.
+priv const RENDER: str = r#"
+const template = document.createElement('template');
+template.innerHTML = new TextDecoder().decode(Uint8Array.from(atob(snapshot), c => c.charCodeAt(0)));
+const keep = new Set('article aside blockquote br code dd details div dl dt em footer h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section span strong summary table tbody td tfoot th thead tr ul'.split(' '));
+const skip = new Set('head title script style template noscript iframe object embed svg math'.split(' '));
+function render(parent, container) {
+    for (const child of parent.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+            container.append(child.data);
+            continue;
+        }
+        if (child.nodeType !== Node.ELEMENT_NODE || skip.has(child.localName) || child.hasAttribute('hidden')) continue;
+        const style = child.getAttribute('style') || '';
+        if (/(^|;)\s*(display\s*:\s*none|visibility\s*:\s*hidden)\s*(!important\s*)?(;|$)/i.test(style)) continue;
+        let target = container;
+        if (keep.has(child.localName)) {
+            target = document.createElement(child.localName);
+            container.append(target);
+        }
+        render(child, target);
+    }
+}
+render(template.content, document.body);
+const output = document.createElement('pre');
+output.textContent = JSON.stringify({text: document.body.innerText});
+document.body.replaceChildren(output);
+"#
+
+priv fn snapshot_url(source: [u8]) -> str {
+    let encoded = std.enc.base64_str(source, .Standard)
+    let policy = "default-src 'none'; script-src 'nonce-cmVuZGVy'; base-uri 'none'; form-action 'none'"
+    let page: [u8] = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"$policy\"><body><script nonce=\"cmVuZGVy\">const snapshot='$encoded';$RENDER</script>"
+    let data = std.enc.base64_str(page, .Standard)
+    "data:text/html;charset=utf-8;base64,$data"
+}
+
+priv fn collect(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    let result = std.json.Value.parse(text) ?? std.json.Value.Null
+    let value = result.get("text") ?? std.json.Value.Null
+    if value.as_str() is .None { return .Err(.Permanent { message: "Chromium could not render this page" }) }
+    let row = std.json.object()
+    row.push("url", request.user_data.clone())
+    row.push("text", value)
+    context.push_data(row.finish())
+    .Ok(())
+}
+
+priv fn snapshot(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let page = context.page
+    if page.status < 200 || page.status >= 300 || page.body.len() > 1_048_576 {
+        return .Err(.Permanent { message: "Expected a successful page up to 1 MiB" })
+    }
+    let row = std.json.object()
+    row.push("url", .Str(page.url.clone()))
+    row.push("key", .Str(request.unique_key.clone()))
+    row.push("body", .Str(page.body.clone()))
+    context.push_data(row.finish())
+    let _ = context.enqueue_links(.Some("link"))
+    .Ok(())
+}
+
+priv fn run(actor: apify_sdk.Actor, local_test: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let raw = actor.get_input()?
+    let input = std.json.decode<Input>(raw.encode()) catch {
+        _ => fail apify_client.ActorError { message: "Expected startUrls with a url per entry and maxRequests" }
+    }
+    if input.start_urls.is_empty() || input.start_urls.len() > 10 || input.max_requests == 0 || input.max_requests > 10 {
+        fail apify_client.ActorError { message: "Supply 1 to 10 start URLs and maxRequests between 1 and 10" }
+    }
+    let fetch = crawlee.Context.new()
+    for start in input.start_urls {
+        let url = std.url.parse(start.url) catch {
+            _ => fail apify_client.ActorError { message: "Invalid start URL" }
+        }
+        let allowed = if local_test { url.scheme == "http" && url.host == "127.0.0.1" } else { url.scheme == "https" }
+        if !allowed || !url.userinfo.is_empty() { fail apify_client.ActorError { message: "Disallowed start URL" } }
+        let _ = fetch.add_requests([crawlee.Request.new(url.text)])
+    }
+    // Keep document and redirect checks in the HTTP transport. Fixture mode
+    // permits only loopback requests and never follows redirects.
+    let options = crawlee.HttpCrawlerOptions {
+        max_requests: input.max_requests
+        max_request_retries: 0
+        respect_robots_txt: true
+        same_domain_delay_ms: 500
+        max_rate_limit_ms: 30_000
+    }
+    if local_test {
+        options.client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        options.max_redirects = 0
+    }
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(snapshot)
+    let crawler = crawlee.HttpCrawler.new(move router, options)
+    let stats = if local_test {
+        provide { LoopbackLookup } { crawler.run(mut fetch) }
+    } else { crawler.run(mut fetch) }
+    let browser = crawlee.Context.new()
+    for page in fetch.dataset.get_data() {
+        let body = page.get("body") ?? std.json.Value.Null
+        let key = page.get("key") ?? std.json.Value.Null
+        let request = crawlee.Request.with_key(snapshot_url(body.as_str() ?? ""), key.as_str() ?? "")
+        request.user_data = page.get("url") ?? std.json.Value.Null
+        let _ = browser.add_requests([move request])
+    }
+    if stats.requests_finished == 0 { fail apify_client.ActorError { message: "No pages to render" } }
+    let chromium = crawlee.BrowserCrawler.new(collect, crawlee.CrawlerOptions { max_request_retries: 0 })
+    chromium.disable_chromium_sandbox = true
+    let result = chromium.run(mut browser) catch {
+        _ => fail apify_client.ActorError { message: "Could not launch Chromium" }
+    }
+    let rows = browser.dataset.get_data()
+    for row in rows { actor.push_data(row)? }
+    std.sys.Stdio.write_out("Items saved: ${rows.len()}\n") ?? ()
+    if stats.requests_failed != 0 || stats.requests_postponed != 0 || result.stats.requests_finished != stats.requests_finished {
+        fail apify_client.ActorError { message: "Some pages failed or were postponed" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let .Ok(actor) = try apify_sdk.Actor.init() else {
+            std.sys.Stdio.eprintln("Invalid Actor environment")
+            return 1
+        }
+        let local_test = !actor.is_at_home() && (std.os.env("APIFY_TEST_LOOPBACK") ?? "") == "1"
+        let outcome = try run(actor, local_test)
+        actor.exit()
+        if outcome is .Err(error) {
+            std.sys.Stdio.eprintln(error.message)
+            return 1
+        }
+        0
+    }
+}

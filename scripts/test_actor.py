@@ -67,6 +67,16 @@ class LocalActorTests(unittest.TestCase):
                 self.assertEqual(site.hits, Counter(paths))
                 site.reset()
 
+    def test_blank_title_uses_head_metadata(self):
+        site = Site(2)
+        site.pages["/p/0"] = b'<title> </title><meta data-rh=true property=og:title content="Blog &amp; guides">'
+        site.pages["/p/1"] = b'<meta name=twitter:title content="Card"><body><svg><title>Icon</title></svg>'
+        with serve(site) as origin:
+            starts = [{"url": origin + path} for path in site.pages]
+            self.input.write_text(json.dumps({"startUrls": starts}))
+            self.assertEqual(self.run_actor(), 0)
+            self.assert_rows([dict(starts[0], title="Blog & guides"), dict(starts[1], title="Card")])
+
     def test_cli_input_key_and_svg_title_without_page_title(self):
         site = Site(1)
         site.pages["/p/0"] = b"<html><body><svg><title>Cart icon</title></svg></body></html>"

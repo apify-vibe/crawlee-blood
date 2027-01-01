@@ -31,4 +31,8 @@ BROWSER
             ' test "$tests"
     fi
 done
+echo "== browser-pages Actor"
+project="actors/browser-pages"
+image=$("$engine" build -q --target tests -f "$project/.actor/Dockerfile" "$project")
+"${run[@]}" -v "$PWD/scripts/test_browser_pages.py:/test.py:ro" "$image" python3 -B /test.py
 echo 'OK: standalone Actors'
