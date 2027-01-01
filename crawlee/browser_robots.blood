@@ -12,19 +12,19 @@ priv struct BrowserPolicies {
 }
 
 priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
     let url = http.parse_url(address) catch {
         _ => fail RouteError.Permanent { message: "Invalid HTTP URL" }
     }
-    provide { std.sys.Dns.Live, http.DnsLookup } {
+    provide { http.DnsLookup } {
         check_policy(url, policies.config, mut policies.cache)?
     }
 }
 
 priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies) -> Option<str>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
     // Same-document navigations need not emit a network event.
@@ -46,7 +46,7 @@ priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies) -> 
 /// Check the actual URL Chromium will fetch. A denied child frame doesn't
 /// change the outcome of its parent. Subresources aren't crawl requests.
 priv fn resume_document(mut socket: http.WsConn, deadline: u64, params: std.json.Value, mut policies: BrowserPolicies)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
     fails { CdpError }
 {
     let url = cdp_field(cdp_field(params, "request"), "url").as_str() ?? ""
