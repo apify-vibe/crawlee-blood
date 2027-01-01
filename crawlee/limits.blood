@@ -7,6 +7,8 @@ priv struct RunLimits {
     max_depth: u64 = u64.MAX
     admitted: Map<str, bool> = Map.new()
     deferred: Vec<u64> = []
+    /// Keep 429s from earlier runs in FIFO order behind ready work and fresh seeds.
+    postponed: std.VecDeque<u64> = std.VecDeque.new()
 }
 
 priv fn can_dispatch(limits: RunLimits, request: Request) -> bool {
@@ -23,15 +25,30 @@ priv fn count_dispatch(mut limits: RunLimits, request: Request) {
 /// A later run may also use a shallower limit than the one that queued a link.
 priv fn next_candidate(mut limits: RunLimits, mut context: Context) -> Option<Request> {
     if limits.remaining == 0 && context.queued_retries == 0 { return .None }
-    if limits.remaining == u64.MAX && limits.max_depth == u64.MAX { return context.requests.fetch_next() }
+    if limits.remaining > 0 && context.requests.order == .ListFirst && context.requests.handoff is .Some(_) {
+        offer_seed(mut context.requests)
+    }
+    if limits.remaining == u64.MAX && limits.max_depth == u64.MAX && context.requests.handoff is .None { return context.requests.fetch_next() }
     while context.requests.pending.get(0) is .Some(index) {
         let retry = limits.admitted.contains_str(context.requests.entries[index].request.unique_key)
         if context.requests.entries[index].depth <= limits.max_depth && (limits.remaining > 0 || retry) {
+            if context.requests.handoff is .Some(_) && context.requests.entries[index].postponed {
+                let _ = context.requests.pending.pop_front()
+                limits.postponed.push_back(index)
+                continue
+            }
             if retry { context.queued_retries -= 1 }
             return context.requests.fetch_next()
         }
         let _ = context.requests.pending.pop_front()
         limits.deferred.push(index)
+    }
+    if limits.remaining > 0 && context.requests.handoff is .Some(_) {
+        if context.requests.order == .QueueFirst { offer_seed(mut context.requests) }
+        if context.requests.pending.is_empty() && limits.postponed.pop_front() is .Some(index) {
+            context.requests.pending.push_back(index)
+        }
+        return context.requests.fetch_next()
     }
     .None
 }
@@ -45,6 +62,7 @@ priv fn defer_interrupted(mut limits: RunLimits, mut context: Context, request: 
 }
 
 priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
+    while limits.postponed.pop_front() is .Some(index) { context.requests.pending.push_back(index) }
     limits.deferred.reverse()
     for index in limits.deferred { context.requests.pending.push_front(index) }
     limits.deferred = []

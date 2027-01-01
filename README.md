@@ -453,13 +453,31 @@ from `job.list.cursor()`.
 ```blood
 let seeds = crawlee.RequestList.new([crawlee.Request.new(url) for url in urls])?
 let job = crawlee.RequestManagerTandem.new(move seeds)
-let _ = job.refill(100)
 job.save("storage")?
-let stats = crawler.run(mut job.context)
+let stats = job.run(.ListFirst) { ctx => crawler.run(mut ctx) }
 job.save("storage")?
 ```
 
-Call `refill(100)` before each run to top up to 100 waiting seeds. Links
+Use `.ListFirst` to take a fresh seed before queued work, or `.QueueFirst`
+to visit eligible links and retries before the next seed. In both modes,
+fresh seeds and ready queue entries take priority over requests postponed
+after HTTP 429 on a previous run.
+
+The crawler draws from the list during the run, including when you call
+`crawler.run_concurrent(mut ctx, 4)` in the same closure. Pass the supplied
+context directly to the crawler. A link to a pending seed counts as a
+duplicate. The seed keeps its label, data, and depth zero.
+
+When a host has a delay, the crawler can scan the entire list for another
+host that is ready. This can leave `job.list.pending_count()` at zero even
+when `max_requests` is small. The queue keeps the seeds that still need a turn.
+
+The queue owns every dispatched seed and its retries. In queue-first mode,
+if a retry hook changes a seed's data, that retry goes to the front.
+For repeated URLs, give each request a distinct key with `Request.with_key`.
+
+For manual batches, call `job.refill(100)` and `crawler.run(mut job.context)`
+instead. This tops up to 100 waiting seeds before each run. Links
 and requests postponed after HTTP 429 do not use these slots. The queue
 tries fresh seeds before postponed work. If a link matches a seed already
 in the list, the queue uses the seed's data, label, and depth zero. A later
@@ -482,8 +500,10 @@ Save between runs to a directory dedicated to this job. The tandem saves
 the crawl through `Context.save`, then atomically replaces `request_list.json`
 with the cursor, transferred keys, pending seeds, and stream status.
 After a crash following a checkpoint, an older list can offer a seed again.
-The queue ignores any key it already knows. Loading fails if a transferred
-key is missing from the queue.
+The queue ignores any key it already knows. Its metadata records which
+requests a 429 postponed. That record takes precedence over an older list,
+even when the queue has cleared the last postponement. Loading fails if a
+transferred key is missing from the queue.
 
 Use a JSON object for `user_data`. Set labels through `Request.label` and
 leave `user_data.__crawlee.crawlDepth` to the queue. An invalid seed raises

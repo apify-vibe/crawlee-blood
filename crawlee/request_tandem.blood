@@ -10,6 +10,57 @@ pub fn RequestManagerTandem.new(move list: RequestList) -> RequestManagerTandem 
     RequestManagerTandem { list, context: Context.new() }
 }
 
+@derive(Copy, Eq)
+pub enum RequestOrder {
+    /// Fetch a seed before waiting links and retries, as in RequestManagerTandem in Rust.
+    ListFirst
+    /// Prefer queued work to fresh seeds, as in RequestListAndQueue in Rust.
+    QueueFirst
+}
+
+/// Pass the supplied context to the crawler. The queue owns retries and links in both orders.
+@inline
+pub fn RequestManagerTandem.run<T>(mut manager: RequestManagerTandem, order: RequestOrder, crawl: (mut Context) -> T) -> T {
+    reserve_seeds(manager.list, mut manager.context.requests)
+    manager.context.requests.order = order
+    manager.context.requests.handoff = .Some(std.mem.replace(mut manager.list, RequestList.stream()))
+    let result = crawl(mut manager.context)
+    let assert .Some(list) = std.mem.replace(mut manager.context.requests.handoff, .None)
+    // At the cap a queue-first run may have handled the last key without asking the list for it.
+    while list.pending.get(0) is .Some(seed) && manager.context.requests.entry_by_key.contains_str(seed.unique_key) {
+        let _ = manager.context.requests.seeds.remove(seed.unique_key)
+        list.transferred.push(seed.unique_key.clone())
+        let _ = list.pending.pop_front()
+    }
+    manager.list = move list
+    result
+}
+
+/// A retry hook that changed the seed's data moves it to the front of a queue-first run.
+priv fn changed_seed(queue: RequestQueue, before: Request, after: Request) -> bool {
+    if queue.order != .QueueFirst || before.retry_count == after.retry_count { return false }
+    let .Some(list) = queue.handoff else { return false }
+    if !list.seen.contains(after.unique_key) { return false }
+    let expected = before.clone()
+    expected.retry_count = after.retry_count
+    expected != after
+}
+
+/// Skip keys that reached a newer queue checkpoint before their list snapshot.
+priv fn offer_seed(mut queue: RequestQueue) {
+    let .Some(list) = std.mem.replace(mut queue.handoff, .None) else { return }
+    while list.pending.pop_front() is .Some(seed) {
+        let _ = queue.seeds.remove(seed.unique_key)
+        list.transferred.push(seed.unique_key.clone())
+        if add_at_depth(mut queue, move seed, 0) {
+            let assert .Some(index) = queue.pending.pop_back()
+            queue.pending.push_front(index)
+            break
+        }
+    }
+    queue.handoff = .Some(move list)
+}
+
 /// Reserve newly supplied keys before handlers can discover them. If a link was
 /// already queued by an earlier chunk, promote it only before its first attempt.
 priv fn reserve_seeds(list: RequestList, mut queue: RequestQueue) {
@@ -131,10 +182,9 @@ priv fn restore_request_list(move state: RequestListState, storage_dir: str) -> 
     let path = request_list_path(storage_dir)
     let context = Context.load(storage_dir)?
     check_transfers(state.transferred, context, path)?
-    for key in state.postponed {
-        if context.requests.entry_by_key.get_cloned_str(key) is .Some(index) {
-            if context.requests.entries[index].state == .Pending { context.requests.entries[index].postponed = true }
-        }
+    // Older versions saved 429s only in the list. A newer queue checkpoint wins even if empty.
+    if !context.requests.tracks_postponements && !state.postponed.is_empty() {
+        restore_postponed(mut context.requests, state.postponed)
     }
     let list = RequestList.stream()
     for key in move state.transferred {

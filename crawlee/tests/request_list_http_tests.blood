@@ -1,5 +1,58 @@
 namespace crawlee.tests
 
+@timeout(ms: 20000)
+test "request list handoff follows the configured order within one crawl" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = local_crawler(save_and_follow, 1)
+        scope {
+            let server = fork { serve_site(listener)? }
+            for order in [crawlee.RequestOrder.ListFirst, crawlee.RequestOrder.QueueFirst] {
+                let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())
+                assert (try job.list.add(crawlee.Request.new("$site/data"))) is .Ok(true)
+                job.list.close()
+                let _ = job.context.add_requests([crawlee.Request.new("$site/missing")])
+                let stats = job.run(order) { ctx => crawler.run(mut ctx) }
+                assert stats.requests_finished == 2
+                assert job.is_finished()
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits == ["/data", "/missing", "/missing", "/data"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "request list handoff stops at a batch cap and retries without taking another seed slot" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = limited_crawler(2, 0)
+        let list = crawlee.RequestList.new([crawlee.Request.new("$site/$path") for path in ["flaky", "data", "missing"]])?
+        let job = crawlee.RequestManagerTandem.new(move list)
+        scope {
+            let server = fork { serve_site(listener)? }
+            let first = job.run(.ListFirst) { ctx => crawler.run_concurrent(mut ctx, 4) }
+            assert first == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+            assert job.list.pending_count() == 1
+            let resumed = restart_tandem(job)
+            let last = resumed.run(.QueueFirst) { ctx => crawler.run_concurrent(mut ctx, 4) }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert last == crawlee.CrawlStats { requests_finished: 1 }
+            assert resumed.is_finished()
+            hits.sort()
+            assert hits == ["/data", "/flaky", "/flaky", "/missing"]
+        }
+    }
+}
+
 priv fn restart_tandem(manager: crawlee.RequestManagerTandem) -> crawlee.RequestManagerTandem
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
 {
@@ -84,6 +137,136 @@ test "request list lets another host pass a postponed seed after restart" {
             let _ = stop?
             assert hits == ["/closed"]
         }
+    }
+}
+
+@timeout(ms: 20000)
+test "request list handoff lets ready work pass a postponed seed across capped restarts" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let site = "http://127.0.0.1:$port"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_and_follow)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_requests: 1, max_rate_limit_ms: 0, max_request_retries: 0
+        })
+        for order in [crawlee.RequestOrder.QueueFirst, crawlee.RequestOrder.ListFirst] {
+            for queued in [false, true] {
+                provide { std.sys.MemFs } {
+                    let list = crawlee.RequestList.new([
+                        crawlee.Request.new("$site/closed"),
+                        crawlee.Request.new("http://127.0.0.2:$port/data"),
+                    ])?
+                    let job = crawlee.RequestManagerTandem.new(move list)
+                    scope {
+                        let server = fork { serve_site(listener)? }
+                        let first = job.run(order) { ctx => crawler.run(mut ctx) }
+                        if queued { let _ = job.context.add_requests([crawlee.Request.new("$site/data")]) }
+                        let resumed = restart_tandem(job)
+                        let runs: Vec<crawlee.CrawlStats> = []
+                        for _ in 0..(if queued { 3u64 } else { 2u64 }) {
+                            runs.push(resumed.run(order) { ctx => crawler.run(mut ctx) })
+                        }
+                        let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                        let hits = server.join()?
+                        let _ = stop?
+                        let postponed = crawlee.CrawlStats { requests_postponed: 1 }
+                        assert first == postponed
+                        // Only the fresh seed uses the address without a listener.
+                        let seed = crawlee.CrawlStats { requests_failed: 1 }
+                        let ready = crawlee.CrawlStats { requests_finished: 1 }
+                        if !queued {
+                            assert runs == [seed, postponed]
+                        } else if order == .QueueFirst {
+                            assert runs == [ready, seed, postponed]
+                        } else {
+                            assert runs == [seed, ready, postponed]
+                        }
+                        assert resumed.list.is_finished() && resumed.context.requests.pending_count() == 1
+                        assert hits == (if queued { ["/closed", "/data", "/closed"] } else { ["/closed", "/closed"] })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "request list checkpoints keep a postponed seed behind fresh seeds when the list save is interrupted" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let site = "http://127.0.0.1:$port"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_and_follow)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_requests: 1, max_rate_limit_ms: 0, max_request_retries: 0
+        })
+        for order in [crawlee.RequestOrder.ListFirst, crawlee.RequestOrder.QueueFirst] {
+            provide { std.sys.MemFs } {
+                let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([
+                    crawlee.Request.new("$site/closed"),
+                    crawlee.Request.new("http://127.0.0.2:$port/data"),
+                ])?)
+                job.save("storage")?
+                scope {
+                    let server = fork { serve_site(listener)? }
+                    let runs: Vec<crawlee.CrawlStats> = []
+                    for _ in 0..3 {
+                        // The crawl checkpoint advanced, but job.save never ran after it.
+                        let loaded: Option<crawlee.RequestManagerTandem> = try crawlee.RequestManagerTandem.load("storage")
+                        let assert .Some(resumed) = loaded
+                        let result: Option<crawlee.CrawlStats> = resumed.run(order) { ctx =>
+                            try crawler.run_with_checkpoints(mut ctx, EVERY_REQUEST)
+                        }
+                        let assert .Some(stats) = result
+                        runs.push(stats)
+                    }
+                    let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                    let hits = server.join()?
+                    let _ = stop?
+                    let postponed = crawlee.CrawlStats { requests_postponed: 1 }
+                    assert runs[0] == postponed && runs[2] == postponed
+                    assert runs[1] == crawlee.CrawlStats { requests_failed: 1 }
+                    assert hits == ["/closed", "/closed"]
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "request list checkpoints keep a 429 while the pacer holds the request" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let site = "http://127.0.0.1:$port"
+        let crawler = limited_crawler(1, 0)
+        let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([
+            crawlee.Request.new("$site/closed"),
+            crawlee.Request.new("http://127.0.0.2:$port/data"),
+        ])?)
+        job.save("storage")?
+        assert job.refill(1) == 1
+        scope {
+            let server = fork { serve_site(listener)? }
+            // Only the opening and interval checkpoints reach disk.
+            provide { StopAfter(2) } {
+                let result: Option<crawlee.CrawlStats> = try crawler.run_with_checkpoints(mut job.context, EVERY_REQUEST, 2)
+                assert result is .None
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits == ["/closed"]
+        }
+        let resumed = crawlee.RequestManagerTandem.load("storage")?
+        // A postponed seed leaves the manual refill slot free too.
+        assert resumed.refill(1) == 1
     }
 }
 

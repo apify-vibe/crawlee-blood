@@ -1,5 +1,98 @@
 namespace crawlee.tests
 
+test "request list handoff resumes after a crawl checkpoint interrupted the list save" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([keyed("a"), keyed("b"), keyed("c")])?)
+        job.save("storage")?
+        let crawler = crawler_with(note_list_seed)
+        provide { StopAfter(2) } {
+            let result: Option<crawlee.CrawlStats> = job.run(.ListFirst) { ctx =>
+                try crawler.run_with_checkpoints(mut ctx, EVERY_REQUEST)
+            }
+            assert result is .None
+        }
+        let resumed = crawlee.RequestManagerTandem.load("storage")?
+        assert resumed.list.pending_count() == 3
+        assert recorded(resumed.context) == ["a"]
+        let stats = resumed.run(.QueueFirst) { ctx => crawler.run(mut ctx) }
+        assert stats.requests_finished == 2
+        assert recorded(resumed.context) == ["a", "b", "c"]
+        assert resumed.is_finished()
+    }
+}
+
+priv fn add_reserved_link(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.unique_key == "a" {
+        assert context.add_requests([keyed("b"), keyed("child")]) == 1
+    }
+    record(mut context, request.payload ?? request.unique_key)
+    .Ok(())
+}
+
+test "request list handoff reserves later keys and passes over links beyond the depth limit" {
+    let b = keyed("b")
+    b.payload = .Some("seed data")
+    let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.stream())
+    assert job.list.add_chunk([keyed("a"), b, keyed("b")], "more")?
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(add_reserved_link)
+    let first = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_requests: 1 })
+    let none = job.run(.QueueFirst) { ctx => limited_basic(0, 0).run(mut ctx) }
+    assert none == crawlee.CrawlStats {} && job.list.pending_count() == 2
+    let one = job.run(.QueueFirst) { ctx => first.run(mut ctx) }
+    assert one.requests_finished == 1 && job.list.pending_count() == 1
+    let router2 = crawlee.Router.new<crawlee.Context>()
+    router2.add_default_handler(add_reserved_link)
+    let shallow = crawlee.BasicCrawler.new(move router2, crawlee.CrawlerOptions { max_depth: 0 })
+    let two = job.run(.QueueFirst) { ctx => shallow.run(mut ctx) }
+    assert two.requests_finished == 1 && job.list.pending_count() == 0
+    assert recorded(job.context) == ["a", "seed data"]
+    let last = job.run(.QueueFirst) { ctx => first.run(mut ctx) }
+    assert last.requests_finished == 1 && !job.is_finished()
+    assert job.list.add_chunk([keyed("c")], "end")?
+    job.list.close()
+    let more = job.run(.ListFirst) { ctx => first.run(mut ctx) }
+    assert more.requests_finished == 1 && job.is_finished()
+    assert recorded(job.context) == ["a", "seed data", "child", "c"]
+}
+
+priv fn retry_first_seed(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.unique_key == "a" && request.retry_count == 0 { return .Err(.HandlerFailed { message: "retry" }) }
+    record(mut context, request.payload ?? request.unique_key)
+    .Ok(())
+}
+
+priv fn amend_seed(mut request: crawlee.Request, _error: crawlee.RouteError, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if context.store.get("edit") is .Some(_) { request.payload = .Some("amended") }
+    assert context.add_requests([keyed("child")]) == 1
+    .Ok(())
+}
+
+test "request list handoff puts changed retries first and keeps retry counts through restart" {
+    for edit in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let crawler = crawler_with(retry_first_seed)
+            crawler.on_retry(amend_seed)
+            let job = crawlee.RequestManagerTandem.new(crawlee.RequestList.new([keyed("a"), keyed("b")])?)
+            if edit { job.context.store.set("edit", .Bool(true)) }
+            job.save("storage")?
+            // The last good queue snapshot contains the reclaimed seed and its new link.
+            provide { StopAfter(2) } {
+                let result: Option<crawlee.CrawlStats> = job.run(.QueueFirst) { ctx =>
+                    try crawler.run_with_checkpoints(mut ctx, EVERY_REQUEST)
+                }
+                assert result is .None
+            }
+            let resumed = crawlee.RequestManagerTandem.load("storage")?
+            let stats = resumed.run(.QueueFirst) { ctx => crawler.run(mut ctx) }
+            assert stats == crawlee.CrawlStats { requests_finished: 3 }
+            let expected = if edit { ["amended", "child", "b"] } else { ["child", "a", "b"] }
+            assert recorded(resumed.context) == expected
+            assert resumed.is_finished()
+        }
+    }
+}
+
 test "request list replays stale seeds after a checkpoint inside the crawl" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let list = crawlee.RequestList.new([keyed("a"), keyed("b"), keyed("c")])?

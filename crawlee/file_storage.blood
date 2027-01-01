@@ -52,9 +52,11 @@ priv struct QueueMetadata {
     handled_request_count: u64
     pending_request_count: u64
     total_request_count: u64
+    @std.Json(omit_empty)
+    postponed_keys: Option<Vec<str>> = .None
 }
 
-/// Keep the default queue format unchanged. Only autoscaled crawls write the extra field.
+/// Only autoscaled crawls write the target.
 @derive(std.Json)
 priv struct AutoscaledQueueMetadata {
     @std.Json(flatten)
@@ -67,6 +69,7 @@ priv struct QueueResume {
     @std.Json(flatten)
     base: StorageMetadata
     autoscaled_target: Option<u64> = .None
+    postponed_keys: Option<Vec<str>> = .None
 }
 
 priv fn read_queue_resume(path: str) -> QueueResume needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
@@ -455,6 +458,9 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
         pending_request_count: queue.pending_count()
         total_request_count: queue.total_count()
     }
+    if queue.tracks_postponements {
+        metadata.postponed_keys = .Some([entry.request.unique_key.clone() for entry in queue.entries if entry.postponed])
+    }
     let path = std.path.join(folder, METADATA)
     if queue.autoscaled_target is .Some(target) {
         write_json(path, AutoscaledQueueMetadata { queue: metadata, autoscaled_target: target })?
@@ -483,9 +489,11 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
             assert handled is .Ok(_)
         }
     }
-    let order = load_order(storage_dir, mut queue)?
+    let postponed: Option<Vec<str>> = .None
+    let order = load_order(storage_dir, mut queue, mut postponed)?
     waiting.sort_by_key { item => order.get_cloned_str(item.0.unique_key) ?? (2, 0) }
     for (request, depth) in move waiting { let _ = add_at_depth(mut queue, move request, depth) }
+    if postponed is .Some(keys) { restore_postponed(mut queue, keys) }
     queue
 }
 
@@ -520,11 +528,14 @@ priv fn add_to_order(mut state: QueueState, unique_key: str) {
 
 /// Sort keys in the order Crawlee fetches: requests added to the front, newest first, then the
 /// regular ones, oldest first. A queue saved from here has only regular ones.
-priv fn load_order(storage_dir: str, mut queue: RequestQueue) -> Map<str, (u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+priv fn load_order(storage_dir: str, mut queue: RequestQueue, mut postponed: Option<Vec<str>>) -> Map<str, (u64, u64)>
+    needs { std.sys.Fs } fails { std.sys.IoError, StorageError }
+{
     let metadata = std.path.join(queue_folder(storage_dir), METADATA)
     if !std.sys.Fs.exists(metadata)? { return Map.new() }
     let resume = read_queue_resume(metadata)?
     queue.autoscaled_target = resume.autoscaled_target
+    postponed = resume.postponed_keys
     let id = resume.base.id
     let path = std.path.join(store_folder(storage_dir), "$QUEUE_STATE_PREFIX$id")
     if !std.sys.Fs.exists(path)? { return Map.new() }

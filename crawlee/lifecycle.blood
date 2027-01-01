@@ -101,6 +101,8 @@ priv fn complete_request_attempt(mut context: Context, outcome: RequestOutcome) 
             context.statistics.error_tracker.add_route_error(err)
         }
     } else if outcome.postponed {
+        // A checkpoint can run while the pacer still holds the request.
+        mark_postponed(mut context.requests, outcome.attempt.unique_key)
         context.statistics.discard_request_record(outcome.attempt.unique_key)
         if outcome.error is .Some(err) {
             context.statistics.error_tracker_retry.add_route_error(err)

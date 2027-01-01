@@ -1,5 +1,39 @@
 namespace crawlee
 
+test "request list handoff releases reservations at the cap when the queue already owns a key" {
+    let a = Request.new("https://a.test/seed")
+    let job = RequestManagerTandem.new(RequestList.new([a.clone()])?)
+    assert job.context.add_requests([a]) == 1
+    let router = Router.new<Context>()
+    let crawler = BasicCrawler.new(move router, CrawlerOptions { max_requests: 1 })
+    let stats = job.run(.QueueFirst) { ctx => crawler.run(mut ctx) }
+    assert stats.requests_failed == 1
+    assert job.is_finished() && job.list.handled_count() == 1
+    assert job.context.requests.seeds.len() == 0
+    assert job.context.requests.handoff is .None
+}
+
+test "request list checkpoints override a legacy postponement after a request returns to the queue" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let seed = Request.with_key("https://a.test/first", "first")
+        let job = RequestManagerTandem.new(RequestList.new([seed])?)
+        assert job.refill(1) == 1
+        job.save("storage")?
+        // A legacy queue has no postponement metadata. Only its list has the key.
+        let path = request_list_path("storage")
+        let state = read_json<RequestListState>(path)?
+        state.postponed = ["first"]
+        write_json(path, state)?
+        let legacy = RequestManagerTandem.load("storage")?
+        assert legacy.context.requests.entries[0].postponed
+        let assert .Some(first) = legacy.context.requests.fetch_next()
+        legacy.context.requests.reclaim(first)?
+        legacy.context.save("storage")?
+        let resumed = RequestManagerTandem.load("storage")?
+        assert !resumed.context.requests.entries[0].postponed
+    }
+}
+
 test "request list restores interrupted work, reclaimed FIFO, depth and all request fields" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let a = Request.new("https://a.test/first")

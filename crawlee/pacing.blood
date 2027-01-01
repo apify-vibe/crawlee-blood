@@ -134,6 +134,9 @@ priv fn choose_request(mut pacer: Pacer, mut context: Context) -> Turn needs { s
     if first is .Some(i) {
         if opens_at(pacer.hosts[i]) <= now {
             if pacer.hosts[i].waiting.pop_front() is .Some(request) {
+                // This retry bypasses RequestQueue.fetch_next.
+                let assert .Some(index) = context.requests.entry_by_key.get_cloned_str(request.unique_key)
+                context.requests.entries[index].postponed = false
                 reserve_host(mut pacer.hosts[i])
                 return .Go(request)
             }
@@ -346,8 +349,7 @@ priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
     for i in 0..pacer.hosts.len() {
         while pacer.hosts[i].waiting.pop_front() is .Some(request) {
             if pacer.hosts[i].given_up {
-                let assert .Some(index) = context.requests.entry_by_key.get_cloned_str(request.unique_key)
-                context.requests.entries[index].postponed = true
+                mark_postponed(mut context.requests, request.unique_key)
                 returned += 1
             }
             let reclaimed = try context.requests.reclaim(request)

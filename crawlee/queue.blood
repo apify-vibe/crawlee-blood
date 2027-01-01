@@ -19,7 +19,7 @@ priv struct QueuedRequest {
     depth: u64
     /// The request as it was added, if a retry has changed it.
     first: Option<Request> = .None
-    /// Returned after the host exceeded its 429 budget. A fresh seed may pass it.
+    /// Waiting after a 429. A fresh seed may pass it on restart.
     postponed: bool = false
 }
 
@@ -33,12 +33,31 @@ pub struct RequestQueue {
     priv handled: u64
     /// A link to a seed that has not reached the queue yet must use the seed's data.
     priv seeds: Map<str, Request> = Map.new()
+    priv handoff: Option<RequestList> = .None
+    priv order: RequestOrder = .ListFirst
+    /// Persist an explicit empty set once the queue owns 429 recovery, even after the last retry.
+    priv tracks_postponements: bool = false
     /// The desired HTTP batch width at the last autoscaling boundary. Queue metadata commits last.
     priv autoscaled_target: Option<u64> = .None
 }
 
 pub fn RequestQueue.new() -> RequestQueue {
     RequestQueue { entries: [], entry_by_key: Map.new(), pending: std.VecDeque.new(), handled: 0 }
+}
+
+priv fn mark_postponed(mut queue: RequestQueue, key: str) {
+    let assert .Some(index) = queue.entry_by_key.get_cloned_str(key)
+    queue.entries[index].postponed = true
+    queue.tracks_postponements = true
+}
+
+priv fn restore_postponed(mut queue: RequestQueue, keys: [str]) {
+    queue.tracks_postponements = true
+    for key in keys {
+        if queue.entry_by_key.get_cloned_str(key) is .Some(index) && queue.entries[index].state == .Pending {
+            queue.entries[index].postponed = true
+        }
+    }
 }
 
 /// Adds a request to the end. Returns `false` if its `unique_key` is already known.
@@ -48,6 +67,8 @@ pub fn RequestQueue.add(mut queue: RequestQueue, move request: Request) -> bool 
 
 priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64) -> bool {
     if queue.entry_by_key.contains_str(request.unique_key) { return false }
+    // During a tandem run the list will supply this key at its own position.
+    if queue.handoff is .Some(_) && queue.seeds.contains_str(request.unique_key) { return false }
     // Keep the reservation through handler rollback. The list releases it on transfer.
     if depth > 0 && queue.seeds.get_cloned_str(request.unique_key) is .Some(seed) {
         return add_at_depth(mut queue, move seed, 0)
@@ -74,15 +95,16 @@ pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fail
     queue.handled += 1
 }
 
-/// Puts a fetched request back at the end, with its changes, such as a higher `retry_count`.
+/// Puts a fetched request back with its changes, such as a higher `retry_count`.
 pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fails { NotInProgress } {
     let entry = entry_in_progress(queue, request.unique_key)?
+    let front = changed_seed(queue, queue.entries[entry].request, request)
     let before = std.mem.replace(mut queue.entries[entry].request, request)
     if queue.entries[entry].first is .None && before != queue.entries[entry].request {
         queue.entries[entry].first = .Some(before)
     }
     queue.entries[entry].state = .Pending
-    queue.pending.push_back(entry)
+    if front { queue.pending.push_front(entry) } else { queue.pending.push_back(entry) }
 }
 
 /// Whether every request was handled: nothing waits and nothing is in progress.
