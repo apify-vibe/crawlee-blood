@@ -53,7 +53,15 @@ pub fn RequestQueue.new() -> RequestQueue {
 priv fn mark_postponed(mut queue: RequestQueue, key: str) {
     let assert .Some(index) = queue.entry_by_key.get_cloned_str(key)
     queue.entries[index].postponed = true
+    queue.entries[index].forefront_seq = 0
     queue.tracks_postponements = true
+}
+
+priv fn is_postponed(queue: RequestQueue, key: str) -> bool {
+    match queue.entry_by_key.get_cloned_str(key) {
+        .Some(index) => queue.entries[index].postponed
+        .None => false
+    }
 }
 
 priv fn restore_postponed(mut queue: RequestQueue, keys: [str]) {
@@ -61,6 +69,7 @@ priv fn restore_postponed(mut queue: RequestQueue, keys: [str]) {
     for key in keys {
         if queue.entry_by_key.get_cloned_str(key) is .Some(index) && queue.entries[index].state == .Pending {
             queue.entries[index].postponed = true
+            queue.entries[index].forefront_seq = 0
         }
     }
 }
@@ -127,8 +136,15 @@ pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fail
         queue.entries[entry].first = .Some(before)
     }
     queue.entries[entry].state = .Pending
-    queue.entries[entry].forefront_seq = 0
-    if front { queue.pending.push_front(entry) } else { queue.pending.push_back(entry) }
+    if front {
+        let seq = queue.next_forefront
+        queue.next_forefront += 1
+        queue.entries[entry].forefront_seq = seq
+        queue.pending.push_front(entry)
+    } else {
+        queue.entries[entry].forefront_seq = 0
+        queue.pending.push_back(entry)
+    }
 }
 
 /// Whether every request was handled: nothing waits and nothing is in progress.

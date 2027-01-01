@@ -344,17 +344,25 @@ priv fn limit_batch(mut pacer: Pacer, batch: [Request], refused: [(u64, Option<u
 /// Return every waiting request, including delays interrupted by a critical error.
 /// Only hosts that exceeded the 429 limit count toward `requests_postponed`.
 priv fn return_to_queue(mut pacer: Pacer, mut context: Context) -> u64 {
-    restore_pending(mut pacer.limits, mut context)
+    let postponed: Vec<Request> = []
     let returned: u64 = 0
     for i in 0..pacer.hosts.len() {
         while pacer.hosts[i].waiting.pop_front() is .Some(request) {
             if pacer.hosts[i].given_up {
                 mark_postponed(mut context.requests, request.unique_key)
                 returned += 1
+                postponed.push(move request)
+            } else if is_postponed(context.requests, request.unique_key) {
+                postponed.push(move request)
+            } else {
+                defer_interrupted(mut pacer.limits, mut context, request)
             }
-            let reclaimed = try context.requests.reclaim(request)
-            assert reclaimed is .Ok(_)
         }
+    }
+    restore_pending(mut pacer.limits, mut context)
+    for request in move postponed {
+        let reclaimed = try context.requests.reclaim(move request)
+        assert reclaimed is .Ok(_)
     }
     returned
 }

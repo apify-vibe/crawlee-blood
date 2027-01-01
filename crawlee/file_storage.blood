@@ -425,11 +425,11 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
         if queue.pending.get(position) is .Some(entry) { is_waiting[entry] = true }
     }
     let state = QueueState {}
-    // Persist every non-handled forefront entry (waiting, deferred, or in-progress) oldest-first
-    // so reload fetches newest-first (highest sequence number first), keeping each key once.
+    // Persist every non-handled, non-postponed forefront entry (waiting, deferred, or in-progress)
+    // oldest-first so reload fetches newest-first (highest sequence number first), keeping each key once.
     let forefront_entries: Vec<u64> = []
     for index in 0..queue.entries.len() {
-        if queue.entries[index].state != .Handled && queue.entries[index].forefront_seq > 0 {
+        if queue.entries[index].state != .Handled && !queue.entries[index].postponed && queue.entries[index].forefront_seq > 0 {
             forefront_entries.push(index)
         }
     }
@@ -444,17 +444,19 @@ pub fn RequestQueue.save(queue: RequestQueue, storage_dir: str)
             .InProgress => {
                 // It was fetched before everything that still waits, so it goes first again.
                 state.in_progress_requests.push(key.clone())
-                if queue.entries[index].forefront_seq == 0 { add_to_order(mut state, key) }
+                if queue.entries[index].forefront_seq == 0 || queue.entries[index].postponed {
+                    add_to_order(mut state, key)
+                }
             }
             // A running crawl took it from the front because of its limits, and puts it back there.
-            .Pending => if !is_waiting[index] && queue.entries[index].forefront_seq == 0 {
+            .Pending => if !is_waiting[index] && (queue.entries[index].forefront_seq == 0 || queue.entries[index].postponed) {
                 add_to_order(mut state, key)
             }
         }
     }
     for position in 0..queue.pending.len() {
         if queue.pending.get(position) is .Some(entry) {
-            if queue.entries[entry].forefront_seq == 0 {
+            if queue.entries[entry].forefront_seq == 0 || queue.entries[entry].postponed {
                 add_to_order(mut state, queue.entries[entry].request.unique_key)
             }
         }

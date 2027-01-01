@@ -68,14 +68,14 @@ priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
     let forefront: Vec<u64> = []
     let regular: Vec<u64> = []
     for index in limits.deferred {
-        if context.requests.entries[index].forefront_seq > 0 {
+        if context.requests.entries[index].forefront_seq > 0 && !context.requests.entries[index].postponed {
             forefront.push(index)
         } else {
             regular.push(index)
         }
     }
     while context.requests.pending.pop_front() is .Some(index) {
-        if context.requests.entries[index].forefront_seq > 0 {
+        if context.requests.entries[index].forefront_seq > 0 && !context.requests.entries[index].postponed {
             forefront.push(index)
         } else {
             regular.push(index)
