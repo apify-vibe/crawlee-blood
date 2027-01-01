@@ -399,9 +399,9 @@ priv fn proxy_handshake_error(request: http.ClientRequest, proxy: Proxy, error: 
     unreachable_by(failure)
 }
 
-/// Connects to the first address of the proxy that answers. All of them have to be allowed.
-priv fn dial_proxy(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint, deadline: u64) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Clock, http.HostLookup }
+/// The addresses of the proxy. All of them have to be allowed.
+priv fn proxy_targets(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint) -> Vec<std.sys.SocketAddr>
+    needs { http.HostLookup }
     fails { http.ClientError }
 {
     let addresses = http.HostLookup.resolve(endpoint.host) catch {
@@ -418,6 +418,15 @@ priv fn dial_proxy(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEnd
             .None => ()
         }
     }
+    targets
+}
+
+/// Connects to the first address of the proxy that answers.
+priv fn dial_proxy(request: http.ClientRequest, proxy: Proxy, endpoint: ProxyEndpoint, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, http.HostLookup }
+    fails { http.ClientError }
+{
+    let targets = proxy_targets(request, proxy, endpoint)?
     for i in 0..targets.len() {
         let now = std.sys.Clock.now()
         if now >= deadline { break }

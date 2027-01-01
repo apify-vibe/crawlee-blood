@@ -10,10 +10,24 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
 {
     policies.status = .None
     policies.retry_after_ms = .None
+    policies.was_refused_by_proxy = false
+    policies.sent_login = false
+    if policies.proxy is .Some(proxy) {
+        check_browser_proxy(url, proxy) catch {
+            error => {
+                if error is .Session(_) { policies.proxy_failed = true }
+                fail error.clone()
+            }
+        }
+    }
     let page = match std.mem.replace(mut used, .None) {
-        .None => try render_page(port, url, mut policies)
+        .None => if policies.proxy is .None { try render_page(port, url, mut policies) } else {
+            // Only a context can have a proxy. Nothing in it outlives the attempt.
+            let unused: Vec<SavedCookie> = []
+            try render_in_context(port, url, mut policies, [], mut unused)
+        }
         .Some(attempt) => {
-            let result = try render_in_context(port, url, mut policies, attempt.session, mut attempt.changed)
+            let result = try render_in_context(port, url, mut policies, saved_cookies(attempt.session), mut attempt.changed)
             attempt.is_blocked = policies.status == .Some(429)
             used = .Some(attempt)
             result
@@ -27,6 +41,10 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
     if used is .Some(_) && policies.status is .Some(status) && is_refusal(status) {
         fail RouteError.Session { message: "$url responded with status $status" }
     }
+    if proxy_fault(url, page, policies) is .Some(reason) {
+        policies.proxy_failed = true
+        fail RouteError.Session { message: reason }
+    }
     match move page {
         .Ok(text) => text
         .Err(error) => fail RouteError.HandlerFailed { message: error.message.clone() }
@@ -38,7 +56,7 @@ priv fn end_session(mut context: Context, move used: Option<SessionUse>, outcome
     keep_session(mut context, move session, outcome)
 }
 
-priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, session: Session, mut changed: Vec<SavedCookie>) -> str
+priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, cookies: [SavedCookie], mut changed: Vec<SavedCookie>) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { CdpError }
 {
@@ -50,15 +68,14 @@ priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, se
         defer socket.close(http.WsClose.normal(), 500)
         let unchecked = BrowserPolicies {}
         let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
-        // Chromium itself disposes of the context if this connection breaks.
-        let made = cdp_call(mut socket, deadline, 1, "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#, mut unchecked)?
+        let made = cdp_call(mut socket, deadline, 1, "Target.createBrowserContext", context_params(policies.proxy)?, mut unchecked)?
         let owner = std.json.object()
         owner.push("browserContextId", cdp_field(made, "browserContextId"))
         let in_context = owner.finish().encode()
         defer {
             let _ = try cdp_call(mut socket, http.read_deadline(std.sys.Clock.now(), 5000), 4, "Target.disposeBrowserContext", in_context, mut unchecked)
         }
-        send_cookies(mut socket, deadline, in_context, session)
+        send_cookies(mut socket, deadline, in_context, cookies)
         // Not what the jar holds: Chromium changes some, such as one for all of `co.uk`, which it keeps for that host only.
         let before = chromium_cookies(cdp_call(mut socket, deadline, 5, "Storage.getCookies", in_context, mut unchecked)?)
         let tab = "${in_context[0..in_context.len() - 1]},\"url\":\"about:blank\"}"
@@ -76,12 +93,12 @@ priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, se
 
 /// Chromium refuses some cookies that the jar holds, such as `__Http-a` without `HttpOnly`, and one of
 /// those would fail a command with several.
-priv fn send_cookies(mut socket: http.WsConn, deadline: u64, in_context: str, session: Session)
+priv fn send_cookies(mut socket: http.WsConn, deadline: u64, in_context: str, cookies: [SavedCookie])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
 {
     let unchecked = BrowserPolicies {}
     let id: i64 = 100
-    for cookie in saved_cookies(session) {
+    for cookie in cookies {
         let params = "${in_context[0..in_context.len() - 1]},\"cookies\":[${cookie_param(cookie)}]}"
         id += 1
         // A broken connection fails the next call too.

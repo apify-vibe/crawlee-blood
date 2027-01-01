@@ -17,6 +17,10 @@ pub struct BrowserCrawler {
     /// session's cookies. Status 401 or 403 fails the attempt. Those and 429 retire the session.
     /// Without it all pages share the cookies, storage and cache of one tab.
     pub session_pool: Option<SessionPoolOptions> = .None
+    /// Send everything through these proxies, as in `HttpCrawler`: pages, what they load, and robots.txt.
+    /// A session keeps its proxy. Without a session pool the proxies take turns, and each attempt gets a
+    /// browser context of its own, so pages share nothing. A SOCKS5 proxy can't have a login here.
+    pub proxies: Option<ProxyConfiguration> = .None
     /// Only for trusted local fixtures in a locked-down, offline container.
     pub disable_chromium_sandbox: bool = false
 }
@@ -67,7 +71,7 @@ priv fn devtools_port(profile: str, mut child: std.sys.IoChild) -> u16
     fail CdpError { message: "Timed out waiting for Chromium DevTools" }
 }
 
-priv fn spawn_chromium(profile: str, disable_sandbox: bool) -> std.sys.IoChild
+priv fn spawn_chromium(profile: str, disable_sandbox: bool, has_proxies: bool = false, more: [str] = []) -> std.sys.IoChild
     needs { std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -78,6 +82,9 @@ priv fn spawn_chromium(profile: str, disable_sandbox: bool) -> std.sys.IoChild
         "--user-data-dir=$profile",
     ]
     if disable_sandbox { cmd.args.push("--no-sandbox") }
+    // WebRTC would send UDP past the proxy, and so show the site our own address.
+    if has_proxies { cmd.args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp") }
+    for arg in more { cmd.args.push(arg.clone()) }
     cmd.args.push("about:blank")
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
@@ -109,19 +116,21 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (Contex
     fails { std.sys.IoError, CdpError }
 {
     if context.store.recording { return BrowserRun { stats: CrawlStats {}, pid: 0 } }
+    check_browser_proxies(crawler.proxies)?
     let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
     let profile = "/tmp/crawlee-chromium-$owner-$nonce"
     std.sys.Fs.create_dir_mode(profile, 0o700)?
     defer { std.sys.Fs.remove_tree(profile) ?? () }
-    let child = spawn_chromium(profile, crawler.disable_chromium_sandbox)?
+    let child = spawn_chromium(profile, crawler.disable_chromium_sandbox, crawler.proxies is .Some(_))?
     // Abort terminates the entire process group and reaps the leader, including on startup failure.
     defer std.sys.IoChild.abort(move child)
     let port = devtools_port(profile, mut child)?
     let config = HttpCrawlerOptions {
-        respect_robots_txt: crawler.respect_robots_txt, client: crawler.robots_client, session_pool: crawler.session_pool
+        respect_robots_txt: crawler.respect_robots_txt, client: crawler.robots_client
+        session_pool: crawler.session_pool, proxies: crawler.proxies.clone()
     }
     // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
-    resume_sessions(mut context, config.session_pool, .None)
+    resume_sessions(mut context, config.session_pool, config.proxies)
     let stats = crawl_browser(crawler, config, port, mut context, save)
     BrowserRun { stats, pid: child.pid() }
 }
@@ -139,15 +148,25 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
     while next_request(mut pacer, mut context, save) is .Some(request) {
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
         let session: Option<SessionUse> = .None
+        let key = request.unique_key.clone()
+        policies.proxy = lookup_proxy(context, config, key)
+        policies.proxy_failed = false
         // Same-document navigations need not emit a network event.
         let page: Result<Option<str>, RouteError> = match try document_allowed(request.url, mut policies) {
             .Ok(true) => {
-                session = take_session(mut context, config)
+                let Route { session: taken, proxy } = take_route(mut context, config, key)
+                session = taken
+                policies.proxy = proxy
                 try checked_text(port, request.url, mut policies, mut session)
             }
             .Ok(false) => .Ok(.None)
-            .Err(error) => .Err(error.clone())
+            .Err(error) => {
+                // In a lookup only the proxy makes this error.
+                policies.proxy_failed = error is .Session(_)
+                .Err(error.clone())
+            }
         }
+        if policies.proxy_failed { note_proxy(mut context, config, key, policies.proxy, .Err(.Session { message: "proxy failed" })) }
         if page is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } {
                 end_session(mut context, move session, .Err(err.clone()))

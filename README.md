@@ -456,10 +456,10 @@ empty cache and `localStorage`, even in the same session.
   but the browser doesn't get it for later pages and can't delete it.
 - Chromium knows the public suffixes, so a session's cookie for all of `co.uk` doesn't
   reach other sites there.
-- **`BrowserCrawler` has no proxies.** In the same `Context` it goes on with the sessions
-  of an `HttpCrawler` and their cookies, but connects directly, so the site sees your own
-  address. After a restart it drops the saved sessions whose last page came
-  through a proxy.
+- In the same `Context` it goes on with the sessions of an `HttpCrawler` and their cookies.
+  **Give both crawlers the same [proxies](#use-proxies-in-the-browser).** Without them
+  `BrowserCrawler` connects directly, and the site sees your own address. After a restart
+  a crawler without proxies drops the saved sessions whose last page came through one.
 
 ### Use proxies
 
@@ -542,6 +542,32 @@ Crawlee adds the pool session ID to the proxy username and preserves the
 SDK's groups and location. The initial robots.txt lookup and requests without
 a session use the original URL. Keep that URL out of logs. It contains the
 proxy password.
+
+#### Use proxies in the browser
+
+```blood
+let crawler = crawlee.BrowserCrawler.new(handler)
+crawler.proxies = .Some(proxies)
+```
+
+Each attempt gets a browser context with one proxy, and everything that the page loads
+goes through it: redirects, scripts and images, also from localhost. The robots.txt
+lookup before a page goes through a proxy too, but as in `HttpCrawler` it can be another
+one, because the lookup comes before the session. Later lookups use the proxy of the page.
+Turns, sessions, tiers and retries work as in `HttpCrawler`. Without a session pool
+each attempt still gets a context of its own, so pages share no cookies, storage or cache.
+
+- **A SOCKS5 proxy can't have a login.** Chromium doesn't support that. `run` fails
+  before it starts Chromium if your list has one.
+- Chromium reports less than `HttpCrawler` sees. A proxy counts as failed if Chromium
+  names it in the error, answers with status 407, or if the connection closes before
+  an answer. On an https page the site itself can have closed it.
+- The crawler stops WebRTC from sending UDP past the proxy. Chromium can still look up
+  host names itself if a page asks it to prefetch them. We haven't tested that.
+- Chromium decides whether to trust the certificate of an `https://` proxy. A working
+  one isn't covered by our tests.
+- `allow_private_ips` of the proxies counts for the browser too. Private pages aren't
+  blocked, because Chromium has no such rule.
 
 ### Continue after a crash
 
@@ -1001,8 +1027,8 @@ revisions (`utf16le`, `utf16be`, `latin-1`, and `latin-2`). Missing or
 unsupported labels fall back to UTF-8 with replacement characters.
 
 `BrowserCrawler` reuses one
-Chromium tab, or opens one per attempt with a [session pool](#keep-cookies-and-change-sessions),
-and passes rendered body text to the handler. The DevTools
+Chromium tab, or opens one per attempt with a [session pool](#keep-cookies-and-change-sessions)
+or [proxies](#use-proxies-in-the-browser), and passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 

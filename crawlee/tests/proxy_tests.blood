@@ -139,7 +139,7 @@ priv fn test_identity(host: str = "shop.example") -> tls.ServerIdentity fails { 
 }
 
 /// Plays the site at the other end of the tunnel: reads one request and sends the answer, if any.
-priv fn serve_tls(peer: std.os.Fd, answer: Option<Vec<u8>>) -> str
+pub fn serve_tls(peer: std.os.Fd, answer: Option<Vec<u8>>) -> str
     needs { std.sys.Net, std.sys.Random }
     fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
 {

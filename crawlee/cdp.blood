@@ -80,8 +80,12 @@ priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut po
         let message = std.json.Value.parse(text) catch {
             _ => fail CdpError { message: "Malformed DevTools message during $method" }
         }
-        if policies.config.respect_robots_txt && cdp_field(message, "method").as_str() == .Some("Fetch.requestPaused") {
+        if cdp_field(message, "method").as_str() == .Some("Fetch.requestPaused") {
             resume_document(mut socket, deadline, cdp_field(message, "params"), mut policies)?
+            continue
+        }
+        if cdp_field(message, "method").as_str() == .Some("Fetch.authRequired") {
+            answer_login(mut socket, deadline, cdp_field(message, "params"), mut policies)?
             continue
         }
         if cdp_field(message, "method").as_str() == .Some("Network.responseReceived") {
@@ -89,13 +93,16 @@ priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut po
             if cdp_field(params, "type").as_str() == .Some("Document") && cdp_field(params, "frameId").as_str() == .Some(policies.frame.clone()) {
                 let response = cdp_field(params, "response")
                 let status = cdp_field(response, "status").as_u64()
-                let was_refused = policies.status is .Some(previous) && is_refusal(previous)
+                let was_refused = policies.was_refused_by_proxy || (policies.status is .Some(previous) && is_refusal(previous))
                 if status == .Some(429) {
                     policies.status = status
                     if document_retry_after(cdp_field(response, "headers")) is .Some(wait) {
                         policies.retry_after_ms = .Some(std.num.max(policies.retry_after_ms ?? 0, wait))
                     }
-                } else if !was_refused { policies.status = status }
+                } else if !was_refused {
+                    policies.status = status
+                    policies.was_refused_by_proxy = is_proxy_refusal(response, policies.proxy)
+                }
             }
         }
         break message
@@ -230,9 +237,13 @@ priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
     if policies.recheck.remove(url) {
         let _ = cdp_call(mut socket, deadline, 9, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#, mut policies)?
     }
-    if policies.config.respect_robots_txt {
-        let patterns = r#"{"patterns":[{"resourceType":"Document","requestStage":"Request"}]}"#
+    let has_login = proxy_login(policies.proxy) is .Some(_)
+    if policies.config.respect_robots_txt || has_login {
+        // The document comes first. Chromium reuses the login of the proxy for everything after it.
+        let patterns = "{\"patterns\":[{\"resourceType\":\"Document\",\"requestStage\":\"Request\"}],\"handleAuthRequests\":$has_login}"
         let _ = cdp_call(mut socket, deadline, 6, "Fetch.enable", patterns, mut policies)?
+    }
+    if policies.config.respect_robots_txt {
         let agent = std.json.object()
         agent.push("userAgent", std.json.Value.Str(ROBOTS_AGENT))
         let _ = cdp_call(mut socket, deadline, 7, "Network.setUserAgentOverride", agent.finish().encode(), mut policies)?

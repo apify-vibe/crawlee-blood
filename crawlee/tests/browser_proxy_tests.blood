@@ -1,0 +1,430 @@
+/// `BrowserCrawler` through proxies on loopback. The sites have names that nobody can look up here, so a
+/// page that arrives came through a proxy.
+namespace crawlee
+
+/// What a test proxy does.
+priv enum Gate {
+    /// Answers for the site. A tunnel ends right after it opens.
+    Serve
+    /// The same, but only for the login ann:p@ss. Others get status 407.
+    Login
+    /// Sends this status to everyone, also instead of a tunnel.
+    Status(str)
+    /// Refuses the first request for `/show` with a page whose script goes on to another one, and answers the rest.
+    RefuseAndMove
+    /// Closes the connection without an answer.
+    Hang
+    /// Like `Login`, and a tunnel ends at a TLS server that answers one request.
+    Tunnel
+    /// A SOCKS5 proxy without a login that plays the site, too.
+    Socks
+}
+
+/// Answers until a request for `/stop` on host `proxy`. Returns "host/path", then the site's cookies, sorted.
+priv fn run_gate(listener: std.os.Fd, gate: Gate) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    let paths: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv(peer, mut head)
+        // The greeting, then the request for a connection.
+        if gate is .Socks && head.len() > 0 && head.view_of()[0] == 5 {
+            for reply in [[5u8, 0].to_vec(), [5u8, 0, 0, 1, 0, 0, 0, 0, 0, 0].to_vec()] {
+                let _ = try std.sys.Net.send(peer, reply)
+                head = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv(peer, mut head)
+            }
+        }
+        let request = head.to_str() ?? ""
+        let words = request.split(" ")
+        if words.len() < 2 { continue }
+        if words[1] == "http://proxy/stop" { break }
+        let target = words[1].replace("http://", "")
+        let cookies: Vec<str> = []
+        let login = ""
+        let host = ""
+        for line in request.lines() {
+            let name = std.text.ascii_lower_str(line)
+            if name.starts_with("cookie: ") { cookies = line[8..].trim().split("; ") }
+            if name.starts_with("host: ") { host = line[6..].trim().clone() }
+            if name.starts_with("proxy-authorization: ") { login = line[21..].trim().clone() }
+        }
+        cookies.sort()
+        if target.starts_with("/") { target = "$host$target" }
+        let hit = if words[0] == "CONNECT" { "CONNECT $target" } else { target }
+        if (gate is .Login || gate is .Tunnel) && login != "Basic YW5uOnBAc3M=" {
+            hits.push("407 $hit")
+            let _ = try std.sys.Net.send(peer, "HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"gate\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            continue
+        }
+        hits.push(if cookies.is_empty() { hit } else { "$hit ${std.text.join(cookies, " ")}" })
+        let bytes: [u8] = target
+        let slash = std.bytes.find_byte(bytes, 0, bytes.len(), '/')
+        let path = target[slash..target.len()].clone()
+        if path == "/slow" { std.sys.Clock.sleep(std.time.millis(1500)) }
+        if gate is .Tunnel && words[0] == "CONNECT" {
+            let _ = try std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n\r\n")
+            let answer: [u8] = page(["inner=1; Path=/; Secure"])
+            let inner = crawlee.tests.serve_tls(peer, .Some(answer.to_vec())) ?? ""
+            if !inner.is_empty() { hits.push("inside ${inner.split(" ")[1]} ${inner.contains("Proxy-Authorization")}") }
+            continue
+        }
+        let reply = match gate {
+            .Hang => ""
+            .Status(status) => "HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+            _ => if words[0] == "CONNECT" { "HTTP/1.1 200 OK\r\n\r\n" } else {
+                let seen: u64 = 0
+                for old in paths { if old == path { seen += 1 } }
+                paths.push(path.clone())
+                if gate is .RefuseAndMove && path == "/show" && seen == 0 {
+                    page([], "<script>location.replace('/moved')</script><img src='/slow'>", "502 Bad")
+                } else if path.starts_with("/rtc/") { rtc_page(path[5..]) } else { page_for(path, seen, "http://away.example") }
+            }
+        }
+        if !reply.is_empty() { let _ = try std.sys.Net.send(peer, reply) }
+    }
+    hits
+}
+
+priv fn stop_gate(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, "GET http://proxy/stop HTTP/1.1\r\n\r\n")?
+}
+
+priv fn through(url: str) -> Proxy { Proxy { url: url.clone(), allow_private_ips: true } }
+
+/// Asks a server on UDP port `port` for our own address. The image keeps the page open meanwhile.
+priv fn rtc_page(port: str) -> str {
+    page([], "<script>const c = new RTCPeerConnection({iceServers: [{urls: 'stun:127.0.0.1:$port'}]}); c.createDataChannel('x'); c.createOffer().then(o => c.setLocalDescription(o))</script><img src='/slow'>")
+}
+
+priv struct GateVisit {
+    stats: Option<CrawlStats> = .None
+    /// What the first and the second proxy were asked for, and the robots.txt lookups apart from that.
+    first: Vec<str> = []
+    second: Vec<str> = []
+    lookups: u64 = 0
+    rows: Vec<str> = []
+    /// The address of the first proxy.
+    label: str = ""
+    port: u16 = 0
+    other_port: u16 = 0
+}
+
+/// Crawls `urls` through two proxies, or only through the first if `second` is `None`.
+priv fn crawl_gates(mut context: Context, urls: [str], first: Gate, second: Option<Gate>, pool: Option<SessionPoolOptions>, robots: bool, retries: u64 = 1, prefix: str = "http://", storage_dir: str = "", port: u16 = 0, other_port: u16 = 0) -> GateVisit
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, InvalidProxy }
+{
+    let one = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move one)
+    let two = std.sys.Net.listen(std.sys.SocketAddr.localhost(other_port), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move two)
+    let (a, b) = (std.sys.Net.local_port(one)?, std.sys.Net.local_port(two)?)
+    let list: Vec<str> = ["${prefix}127.0.0.1:$a"]
+    if second is .Some(_) { list.push("${prefix}127.0.0.1:$b") }
+    let proxies = ProxyConfiguration.new(list)?
+    proxies.allow_private_ips = true
+    let _ = context.add_requests([Request.new(url) for url in urls])
+    let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: retries })
+    crawler.disable_chromium_sandbox = true
+    crawler.respect_robots_txt = robots
+    crawler.robots_client = ON_LOOPBACK
+    crawler.session_pool = pool
+    crawler.proxies = .Some(proxies)
+    crawler.on_failed(save_reason)
+    let rows_before = context.dataset.items.len()
+    let other = second ?? Gate.Hang
+    scope {
+        let server = fork { run_gate(one, first)? }
+        let other_server = fork { run_gate(two, other)? }
+        let run: Option<BrowserRun> = if storage_dir.is_empty() { try crawler.run(mut context) } else {
+            try crawler.run_with_checkpoints(mut context, CheckpointOptions { storage_dir: storage_dir.clone(), interval_ms: 0 })
+        }
+        let stop = try stop_gate(a)
+        let other_stop = try stop_gate(b)
+        let hits = server.join()
+        let other_hits = other_server.join()?
+        stop?
+        other_stop?
+        let visit = GateVisit { label: "http://127.0.0.1:$a", port: a, other_port: b }
+        if run is .Some(result) { visit.stats = .Some(result.stats.clone()) }
+        for hit in hits? { if hit.ends_with("/robots.txt") { visit.lookups += 1 } else { visit.first.push(hit.clone()) } }
+        for hit in other_hits { if hit.ends_with("/robots.txt") { visit.lookups += 1 } else { visit.second.push(hit.clone()) } }
+        for i in rows_before..context.dataset.items.len() { visit.rows.push(context.dataset.items[i].as_str() ?? "") }
+        visit
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "everything that a browser page loads goes through the proxy, also from localhost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for (pool, robots) in [(Option<SessionPoolOptions>.None, false), (.None, true), (pool_with(1), true)] {
+            let context = Context.new()
+            // Nothing listens on these ports of localhost.
+            let urls = ["http://shop.example/asset", "http://127.0.0.1:8123/show", "http://localhost:8123/login"]
+            let visit = crawl_gates(mut context, urls, .Serve, .None, pool, robots)?
+            assert visit.first == [
+                "shop.example/asset", "shop.example/part/x", "127.0.0.1:8123/show", "localhost:8123/login", "localhost:8123/home user=ann"
+            ]
+            assert visit.rows == ["/asset|cx=1|1", "/show||1", "/home||1"]
+            assert visit.stats == .Some(CrawlStats { requests_finished: 3 })
+            assert visit.lookups == if robots { 3u64 } else { 0u64 }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "a proxy gets its login, and nobody else does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let urls = ["http://shop.example/asset", "http://shop.example/refused/401"]
+            let visit = crawl_gates(mut context, urls, .Login, .None, .None, robots, 0, "http://ann:p%40ss@")?
+            // Chromium asks without the login once for each context.
+            assert visit.first == [
+                "407 shop.example/asset", "shop.example/asset", "shop.example/part/x", "407 shop.example/refused/401", "shop.example/refused/401"
+            ]
+            assert visit.rows == ["/asset|cx=1|1", "/refused/401|mark=1|1"]
+            let wrong = Context.new()
+            let refused = crawl_gates(mut wrong, ["http://shop.example/", "https://shop.example/"], .Login, .None, pool_with(1), robots, 0, "http://ann:secret@")?
+            assert refused.stats == .Some(CrawlStats { requests_failed: 2 })
+            assert refused.rows.len() == 2 && wrong.sessions.sessions.is_empty()
+            for row in refused.rows { assert row.contains(refused.label) && row.contains("407") && !row.contains("secret") }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "a browser session keeps its proxy and its cookies together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            let urls = ["http://shop.example/set/${4 * n}" for n in 0..8]
+            let visit = crawl_gates(mut context, urls, .Serve, .Some(.Serve), pool_with(2), robots)?
+            assert visit.stats == .Some(CrawlStats { requests_finished: 8 })
+            assert visit.first.len() + visit.second.len() == 8 && !visit.first.is_empty() && !visit.second.is_empty()
+            for hits in [visit.first, visit.second] {
+                // Each page set one cookie. The next one through the same proxy has to bring all of them.
+                let set: Vec<str> = []
+                for hit in hits {
+                    let parts = hit.split(" ")
+                    set.sort()
+                    assert parts[1..parts.len()].to_vec() == set
+                    set.push("c${parts[0].replace("shop.example/set/", "")}=1")
+                }
+            }
+        }
+        // Without a pool they take turns, and no page brings a cookie.
+        let context = Context.new()
+        let turns = crawl_gates(mut context, ["http://shop.example/set/${4 * n}" for n in 0..4], .Serve, .Some(.Serve), .None, false)?
+        assert turns.first == ["shop.example/set/0", "shop.example/set/8"] && turns.second == ["shop.example/set/4", "shop.example/set/12"]
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 240000)
+test "after a proxy failed the browser takes another one, and never goes without" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for (gate, robots, pool) in [
+            (Gate.Hang, false, pool_with(1)), (.Hang, true, .None), (.Status("407 No"), false, .None), (.Status("407 No"), true, pool_with(1))
+            (.Status("502 Bad"), false, pool_with(1)), (.Status("504 Bad"), false, .None)
+        ] {
+            let context = Context.new()
+            let visit = crawl_gates(mut context, ["http://shop.example/show"], gate, .Some(.Serve), pool, robots)?
+            assert visit.second == ["shop.example/show"] && visit.rows == ["/show||1"]
+            assert visit.stats == .Some(CrawlStats { requests_finished: 1, retries: 1 })
+            if pool is .Some(_) { assert context.sessions.sessions.len() == 1 && context.sessions.sessions[0].usage_count() == 1 }
+        }
+        // What the refusal's page does next doesn't change that.
+        for (pool, robots) in [(pool_with(1), false), (.None, true)] {
+            let context = Context.new()
+            let visit = crawl_gates(mut context, ["http://shop.example/show"], .RefuseAndMove, .Some(.Serve), pool, robots)?
+            assert visit.first.len() > 1 && visit.first[0] == "shop.example/show" && visit.second == ["shop.example/show"]
+            assert visit.rows == ["/show||1"] && visit.stats == .Some(CrawlStats { requests_finished: 1, retries: 1 })
+            if pool is .Some(_) { assert context.sessions.sessions.len() == 1 && context.sessions.sessions[0].usage_count() == 1 }
+        }
+        // A tunnel that the proxy refuses or closes at once. Each proxy gets its turn, and the error names the last one.
+        for gate in [Gate.Hang, .Serve, .Status("403 No"), .Status("407 No")] {
+            let context = Context.new()
+            let visit = crawl_gates(mut context, ["https://shop.example/"], gate, .Some(gate.clone()), pool_with(1), false)?
+            assert visit.stats == .Some(CrawlStats { requests_failed: 1, retries: 1 })
+            assert !visit.first.is_empty() && !visit.second.is_empty() && visit.rows.len() == 1
+            for hit in visit.first { assert hit == "CONNECT shop.example:443" }
+            assert visit.rows[0].contains("proxy http://127.0.0.1:") && context.sessions.sessions.is_empty()
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "a page's own errors say nothing about the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let context = Context.new()
+        // The session goes, as without proxies, and its successor has the next proxy.
+        let visit = crawl_gates(mut context, ["http://shop.example/refused/403"], .Serve, .Some(.Serve), pool_with(1), false, 0)?
+        assert visit.rows.len() == 1 && visit.rows[0].contains("/refused/403 responded with status 403")
+        assert context.proxies.next == 1 && context.proxies.failed.len() == 0
+        let broken = Context.new()
+        let page = crawl_gates(mut broken, ["http://shop.example/show"], .Status("500 Bad"), .None, pool_with(1), false, 0)?
+        assert page.rows == ["nope"] && broken.sessions.sessions.len() == 1
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser page comes through a SOCKS5 proxy, which looks up the host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let context = Context.new()
+        let visit = crawl_gates(mut context, ["http://shop.example/asset", "http://localhost:8123/show"], .Socks, .None, pool_with(1), false, 0, "socks5://")?
+        assert visit.first == ["shop.example/asset", "shop.example/part/x", "localhost:8123/show"]
+        assert visit.rows == ["/asset|cx=1|1", "/show||1"]
+    }
+}
+
+/// Shows a page that asks a UDP port for its own address, through a proxy. Returns how many packets got there.
+priv fn packets_past_proxy(has_proxies: bool) -> u64
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let asked = std.sys.Net.local_port(socket)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let at = std.sys.Net.local_port(listener)?
+    let profile = new_dir()?
+    defer { std.sys.Fs.remove_tree(profile) ?? () }
+    // The container has no other network, and WebRTC leaves loopback out by default.
+    let child = spawn_chromium(profile, true, has_proxies, ["--allow-loopback-in-peer-connection"])?
+    defer std.sys.IoChild.abort(move child)
+    let port = devtools_port(profile, mut child)?
+    let shown = scope {
+        let server = fork { run_gate(listener, .Serve)? }
+        let policies = BrowserPolicies { proxy: .Some(through("http://127.0.0.1:$at")) }
+        let unused: Vec<SavedCookie> = []
+        let text = try render_in_context(port, "http://shop.example/rtc/$asked", mut policies, [], mut unused)
+        let stop = try stop_gate(at)
+        let _ = server.join()?
+        stop?
+        text
+    }
+    assert shown == .Ok("/rtc/$asked||1")
+    let count: u64 = 0
+    let into = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_from(socket, mut into, 2000)) is .Ok(_) { count += 1 }
+    count
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "WebRTC doesn't go past the proxy of a browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let (open, closed) = (packets_past_proxy(false)?, packets_past_proxy(true)?)
+        assert open > 0 && closed == 0
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "an https page comes to the browser through a tunnel, and the login stays outside" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = std.sys.Net.local_port(listener)?
+        let profile = new_dir()?
+        defer { std.sys.Fs.remove_tree(profile) ?? () }
+        // Nobody vouches for the certificate of the test site.
+        let child = spawn_chromium(profile, true, true, ["--ignore-certificate-errors"])?
+        defer std.sys.IoChild.abort(move child)
+        let port = devtools_port(profile, mut child)?
+        scope {
+            let server = fork { run_gate(listener, .Tunnel)? }
+            let policies = BrowserPolicies { proxy: .Some(through("http://ann:p%40ss@127.0.0.1:$at")) }
+            let cookies: Vec<SavedCookie> = []
+            let text = try render_in_context(port, "https://shop.example/show", mut policies, [], mut cookies)
+            let stop = try stop_gate(at)
+            let hits = server.join()?
+            stop?
+            assert text == .Ok("/show|inner=1|1") && cookies.len() == 1 && cookies[0].secure
+            assert hits[hits.len() - 2..hits.len()].to_vec() == ["CONNECT shop.example:443", "inside /show false"]
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "over a restart browser sessions go on through their own proxies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let dir = new_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let pool: Option<SessionPoolOptions> = .Some(SessionPoolOptions { max_pool_size: 2, persist_enabled: true })
+        let context = Context.new()
+        let before = crawl_gates(mut context, ["http://shop.example/set/0", "http://shop.example/set/4"], .Serve, .Some(.Serve), pool, false, 1, "http://", dir)?
+        assert before.first == ["shop.example/set/0"] && before.second == ["shop.example/set/4"]
+        let resumed = Context.load(dir)?
+        assert resumed.sessions.saved.len() == 2
+        let after = crawl_gates(mut resumed, ["http://shop.example/show/$n" for n in 0..8], .Serve, .Some(.Serve), pool, false, 1, "http://", "", before.port, before.other_port)?
+        assert after.first.len() + after.second.len() == 8
+        for hit in after.first { assert hit.ends_with(" c0=1") }
+        for hit in after.second { assert hit.ends_with(" c4=1") }
+    }
+}
+
+test "the scheme of a proxy or a page counts in any case" {
+    let answer = std.json.Value.parse(r#"{"status":502,"url":"http://shop.example/"}"#)?
+    let cut = Result<str, CdpError>.Err(CdpError { message: "Navigation failed: net::ERR_CONNECTION_CLOSED" })
+    for (proxy, is_refusal, is_fault) in [("SOCKS5://127.0.0.1:9", false, false), ("socks5://127.0.0.1:9", false, false), ("HTTP://127.0.0.1:9", true, true), ("http://127.0.0.1:9", true, true)] {
+        assert is_proxy_refusal(answer, .Some(through(proxy))) == is_refusal
+        let policies = BrowserPolicies { proxy: .Some(through(proxy)) }
+        assert (proxy_fault("http://shop.example/", cut, policies) is .Some(_)) == is_fault
+        assert proxy_fault("HTTPS://shop.example/", cut, policies) is .Some(_) && proxy_fault("https://shop.example/", cut, policies) is .Some(_)
+    }
+}
+
+priv fn socks_with_login(_session_id: Option<str>, _number: u64) -> str { "socks5://ann:secret@127.0.0.1:9" }
+
+priv fn broken_url(_session_id: Option<str>, _number: u64) -> str { "socks4://ann:secret@127.0.0.1:9" }
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser refuses proxies that it can't use, without showing the login" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 1 })
+        crawler.disable_chromium_sandbox = true
+        crawler.on_failed(save_reason)
+        // A list is checked before anything starts.
+        let list = ProxyConfiguration.new(["http://127.0.0.1:9", "socks5://ann:secret@127.0.0.1:9"])?
+        crawler.proxies = .Some(list)
+        let unused = Context.new()
+        let _ = unused.add_requests([Request.new("http://shop.example/")])
+        let message: str = try {
+            let _ = crawler.run(mut unused)?
+            "started"
+        } catch {
+            CdpError { message: reason } => reason.clone()
+            std.sys.IoError { .. } => "another error"
+        }
+        assert message.starts_with("proxy 2 in the list has a login") && !message.contains("secret")
+        let private = ProxyConfiguration.new(["http://ann:secret@127.0.0.1:9"])?
+        for (proxies, reason) in [
+            (ProxyConfiguration.from_function(socks_with_login), "can't log in to a SOCKS5 proxy"), (ProxyConfiguration.from_function(broken_url), "doesn't start with")
+            (private, "private")
+        ] {
+            crawler.proxies = .Some(proxies.clone())
+            let context = Context.new()
+            let _ = context.add_requests([Request.new("http://shop.example/")])
+            let run = crawler.run(mut context)?
+            assert run.stats == CrawlStats { requests_failed: 1 }
+            let error = context.dataset.items[0].as_str() ?? ""
+            assert error.contains(reason) && !error.contains("secret")
+        }
+    }
+}

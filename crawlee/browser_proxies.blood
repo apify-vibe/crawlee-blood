@@ -1,0 +1,116 @@
+/// Proxies for `BrowserCrawler`. Each attempt's browser context gets one proxy when it's made, by the
+/// rules of `take_route`, and everything in that context goes through it. Chromium reports a proxy that
+/// fails as a navigation error, and one that refuses an http page with the proxy's own answer.
+namespace crawlee
+
+/// Chromium has no login for SOCKS5 and would connect without one.
+priv fn usable_in_browser(proxy: Proxy) -> ProxyEndpoint fails { InvalidProxy } {
+    let endpoint = proxy_endpoint(proxy)?
+    if !endpoint.socks_login.is_empty() { fail InvalidProxy { reason: "has a login, and Chromium can't log in to a SOCKS5 proxy" } }
+    endpoint
+}
+
+/// Checks a list before Chromium starts. A function shows its proxies only when asked for one.
+priv fn check_browser_proxies(proxies: Option<ProxyConfiguration>) fails { CdpError } {
+    let .Some(config) = proxies else { return }
+    for i in 0..config.urls.len() {
+        let _ = usable_in_browser(Proxy { url: config.urls[i].clone() }) catch {
+            InvalidProxy { reason } => fail CdpError { message: "proxy ${i + 1} in the list $reason" }
+        }
+    }
+}
+
+/// The same address rules as in `HttpCrawler`. Chromium itself has none.
+priv fn check_browser_proxy(url: str, proxy: Proxy) needs { std.sys.Dns } fails { RouteError } {
+    let request = http.ClientRequest.get(url)
+    let endpoint = usable_in_browser(proxy) catch {
+        InvalidProxy { reason } => fail RouteError.Permanent { message: "the proxy URL $reason" }
+    }
+    provide { http.DnsLookup } {
+        let _ = proxy_targets(request, proxy, endpoint) catch { error => fail hop_failure(error, "$error", .Some(proxy.clone())) }
+    }
+}
+
+/// The parameters for a new browser context. Without `<-loopback>` Chromium connects to localhost directly.
+priv fn context_params(proxy: Option<Proxy>) -> str fails { CdpError } {
+    let out = std.json.object()
+    // Chromium itself disposes of the context if the connection that made it breaks.
+    out.push("disposeOnDetach", std.json.Value.Bool(true))
+    if proxy is .Some(used) {
+        let endpoint = usable_in_browser(used) catch { InvalidProxy { reason } => fail CdpError { message: "the proxy URL $reason" } }
+        let host = if endpoint.host.contains(":") && !endpoint.host.starts_with("[") { "[${endpoint.host}]" } else { endpoint.host.clone() }
+        out.push("proxyServer", std.json.Value.Str("${endpoint.scheme}://$host:${endpoint.port}"))
+        out.push("proxyBypassList", std.json.Value.Str("<-loopback>"))
+    }
+    out.finish().encode()
+}
+
+/// The user name and password in the URL of an HTTP or HTTPS proxy.
+priv fn proxy_login(proxy: Option<Proxy>) -> Option<(str, str)> {
+    let .Some(used) = proxy else { return .None }
+    let .Ok(url) = try std.url.parse(used.url) else { return .None }
+    if url.scheme == "socks5" || url.userinfo.is_empty() { return .None }
+    let (user, password) = ("", "")
+    if (try std.url.decode_segment(url.username(), mut user)) is .Err(_) { return .None }
+    if (try std.url.decode_segment(url.password(), mut password)) is .Err(_) { return .None }
+    .Some((user, password))
+}
+
+/// Answers a request for a login. The site never gets the proxy's: its own 401 page stands. Chromium keeps the
+/// login for the rest of the context, so a second question means that the proxy refused it.
+priv fn answer_login(mut socket: http.WsConn, deadline: u64, params: std.json.Value, mut policies: BrowserPolicies)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { CdpError }
+{
+    let is_proxy = cdp_field(cdp_field(params, "authChallenge"), "source").as_str() == .Some("Proxy")
+    let response = std.json.object()
+    if is_proxy && !policies.sent_login && proxy_login(policies.proxy) is .Some((user, password)) {
+        policies.sent_login = true
+        response.push("response", std.json.Value.Str("ProvideCredentials"))
+        response.push("username", std.json.Value.Str(user))
+        response.push("password", std.json.Value.Str(password))
+    } else {
+        response.push("response", std.json.Value.Str("CancelAuth"))
+    }
+    let reply = std.json.object()
+    reply.push("requestId", cdp_field(params, "requestId"))
+    reply.push("authChallengeResponse", response.finish())
+    policies.command += 1
+    let payload = cdp_command(policies.command, "Fetch.continueWithAuth", reply.finish().encode())?
+    // The error must not show the login.
+    socket.send_text(payload, deadline + policies.extra_ns) catch { _ => fail CdpError { message: "Fetch.continueWithAuth send failed" } }
+}
+
+/// Chromium passes on the answer of a proxy that refuses, also to a tunnel if it's 407. Outside a tunnel a 502 or
+/// 504 can't be told from the page's own. `HttpCrawler` counts those as refusals too.
+priv fn is_proxy_refusal(response: std.json.Value, proxy: Option<Proxy>) -> bool {
+    let .Some(used) = proxy else { return false }
+    if is_socks(used) { return false }
+    let status = cdp_field(response, "status").as_u64() ?? 0
+    let is_plain = (cdp_field(response, "url").as_str() ?? "").starts_with("http://")
+    status == 407 || (is_plain && (status == 502 || status == 504))
+}
+
+priv fn is_socks(proxy: Proxy) -> bool {
+    let .Ok(endpoint) = try proxy_endpoint(proxy) else { return false }
+    endpoint.scheme == "socks5"
+}
+
+/// What went wrong if it was the proxy, in the words of Chromium.
+priv fn proxy_fault(url: str, page: Result<str, CdpError>, policies: BrowserPolicies) -> Option<str> {
+    let .Some(used) = policies.proxy else { return .None }
+    if policies.was_refused_by_proxy { return .Some("proxy $used answered with status ${policies.status ?? 0}") }
+    let .Err(error) = page else { return .None }
+    let prefix = "Navigation failed: net::"
+    if !error.message.starts_with(prefix) { return .None }
+    let reason = error.message[prefix.len()..].clone()
+    let is_named = reason.contains("PROXY") || reason.contains("TUNNEL") || reason.contains("SOCKS")
+    // A proxy that hangs up without a word has refused. On an https page Chromium doesn't say whether the
+    // proxy or the site did that. SOCKS5 has errors of its own until the connection is open.
+    let is_cut = reason == "ERR_CONNECTION_CLOSED" || reason == "ERR_CONNECTION_RESET"
+    let parsed = try http.parse_url(url)
+    let is_https = parsed is .Ok(target) && target.scheme is .Https
+    let is_silent = if is_socks(used) { is_cut && is_https } else { is_cut || reason == "ERR_EMPTY_RESPONSE" }
+    if !is_named && !is_silent { return .None }
+    .Some("can't use proxy $used: $reason")
+}

@@ -14,6 +14,13 @@ priv struct BrowserPolicies {
     retry_after_ms: Option<u64> = .None
     /// With a shared browser context even a 429 can carry an explicit cache lifetime.
     recheck: Set<str> = Set.new()
+    /// The proxy of the attempt, also for its robots.txt lookups.
+    proxy: Option<Proxy> = .None
+    /// Whether the proxy caused the error, so that the next attempt takes another one.
+    proxy_failed: bool = false
+    /// Stays until the next attempt, whatever page the refusal leads to.
+    was_refused_by_proxy: bool = false
+    sent_login: bool = false
 }
 
 /// A site answers so if it doesn't want the session.
@@ -28,7 +35,7 @@ priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
         _ => fail RouteError.Permanent { message: "Invalid HTTP URL" }
     }
     provide { http.DnsLookup } {
-        check_policy(url, hop_options(policies.config), .None, mut policies.cache)?
+        check_policy(url, hop_options(policies.config), policies.proxy, mut policies.cache)?
     }
 }
 
@@ -43,7 +50,11 @@ priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies, mut
     // The site refused the session, wherever the page wanted to go after that.
     if page is .Err(error) && (error is .Session(_) || error is .RateLimited { .. }) { fail error.clone() }
     match policies.decision {
-        .Err(error) => fail error.clone()
+        .Err(error) => {
+            // In a lookup only the proxy makes this error.
+            if error is .Session(_) { policies.proxy_failed = true }
+            fail error.clone()
+        }
         .Ok(false) => return .None
         .Ok(true) => ()
     }
