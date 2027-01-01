@@ -1,7 +1,8 @@
 """One static product tree, generated before the clock starts."""
+import json
 from collections import Counter
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from random import Random
 from threading import Barrier, BrokenBarrierError, Lock, Thread
 
@@ -10,10 +11,24 @@ FIRST_CHILDREN = {"/p/1", "/p/2", "/p/3", "/p/4"}
 OVERLAP_TIMEOUT_S = 5
 
 
-def product_page(i, name, price, links):
-    """A daypack listing with a gallery, variants, specifications and customer reviews."""
+def product_page(i, model, price, children):
+    """Make extraction depend on entity decoding, nesting, and recovery from bad HTML."""
+    title = f"Ridge &amp; Trail&reg; {model} &#x23;{i:05d}"
+    # The model span on every third page loses its closing tag in the shop template.
+    close = "" if i % 3 == 0 else "</span>"
+    heading = (f'<span class="brand">Ridge &amp; Trail&reg;</span> '
+               f'<span class="model">{model} &#x23;{i:05d}{close}')
+    whole, cents = price.split(".")
+    offer = json.dumps({
+        "@context": "https://schema.org", "@type": "Product", "sku": f"DP-{i:05d}",
+        "name": model, "offers": {"@type": "Offer", "price": price, "priceCurrency": "USD"},
+    })
+    links = "".join(
+        f'<li><a href="/p&#47;{j}" data-sku="DP-{j:05d}"><span>Related {j}</span></a></li>'
+        for j in children
+    )
     gallery = "".join(
-        f'<figure><img src="/images/{i}/{view}.jpg" alt="{name}, {view} view" '
+        f'<figure><img src="/images/{i}/{view}.jpg" alt="{title}, {view} view" '
         f'width="640" height="480" loading="lazy"><figcaption>{view}</figcaption></figure>'
         for view in ("front", "back", "side", "interior")
     )
@@ -49,15 +64,25 @@ def product_page(i, name, price, links):
     )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        f'<title>{name} | Daypacks</title><meta name="description" content="Daypack {i} for everyday use.">'
-        '</head><body><header><nav>Shop / Bags / Daypacks</nav></header><main>'
-        f'<section class="gallery">{gallery}</section><section class="product"><h1>{name}</h1>'
-        f'<p>SKU DP-{i:05d}</p><p>USD <span class="price">{price}</span></p>'
+        f'<title>{title} | Daypacks</title><meta name="description" content="Daypack {i} for everyday use.">'
+        f'<script type="application/ld+json">{offer}</script>'
+        # These look like matches but must produce neither rows nor requests.
+        """<script>if (window.innerWidth < 640) {
+            window.preview = '<h1>Preview</h1><a href="/preview">Quick view</a>';
+        }</script></head><body>"""
+        '<!-- <span class="price">0.00</span><a href="/sale">Sale</a> -->'
+        '<header><nav>Shop &gt; Bags &gt; Daypacks</nav></header><main id="store">'
+        f'<article class="listing"><div class="columns"><section class="gallery">{gallery}</section>'
+        f'<section class="product"><header><h1>{heading}</h1><p>SKU DP-{i:05d}</p></header>'
+        '<div class="offer"><p>USD&nbsp;<span class="current price">'
+        f'<b>{whole}</b>&#46;<small>{cents}</small></span></p></div>'
         '<p>A lightweight daypack with a padded laptop sleeve, adjustable straps and a chest buckle.</p>'
         f'<form><fieldset><legend>Choose a color</legend><ul>{variants}</ul></fieldset>'
-        '<button type="submit">Add to cart</button></form></section>'
+        '<button type="submit">Add to cart</button></form></section></div>'
+        '<aside><p>Ships in 2&ndash;3 days.</strong><p>Collect in store.</aside>'
         f'<table><caption>Specifications</caption><tbody>{rows}</tbody></table>'
-        f'<section><h2>Reviews</h2>{reviews}</section><nav aria-label="Related products">{links}</nav>'
+        f'<section><h2>Reviews</h2>{reviews}</section></article>'
+        f'<nav aria-label="Related products"><ul>{links}</ul></nav>'
         '</main><footer>Free returns within 30 days of delivery.</footer></body></html>'
     )
 
@@ -74,17 +99,12 @@ class Site:
         self.reset()
         for i in range(size):
             path = f"/p/{i}"
-            name = f"Product {i:05d}"
+            model = ("Alpine", "City", "Café", "Coastal")[i % 4] + " Daypack"
+            name = f"Ridge & Trail® {model} #{i:05d}"
             price = f"{rng.randrange(100_000) / 100:.2f}"
             self.products[path] = (name, price)
             children = range(4 * i + 1, min(4 * i + 5, size))
-            links = "".join(f'<a href="/p/{j}">Related {j}</a>' for j in children)
-            html = product_page(i, name, price, links) if concurrency == 4 else (
-                '<!doctype html><html><head><meta charset="utf-8"><title>Shop</title></head>'
-                f'<body><main><h1>{name}</h1><span class="price">{price}</span>'
-                f'<nav>{links}</nav></main></body></html>'
-            )
-            self.pages[path] = html.encode("ascii")
+            self.pages[path] = product_page(i, model, price, children).encode("utf-8")
 
     def reset(self):
         """Start a new client run against the same immutable pages."""
@@ -126,6 +146,8 @@ class Site:
         with self._lock:
             if self.hits != Counter(self.pages.keys()):
                 raise ValueError("expected exactly one GET per page")
+            if self.concurrency == 1 and self.peak != 1:
+                raise ValueError(f"expected one active GET, peak {self.peak}")
             if self._gate and (self._gate.broken or self.peak != self.concurrency):
                 raise ValueError(f"expected four overlapping GETs, peak {self.peak}, timeout {self._gate.broken}")
 
@@ -149,8 +171,7 @@ def serve(site):
         def log_message(self, *args):
             pass
 
-    server_class = ThreadingHTTPServer if site.concurrency == 4 else HTTPServer
-    with server_class(("127.0.0.1", 0), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:

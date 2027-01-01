@@ -1,4 +1,5 @@
 """Run one client at a time in a fresh process and verify all output."""
+import hashlib
 import json
 import os
 import platform
@@ -18,6 +19,16 @@ CLIENTS = {
     "BLOOD HttpCrawler": ["/tmp/blood/client"],
 }
 METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib")
+
+
+def fixture_sha256(pages):
+    """Hash the sorted paths and bodies, prefixing each byte string with its length."""
+    digest = hashlib.sha256()
+    for path, body in sorted(pages.items()):
+        for field in (path.encode("utf-8"), body):
+            digest.update(len(field).to_bytes(8, "big"))
+            digest.update(field)
+    return digest.hexdigest()
 
 
 def size_mib(path):
@@ -48,6 +59,8 @@ def metadata():
 def measure(command, output):
     with tempfile.TemporaryDirectory() as work:
         metrics = Path(work) / "metrics"
+        # UTC bounds help detect competing jobs. Only the meter times the client.
+        started_utc = datetime.now(timezone.utc).isoformat()
         with subprocess.Popen(["/tmp/blood/meter", metrics, *command], cwd=work, stdout=output,
                               env={**os.environ, "HOME": work}, start_new_session=True) as child:
             try:
@@ -57,8 +70,10 @@ def measure(command, output):
                 raise TimeoutError(f"{command[0]} exceeded 900 seconds") from None
             if status:
                 raise RuntimeError(f"{command[0]} exited {status}")
+        ended_utc = datetime.now(timezone.utc).isoformat()
         wall, cpu, rss = metrics.read_text().split()
-        return dict(wall_s=float(wall), cpu_s=float(cpu), peak_rss_mib=int(rss) / 1024)
+        return dict(started_utc=started_utc, ended_utc=ended_utc,
+                    wall_s=float(wall), cpu_s=float(cpu), peak_rss_mib=int(rss) / 1024)
 
 
 def check_meter():
@@ -118,9 +133,10 @@ def benchmark(revision, concurrency, smoke):
     }
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
                   machine=machine, seed=SEED, concurrency=concurrency,
-                  threaded=concurrency == 4, repetitions=repeats, results=[])
+                  fixture="daypack-v2", threaded=True, repetitions=repeats, results=[])
     for size in sizes:
         site = Site(size, concurrency=concurrency)
+        digest = fixture_sha256(site.pages)
         lengths = [len(body) for body in site.pages.values()]
         html_bytes = dict(min=min(lengths), max=max(lengths), total=sum(lengths))
         samples = {name: [] for name in CLIENTS}
@@ -135,7 +151,7 @@ def benchmark(revision, concurrency, smoke):
                           f"peak {result['peak_requests']} requests", file=sys.stderr)
         for name, runs in samples.items():
             report["results"].append(dict(client=name, pages=size, html_bytes=html_bytes,
-                                          runs=runs, summary=summarize(runs)))
+                                          fixture_sha256=digest, runs=runs, summary=summarize(runs)))
     return report
 
 
@@ -144,16 +160,25 @@ def markdown(report):
     print(f"{report['repetitions']} run(s) per cell at concurrency {report['concurrency']}. "
           "Values show the median followed by the minimum and maximum.\n")
     if report.get("threaded"):
-        print("Threaded loopback shop. The server waited for all four requests for the first "
-              "group of related products before replying.\n")
+        if "fixture" in report:
+            print(f"Fixture `{report['fixture']}` uses nested HTML, scripts, comments, "
+                  "character references, and malformed tags.\n")
+        if report["concurrency"] == 4:
+            print("Threaded loopback shop. The server waited for all four requests for the first "
+                  "group of related products before replying.\n")
+        else:
+            print("Threaded loopback shop. Each client requested one page at a time.\n")
         for size in sorted({row["pages"] for row in report["results"]}):
             rows = [row for row in report["results"] if row["pages"] == size]
             lengths = rows[0]["html_bytes"]
             peaks = {run["peak_requests"] for row in rows for run in row["runs"]}
             if peaks != {report["concurrency"]}:
                 raise ValueError(f"unexpected request peaks: {peaks}")
-            print(f"- {size:,} pages, {lengths['min']:,}–{lengths['max']:,} bytes each. "
-                  f"Every run reached {report['concurrency']} simultaneous requests.")
+            peak = ("Every run peaked at one request in flight." if report["concurrency"] == 1
+                    else f"Every run reached {report['concurrency']} simultaneous requests.")
+            print(f"- {size:,} pages, {lengths['min']:,}–{lengths['max']:,} bytes each. {peak}")
+            if "fixture_sha256" in rows[0]:
+                print(f"  Fixture SHA-256 `{rows[0]['fixture_sha256']}`")
         print()
     print("| Pages | Client | Pages/s | Wall s | Peak RSS MiB | CPU s | Install MiB |")
     print("|---:|:---|---:|---:|---:|---:|---:|")

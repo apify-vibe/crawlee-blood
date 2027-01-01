@@ -1,11 +1,12 @@
 """Check client output and GET counts independently of the crawlers."""
-import re
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 from unittest.mock import patch
 from urllib.request import urlopen
 
 from fixture import Site, serve
+from measure import fixture_sha256
 
 ORIGIN = "http://127.0.0.1:8000"
 
@@ -13,7 +14,9 @@ ORIGIN = "http://127.0.0.1:8000"
 class FixtureValidationTests(unittest.TestCase):
     def setUp(self):
         self.site = Site(2)
-        self.site.hits.update(self.site.pages.keys())
+        for path in self.site.pages:
+            with self.site.request(path):
+                pass
         self.rows = [
             f"{ORIGIN}{path}\t{name}\t{price}\n"
             for path, (name, price) in self.site.products.items()
@@ -35,6 +38,23 @@ class FixtureValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate or incorrect row"):
             self.site.validate(ORIGIN, self.rows)
 
+    def test_rejects_undecoded_entity(self):
+        self.rows[0] = self.rows[0].replace("®", "&reg;")
+        with self.assertRaisesRegex(ValueError, "incorrect row"):
+            self.site.validate(ORIGIN, self.rows)
+
+    def test_rejects_script_or_comment_request(self):
+        self.site.hits["/preview"] += 1
+        with self.assertRaisesRegex(ValueError, "exactly one GET"):
+            self.site.validate(ORIGIN, self.rows)
+
+    def test_rejects_overlap_at_limit_one(self):
+        self.site.reset()
+        with self.site.request("/p/0"), self.site.request("/p/1"):
+            pass
+        with self.assertRaisesRegex(ValueError, "peak 2"):
+            self.site.validate(ORIGIN, self.rows)
+
     def test_rejects_duplicate_get_with_correct_output(self):
         self.site.hits["/p/0"] += 1
         with self.assertRaisesRegex(ValueError, "exactly one GET per page"):
@@ -46,15 +66,45 @@ class FixtureValidationTests(unittest.TestCase):
             self.site.validate(ORIGIN, self.rows)
 
 
+class ProductLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.links.append(dict(attrs)["href"])
+
+
 class ThreadedFixtureTests(unittest.TestCase):
-    def test_larger_pages_keep_products_and_links(self):
-        small = Site(31)
+    def test_same_pages_and_expected_rows_at_both_limits(self):
+        serial = Site(31)
         shop = Site(31, concurrency=4)
-        self.assertEqual(shop.products, small.products)
-        self.assertEqual(shop.pages, Site(31, concurrency=4).pages)
-        for path, body in shop.pages.items():
+        self.assertEqual(shop.products, serial.products)
+        self.assertEqual(shop.pages, serial.pages)
+        self.assertEqual(shop.products["/p/0"], ("Ridge & Trail® Alpine Daypack #00000", "856.87"))
+        self.assertIn("Café", shop.products["/p/2"][0])
+        self.assertIn(b"00000</h1>", shop.pages["/p/0"])
+        self.assertIn(b"00001</span></h1>", shop.pages["/p/1"])
+        self.assertIn(b"<b>856</b>&#46;<small>87</small>", shop.pages["/p/0"])
+
+    def test_decoded_links_ignore_script_and_comment_markup(self):
+        shop = Site(31)
+        for i, body in enumerate(shop.pages.values()):
             self.assertGreater(len(body), 5 * 1024)
-            self.assertEqual(re.findall(rb'href="([^"]+)"', body), re.findall(rb'href="([^"]+)"', small.pages[path]))
+            self.assertIn(b'href="/preview"', body)
+            self.assertIn(b'href="/sale"', body)
+            parser = ProductLinks()
+            parser.feed(body.decode("utf-8"))
+            parser.close()
+            self.assertEqual(parser.links, [f"/p/{j}" for j in range(4 * i + 1, min(4 * i + 5, 31))])
+
+    def test_fixture_digest_covers_paths_and_bodies_in_stable_order(self):
+        pages = Site(5).pages
+        digest = fixture_sha256(pages)
+        self.assertEqual(digest, fixture_sha256(dict(reversed(list(pages.items())))))
+        self.assertNotEqual(digest, fixture_sha256({**pages, "/p/0": b"changed"}))
+        self.assertNotEqual(fixture_sha256({"/p/1": b"2"}), fixture_sha256({"/p/12": b""}))
 
     def test_rejects_excess_concurrency_with_correct_rows(self):
         shop = Site(5, concurrency=4)
