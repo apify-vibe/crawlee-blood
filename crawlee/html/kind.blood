@@ -1,0 +1,202 @@
+/// Which group of tree construction rules an element belongs to.
+/// https://html.spec.whatwg.org/multipage/parsing.html#tree-construction
+namespace crawlee.html
+
+/// Tags that every rule treats alike share a kind, so `Block` covers `section`, `ul` and `List` is
+/// only for the two that `li` looks for. SVG and MathML elements have kinds of their own, which keeps
+/// an SVG `title` from being taken for the HTML one.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Document
+    Text
+    /// An HTML element without rules of its own, such as `span`.
+    Other
+    Html
+    Head
+    Body
+    Frameset
+    Frame
+    Base
+    /// `basefont`, `bgsound`, `link`, `meta`
+    HeadVoid
+    Title
+    /// `style`, `noframes`
+    Style
+    Script
+    Noscript
+    Template
+    /// `address`, `div`
+    Div
+    /// `ol`, `ul`
+    List
+    /// `section`, `nav`, `center` and the other block containers
+    Block
+    Dialog
+    P
+    Heading
+    /// `pre`, `listing`
+    Pre
+    Form
+    Li
+    /// `dd`, `dt`
+    Definition
+    Plaintext
+    Button
+    A
+    Nobr
+    /// `b`, `i`, `font` and the other formatting elements
+    Formatting
+    /// `applet`, `marquee`, `object`
+    Applet
+    Table
+    Caption
+    Colgroup
+    Col
+    /// `tbody`, `tfoot`, `thead`
+    TableBody
+    Tr
+    /// `td`, `th`
+    Cell
+    Br
+    /// `area`, `embed`, `img`, `keygen`, `wbr`
+    Void
+    /// `param`, `source`, `track`
+    Param
+    Image
+    Input
+    Hr
+    Textarea
+    Xmp
+    /// `iframe`, `noembed`
+    Iframe
+    Select
+    Option
+    Optgroup
+    Ruby
+    Rb
+    Rtc
+    /// `rp`, `rt`
+    RubyText
+    /// A `math` or `svg` tag in HTML, before it becomes an element.
+    Math
+    Svg
+    SvgElement
+    /// `foreignObject`, `desc`, `title` in SVG: HTML continues inside.
+    SvgHtml
+    MathElement
+    /// `mi`, `mo`, `mn`, `ms`, `mtext`
+    MathText
+    /// `annotation-xml`
+    MathAnnotation
+    /// `annotation-xml` whose encoding says that it holds HTML
+    MathHtml
+}
+
+/// The kind of an HTML tag, by its lowercase name.
+priv fn html_kind(tag: str) -> Kind {
+    match tag {
+        "div" | "address" => .Div
+        "a" => .A
+        "p" => .P
+        "li" => .Li
+        "ul" | "ol" => .List
+        "img" | "area" | "embed" | "keygen" | "wbr" => .Void
+        "br" => .Br
+        "td" | "th" => .Cell
+        "tr" => .Tr
+        "b" | "i" | "strong" | "em" | "font" | "small" | "code" | "u" | "s" | "big" | "strike" | "tt" => .Formatting
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => .Heading
+        "article" | "aside" | "blockquote" | "center" | "details" | "dir" | "dl" | "fieldset" | "figcaption" | "figure"
+        | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "search" | "section" | "summary" => .Block
+        "script" => .Script
+        "link" | "meta" | "basefont" | "bgsound" => .HeadVoid
+        "style" | "noframes" => .Style
+        "input" => .Input
+        "button" => .Button
+        "form" => .Form
+        "option" => .Option
+        "select" => .Select
+        "svg" => .Svg
+        "table" => .Table
+        "tbody" | "tfoot" | "thead" => .TableBody
+        "dd" | "dt" => .Definition
+        "hr" => .Hr
+        "iframe" | "noembed" => .Iframe
+        "html" => .Html
+        "head" => .Head
+        "body" => .Body
+        "title" => .Title
+        "base" => .Base
+        "noscript" => .Noscript
+        "template" => .Template
+        "textarea" => .Textarea
+        "pre" | "listing" => .Pre
+        "source" | "param" | "track" => .Param
+        "object" | "applet" | "marquee" => .Applet
+        "caption" => .Caption
+        "col" => .Col
+        "colgroup" => .Colgroup
+        "optgroup" => .Optgroup
+        "dialog" => .Dialog
+        "math" => .Math
+        "nobr" => .Nobr
+        "image" => .Image
+        "ruby" => .Ruby
+        "rb" => .Rb
+        "rtc" => .Rtc
+        "rp" | "rt" => .RubyText
+        "xmp" => .Xmp
+        "plaintext" => .Plaintext
+        "frame" => .Frame
+        "frameset" => .Frameset
+        _ => .Other
+    }
+}
+
+/// Whether elements of this kind are in the HTML namespace.
+priv fn is_html(kind: Kind) -> bool {
+    !is_foreign(kind)
+}
+
+priv fn is_foreign(kind: Kind) -> bool {
+    kind is .SvgElement | .SvgHtml | .MathElement | .MathText | .MathAnnotation | .MathHtml
+}
+
+/// Elements that HTML continues inside of, although they belong to SVG or MathML.
+priv fn is_html_point(kind: Kind) -> bool {
+    kind is .SvgHtml | .MathHtml
+}
+
+/// The elements that the specification calls special. They stop the search for what an end tag closes.
+priv fn is_special(kind: Kind) -> bool {
+    match kind {
+        .Document | .Text | .Other | .Dialog | .A | .Nobr | .Formatting | .Option | .Optgroup | .Ruby | .Rb | .Rtc
+        | .RubyText | .Math | .Svg | .SvgElement | .MathElement => false
+        _ => true
+    }
+}
+
+/// How far up the open elements a rule may look.
+@derive(Copy, Eq)
+priv enum Scope {
+    Default
+    Button
+    ListItem
+    Table
+}
+
+/// Whether the search for an open element ends at this kind.
+priv fn limits(scope: Scope, kind: Kind) -> bool {
+    match kind {
+        .Html | .Table | .Template => true
+        .Applet | .Caption | .Cell | .Select | .SvgHtml | .MathText | .MathAnnotation | .MathHtml => scope != .Table
+        .Button => scope == .Button
+        .List => scope == .ListItem
+        _ => false
+    }
+}
+
+/// Elements whose end tag may be left out.
+priv fn has_implied_end(kind: Kind) -> bool {
+    kind is .P | .Li | .Definition | .Option | .Optgroup | .Rb | .Rtc | .RubyText
+}

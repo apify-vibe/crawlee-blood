@@ -1,0 +1,792 @@
+/// The insertion modes: what a tag or text does, depending on where in the page it stands.
+/// https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhtml
+///
+/// Scripting counts as off, so the content of `noscript` is parsed like any other.
+namespace crawlee.html
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    InTable
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterFrameset
+}
+
+/// Whether a tag is done with, or has to be looked at again in the mode that it led to.
+@derive(Copy, Eq)
+priv enum Outcome {
+    Done
+    Again
+}
+
+// --- start tags ---
+
+priv fn start_tag(mut tree: Tree, mut tag: Tag) {
+    end_text(mut tree)
+    if start_is_foreign(tree, tag) && start_in_foreign(mut tree, mut tag) is .Done { return }
+    while start_in_mode(mut tree, mut tag) is .Again {}
+}
+
+priv fn start_in_mode(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tree.mode {
+        .Initial => leave_mode(mut tree)
+        .BeforeHtml => {
+            if !(tag.kind is .Html) { return leave_mode(mut tree) }
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .BeforeHead
+            .Done
+        }
+        .BeforeHead => match tag.kind {
+            .Html => start_in_body(mut tree, mut tag)
+            .Head => {
+                tree.head = insert_element(mut tree, mut tag)
+                tree.mode = .InHead
+                .Done
+            }
+            _ => leave_mode(mut tree)
+        }
+        .InHead => start_in_head(mut tree, mut tag)
+        .InHeadNoscript => match tag.kind {
+            .Html | .HeadVoid | .Style => start_in_head(mut tree, mut tag)
+            .Head | .Noscript => .Done
+            _ => leave_mode(mut tree)
+        }
+        .AfterHead => start_after_head(mut tree, mut tag)
+        .InBody => start_in_body(mut tree, mut tag)
+        .InTable => start_in_table(mut tree, mut tag)
+        .InCaption => match tag.kind {
+            .Caption | .Col | .Colgroup | .TableBody | .Cell | .Tr => close_table_part(mut tree, .Caption, .InTable)
+            _ => start_in_body(mut tree, mut tag)
+        }
+        .InColumnGroup => match tag.kind {
+            .Html => start_in_body(mut tree, mut tag)
+            .Template => start_in_head(mut tree, mut tag)
+            .Col => {
+                let _ = insert_void(mut tree, mut tag)
+                .Done
+            }
+            _ => leave_column_group(mut tree)
+        }
+        .InTableBody => start_in_table_body(mut tree, mut tag)
+        .InRow => start_in_row(mut tree, mut tag)
+        .InCell => match tag.kind {
+            .Caption | .Col | .Colgroup | .TableBody | .Cell | .Tr => close_table_part(mut tree, .Cell, .InRow)
+            _ => start_in_body(mut tree, mut tag)
+        }
+        .InTemplate => start_in_template(mut tree, mut tag)
+        .AfterBody => {
+            if tag.kind is .Html { return start_in_body(mut tree, mut tag) }
+            tree.mode = .InBody
+            .Again
+        }
+        .InFrameset | .AfterFrameset | .AfterAfterFrameset => start_in_frameset(mut tree, mut tag)
+    }
+}
+
+/// Opens or closes what has to stand between the current mode and the body's content.
+priv fn leave_mode(mut tree: Tree) -> Outcome {
+    match tree.mode {
+        .Initial => {
+            tree.quirks = true
+            tree.mode = .BeforeHtml
+        }
+        .BeforeHtml => {
+            let _ = insert_implied(mut tree, .Html, "html")
+            tree.mode = .BeforeHead
+        }
+        .BeforeHead => {
+            tree.head = insert_implied(mut tree, .Head, "head")
+            tree.mode = .InHead
+        }
+        .InHead => {
+            pop_open(mut tree)
+            tree.mode = .AfterHead
+        }
+        .InHeadNoscript => {
+            pop_open(mut tree)
+            tree.mode = .InHead
+        }
+        .AfterHead => {
+            let _ = insert_implied(mut tree, .Body, "body")
+            tree.frameset_ok = true
+            tree.mode = .InBody
+        }
+        _ => return .Done
+    }
+    .Again
+}
+
+priv fn start_in_head(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tag.kind {
+        .Html => return start_in_body(mut tree, mut tag)
+        .Base | .HeadVoid => { let _ = insert_void(mut tree, mut tag) }
+        .Title => start_text(mut tree, mut tag, .TextWithReferences)
+        .Style => start_text(mut tree, mut tag, .RawText)
+        .Script => start_text(mut tree, mut tag, .ScriptText)
+        .Noscript => {
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InHeadNoscript
+        }
+        .Template => {
+            let _ = insert_element(mut tree, mut tag)
+            tree.active.push(0)
+            tree.frameset_ok = false
+            tree.mode = .InTemplate
+            tree.template_modes.push(.InTemplate)
+        }
+        .Head => {}
+        _ => return leave_mode(mut tree)
+    }
+    .Done
+}
+
+/// Opens an element that holds only text. The tokenizer reads the text and closes the element.
+priv fn start_text(mut tree: Tree, mut tag: Tag, content: Content) {
+    let _ = insert_element(mut tree, mut tag)
+    tree.content = content
+}
+
+priv fn start_after_head(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tag.kind {
+        .Html => return start_in_body(mut tree, mut tag)
+        .Body => {
+            let _ = insert_element(mut tree, mut tag)
+            tree.frameset_ok = false
+            tree.mode = .InBody
+        }
+        .Frameset => {
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InFrameset
+        }
+        .Base | .HeadVoid | .Title | .Style | .Script | .Template => {
+            // These still go into the head, although white space may already follow it.
+            let head = tree.head
+            push_open(mut tree, Open { id: head, kind: .Head })
+            tree.reordered = true
+            let _ = start_in_head(mut tree, mut tag)
+            remove_open(mut tree, head)
+        }
+        .Head => {}
+        _ => return leave_mode(mut tree)
+    }
+    .Done
+}
+
+priv fn start_in_body(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tag.kind {
+        .Base | .HeadVoid | .Title | .Style | .Script | .Template => return start_in_head(mut tree, mut tag)
+        .Html => if tree.template_modes.is_empty() { add_attributes(mut tree, tree.open[0].id, mut tag) }
+        .Body => if has_body(tree) && tree.template_modes.is_empty() {
+            tree.frameset_ok = false
+            add_attributes(mut tree, tree.open[1].id, mut tag)
+        }
+        .Frameset => if has_body(tree) && tree.frameset_ok {
+            detach(mut tree, tree.open[1].id)
+            truncate_open(mut tree, 1)
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InFrameset
+        }
+        .Block | .Div | .List | .Dialog | .P => {
+            close_paragraph(mut tree)
+            let _ = insert_element(mut tree, mut tag)
+        }
+        .Heading => {
+            close_paragraph(mut tree)
+            if current(tree).kind is .Heading { pop_open(mut tree) }
+            let _ = insert_element(mut tree, mut tag)
+        }
+        .Pre => {
+            close_paragraph(mut tree)
+            let _ = insert_element(mut tree, mut tag)
+            tree.skip_newline = true
+            tree.frameset_ok = false
+        }
+        .Form => if tree.form == 0 || !tree.template_modes.is_empty() {
+            close_paragraph(mut tree)
+            let id = insert_element(mut tree, mut tag)
+            if tree.template_modes.is_empty() { tree.form = id }
+        }
+        .Li | .Definition => {
+            tree.frameset_ok = false
+            close_item(mut tree, tag.kind)
+            close_paragraph(mut tree)
+            let _ = insert_element(mut tree, mut tag)
+        }
+        .Plaintext => {
+            close_paragraph(mut tree)
+            start_text(mut tree, mut tag, .RestOfPage)
+        }
+        .Button => {
+            if has_in_scope(tree, .Default, .Button, "") { pop_until(mut tree, .Button, "") }
+            start_inline(mut tree, mut tag)
+            tree.frameset_ok = false
+        }
+        .A => {
+            if active_tag(tree, "a") is .Some(position) {
+                let outer = tree.active[position]
+                close_formatting(mut tree, "a")
+                if (try tree.active.index_of(outer)) is .Ok(at) { remove_active(mut tree, at) }
+                remove_open(mut tree, outer)
+            }
+            start_formatting(mut tree, mut tag)
+        }
+        .Formatting => start_formatting(mut tree, mut tag)
+        .Nobr => {
+            reconstruct(mut tree)
+            if has_in_scope(tree, .Default, .Nobr, "") { close_formatting(mut tree, "nobr") }
+            start_formatting(mut tree, mut tag)
+        }
+        .Applet => {
+            start_inline(mut tree, mut tag)
+            tree.active.push(0)
+            tree.frameset_ok = false
+        }
+        .Table => {
+            if !tree.quirks { close_paragraph(mut tree) }
+            let _ = insert_element(mut tree, mut tag)
+            tree.frameset_ok = false
+            tree.mode = .InTable
+        }
+        .Void | .Br | .Image => {
+            if tag.kind is .Image { tag = Tag { kind: .Void, tag: "img", attributes: std.mem.take(mut tag.attributes) } }
+            reconstruct(mut tree)
+            let _ = insert_void(mut tree, mut tag)
+            tree.frameset_ok = false
+        }
+        .Input => {
+            if has_in_scope(tree, .Default, .Select, "") { pop_until(mut tree, .Select, "") }
+            reconstruct(mut tree)
+            if !is_hidden_input(tag) { tree.frameset_ok = false }
+            let _ = insert_void(mut tree, mut tag)
+        }
+        .Param => { let _ = insert_void(mut tree, mut tag) }
+        .Hr => {
+            close_paragraph(mut tree)
+            if has_in_scope(tree, .Default, .Select, "") { close_implied(mut tree) }
+            let _ = insert_void(mut tree, mut tag)
+            tree.frameset_ok = false
+        }
+        .Textarea => {
+            start_text(mut tree, mut tag, .TextWithReferences)
+            tree.skip_newline = true
+            tree.frameset_ok = false
+        }
+        .Xmp => {
+            close_paragraph(mut tree)
+            reconstruct(mut tree)
+            tree.frameset_ok = false
+            start_text(mut tree, mut tag, .RawText)
+        }
+        .Iframe => {
+            if tag.tag == "iframe" { tree.frameset_ok = false }
+            start_text(mut tree, mut tag, .RawText)
+        }
+        .Select => if has_in_scope(tree, .Default, .Select, "") { pop_until(mut tree, .Select, "") } else {
+            start_inline(mut tree, mut tag)
+            tree.frameset_ok = false
+        }
+        .Option | .Optgroup => {
+            if has_in_scope(tree, .Default, .Select, "") {
+                close_implied(mut tree, if tag.kind is .Option { .Optgroup } else { .Document })
+            } else if current(tree).kind is .Option {
+                pop_open(mut tree)
+            }
+            start_inline(mut tree, mut tag)
+        }
+        .Rb | .Rtc | .RubyText => {
+            if has_in_scope(tree, .Default, .Ruby, "") {
+                close_implied(mut tree, if tag.kind is .RubyText { .Rtc } else { .Document })
+            }
+            let _ = insert_element(mut tree, mut tag)
+        }
+        .Math | .Svg => {
+            reconstruct(mut tree)
+            insert_foreign(mut tree, mut tag, if tag.kind is .Svg { .SvgElement } else { .MathElement })
+        }
+        .Caption | .Col | .Colgroup | .Frame | .Head | .TableBody | .Cell | .Tr => {}
+        _ => start_inline(mut tree, mut tag)
+    }
+    .Done
+}
+
+priv fn start_inline(mut tree: Tree, mut tag: Tag) {
+    reconstruct(mut tree)
+    let _ = insert_element(mut tree, mut tag)
+}
+
+priv fn start_formatting(mut tree: Tree, mut tag: Tag) {
+    reconstruct(mut tree)
+    push_active(mut tree, insert_element(mut tree, mut tag))
+}
+
+/// Whether the second open element is the body. It isn't in a `frameset` page.
+priv fn has_body(tree: Tree) -> bool {
+    tree.open.len() > 1 && tree.open[1].kind is .Body
+}
+
+/// Closes an open list item, or an open `dd` or `dt`, before the next one in the same list.
+priv fn close_item(mut tree: Tree, kind: Kind) {
+    let depth = tree.open.len()
+    while depth > 0 {
+        depth -= 1
+        let open = tree.open[depth].kind
+        if open == kind {
+            truncate_open(mut tree, depth)
+            return
+        }
+        if is_special(open) && !(open is .Div | .P) { return }
+    }
+}
+
+priv fn is_hidden_input(tag: Tag) -> bool {
+    match attribute_value(tag.attributes, "type") {
+        .Some(value) => std.text.eq_ignore_ascii_case(value, "hidden")
+        .None => false
+    }
+}
+
+priv fn start_in_table(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tag.kind {
+        .Caption => {
+            clear_to_table(mut tree, .Table)
+            tree.active.push(0)
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InCaption
+        }
+        .Colgroup => {
+            clear_to_table(mut tree, .Table)
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InColumnGroup
+        }
+        .Col => {
+            clear_to_table(mut tree, .Table)
+            let _ = insert_implied(mut tree, .Colgroup, "colgroup")
+            tree.mode = .InColumnGroup
+            return .Again
+        }
+        .TableBody => {
+            clear_to_table(mut tree, .Table)
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InTableBody
+        }
+        .Cell | .Tr => {
+            clear_to_table(mut tree, .Table)
+            let _ = insert_implied(mut tree, .TableBody, "tbody")
+            tree.mode = .InTableBody
+            return .Again
+        }
+        .Table => if has_in_scope(tree, .Table, .Table, "") {
+            pop_until(mut tree, .Table, "")
+            reset_mode(mut tree)
+            return .Again
+        }
+        .Script | .Template => return start_in_head(mut tree, mut tag)
+        .Style if tag.tag == "style" => return start_in_head(mut tree, mut tag)
+        .Input if is_hidden_input(tag) => { let _ = insert_void(mut tree, mut tag) }
+        .Form => if tree.form == 0 || !tree.template_modes.is_empty() {
+            let id = insert_void(mut tree, mut tag)
+            if tree.template_modes.is_empty() { tree.form = id }
+        }
+        _ => {
+            tree.foster = true
+            let step = start_in_body(mut tree, mut tag)
+            tree.foster = false
+            return step
+        }
+    }
+    .Done
+}
+
+/// Closes everything inside the innermost table, its innermost section or its innermost row.
+priv fn clear_to_table(mut tree: Tree, kind: Kind) {
+    while !(current(tree).kind == kind || current(tree).kind is .Template | .Html) { pop_open(mut tree) }
+}
+
+/// Closes an open caption, section, row or cell, and goes on in `mode`.
+priv fn close_table_part(mut tree: Tree, kind: Kind, mode: Mode) -> Outcome {
+    if !has_in_scope(tree, .Table, kind, "") { return .Done }
+    pop_until(mut tree, kind, "")
+    if kind is .Caption | .Cell { clear_active(mut tree) }
+    tree.mode = mode
+    .Again
+}
+
+priv fn leave_column_group(mut tree: Tree) -> Outcome {
+    if !(current(tree).kind is .Colgroup) { return .Done }
+    pop_open(mut tree)
+    tree.mode = .InTable
+    .Again
+}
+
+priv fn start_in_table_body(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tag.kind {
+        .Tr => {
+            clear_to_table(mut tree, .TableBody)
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InRow
+            .Done
+        }
+        .Cell => {
+            clear_to_table(mut tree, .TableBody)
+            let _ = insert_implied(mut tree, .Tr, "tr")
+            tree.mode = .InRow
+            .Again
+        }
+        .Caption | .Col | .Colgroup | .TableBody => close_table_part(mut tree, .TableBody, .InTable)
+        _ => start_in_table(mut tree, mut tag)
+    }
+}
+
+priv fn start_in_row(mut tree: Tree, mut tag: Tag) -> Outcome {
+    match tag.kind {
+        .Cell => {
+            clear_to_table(mut tree, .Tr)
+            let _ = insert_element(mut tree, mut tag)
+            tree.mode = .InCell
+            tree.active.push(0)
+            .Done
+        }
+        .Caption | .Col | .Colgroup | .TableBody | .Tr => close_table_part(mut tree, .Tr, .InTableBody)
+        _ => start_in_table(mut tree, mut tag)
+    }
+}
+
+priv fn start_in_template(mut tree: Tree, mut tag: Tag) -> Outcome {
+    let mode: Mode = match tag.kind {
+        .Base | .HeadVoid | .Title | .Style | .Script | .Template => return start_in_head(mut tree, mut tag)
+        .Caption | .Colgroup | .TableBody => .InTable
+        .Col => .InColumnGroup
+        .Tr => .InTableBody
+        .Cell => .InRow
+        _ => .InBody
+    }
+    tree.template_modes[tree.template_modes.len() - 1] = mode
+    tree.mode = mode
+    .Again
+}
+
+priv fn start_in_frameset(mut tree: Tree, mut tag: Tag) -> Outcome {
+    let is_inside = tree.mode is .InFrameset
+    match tag.kind {
+        .Html => return start_in_body(mut tree, mut tag)
+        .Frameset if is_inside => { let _ = insert_element(mut tree, mut tag) }
+        .Frame if is_inside => { let _ = insert_void(mut tree, mut tag) }
+        .Style if tag.tag == "noframes" => return start_in_head(mut tree, mut tag)
+        _ => {}
+    }
+    .Done
+}
+
+/// Finds the mode that fits the open elements, after a table or a template was closed.
+priv fn reset_mode(mut tree: Tree) {
+    let depth = tree.open.len()
+    while depth > 1 {
+        depth -= 1
+        let mode: Option<Mode> = match tree.open[depth].kind {
+            .Cell => .Some(.InCell)
+            .Tr => .Some(.InRow)
+            .TableBody => .Some(.InTableBody)
+            .Caption => .Some(.InCaption)
+            .Colgroup => .Some(.InColumnGroup)
+            .Table => .Some(.InTable)
+            .Template => .Some(tree.template_modes[tree.template_modes.len() - 1])
+            .Head => .Some(.InHead)
+            .Body => .Some(.InBody)
+            .Frameset => .Some(.InFrameset)
+            _ => .None
+        }
+        if mode is .Some(found) {
+            tree.mode = found
+            return
+        }
+    }
+    tree.mode = if tree.head == 0 { .BeforeHead } else { .AfterHead }
+}
+
+// --- end tags ---
+
+priv fn end_tag(mut tree: Tree, tag: Tag) {
+    end_text(mut tree)
+    if is_foreign(current(tree).kind) && end_in_foreign(mut tree, tag) is .Done { return }
+    while end_in_mode(mut tree, tag) is .Again {}
+}
+
+priv fn end_in_mode(mut tree: Tree, tag: Tag) -> Outcome {
+    match tree.mode {
+        .Initial => leave_mode(mut tree)
+        .BeforeHtml | .BeforeHead => if tag.kind is .Head | .Body | .Html | .Br { leave_mode(mut tree) } else { .Done }
+        .InHead => match tag.kind {
+            .Head => {
+                let _ = leave_mode(mut tree)
+                .Done
+            }
+            .Body | .Html | .Br => leave_mode(mut tree)
+            .Template => end_template(mut tree)
+            _ => .Done
+        }
+        .InHeadNoscript => match tag.kind {
+            .Noscript => {
+                let _ = leave_mode(mut tree)
+                .Done
+            }
+            .Br => leave_mode(mut tree)
+            _ => .Done
+        }
+        .AfterHead => match tag.kind {
+            .Body | .Html | .Br => leave_mode(mut tree)
+            .Template => end_template(mut tree)
+            _ => .Done
+        }
+        .InBody => end_in_body(mut tree, tag)
+        .InTable => end_in_table(mut tree, tag)
+        .InCaption => match tag.kind {
+            .Caption => {
+                let _ = close_table_part(mut tree, .Caption, .InTable)
+                .Done
+            }
+            .Table => close_table_part(mut tree, .Caption, .InTable)
+            .Body | .Col | .Colgroup | .Html | .TableBody | .Cell | .Tr => .Done
+            _ => end_in_body(mut tree, tag)
+        }
+        .InColumnGroup => match tag.kind {
+            .Colgroup => {
+                let _ = leave_column_group(mut tree)
+                .Done
+            }
+            .Col => .Done
+            .Template => end_template(mut tree)
+            _ => leave_column_group(mut tree)
+        }
+        .InTableBody => match tag.kind {
+            .TableBody => {
+                if has_in_scope(tree, .Table, .TableBody, tag.tag) { let _ = close_table_part(mut tree, .TableBody, .InTable) }
+                .Done
+            }
+            .Table => close_table_part(mut tree, .TableBody, .InTable)
+            .Body | .Caption | .Col | .Colgroup | .Html | .Cell | .Tr => .Done
+            _ => end_in_table(mut tree, tag)
+        }
+        .InRow => match tag.kind {
+            .Tr => {
+                let _ = close_table_part(mut tree, .Tr, .InTableBody)
+                .Done
+            }
+            .Table => close_table_part(mut tree, .Tr, .InTableBody)
+            .TableBody => if has_in_scope(tree, .Table, .TableBody, tag.tag) {
+                close_table_part(mut tree, .Tr, .InTableBody)
+            } else { .Done }
+            .Body | .Caption | .Col | .Colgroup | .Html | .Cell => .Done
+            _ => end_in_table(mut tree, tag)
+        }
+        .InCell => match tag.kind {
+            .Cell => {
+                if has_in_scope(tree, .Table, .Cell, tag.tag) { let _ = close_table_part(mut tree, .Cell, .InRow) }
+                .Done
+            }
+            .Body | .Caption | .Col | .Colgroup | .Html => .Done
+            .Table | .TableBody | .Tr => if has_in_scope(tree, .Table, tag.kind, tag.tag) {
+                close_table_part(mut tree, .Cell, .InRow)
+            } else { .Done }
+            _ => end_in_body(mut tree, tag)
+        }
+        .InTemplate => if tag.kind is .Template { end_template(mut tree) } else { .Done }
+        .AfterBody => {
+            // A second `</html>` changes only where comments go, and the tree has no comments.
+            if tag.kind is .Html { return .Done }
+            tree.mode = .InBody
+            .Again
+        }
+        .InFrameset => {
+            if tag.kind is .Frameset && tree.open.len() > 1 {
+                pop_open(mut tree)
+                if !(current(tree).kind is .Frameset) { tree.mode = .AfterFrameset }
+            }
+            .Done
+        }
+        .AfterFrameset => {
+            if tag.kind is .Html { tree.mode = .AfterAfterFrameset }
+            .Done
+        }
+        .AfterAfterFrameset => .Done
+    }
+}
+
+priv fn end_in_body(mut tree: Tree, tag: Tag) -> Outcome {
+    match tag.kind {
+        .Template => return end_template(mut tree)
+        .Body | .Html => if has_in_scope(tree, .Default, .Body, "") {
+            tree.mode = .AfterBody
+            return if tag.kind is .Html { .Again } else { .Done }
+        }
+        .Block | .Div | .List | .Dialog | .Button | .Pre | .Select | .Definition => {
+            if has_in_scope(tree, .Default, tag.kind, tag.tag) { pop_until(mut tree, tag.kind, tag.tag) }
+        }
+        .Form => end_form(mut tree)
+        .P => {
+            if !has_in_scope(tree, .Button, .P, "") { let _ = insert_implied(mut tree, .P, "p") }
+            pop_until(mut tree, .P, "")
+        }
+        .Li => if has_in_scope(tree, .ListItem, .Li, "") { pop_until(mut tree, .Li, "") }
+        .Heading => if has_in_scope(tree, .Default, .Heading, "") { pop_until(mut tree, .Heading, "") }
+        .A | .Nobr | .Formatting => close_formatting(mut tree, tag.tag)
+        .Applet => if has_in_scope(tree, .Default, .Applet, tag.tag) {
+            pop_until(mut tree, .Applet, tag.tag)
+            clear_active(mut tree)
+        }
+        .Br => {
+            let line_break = Tag { kind: .Br, tag: "br" }
+            return start_in_body(mut tree, mut line_break)
+        }
+        _ => close_ordinary(mut tree, tag.tag)
+    }
+    .Done
+}
+
+priv fn end_form(mut tree: Tree) {
+    if !tree.template_modes.is_empty() {
+        if has_in_scope(tree, .Default, .Form, "") { pop_until(mut tree, .Form, "") }
+        return
+    }
+    let form = tree.form
+    tree.form = 0
+    let .Some(depth) = open_depth(tree, form) else { return }
+    if form == 0 || !is_depth_in_scope(tree, depth) { return }
+    close_implied(mut tree)
+    remove_open(mut tree, form)
+}
+
+priv fn end_in_table(mut tree: Tree, tag: Tag) -> Outcome {
+    match tag.kind {
+        .Table => {
+            if has_in_scope(tree, .Table, .Table, "") {
+                pop_until(mut tree, .Table, "")
+                reset_mode(mut tree)
+            }
+            .Done
+        }
+        .Body | .Caption | .Col | .Colgroup | .Html | .TableBody | .Cell | .Tr => .Done
+        .Template => end_template(mut tree)
+        _ => {
+            tree.foster = true
+            let step = end_in_body(mut tree, tag)
+            tree.foster = false
+            step
+        }
+    }
+}
+
+priv fn end_template(mut tree: Tree) -> Outcome {
+    if !tree.template_modes.is_empty() {
+        pop_until(mut tree, .Template, "")
+        clear_active(mut tree)
+        tree.template_modes.truncate(tree.template_modes.len() - 1)
+        reset_mode(mut tree)
+    }
+    .Done
+}
+
+// --- text and the end of the page ---
+
+/// Handles text whose character references are already decoded.
+priv fn add_text(mut tree: Tree, text: view str) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    if tree.skip_newline {
+        tree.skip_newline = false
+        if bytes.len() > 0 && bytes[0] == '\n' { at = 1 }
+    }
+    if text_is_foreign(tree) {
+        if skip_spaces(bytes, at) < bytes.len() { tree.frameset_ok = false }
+        insert_text(mut tree, text[at..])
+        return
+    }
+    while at < bytes.len() {
+        let stop = skip_spaces(bytes, at)
+        match tree.mode {
+            .Initial | .BeforeHtml | .BeforeHead => {
+                if stop < bytes.len() { let _ = leave_mode(mut tree) }
+                at = stop
+            }
+            .InHead | .InHeadNoscript | .AfterHead => {
+                insert_text(mut tree, text[at..stop])
+                if stop < bytes.len() { let _ = leave_mode(mut tree) }
+                at = stop
+            }
+            .InColumnGroup => {
+                insert_text(mut tree, text[at..stop])
+                at = stop
+                if stop < bytes.len() && leave_column_group(mut tree) is .Done { at = next_space(bytes, stop) }
+            }
+            .InFrameset | .AfterFrameset | .AfterAfterFrameset => {
+                insert_text(mut tree, text[at..stop])
+                at = next_space(bytes, stop)
+            }
+            .InTable | .InTableBody | .InRow if current(tree).kind is .Table | .TableBody | .Tr | .Template => {
+                tree.table_text.push(text[at..])
+                return
+            }
+            .InTable | .InTableBody | .InRow => {
+                tree.foster = true
+                add_body_text(mut tree, text[at..])
+                tree.foster = false
+                return
+            }
+            .AfterBody => {
+                if stop < bytes.len() { tree.mode = .InBody }
+                add_body_text(mut tree, text[at..])
+                return
+            }
+            .InBody | .InCaption | .InCell | .InTemplate => {
+                add_body_text(mut tree, text[at..])
+                return
+            }
+        }
+    }
+}
+
+priv fn add_body_text(mut tree: Tree, text: view str) {
+    reconstruct(mut tree)
+    insert_text(mut tree, text)
+    if skip_spaces(text, 0) < text.len() { tree.frameset_ok = false }
+}
+
+/// Called before anything but text: text in a table is complete, and a line break no longer counts
+/// as the first one in its element.
+priv fn end_text(mut tree: Tree) {
+    tree.skip_newline = false
+    if tree.table_text.is_empty() { return }
+    let text = std.mem.take(mut tree.table_text)
+    if skip_spaces(text, 0) == text.len() {
+        insert_text(mut tree, text)
+        return
+    }
+    tree.foster = true
+    add_body_text(mut tree, text)
+    tree.foster = false
+}
+
+/// Closes open templates and adds a missing `html`, `head` and `body`.
+priv fn end_page(mut tree: Tree) {
+    end_text(mut tree)
+    while true {
+        if tree.template_modes.is_empty() {
+            if leave_mode(mut tree) is .Done { return }
+        } else {
+            let _ = end_template(mut tree)
+        }
+    }
+}

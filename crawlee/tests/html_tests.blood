@@ -33,7 +33,7 @@ test "a tag selector finds every element in document order" {
     assert texts(SHOP, "h2")? == ["Green", "Black"]
     assert texts(SHOP, "H2")? == ["Green", "Black"]
     assert texts(SHOP, "video")?.is_empty()
-    assert texts("<b>1</b><i>2</i>", "*")? == ["1", "2"]
+    assert texts("<b>1</b><i>2</i>", "body *")? == ["1", "2"]
 }
 
 test "a class selector matches whole words" {
@@ -122,6 +122,9 @@ test "character references" {
     assert texts(SHOP, "title")? == ["Tea & Co"]
     assert texts("<p>&lt;b&gt; &#65;&#x42; &apos;&quot;</p>", "p")? == ["<b> AB '\""]
     assert texts("<p>a & b &unknown; &; &#; &#xzz;</p>", "p")? == ["a & b &unknown; &; &#; &#xzz;"]
+    assert texts("<p>&reg;&copy&hellip;&NotEqualTilde; &notit;</p>", "p")? == ["\u{ae}\u{a9}\u{2026}\u{2242}\u{338} \u{ac}it;"]
+    assert texts("<a title='?a=1&copy=2&amp;b'>x</a>", "[title='?a=1&copy=2&b']")? == ["x"]
+    assert texts("<h1>Ridge &amp; Trail&reg; Alpine Daypack #00000</h1>", "h1")? == ["Ridge & Trail\u{ae} Alpine Daypack #00000"]
     assert texts("<p>&#0;&#xD800;&#99999999;</p>", "p")? == ["\u{fffd}\u{fffd}\u{fffd}"]
 }
 
@@ -130,6 +133,26 @@ test "end tags that HTML lets you leave out" {
     assert texts("<p>one<p>two<div>three</div>", "p")? == ["one", "two"]
     assert texts("<table><tr><td>a<td>b<tr><td>c</table>", "tr")? == ["ab", "c"]
     assert texts("<br><img src=x><p>after</p>", "br")? == [""]
+}
+
+test "what a page leaves out is added" {
+    let page = crawlee.html.parse("<title>t</title><p>x<table><tr><td>y</table>")
+    assert [page.tag(element) for element in page.select("*")?] == ["html", "head", "title", "body", "p", "table", "tbody", "tr", "td"]
+    assert texts("", "body")? == [""]
+}
+
+test "misnested tags end up where a browser puts them" {
+    assert texts("<a href=1>x<a href=2>y</a>", "a")? == ["x", "y"]
+    assert texts("<b>1<p>2</b>3</p>", "p > b")? == ["2"]
+    assert texts("<table>before<tr><td>cell</table>", "body")? == ["beforecell"]
+    assert texts("<div><table><tr><td></div>x</table>y</div>", "td")? == ["x"]
+}
+
+test "the content of a template isn't part of the page" {
+    let source = "<div><template><a href='/t'>t</a></template><a href='/x'>x</a></div>"
+    assert texts(source, "a")? == ["x"]
+    assert texts(source, "div")? == ["x"]
+    assert page_links(source, "https://example.com/")? == ["https://example.com/x"]
 }
 
 test "self-closing tags count in SVG, not in HTML" {
@@ -143,19 +166,20 @@ test "script and style content is text" {
 }
 
 test "malformed HTML still gives the readable parts" {
-    assert texts("</div><p>a</b>b</p></p>", "p")? == ["ab"]
+    assert texts("</div><p>a</b>b</p></p>", "p")? == ["ab", ""]
     assert texts("<p>1 < 2 <3", "p")? == ["1 < 2 <3"]
     assert texts("<p =x a='1' 'b\">x", "p")? == ["x"]
     assert texts("<p><!-->shown<!-- never closed", "p")? == ["shown"]
     assert texts("<p>x</p><a href='/never", "p")? == ["x"]
-    assert texts("<p>x</", "p")? == ["x"]
+    assert texts("<p>x</", "p")? == ["x</"]
     assert texts("<p title=ž>Žluťoučký</p>", "[title=ž]")? == ["Žluťoučký"]
 }
 
 test "a page cut off at any byte doesn't crash" {
     for stop in 0..SHOP.len() {
         let page = crawlee.html.parse(SHOP[0..stop])
-        assert page.select("*")?.len() <= stop
+        // The parser adds html, head and body.
+        assert page.select("*")?.len() <= stop + 3
         assert page.links("https://example.com/")?.len() <= 2
     }
 }

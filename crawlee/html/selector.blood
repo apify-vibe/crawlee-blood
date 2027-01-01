@@ -32,8 +32,10 @@ priv struct Step {
 pub fn Document.select(document: Document, selector: str) -> Vec<Element> fails { BadSelector } {
     let steps = parse_selector(selector)?
     let found: Vec<Element> = []
-    for id in 1..document.nodes.len() {
+    let id: u64 = 1
+    while id < document.nodes.len() {
         if matches_steps(document.nodes, id, steps, steps.len() - 1) { found.push(Element { node: id }) }
+        id = next_visible(document.nodes, id)
     }
     found
 }

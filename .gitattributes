@@ -1,1 +1,3 @@
 * text=auto eol=lf
+# Real pages keep the line endings that their servers sent.
+crawlee/tests/markup/*.html -text

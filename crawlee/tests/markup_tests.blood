@@ -1,0 +1,149 @@
+/// Compares parsed trees with Chromium's `DOMParser` on the files in `crawlee/tests/markup`.
+namespace crawlee.html
+
+priv const MARKUP: str = "crawlee/tests/markup"
+priv const PAGES: [str; 4] = ["nhc", "spc", "ndbc", "crawlee-quick-start"]
+
+/// Writes one line per source: every element with its attributes, and text with comments left out.
+priv const TREE_SCRIPT: str = r#"
+function tree(node) {
+  let out = '', text = '';
+  const flush = () => { if (text) out += '"' + text + '"'; text = ''; };
+  for (const child of (node.content instanceof DocumentFragment ? node.content : node).childNodes) {
+    if (child.nodeType === 3 || child.nodeType === 4) text += child.data;
+    if (child.nodeType !== 1) continue;
+    flush();
+    const attributes = [...child.attributes].map(a => ' ' + a.name + '="' + a.value + '"').join('');
+    out += child.localName + attributes + '(' + tree(child) + ')';
+  }
+  flush();
+  return out;
+}
+const results = sources.map(source => tree(new DOMParser().parseFromString(source, 'text/html')));
+"#
+
+/// Runs `script` in Chromium with the strings of each group in `sources`. It has to set `results`.
+priv fn ask_chromium(groups: [Vec<str>], script: str) -> Vec<Vec<str>>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, crawlee.CdpError, std.json.Bad }
+{
+    let context = crawlee.Context.new()
+    let requests: Vec<crawlee.Request> = []
+    for group in groups {
+        let sources = std.json.encode(group).replace("<", "\\u003c")
+        // Everything outside ASCII comes back escaped, so that reading the page's text can't change it.
+        let show = r"document.body.textContent = JSON.stringify(results).replace(/[^ -~]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));"
+        let page: [u8] = "<!doctype html><body style='white-space:pre'><script>const sources = $sources;$script$show</script>"
+        let encoded = std.enc.base64_str(page, .Standard)
+        requests.push(crawlee.Request.with_key("data:text/html;charset=utf-8;base64,$encoded", "${requests.len()}"))
+    }
+    let count = context.add_requests(move requests)
+    let crawler = crawlee.BrowserCrawler.new(keep_text, crawlee.CrawlerOptions { max_request_retries: 0 })
+    crawler.disable_chromium_sandbox = true
+    crawler.on_failed(show_failure)
+    let run = crawler.run(mut context)?
+    assert run.stats.requests_finished == count
+    let answers: Vec<Vec<str>> = []
+    for i in 0..count {
+        let text = context.store.get("$i") ?? std.json.Value.Null
+        answers.push(std.json.decode<Vec<str>>(text.as_str() ?? "")?)
+    }
+    answers
+}
+
+priv fn keep_text(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    context.store.set(request.unique_key, std.json.Value.Str(text.clone()))
+    .Ok(())
+}
+
+priv fn show_failure(request: crawlee.Request, error: crawlee.RouteError, mut _context: crawlee.Context) {
+    if error is .HandlerFailed(message) { let _ = dbg("group ${request.unique_key}: $message") }
+}
+
+/// The same line as `TREE_SCRIPT` writes.
+priv fn tree_line(nodes: [Node]) -> str {
+    let out = ""
+    let open: Vec<u64> = [0]
+    let in_text = false
+    for id in 1..nodes.len() {
+        let closed = open[open.len() - 1] != nodes[id].parent
+        let is_text = nodes[id].tag.is_empty()
+        if in_text && (closed || !is_text) { out.push("\"") }
+        in_text = in_text && !closed && is_text
+        while open[open.len() - 1] != nodes[id].parent {
+            out.push(")")
+            open.truncate(open.len() - 1)
+        }
+        if is_text {
+            if !in_text { out.push("\"") }
+            out.push(nodes[id].text)
+            in_text = true
+            continue
+        }
+        out.push(nodes[id].tag)
+        for a in nodes[id].attributes { out.push(" ${a.name}=\"${a.value}\"") }
+        out.push("(")
+        open.push(id)
+    }
+    if in_text { out.push("\"") }
+    for _ in 1..open.len() { out.push(")") }
+    out
+}
+
+/// A short part of both lines around the first byte where they differ.
+priv fn show_difference(name: str, ours: str, browser: str) {
+    let at = std.bytes.common_prefix_len(ours, browser)
+    let from = if at > 60 { at - 60 } else { 0 }
+    let a = std.text.from_utf8_lossy(std.bytes.of_str(ours)[from..std.num.min(at + 60, ours.len())])
+    let b = std.text.from_utf8_lossy(std.bytes.of_str(browser)[from..std.num.min(at + 60, browser.len())])
+    let _ = dbg("$name\n  ours    ${std.json.encode(a)}\n  browser ${std.json.encode(b)}")
+}
+
+/// A source whose tree isn't the same as in Chromium, and why.
+@derive(std.Json)
+priv struct Difference {
+    source: str
+    reason: str
+}
+
+priv fn read_json<T: std.Json>(name: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<T>(std.sys.Fs.read_text("$MARKUP/$name.json")?)?
+}
+
+/// Two groups of short sources, then each page as a group of its own.
+priv fn markup() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let groups: Vec<Vec<str>> = [read_json<Vec<str>>("snippets")?, read_json<Vec<str>>("web-platform-tests")?]
+    for page in PAGES { groups.push([std.sys.Fs.read_text("$MARKUP/$page.html")?]) }
+    groups
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "trees are the same as in Chromium" {
+    provide { std.sys.Host } {
+        let groups = markup()?
+        let trees = ask_chromium(groups, TREE_SCRIPT)?
+        let known = read_json<Vec<Difference>>("differences")?
+        let same: u64 = 0
+        let listed: u64 = 0
+        let unexpected: u64 = 0
+        for g in 0..groups.len() {
+            assert trees[g].len() == groups[g].len()
+            for i in 0..groups[g].len() {
+                let source: view str = groups[g][i]
+                let ours = tree_line(parse(source).nodes)
+                let is_same = ours == trees[g][i]
+                let is_listed = known.any { difference => difference.source == source }
+                if is_same { same += 1 }
+                if is_listed { listed += 1 }
+                if is_same == is_listed {
+                    unexpected += 1
+                    show_difference("group $g, source $i: ${std.json.encode(source[0..std.num.min(source.len(), 100)])}", ours, trees[g][i])
+                }
+            }
+        }
+        let _ = dbg("$same trees are the same, $listed are known to differ, $unexpected are unexpected")
+        assert unexpected == 0
+        assert listed == known.len()
+    }
+}

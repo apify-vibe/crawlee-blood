@@ -1,0 +1,142 @@
+/// SVG and MathML inside HTML.
+/// https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inforeign
+namespace crawlee.html
+
+/// Whether the rules for SVG and MathML apply to a start tag at this place.
+priv fn start_is_foreign(tree: Tree, tag: Tag) -> bool {
+    match current(tree).kind {
+        .SvgElement | .MathElement => true
+        .MathText => tag.tag == "mglyph" || tag.tag == "malignmark"
+        .MathAnnotation => !(tag.kind is .Svg)
+        _ => false
+    }
+}
+
+priv fn text_is_foreign(tree: Tree) -> bool {
+    current(tree).kind is .SvgElement | .MathElement | .MathAnnotation
+}
+
+/// The result is `Again` if the tag ends the SVG or MathML and belongs to the HTML around it.
+priv fn start_in_foreign(mut tree: Tree, mut tag: Tag) -> Outcome {
+    if leaves_foreign(tag) {
+        leave_foreign(mut tree)
+        return .Again
+    }
+    let is_svg = current(tree).kind is .SvgElement
+    insert_foreign(mut tree, mut tag, if is_svg { .SvgElement } else { .MathElement })
+    .Done
+}
+
+priv fn insert_foreign(mut tree: Tree, mut tag: Tag, namespace_kind: Kind) {
+    if namespace_kind is .SvgElement {
+        tag.tag = svg_name(tag.tag)
+        for attribute in mut tag.attributes { attribute.name = svg_attribute_name(attribute.name) }
+    } else {
+        for attribute in mut tag.attributes {
+            if attribute.name == "definitionurl" { attribute.name = "definitionURL" }
+        }
+    }
+    tag.kind = foreign_kind(tag, namespace_kind)
+    if tag.self_closing {
+        let _ = insert_void(mut tree, mut tag)
+    } else {
+        let _ = insert_element(mut tree, mut tag)
+    }
+}
+
+priv fn foreign_kind(tag: Tag, namespace_kind: Kind) -> Kind {
+    if namespace_kind is .SvgElement {
+        return match tag.tag {
+            "foreignObject" | "desc" | "title" => .SvgHtml
+            _ => .SvgElement
+        }
+    }
+    match tag.tag {
+        "mi" | "mo" | "mn" | "ms" | "mtext" => .MathText
+        "annotation-xml" => {
+            let .Some(encoding) = attribute_value(tag.attributes, "encoding") else { return .MathAnnotation }
+            let holds_html = std.text.eq_ignore_ascii_case(encoding, "text/html")
+                || std.text.eq_ignore_ascii_case(encoding, "application/xhtml+xml")
+            if holds_html { .MathHtml } else { .MathAnnotation }
+        }
+        _ => .MathElement
+    }
+}
+
+/// An end tag inside SVG or MathML. The result is `Again` if HTML rules have to handle it.
+priv fn end_in_foreign(mut tree: Tree, tag: Tag) -> Outcome {
+    if tag.kind is .Br | .P {
+        leave_foreign(mut tree)
+        return .Again
+    }
+    let depth = tree.open.len() - 1
+    while depth > 0 {
+        let open = tree.open[depth]
+        if is_html(open.kind) { return .Again }
+        if std.text.eq_ignore_ascii_case(tree.nodes[open.id].tag, tag.tag) {
+            truncate_open(mut tree, depth)
+            return .Done
+        }
+        depth -= 1
+    }
+    .Done
+}
+
+/// Closes SVG and MathML elements up to the HTML around them.
+priv fn leave_foreign(mut tree: Tree) {
+    while current(tree).kind is .SvgElement | .MathElement | .MathAnnotation { pop_open(mut tree) }
+}
+
+/// HTML tags that can't stand in SVG or MathML, so they end it.
+priv fn leaves_foreign(tag: Tag) -> bool {
+    match tag.tag {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta"
+        | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table"
+        | "tt" | "u" | "ul" | "var" => true
+        "font" => {
+            let has_style = false
+            for attribute in tag.attributes {
+                if attribute.name == "color" || attribute.name == "face" || attribute.name == "size" { has_style = true }
+            }
+            has_style
+        }
+        _ => false
+    }
+}
+
+/// SVG names that have capital letters. The tokenizer makes every name lowercase.
+priv const SVG_NAMES: [str; 37] = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath",
+    "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting",
+    "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR",
+    "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight",
+    "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence", "foreignObject", "glyphRef", "linearGradient",
+    "radialGradient", "textPath",
+]
+
+priv const SVG_ATTRIBUTES: [str; 58] = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits",
+    "diffuseConstant", "edgeMode", "filterUnits", "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix",
+    "kernelUnitLength", "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle", "markerHeight",
+    "markerUnits", "markerWidth", "maskContentUnits", "maskUnits", "numOctaves", "pathLength",
+    "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ",
+    "preserveAlpha", "preserveAspectRatio", "primitiveUnits", "refX", "refY", "repeatCount", "repeatDur",
+    "requiredExtensions", "requiredFeatures", "specularConstant", "specularExponent", "spreadMethod",
+    "startOffset", "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage", "tableValues", "targetX",
+    "targetY", "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector", "zoomAndPan",
+]
+
+priv fn svg_name(name: str) -> str {
+    for known in SVG_NAMES {
+        if std.text.eq_ignore_ascii_case(known, name) { return known.clone() }
+    }
+    name.clone()
+}
+
+priv fn svg_attribute_name(name: str) -> str {
+    for known in SVG_ATTRIBUTES {
+        if std.text.eq_ignore_ascii_case(known, name) { return known.clone() }
+    }
+    name.clone()
+}

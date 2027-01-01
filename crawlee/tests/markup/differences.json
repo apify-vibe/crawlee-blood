@@ -1,0 +1,17 @@
+[
+  {"source": "<!doctype html><a><search>x</a>y", "reason": "Chromium doesn't treat search as a special element yet"},
+  {"source": "<!doctype html><a><search>x<p>y<a>z", "reason": "Chromium doesn't treat search as a special element yet"},
+  {"source": "<!doctype html><li>a<search><li>b", "reason": "Chromium doesn't treat search as a special element yet"},
+  {"source": "<!doctype html><dd>a<search><dt>b", "reason": "Chromium doesn't treat search as a special element yet"},
+  {"source": "<!doctype html><x><search></x>y", "reason": "Chromium doesn't treat search as a special element yet"},
+  {"source": "<svg>\u0000&#xFFFD;</svg><frameset>", "reason": "Chromium lets a frameset replace a body that holds only U+FFFD"},
+  {"source": "<!doctype html>\ufffd<frameset><frame>", "reason": "Chromium lets a frameset replace a body that holds only U+FFFD"},
+  {"source": "<!doctype html>&#xFFFD;<frameset><frame>", "reason": "Chromium lets a frameset replace a body that holds only U+FFFD"},
+  {"source": "<!doctype html>&#0;<frameset><frame>", "reason": "Chromium lets a frameset replace a body that holds only U+FFFD"},
+  {"source": "<!doctype html><svg>&#xFFFD;</svg><frameset><frame>", "reason": "Chromium lets a frameset replace a body that holds only U+FFFD"},
+  {"source": "<!DOCTYPE html><body>a<\u0000b", "reason": "Chromium shows U+FFFD for a NUL character after <"},
+  {"source": "<select><button><selectedcontent></button><option>X", "reason": "Not implemented: selectedcontent gets a copy of the selected option"},
+  {"source": "<select><button><selectedcontent></button><option>x<i>i<b>ib</i>b", "reason": "Not implemented: selectedcontent gets a copy of the selected option"},
+  {"source": "<select><button><selectedcontent></button><option>X<option>Y", "reason": "Not implemented: selectedcontent gets a copy of the selected option"},
+  {"source": "<select><button><selectedcontent></button><option>X<option selected>Y", "reason": "Not implemented: selectedcontent gets a copy of the selected option"}
+]

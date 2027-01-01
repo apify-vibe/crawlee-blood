@@ -1,0 +1,451 @@
+/// The tree under construction: nodes, the stack of open elements and the active formatting elements.
+/// https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
+namespace crawlee.html
+
+/// An element, a text node or the document. The links are node numbers, and 0 means that there is
+/// none, because node 0 is the document.
+priv struct Node {
+    kind: Kind
+    tag: str = ""
+    text: str = ""
+    attributes: Vec<Attribute> = []
+    parent: u64 = 0
+    previous: u64 = 0
+    next: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+}
+
+@derive(Copy)
+priv struct Open {
+    id: u64
+    kind: Kind
+}
+
+/// Where a node goes: into `parent`, in front of its child `before`, or at the end if that is 0.
+@derive(Copy)
+priv struct Place {
+    parent: u64
+    before: u64 = 0
+}
+
+/// How to read what follows a start tag.
+@derive(Copy, Eq)
+priv enum Content {
+    Markup
+    /// Text with character references, for `title` and `textarea`.
+    TextWithReferences
+    RawText
+    ScriptText
+    RestOfPage
+}
+
+/// A start or end tag.
+priv struct Tag {
+    kind: Kind
+    tag: str
+    attributes: Vec<Attribute> = []
+    self_closing: bool = false
+}
+
+priv struct Tree {
+    nodes: Vec<Node>
+    open: Vec<Open> = []
+    /// Formatting elements to open again after they were closed by misnesting. 0 is a marker.
+    active: Vec<u64> = []
+    mode: Mode = .Initial
+    /// One mode for each open `template`.
+    template_modes: Vec<Mode> = []
+    content: Content = .Markup
+    /// Text directly in a table. What becomes of it depends on whether it is all white space.
+    table_text: str = ""
+    head: u64 = 0
+    form: u64 = 0
+    /// How many `p` elements are open. Most blocks ask for it, and it is mostly 0.
+    open_paragraphs: u64 = 0
+    /// Whether a `frameset` may still replace the body.
+    frameset_ok: bool = true
+    /// Whether content that doesn't belong in a table goes in front of it.
+    foster: bool = false
+    quirks: bool = false
+    /// Whether to drop a line break if it comes next, as at the start of `pre`.
+    skip_newline: bool = false
+    /// Whether nodes were put anywhere but at the end, so that their numbers aren't in document order.
+    reordered: bool = false
+}
+
+// --- nodes ---
+
+priv fn link(mut tree: Tree, id: u64, place: Place) {
+    let Place { parent, before } = place
+    let previous = if before == 0 { tree.nodes[parent].last } else { tree.nodes[before].previous }
+    tree.nodes[id].parent = parent
+    tree.nodes[id].previous = previous
+    tree.nodes[id].next = before
+    if previous == 0 { tree.nodes[parent].first = id } else { tree.nodes[previous].next = id }
+    if before == 0 { tree.nodes[parent].last = id } else {
+        tree.nodes[before].previous = id
+        tree.reordered = true
+    }
+}
+
+priv fn detach(mut tree: Tree, id: u64) {
+    let (parent, previous, next) = (tree.nodes[id].parent, tree.nodes[id].previous, tree.nodes[id].next)
+    if previous == 0 { tree.nodes[parent].first = next } else { tree.nodes[previous].next = next }
+    if next == 0 { tree.nodes[parent].last = previous } else { tree.nodes[next].previous = previous }
+    tree.reordered = true
+}
+
+/// Moves a node with everything in it. A node that isn't in the tree yet has parent 0.
+priv fn move_node(mut tree: Tree, id: u64, place: Place) {
+    if tree.nodes[id].parent != 0 { detach(mut tree, id) }
+    link(mut tree, id, place)
+}
+
+priv fn current(tree: Tree) -> Open {
+    if tree.open.is_empty() { Open { id: 0, kind: .Document } } else { tree.open[tree.open.len() - 1] }
+}
+
+/// Where a node goes that belongs into the current element.
+priv fn current_place(tree: Tree) -> Place {
+    place_in(tree, current(tree))
+}
+
+/// Where a node goes that belongs into `target`. In a table that can be in front of the table.
+priv fn place_in(tree: Tree, target: Open) -> Place {
+    if !tree.foster || !(target.kind is .Table | .TableBody | .Tr) { return Place { parent: target.id } }
+    let depth = tree.open.len() - 1
+    while depth > 0 {
+        let open = tree.open[depth]
+        if open.kind is .Template { return Place { parent: open.id } }
+        if open.kind is .Table {
+            let parent = tree.nodes[open.id].parent
+            let is_attached = parent != 0
+            return if is_attached { Place { parent, before: open.id } } else { Place { parent: tree.open[depth - 1].id } }
+        }
+        depth -= 1
+    }
+    Place { parent: tree.open[0].id }
+}
+
+priv fn insert_text(mut tree: Tree, text: view str) {
+    if text.is_empty() || tree.open.is_empty() { return }
+    let place = current_place(tree)
+    let previous = if place.before == 0 { tree.nodes[place.parent].last } else { tree.nodes[place.before].previous }
+    if previous != 0 && tree.nodes[previous].kind is .Text {
+        tree.nodes[previous].text.push(text)
+        return
+    }
+    let id = tree.nodes.len()
+    tree.nodes.push(Node { kind: .Text, text: text.to_owned() })
+    link(mut tree, id, place)
+}
+
+/// Inserts an element and opens it. It takes the tag's attributes.
+priv fn insert_element(mut tree: Tree, mut tag: Tag) -> u64 {
+    let id = insert_void(mut tree, mut tag)
+    push_open(mut tree, Open { id, kind: tag.kind })
+    id
+}
+
+/// Inserts an element that has no content.
+priv fn insert_void(mut tree: Tree, mut tag: Tag) -> u64 {
+    let id = tree.nodes.len()
+    let place = current_place(tree)
+    let attributes = std.mem.take(mut tag.attributes)
+    tree.nodes.push(Node { kind: tag.kind, tag: tag.tag.clone(), attributes })
+    link(mut tree, id, place)
+    id
+}
+
+/// Inserts and opens an element that the page left out.
+priv fn insert_implied(mut tree: Tree, kind: Kind, tag: str) -> u64 {
+    let implied = Tag { kind, tag: tag.clone() }
+    insert_element(mut tree, mut implied)
+}
+
+/// Adds the attributes that the element doesn't have yet, for a second `html` or `body` tag.
+priv fn add_attributes(mut tree: Tree, id: u64, mut tag: Tag) {
+    for attribute in move std.mem.take(mut tag.attributes) {
+        if attribute_value(tree.nodes[id].attributes, attribute.name) is .None {
+            tree.nodes[id].attributes.push(move attribute)
+        }
+    }
+}
+
+// --- open elements ---
+
+priv fn push_open(mut tree: Tree, open: Open) {
+    if open.kind is .P { tree.open_paragraphs += 1 }
+    tree.open.push(open)
+}
+
+priv fn pop_open(mut tree: Tree) {
+    truncate_open(mut tree, tree.open.len() - 1)
+}
+
+/// Closes all open elements from `depth` on.
+priv fn truncate_open(mut tree: Tree, depth: u64) {
+    if tree.open_paragraphs > 0 {
+        for i in depth..tree.open.len() {
+            if tree.open[i].kind is .P { tree.open_paragraphs -= 1 }
+        }
+    }
+    tree.open.truncate(depth)
+}
+
+/// Whether an open element has this kind and tag. An empty `tag` stands for every tag of the kind.
+priv fn is_open_tag(tree: Tree, open: Open, kind: Kind, tag: str) -> bool {
+    open.kind == kind && (tag.is_empty() || tree.nodes[open.id].tag == tag)
+}
+
+priv fn has_in_scope(tree: Tree, scope: Scope, kind: Kind, tag: str) -> bool {
+    let depth = tree.open.len()
+    while depth > 0 {
+        depth -= 1
+        if is_open_tag(tree, tree.open[depth], kind, tag) { return true }
+        if limits(scope, tree.open[depth].kind) { return false }
+    }
+    false
+}
+
+/// Closes elements up to and including the innermost one with this kind and tag.
+priv fn pop_until(mut tree: Tree, kind: Kind, tag: str) {
+    let depth = tree.open.len() - 1
+    while depth > 0 && !is_open_tag(tree, tree.open[depth], kind, tag) { depth -= 1 }
+    truncate_open(mut tree, depth)
+}
+
+/// Closes elements whose end tag may be left out, except for those with this kind and tag.
+priv fn close_implied(mut tree: Tree, kind: Kind = .Document, tag: str = "") {
+    while has_implied_end(current(tree).kind) && !is_open_tag(tree, current(tree), kind, tag) { pop_open(mut tree) }
+}
+
+/// Closes an open `p` before a block element starts.
+priv fn close_paragraph(mut tree: Tree) {
+    if tree.open_paragraphs > 0 && has_in_scope(tree, .Button, .P, "") { pop_until(mut tree, .P, "") }
+}
+
+priv fn open_depth(tree: Tree, id: u64) -> Option<u64> {
+    let depth = tree.open.len()
+    while depth > 0 {
+        depth -= 1
+        if tree.open[depth].id == id { return .Some(depth) }
+    }
+    .None
+}
+
+priv fn remove_open(mut tree: Tree, id: u64) {
+    if open_depth(tree, id) is .Some(depth) { remove_open_at(mut tree, depth) }
+}
+
+/// The position has to be one of an open element.
+priv fn remove_open_at(mut tree: Tree, depth: u64) {
+    let _ = tree.open.remove(depth) ?? Open { id: 0, kind: .Document }
+}
+
+// --- active formatting elements ---
+
+/// The position has to be one of an active element.
+priv fn remove_active(mut tree: Tree, position: u64) {
+    let _ = tree.active.remove(position) ?? 0
+}
+
+/// Keeps at most three elements that are the same, as the specification's Noah's Ark clause says.
+priv fn push_active(mut tree: Tree, id: u64) {
+    let same: u64 = 0
+    let earliest: u64 = 0
+    let at = tree.active.len()
+    while at > 0 && tree.active[at - 1] != 0 {
+        at -= 1
+        if is_same_element(tree.nodes[tree.active[at]], tree.nodes[id]) {
+            same += 1
+            earliest = at
+        }
+    }
+    if same >= 3 { remove_active(mut tree, earliest) }
+    tree.active.push(id)
+}
+
+priv fn is_same_element(a: Node, b: Node) -> bool {
+    if a.tag != b.tag || a.attributes.len() != b.attributes.len() { return false }
+    for attribute in a.attributes {
+        let .Some(value) = attribute_value(b.attributes, attribute.name) else { return false }
+        if value != attribute.value { return false }
+    }
+    true
+}
+
+priv fn clear_active(mut tree: Tree) {
+    let at = tree.active.len()
+    while at > 0 && tree.active[at - 1] != 0 { at -= 1 }
+    tree.active.truncate(if at > 0 { at - 1 } else { 0 })
+}
+
+/// Opens the formatting elements again that were closed by misnesting.
+priv fn reconstruct(mut tree: Tree) {
+    let at = tree.active.len()
+    while at > 0 && tree.active[at - 1] != 0 && open_depth(tree, tree.active[at - 1]) is .None { at -= 1 }
+    while at < tree.active.len() {
+        let copy = copy_element(mut tree, tree.active[at])
+        link(mut tree, copy, current_place(tree))
+        push_open(mut tree, Open { id: copy, kind: tree.nodes[copy].kind })
+        tree.active[at] = copy
+        at += 1
+    }
+}
+
+/// A new element with the same tag and attributes that isn't in the tree yet.
+priv fn copy_element(mut tree: Tree, id: u64) -> u64 {
+    let copy = Node {
+        kind: tree.nodes[id].kind
+        tag: tree.nodes[id].tag.clone()
+        attributes: tree.nodes[id].attributes.clone()
+    }
+    tree.nodes.push(move copy)
+    tree.nodes.len() - 1
+}
+
+/// The position of the last active element with this tag after the last marker.
+priv fn active_tag(tree: Tree, tag: str) -> Option<u64> {
+    let at = tree.active.len()
+    while at > 0 && tree.active[at - 1] != 0 {
+        at -= 1
+        if tree.nodes[tree.active[at]].tag == tag { return .Some(at) }
+    }
+    .None
+}
+
+/// Closes a formatting element, and splits it if block elements that it contains stay open. This is
+/// the specification's adoption agency algorithm.
+priv fn close_formatting(mut tree: Tree, tag: str) {
+    let top = current(tree)
+    if is_html(top.kind) && tree.nodes[top.id].tag == tag && !tree.active.contains(top.id) {
+        pop_open(mut tree)
+        return
+    }
+    for _ in 0..8 {
+        let .Some(position) = active_tag(tree, tag) else {
+            close_ordinary(mut tree, tag)
+            return
+        }
+        let .Some(depth) = open_depth(tree, tree.active[position]) else {
+            remove_active(mut tree, position)
+            return
+        }
+        if !is_depth_in_scope(tree, depth) { return }
+        let block_depth = depth + 1
+        while block_depth < tree.open.len() && !is_special(tree.open[block_depth].kind) { block_depth += 1 }
+        if block_depth == tree.open.len() {
+            truncate_open(mut tree, depth)
+            remove_active(mut tree, position)
+            return
+        }
+        split_formatting(mut tree, position, depth, block_depth)
+    }
+}
+
+priv fn is_depth_in_scope(tree: Tree, depth: u64) -> bool {
+    for i in (depth + 1)..tree.open.len() {
+        if limits(.Default, tree.open[i].kind) { return false }
+    }
+    true
+}
+
+/// Moves the block at `block_depth` out of the formatting element at `depth`, and wraps the block's
+/// content in a copy of that element. Formatting elements between the two are copied around the block.
+priv fn split_formatting(mut tree: Tree, position: u64, depth: u64, block_depth: u64) {
+    let element = tree.active[position]
+    let block = tree.open[block_depth].id
+    let bookmark = position
+    let block_at = block_depth
+    let last = block
+    let steps: u64 = 0
+    for i in 1..(block_depth - depth) {
+        // Counted from the block, so removing an entry doesn't move the ones still to come.
+        let at = block_depth - i
+        let node = tree.open[at].id
+        steps += 1
+        let active_at = tree.active.index_of(node) ?? std.u64.MAX
+        if steps > 3 && active_at != std.u64.MAX {
+            remove_active(mut tree, active_at)
+            if active_at < bookmark { bookmark -= 1 }
+            active_at = std.u64.MAX
+        }
+        if active_at == std.u64.MAX {
+            remove_open_at(mut tree, at)
+            block_at -= 1
+            continue
+        }
+        let copy = copy_element(mut tree, node)
+        tree.active[active_at] = copy
+        tree.open[at].id = copy
+        if last == block { bookmark = active_at + 1 }
+        move_node(mut tree, last, Place { parent: copy })
+        last = copy
+    }
+    move_node(mut tree, last, place_in(tree, tree.open[depth - 1]))
+
+    let copy = copy_element(mut tree, element)
+    let child = tree.nodes[block].first
+    while child != 0 {
+        let next = tree.nodes[child].next
+        move_node(mut tree, child, Place { parent: copy })
+        child = next
+    }
+    link(mut tree, copy, Place { parent: block })
+    let removed = tree.active.index_of(element) ?? 0
+    remove_active(mut tree, removed)
+    if removed < bookmark { bookmark -= 1 }
+    tree.active.insert(bookmark, copy) ?? ()
+    remove_open_at(mut tree, depth)
+    // The block moved one down, so this is right after it.
+    tree.open.insert(block_at, Open { id: copy, kind: tree.nodes[copy].kind }) ?? ()
+}
+
+/// Closes the innermost open element with this tag, unless a special element is in between.
+priv fn close_ordinary(mut tree: Tree, tag: str) {
+    let depth = tree.open.len()
+    while depth > 0 {
+        depth -= 1
+        let open = tree.open[depth]
+        if is_html(open.kind) && tree.nodes[open.id].tag == tag {
+            truncate_open(mut tree, depth)
+            return
+        }
+        if is_special(open.kind) { return }
+    }
+}
+
+// --- the finished tree ---
+
+/// The nodes numbered in document order, so that the descendants of a node directly follow it.
+priv fn in_document_order(move tree: Tree) -> Vec<Node> {
+    let Tree { nodes, reordered, .. } = move tree
+    if !reordered { return nodes }
+    let order: Vec<u64> = []
+    let number: Vec<u64> = [0 for _ in 0..nodes.len()]
+    let id: u64 = 0
+    while true {
+        number[id] = order.len()
+        order.push(id)
+        if nodes[id].first != 0 {
+            id = nodes[id].first
+            continue
+        }
+        while id != 0 && nodes[id].next == 0 { id = nodes[id].parent }
+        if id == 0 { break }
+        id = nodes[id].next
+    }
+    let sorted = Vec.with_capacity<Node>(order.len())
+    for old in order {
+        let node = std.mem.replace(mut nodes[old], Node { kind: .Text })
+        node.parent = number[node.parent]
+        node.previous = number[node.previous]
+        node.next = number[node.next]
+        node.first = number[node.first]
+        node.last = number[node.last]
+        sorted.push(move node)
+    }
+    sorted
+}

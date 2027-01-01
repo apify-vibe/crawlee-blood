@@ -1,0 +1,81 @@
+/// Decides from the doctype whether a page is in quirks mode. It changes two things here: a `table`
+/// doesn't end a paragraph, and class and id selectors ignore case.
+/// https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+namespace crawlee.html
+
+/// Public identifiers of old doctypes that mean quirks mode, by how they start, in lowercase.
+priv const QUIRKS_PREFIXES: [str; 55] = [
+    "+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//",
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0 level 1//",
+    "-//ietf//dtd html 2.0 level 2//", "-//ietf//dtd html 2.0 strict level 1//",
+    "-//ietf//dtd html 2.0 strict level 2//", "-//ietf//dtd html 2.0 strict//", "-//ietf//dtd html 2.0//",
+    "-//ietf//dtd html 2.1e//", "-//ietf//dtd html 3.0//", "-//ietf//dtd html 3.2 final//",
+    "-//ietf//dtd html 3.2//", "-//ietf//dtd html 3//", "-//ietf//dtd html level 0//",
+    "-//ietf//dtd html level 1//", "-//ietf//dtd html level 2//", "-//ietf//dtd html level 3//",
+    "-//ietf//dtd html strict level 0//", "-//ietf//dtd html strict level 1//",
+    "-//ietf//dtd html strict level 2//", "-//ietf//dtd html strict level 3//", "-//ietf//dtd html strict//",
+    "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//",
+    "-//microsoft//dtd internet explorer 2.0 html strict//", "-//microsoft//dtd internet explorer 2.0 html//",
+    "-//microsoft//dtd internet explorer 2.0 tables//", "-//microsoft//dtd internet explorer 3.0 html strict//",
+    "-//microsoft//dtd internet explorer 3.0 html//", "-//microsoft//dtd internet explorer 3.0 tables//",
+    "-//netscape comm. corp.//dtd html//", "-//netscape comm. corp.//dtd strict html//",
+    "-//o'reilly and associates//dtd html 2.0//", "-//o'reilly and associates//dtd html extended 1.0//",
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+    "-//sq//dtd html 2.0 hotmetal + extensions//",
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+    "-//spyglass//dtd html 2.0 extended//", "-//sun microsystems corp.//dtd hotjava html//",
+    "-//sun microsystems corp.//dtd hotjava strict html//", "-//w3c//dtd html 3 1995-03-24//",
+    "-//w3c//dtd html 3.2 draft//", "-//w3c//dtd html 3.2 final//", "-//w3c//dtd html 3.2//",
+    "-//w3c//dtd html 3.2s draft//", "-//w3c//dtd html 4.0 frameset//", "-//w3c//dtd html 4.0 transitional//",
+    "-//w3c//dtd html experimental 19960712//", "-//w3c//dtd html experimental 970421//", "-//w3c//dtd w3 html//",
+    "-//w3o//dtd w3 html 3.0//", "-//webtechs//dtd mozilla html 2.0//", "-//webtechs//dtd mozilla html//",
+]
+
+/// Reads what stands between `<!doctype` and `>`.
+priv fn has_quirks(doctype: str) -> bool {
+    let bytes: [u8] = doctype
+    let name_at = skip_spaces(bytes, 0)
+    let name_end = next_space(bytes, name_at)
+    if !std.text.eq_ignore_ascii_case(doctype[name_at..name_end], "html") { return true }
+    let at = skip_spaces(bytes, name_end)
+    if at == bytes.len() { return false }
+
+    let is_public = starts_with_at(bytes, at, "public")
+    if !is_public && !starts_with_at(bytes, at, "system") { return true }
+    let .Some(first_end) = quoted_end(bytes, skip_spaces(bytes, at + 6)) else { return true }
+    let first = std.text.ascii_lower_str(doctype[skip_spaces(bytes, at + 6) + 1..first_end].clone())
+    if !is_public { return is_quirks_system(first) }
+
+    let system_at = skip_spaces(bytes, first_end + 1)
+    if system_at == bytes.len() { return is_quirks_public(first) || is_html_401(first) }
+    let .Some(system_end) = quoted_end(bytes, system_at) else { return true }
+    let system = std.text.ascii_lower_str(doctype[system_at + 1..system_end].clone())
+    is_quirks_public(first) || is_quirks_system(system) || (system.is_empty() && is_html_401(first))
+}
+
+/// The position of the quote that ends the text whose opening quote is at `at`.
+priv fn quoted_end(bytes: [u8], at: u64) -> Option<u64> {
+    if at >= bytes.len() || (bytes[at] != '"' && bytes[at] != '\'') { return .None }
+    let stop = std.bytes.find_byte(bytes, at + 1, bytes.len(), bytes[at])
+    if stop < bytes.len() { .Some(stop) } else { .None }
+}
+
+priv fn is_quirks_public(id: str) -> bool {
+    if id == "-//w3o//dtd w3 html strict 3.0//en//" || id == "-/w3c/dtd html 4.0 transitional/en" || id == "html" {
+        return true
+    }
+    for prefix in QUIRKS_PREFIXES {
+        if id.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn is_quirks_system(id: str) -> bool {
+    id == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+}
+
+/// These two are only quirks mode without a system identifier.
+priv fn is_html_401(id: str) -> bool {
+    id.starts_with("-//w3c//dtd html 4.01 frameset//") || id.starts_with("-//w3c//dtd html 4.01 transitional//")
+}

@@ -57,10 +57,15 @@ See the [Actor guide](docs/actor.md) for the input, storage layout and limits.
 
 ## Limits
 
-The handwritten HTML parser implements a limited subset. Selectors support
-tags, classes, IDs, attributes, descendants, and children. HTTP assumes UTF-8
-and doesn't decompress responses. `BrowserCrawler` reuses one Chromium tab
-and passes rendered body text to the handler.
+The HTML parser follows the WHATWG tree construction rules, with scripting off.
+A [test](crawlee/tests/markup/README.md) compares its trees with Chromium's on 1,908
+sources, four of them real pages and 1,745 from web-platform-tests. 1,893 are the
+same, and [the other 15](crawlee/tests/markup/differences.json) are listed with reasons.
+The parser drops comments and the doctype.
+
+Selectors support tags, classes, IDs, attributes, descendants, and children. HTTP
+assumes UTF-8 and doesn't decompress responses. `BrowserCrawler` reuses one
+Chromium tab and passes rendered body text to the handler.
 
 This port lacks session pools, proxies, robots.txt handling, sitemaps,
 throttling, autoscaling, adaptive crawling, and automatic crawl recovery.

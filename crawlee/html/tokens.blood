@@ -1,0 +1,294 @@
+/// Splits a page into tags and text, and hands them to the tree.
+/// https://html.spec.whatwg.org/multipage/parsing.html#tokenization
+///
+/// In the functions named `read_*`, `at` is the position of the `<`, and the result is where to go on.
+namespace crawlee.html
+
+/// Reads a whole page whose line breaks are all `\n`.
+priv fn read_page(mut tree: Tree, source: str) {
+    let bytes: [u8] = source
+    let at: u64 = 0
+    while at < bytes.len() {
+        let next = std.bytes.find_byte(bytes, at, bytes.len(), '<')
+        read_text(mut tree, source[at..next])
+        at = if next < bytes.len() { read_markup(mut tree, source, next) } else { next }
+    }
+    end_page(mut tree)
+}
+
+priv fn read_text(mut tree: Tree, text: view str) {
+    if text.is_empty() { return }
+    if !contains_byte(text, '&') && !contains_byte(text, 0) {
+        add_text(mut tree, text)
+        return
+    }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let stop = std.bytes.find_byte(bytes, at, bytes.len(), 0)
+        add_text(mut tree, html.decode_entities_in(text[at..stop].clone(), .Data))
+        // Browsers drop a NUL character in HTML text and show it as U+FFFD in SVG and MathML.
+        if stop < bytes.len() && text_is_foreign(tree) { insert_text(mut tree, "\u{fffd}") }
+        at = stop + 1
+    }
+}
+
+priv fn read_markup(mut tree: Tree, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    let next: u8 = if at + 1 < bytes.len() { bytes[at + 1] } else { 0 }
+    if std.text.is_ascii_alpha(next) { return read_start_tag(mut tree, source, at) }
+    if next == '!' { return read_declaration(mut tree, source, at) }
+    if next == '?' { return read_comment(mut tree, bytes, at) }
+    if next == '/' && at + 2 < bytes.len() {
+        if std.text.is_ascii_alpha(bytes[at + 2]) { return read_end_tag(mut tree, source, at) }
+        // `</>` is nothing at all, not even a comment.
+        return if bytes[at + 2] == '>' { at + 3 } else { read_comment(mut tree, bytes, at) }
+    }
+    add_text(mut tree, "<")
+    at + 1
+}
+
+/// Skips markup that browsers turn into a comment. The tree has no comments.
+priv fn read_comment(mut tree: Tree, bytes: [u8], at: u64) -> u64 {
+    end_text(mut tree)
+    skip_past(bytes, at, ">")
+}
+
+/// Reads a comment, a doctype or a CDATA section.
+priv fn read_declaration(mut tree: Tree, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    if starts_with_at(bytes, at, "<!--") {
+        end_text(mut tree)
+        return comment_end(bytes, at + 4)
+    }
+    if starts_with_at(bytes, at, "<!doctype") {
+        end_text(mut tree)
+        let stop = std.bytes.find_byte(bytes, at, bytes.len(), '>')
+        if tree.mode is .Initial {
+            tree.quirks = stop == bytes.len() || has_quirks(source[at + 9..stop])
+            tree.mode = .BeforeHtml
+        }
+        return if stop < bytes.len() { stop + 1 } else { stop }
+    }
+    if source[at..].starts_with("<![CDATA[") && is_foreign(current(tree).kind) {
+        let stop = std.bytes.find(bytes, at, bytes.len(), "]]>")
+        end_text(mut tree)
+        insert_text(mut tree, without_nul(source[at + 9..stop]))
+        return if stop < bytes.len() { stop + 3 } else { stop }
+    }
+    read_comment(mut tree, bytes, at)
+}
+
+/// Where a comment ends whose text starts at `from`. `<!-->` and `<!--->` are complete comments.
+priv fn comment_end(bytes: [u8], from: u64) -> u64 {
+    if starts_with_at(bytes, from, ">") { return from + 1 }
+    if starts_with_at(bytes, from, "->") { return from + 2 }
+    let at = from
+    while at < bytes.len() {
+        at = skip_past(bytes, at, "--")
+        while at < bytes.len() && bytes[at] == '-' { at += 1 }
+        if starts_with_at(bytes, at, ">") { return at + 1 }
+        if starts_with_at(bytes, at, "!>") { return at + 2 }
+    }
+    at
+}
+
+priv fn read_end_tag(mut tree: Tree, source: str, at: u64) -> u64 {
+    let .Some((tag, next)) = read_tag(source, at + 2) else { return source.len() }
+    end_tag(mut tree, tag)
+    next
+}
+
+priv fn read_start_tag(mut tree: Tree, source: str, at: u64) -> u64 {
+    let .Some((tag, next)) = read_tag(source, at + 1) else { return source.len() }
+    let name = tag.tag.clone()
+    start_tag(mut tree, mut tag)
+    if tree.content is .Markup { return next }
+    read_content(mut tree, source, next, name)
+}
+
+/// Reads the text in an element such as `script` or `title`, and closes the element.
+priv fn read_content(mut tree: Tree, source: str, at: u64, tag: str) -> u64 {
+    let bytes: [u8] = source
+    let stop = match tree.content {
+        .ScriptText => script_end(bytes, at)
+        .RestOfPage => bytes.len()
+        _ => end_tag_at(bytes, at, tag)
+    }
+    let text = without_nul(source[at..stop])
+    if tree.content is .TextWithReferences && contains_byte(text, '&') { text = html.decode_entities_in(text, .Data) }
+    let is_rest = tree.content is .RestOfPage
+    tree.content = .Markup
+    if is_rest {
+        // `plaintext` stays open, and the body's rules apply to its text.
+        add_text(mut tree, text)
+        return stop
+    }
+    let from: u64 = if tree.skip_newline && text.starts_with("\n") { 1 } else { 0 }
+    insert_text(mut tree, text[from..])
+    pop_open(mut tree)
+    tree.skip_newline = false
+    if stop == bytes.len() { return stop }
+    match read_tag(source, stop + 2) {
+        .Some((_, next)) => next
+        .None => bytes.len()
+    }
+}
+
+/// Reads a tag from its name on, and returns it with the position after its `>`. Browsers drop a tag
+/// that the page ends in the middle of, so that gives `None`.
+priv fn read_tag(source: str, name_at: u64) -> Option<(Tag, u64)> {
+    let bytes: [u8] = source
+    let next = tag_name_end(bytes, name_at)
+    let tag = lower_name(source[name_at..next])
+    let attributes: Vec<Attribute> = []
+    let self_closing = false
+    while next < bytes.len() && bytes[next] != '>' {
+        self_closing = bytes[next] == '/'
+        if self_closing || std.text.is_ascii_space(bytes[next]) {
+            next += 1
+        } else {
+            next = read_attribute(mut attributes, source, next)
+        }
+    }
+    if next == bytes.len() { return .None }
+    let kind = html_kind(tag)
+    .Some((Tag { kind, tag, attributes, self_closing }, next + 1))
+}
+
+/// Reads one attribute and returns where it ends. The first of two with the same name counts.
+priv fn read_attribute(mut attributes: Vec<Attribute>, source: str, at: u64) -> u64 {
+    let bytes: [u8] = source
+    // A leading `=` belongs to the name, so this always moves forward.
+    let stop = at + 1
+    while stop < bytes.len() && bytes[stop] != '=' && !ends_tag_name(bytes[stop]) { stop += 1 }
+    let name = lower_name(source[at..stop])
+    let (value_at, value_end, next) = attribute_value_span(bytes, stop)
+    if attribute_value(attributes, name) is .None {
+        let value = without_nul(source[value_at..value_end])
+        if contains_byte(value, '&') { value = html.decode_entities_in(value, .Attribute) }
+        attributes.push(Attribute { name, value })
+    }
+    next
+}
+
+/// Where the value after an attribute name starts and ends, and where to go on after it.
+priv fn attribute_value_span(bytes: [u8], name_end: u64) -> (u64, u64, u64) {
+    let equals = skip_spaces(bytes, name_end)
+    if equals == bytes.len() || bytes[equals] != '=' { return (name_end, name_end, name_end) }
+    let at = skip_spaces(bytes, equals + 1)
+    if at == bytes.len() { return (at, at, at) }
+    let quote = bytes[at]
+    if quote == '"' || quote == '\'' {
+        let stop = std.bytes.find_byte(bytes, at + 1, bytes.len(), quote)
+        return (at + 1, stop, if stop < bytes.len() { stop + 1 } else { stop })
+    }
+    let stop = at
+    while stop < bytes.len() && bytes[stop] != '>' && !std.text.is_ascii_space(bytes[stop]) { stop += 1 }
+    (at, stop, stop)
+}
+
+/// The position of the end tag that closes a `style`, `title` or similar, or the end of the page.
+priv fn end_tag_at(bytes: [u8], from: u64, tag: str) -> u64 {
+    let at = std.bytes.find_byte(bytes, from, bytes.len(), '<')
+    while at < bytes.len() && !is_tag_at(bytes, at, "</", tag) {
+        at = std.bytes.find_byte(bytes, at + 1, bytes.len(), '<')
+    }
+    at
+}
+
+/// What `<!--` in a script changes: a `<script>` after it needs an end tag of its own.
+@derive(Copy, Eq)
+priv enum Escape {
+    None
+    Comment
+    NestedScript
+}
+
+/// The position of the end tag that closes a script, or the end of the page.
+priv fn script_end(bytes: [u8], from: u64) -> u64 {
+    let escape: Escape = .None
+    let at = from
+    while at < bytes.len() {
+        if escape is .None {
+            at = std.bytes.find_byte(bytes, at, bytes.len(), '<')
+            if is_tag_at(bytes, at, "</", "script") { return at }
+            if starts_with_at(bytes, at, "<!--") {
+                escape = .Comment
+                // The dashes can also be the ones that end it, as in `<!-->`.
+                at += 1
+            }
+        } else if starts_with_at(bytes, at, "-->") {
+            escape = .None
+        } else if is_tag_at(bytes, at, "</", "script") {
+            if escape is .Comment { return at }
+            escape = .Comment
+        } else if escape is .Comment && is_tag_at(bytes, at, "<", "script") {
+            escape = .NestedScript
+        }
+        if at < bytes.len() { at += 1 }
+    }
+    at
+}
+
+/// Whether a complete tag name follows `open` at this position. `open` is `<` or `</`.
+priv fn is_tag_at(bytes: [u8], at: u64, open: str, tag: str) -> bool {
+    let name_at = at + open.len()
+    let stop = name_at + tag.len()
+    stop < bytes.len()
+        && starts_with_at(bytes, at, open)
+        && std.bytes.eq_ignore_ascii_case(bytes, name_at, stop, tag)
+        && ends_tag_name(bytes[stop])
+}
+
+/// Whether `text` stands at this position, in upper or lower case.
+priv fn starts_with_at(bytes: [u8], at: u64, text: str) -> bool {
+    at + text.len() <= bytes.len() && std.bytes.eq_ignore_ascii_case(bytes, at, at + text.len(), text)
+}
+
+priv fn skip_past(bytes: [u8], from: u64, marker: str) -> u64 {
+    let found = std.bytes.find(bytes, from, bytes.len(), marker)
+    if found == bytes.len() { found } else { found + marker.len() }
+}
+
+priv fn skip_spaces(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && is_html_space(bytes[at]) { at += 1 }
+    at
+}
+
+/// The next white space, or the end.
+priv fn next_space(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && !is_html_space(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0x0c
+}
+
+priv fn tag_name_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && !ends_tag_name(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn ends_tag_name(b: u8) -> bool {
+    b == '>' || b == '/' || is_html_space(b)
+}
+
+priv fn contains_byte(bytes: [u8], b: u8) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len(), b) < bytes.len()
+}
+
+priv fn lower_name(name: view str) -> str {
+    std.text.ascii_lower_str(without_nul(name))
+}
+
+/// Browsers show a NUL character in names, attributes and scripts as U+FFFD.
+priv fn without_nul(text: view str) -> str {
+    let owned = text.to_owned()
+    if contains_byte(owned, 0) { owned = owned.replace("\0", "\u{fffd}") }
+    owned
+}
