@@ -1,0 +1,54 @@
+{
+    "actorSpecification": 1,
+    "fields": {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "description": "URL."
+            },
+            "requestId": {
+                "type": "string",
+                "description": "Request ID."
+            },
+            "wasAlreadyPresent": {
+                "type": "boolean",
+                "description": "Already queued."
+            }
+        },
+        "required": [
+            "url",
+            "requestId",
+            "wasAlreadyPresent"
+        ]
+    },
+    "views": {
+        "overview": {
+            "title": "Request receipts",
+            "transformation": {
+                "fields": [
+                    "url",
+                    "requestId",
+                    "wasAlreadyPresent"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "url": {
+                        "label": "URL",
+                        "format": "link"
+                    },
+                    "requestId": {
+                        "label": "Request ID",
+                        "format": "text"
+                    },
+                    "wasAlreadyPresent": {
+                        "label": "Already queued",
+                        "format": "boolean"
+                    }
+                }
+            }
+        }
+    }
+}

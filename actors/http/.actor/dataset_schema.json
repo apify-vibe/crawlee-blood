@@ -1,0 +1,54 @@
+{
+    "actorSpecification": 1,
+    "fields": {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "description": "Final URL."
+            },
+            "title": {
+                "type": "string",
+                "description": "Page title."
+            },
+            "heading": {
+                "type": "string",
+                "description": "First heading."
+            }
+        },
+        "required": [
+            "url",
+            "title",
+            "heading"
+        ]
+    },
+    "views": {
+        "overview": {
+            "title": "Pages",
+            "transformation": {
+                "fields": [
+                    "url",
+                    "title",
+                    "heading"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "url": {
+                        "label": "Final URL",
+                        "format": "link"
+                    },
+                    "title": {
+                        "label": "Page title",
+                        "format": "text"
+                    },
+                    "heading": {
+                        "label": "First heading",
+                        "format": "text"
+                    }
+                }
+            }
+        }
+    }
+}

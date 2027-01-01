@@ -1,0 +1,26 @@
+{
+    "title": "Queue a URL",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "url": {
+            "type": "string",
+            "title": "URL",
+            "description": "HTTPS URL to queue for later processing.",
+            "editor": "textfield",
+            "pattern": "^https://",
+            "prefill": "https://example.com/"
+        },
+        "maxChargeMicrousd": {
+            "title": "Charge limit in millionths of a US dollar",
+            "type": "integer",
+            "description": "Set a positive limit to allow one request-queued event. Zero disables charging. The maximum is $0.01.",
+            "minimum": 0,
+            "maximum": 10000,
+            "prefill": 0
+        }
+    },
+    "required": [
+        "url"
+    ]
+}

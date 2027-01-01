@@ -23,6 +23,72 @@ a page fails, the Actor saves successful rows and returns a nonzero exit
 code. A storage error stops the run. Repeating a run appends new rows,
 including rows for URLs seen in previous runs.
 
+The root Actor is named `crawlee-blood-example`. It logs each start URL
+without its query or fragment, the number of items saved, and completion.
+The [upload filter](../.actorignore) includes the build inputs and Actor
+metadata. Keep private values out of URL paths and dataset rows.
+
+## Standalone Actors
+
+Each directory has its own `.actor/`, workspace, lockfile, and upload filter.
+Use that directory as the build context. From the repository root, run
+`scripts/test-actors.sh` to build the three images and test them offline.
+Only the builds need network access for dependencies.
+
+### [HTTP link crawler](../actors/http/.actor/main.blood)
+
+```json
+{"startUrls":[{"url":"https://example.com/"}],"maxRequests":5}
+```
+
+The crawler visits public HTTPS pages, follows links on the same host as
+each fetched page, and saves the final URL, title, and first heading. Set
+`maxRequests` from 1 to 100. It counts distinct requests across all seeds
+and discovered links, including failed and skipped pages. Redirects and
+retries stay within a request. The crawler checks robots.txt and waits
+at least 500 ms between request starts on the same host.
+
+### [Browser cart](../actors/browser/.actor/main.blood)
+
+```json
+{"quantity":3,"unitPriceCents":250}
+```
+
+Chromium runs the cart's JavaScript. The Actor reads the rendered body
+and saves `{"summary":"Total: 750 cents"}`. Chromium's sandbox is disabled
+for this built-in page. The Actor accepts only bounded integers for the
+calculation. Keep external URLs, scripts, and HTML out of this example.
+
+### [Queue receipt](../actors/storage/.actor/main.blood)
+
+```json
+{"url":"https://example.com/","maxChargeMicrousd":0}
+```
+
+The Actor reads the input from the default key-value store, adds one URL
+to the default platform request queue, and leaves it for a worker to fetch.
+It writes the registration ID, URL, and duplicate flag to the default
+dataset first. The `OUTPUT` record contains that receipt and a `charged`
+flag for the explicit event in this attempt.
+
+Charging is off by default. A positive `maxChargeMicrousd` allows a single
+`request-queued` event for a new entry. The amount is in millionths of a US
+dollar, up to 10,000 ($0.01). The flat event price plus any
+`apify-default-dataset-item` price must fit both this cap and the run's
+explicit `maxTotalChargeUsd`. The platform applies the dataset fee when
+it receives the row. The Actor only calls the charge API for `request-queued`.
+
+For charging, use a fresh pay-per-event run with no previous charges,
+only these events configured, and platform usage covered by the Actor owner.
+For a free or unpriced Actor, leave the input limit at zero. The example
+rejects per-result pricing and any positive dataset fee with a zero limit.
+
+Queue registration, the dataset write, charging, and the output write are separate
+operations. The Actor stops at the first error. After an interrupted run,
+check the queue, charges, and stored receipts before retrying. An existing
+request won't trigger another explicit charge. A retry can append a
+second receipt and incur a dataset fee.
+
 ## Offline checks
 
 From the repository root, run `scripts/test.sh actor`. The first build

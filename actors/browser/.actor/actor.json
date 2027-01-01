@@ -1,0 +1,16 @@
+{
+    "actorSpecification": 1,
+    "name": "crawlee-blood-browser",
+    "title": "BLOOD Browser Cart",
+    "description": "Use Chromium to run JavaScript on a built-in shopping cart page and save the rendered total.",
+    "version": "0.1",
+    "meta": {
+        "generatedBy": "Codex GPT-6"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "./Dockerfile"
+}

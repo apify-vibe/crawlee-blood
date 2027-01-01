@@ -1,0 +1,114 @@
+namespace example
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+// Keep comparisons exact and reject precision beyond one millionth of a dollar.
+priv fn micros(amount: std.json.Value) -> u64 fails { apify_client.ActorError } {
+    let parts = amount.encode().split(".")
+    let whole = std.num.parse_u64_radix(parts[0], 10) ?? u64.MAX
+    let fraction = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if whole > 1_000_000 || fraction.len() > 6 {
+        fail apify_client.ActorError { message: "Invalid USD amount" }
+    }
+    while fraction.len() < 6 { fraction.push("0") }
+    let digits = std.num.parse_u64_radix(fraction, 10) ?? u64.MAX
+    if digits > 999_999 { fail apify_client.ActorError { message: "Invalid USD precision" } }
+    whole * 1_000_000 + digits
+}
+
+priv fn check_budget(run: std.json.Value, limit: u64) fails { apify_client.ActorError } {
+    let pricing = field(run, "pricingInfo")
+    let model = field(pricing, "pricingModel").as_str()
+    if limit == 0 && (pricing is .Null || model == .Some("FREE")) { return }
+    let events = field(field(pricing, "pricingPerEvent"), "actorChargeEvents")
+    let event = field(events, "request-queued")
+    let previous = field(run, "chargedEventCounts")
+    let item = field(events, "apify-default-dataset-item")
+    let count: u64 = if item.is_object() { 2 } else { 1 }
+    if model != .Some("PAY_PER_EVENT")
+        || field(pricing, "isPPEPlatformUsagePaidByUser").as_bool() != .Some(false)
+        || events.len() != count || !event.is_object()
+        || !previous.is_object() || previous.len() != 0 {
+        fail apify_client.ActorError { message: "Expected a new pay-per-event run with request-queued and optional dataset pricing" }
+    }
+    // The platform charges the synthetic event when the dataset row is stored.
+    let item_price = if item.is_object() { micros(field(item, "eventPriceUsd"))? } else { 0 }
+    if limit == 0 && item_price == 0 { return }
+    let price = micros(field(event, "eventPriceUsd"))?
+    let maximum = micros(field(field(run, "options"), "maxTotalChargeUsd"))?
+    if price == 0 || price + item_price > limit || price + item_price > maximum {
+        fail apify_client.ActorError { message: "Expected a positive event price and enough budget for both events" }
+    }
+}
+
+priv fn enqueue(client: apify_client.ApifyClient, queue_id: str, run_id: str, input_key: str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let input = client.get_record(input_key)?
+    if (try input.get("eventName")) is .Ok(_) {
+        fail apify_client.ActorError { message: "This Actor only charges request-queued" }
+    }
+    let url = field(input, "url").as_str() ?? ""
+    let parsed = std.url.parse(url) catch {
+        _ => fail apify_client.ActorError { message: "Expected a valid HTTPS URL" }
+    }
+    if parsed.scheme != "https" || !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+        fail apify_client.ActorError { message: "Expected an HTTPS URL without credentials" }
+    }
+    let raw_limit = input.get("maxChargeMicrousd") ?? std.json.Value.from_u64(0)
+    let limit = raw_limit.as_u64() ?? u64.MAX
+    if limit > 10_000 { fail apify_client.ActorError { message: "Expected maxChargeMicrousd from 0 to 10000" } }
+    let request = crawlee.Request.new(parsed.text)
+    check_budget(client.run(run_id).get()?, limit)?
+    std.sys.Stdio.write_out("Adding a URL to the default request queue\n") ?? ()
+    let entry = client.request_queue(queue_id).add_request(request.url, request.unique_key)?
+    let id = apify_client.storage_segment(field(entry, "requestId").as_str() ?? "")?
+    let .Some(duplicate) = field(entry, "wasAlreadyPresent").as_bool() else {
+        fail apify_client.ActorError { message: "Missing queue registration status" }
+    }
+    let row = std.json.object()
+    row.push("url", .Str(request.url.clone()))
+    row.push("requestId", .Str(id.clone()))
+    row.push("wasAlreadyPresent", .Bool(duplicate))
+    let receipt = row.finish()
+    client.push_data(receipt)?
+    // A restart finds the existing queue entry, even after the API's idempotency window.
+    let charged = limit > 0 && !duplicate
+    if charged { client.charge(run_id, "request-queued", 1, "$run_id-$id")? }
+    let output = std.json.object()
+    output.push("receipt", receipt)
+    output.push("charged", .Bool(charged))
+    client.set_record("OUTPUT", output.finish())?
+    std.sys.Stdio.write_out("Saved queue receipt to OUTPUT and the default dataset. Done\n") ?? ()
+}
+
+priv fn run()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let home = std.os.env("APIFY_IS_AT_HOME") ?? "0"
+    if home == "1" || home == "true" {
+        let queue = std.os.env("ACTOR_DEFAULT_REQUEST_QUEUE_ID") ?? (std.os.env("APIFY_DEFAULT_REQUEST_QUEUE_ID") ?? "")
+        let run_id = apify_client.storage_segment(std.os.env("ACTOR_RUN_ID") ?? "")?
+        let key = std.os.env("ACTOR_INPUT_KEY") ?? (std.os.env("APIFY_INPUT_KEY") ?? "INPUT")
+        return enqueue(apify_client.ApifyClient.platform()?, queue, run_id, key)?
+    }
+    let port = std.num.parse_u64_radix(std.os.env("APIFY_TEST_LOOPBACK_PORT") ?? "", 10) ?? 0
+    if home != "0" || port == 0 || port > 65535 {
+        fail apify_client.ActorError { message: "This Actor needs a platform run or a local API fixture" }
+    }
+    enqueue(apify_client.ApifyClient.loopback(port.to_u16()), "rq", "run", "INPUT")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        if (try run()) is .Err(error) {
+            std.sys.Stdio.eprintln(error.message)
+            return 1
+        }
+        0
+    }
+}

@@ -1,0 +1,11 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Cart totals",
+    "properties": {
+        "dataset": {
+            "type": "string",
+            "title": "Cart totals",
+            "template": "{{links.apiDefaultDatasetUrl}}/items"
+        }
+    }
+}

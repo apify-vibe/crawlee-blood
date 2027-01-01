@@ -1,0 +1,27 @@
+{
+    "title": "Cart",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "quantity": {
+            "title": "Quantity",
+            "type": "integer",
+            "description": "Number of items in the cart.",
+            "minimum": 1,
+            "maximum": 100,
+            "prefill": 3
+        },
+        "unitPriceCents": {
+            "title": "Unit price in cents",
+            "type": "integer",
+            "description": "Price per item in US cents.",
+            "minimum": 1,
+            "maximum": 1000000,
+            "prefill": 250
+        }
+    },
+    "required": [
+        "quantity",
+        "unitPriceCents"
+    ]
+}

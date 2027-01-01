@@ -1,0 +1,5 @@
+*
+!.actor/Dockerfile
+!.actor/*.blood
+!workspace.blood
+!package.lock

@@ -1,0 +1,16 @@
+{
+    "actorSpecification": 1,
+    "name": "crawlee-blood-storage",
+    "title": "BLOOD Queue Receipt",
+    "description": "Add a URL to the default request queue and save a receipt to the key-value store and dataset. Event charging is off by default.",
+    "version": "0.1",
+    "meta": {
+        "generatedBy": "Codex GPT-6"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "./Dockerfile"
+}
