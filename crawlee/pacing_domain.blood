@@ -1,0 +1,39 @@
+namespace crawlee
+
+/// Search the sorted, newline-delimited rules without building a table per crawl.
+priv fn has_pacing_rule(rule: str) -> bool {
+    let bytes: [u8] = PACING_SUFFIXES
+    let low: u64 = 0
+    let high = bytes.len()
+    while low < high {
+        let start = low + (high - low) / 2
+        while start > low && bytes[start - 1] != '\n' { start -= 1 }
+        let end = std.bytes.find_byte(bytes, start, high, '\n')
+        match std.Ord.cmp(PACING_SUFFIXES[start..end], rule) {
+            .Less => low = end + 1
+            .Equal => return true
+            .Greater => high = start
+        }
+    }
+    false
+}
+
+/// Input is a normalized DNS host. Match the longest suffix, keeping one
+/// additional label. An exception names the registrable domain itself.
+priv fn pacing_registrable_domain(host: str) -> str {
+    if host.starts_with(".") || host.contains("..") || host.ends_with(".") { return host.clone() }
+    let bytes: [u8] = host
+    let previous: u64 = 0
+    let start: u64 = 0
+    while start < bytes.len() {
+        let dot = std.bytes.find_byte(bytes, start, bytes.len(), '.')
+        if dot == bytes.len() { break }
+        let suffix = host[start..host.len()]
+        if has_pacing_rule("!$suffix") { return suffix.clone() }
+        let parent = host[dot + 1..host.len()]
+        if has_pacing_rule(suffix) || has_pacing_rule("*.$parent") { break }
+        previous = start
+        start = dot + 1
+    }
+    host[previous..host.len()].clone()
+}

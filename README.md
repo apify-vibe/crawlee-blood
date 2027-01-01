@@ -424,7 +424,7 @@ session lasts for 50 uses or 50 minutes.
 - `Skipped` and `Critical` don't change the score. Session changes stay when a
   failed handler's writes are rolled back.
 - A `Cookie` header on a request replaces the session's cookies for its own origin.
-- **There is no public suffix list.** A site on `a.co.uk` can set a cookie for
+- **The cookie store skips public suffix checks.** A site on `a.co.uk` can set a cookie for
   all of `co.uk`, and the crawler then sends it to other sites there.
 - Checkpoints save the pool only with `persist_enabled: true`, see
   [Save the sessions too](#save-the-sessions-too). Otherwise a restarted crawl
@@ -442,10 +442,12 @@ context ends with the attempt, and the session keeps the cookies, also those set
 redirects, scripts and subresources. Nothing else stays: every page starts with an
 empty cache and `localStorage`, even in the same session.
 
-- Status 401, 403 or 429 fails the attempt with `RouteError.Session`, so the handler
-  doesn't see the page, also if the page then moves on to another one. The retry
-  gets another session, and 429 doesn't pause the host. Without a pool the handler
-  gets these pages like any other. It gets a 5xx page in both cases.
+- With a pool, status 401 or 403 fails the attempt with `RouteError.Session`
+  and retires the session, even if a script navigates away. Without a pool,
+  the handler sees those pages. It sees 5xx pages in both cases.
+- A 429 on the main document [pauses the host](#pace-http-requests-by-domain)
+  with or without a pool. The handler skips that page. If the attempt used
+  a session, the next attempt gets a different one.
 - The handler can't read its session. It returns `RouteError.Session` to retire it.
   Any other error except `Skipped` and `Critical` adds 1 to the score.
 - Cookies that change after the page's load event are lost, and so are partitioned ones.
@@ -749,16 +751,26 @@ crossed their thresholds. A slow response still holds up its batch.
 
 ### Pace HTTP requests by domain
 
-Set `same_domain_delay_ms` in `HttpCrawlerOptions` to space out page starts
-by hostname. Ports share a clock. To share it across subdomains too, name
-their parent domain explicitly. The most specific parent wins.
+Set `same_domain_delay_ms` in `HttpCrawlerOptions` to space out page starts.
+By default, `HttpCrawler` shares a clock and 429 backoff across the
+registrable domain, regardless of port. For example, `a.shop.co.uk` and
+`b.shop.co.uk` share a clock, but `other.co.uk` has its own.
+
+The [pinned Public Suffix List](crawlee/pacing_suffixes.blood) includes
+private suffixes, so separate tenants on `github.io` have separate clocks.
+IP addresses and single-label hosts keep their own clocks. Set
+`group_by_registrable_domain: false` in `ThrottlingOptions` for per-host
+pacing. In either mode, the most specific matching `group_subdomains_of`
+entry takes priority. Use bare ASCII names (Punycode for internationalized
+names). The example gives `api.example.co.uk` and its
+subdomains a separate clock.
 
 ```blood
 let options = crawlee.HttpCrawlerOptions {
     respect_robots_txt: true
     same_domain_delay_ms: 250
     throttling: crawlee.ThrottlingOptions {
-        group_subdomains_of: ["example.co.uk"]
+        group_subdomains_of: ["api.example.co.uk"]
         respect_crawl_delay: true
         max_throttled_domains: 100
     }
@@ -792,6 +804,13 @@ down to at least one request. Each later success adds `1 / cap` to that
 limit. The crawler rounds down when filling a batch. All pacing uses the
 queued URL, including when a page redirects. Checkpoints keep queued
 requests. Each run starts with fresh delays, domain counts, and caps.
+
+`BrowserCrawler` pauses the host of the queued URL when the main document
+or `robots.txt` returns 429, even after a redirect. It honors `Retry-After`,
+lets other hosts proceed, and tries again without spending a request retry.
+If the wait exceeds `crawler.max_rate_limit_ms` (15 minutes by default),
+the requests stay queued and count toward `requests_postponed`. Subresource
+responses don't trigger this pause.
 
 ### Respect robots.txt
 
@@ -827,8 +846,8 @@ or error tracking.
   requests only; average and total are tracked separately for succeeded and
   failed requests), the `request_retry_histogram`, HTTP status code counts
   (`requests_with_status_code` records HTTP page responses including 401/403/429/5xx
-  and `robots.txt` `429`s once per HTTP response, omitting normal `robots.txt`
-  200/4xx lookups, intermediate redirect hops, Chromium page statuses, and
+  and 429s from `robots.txt` and Chromium main documents, omitting normal
+  `robots.txt` lookups, intermediate redirects, other Chromium statuses, and
   407/502/504 on plain HTTP pages through HTTP or HTTPS proxies, see [Use proxies](#use-proxies)),
   and per-minute rates. `BasicCrawler.run` uses a fixed clock (`0`); use
   `BasicCrawler.run_timed`, `run_timed_with`, or `run_with_checkpoints` for
@@ -1000,8 +1019,10 @@ Even the fastest run at four took longer than the slowest at one
 (1.54 vs. 1.43 seconds).
 
 JavaScript improved from 9.43 to 7.00 seconds and Python from 18.06 to
-17.11 seconds. BLOOD used more client CPU time (0.53 to 0.83 seconds)
-and more peak memory (13.15 to 15.17 MiB) at four.
+17.11 seconds. BLOOD's lead over JavaScript shrank. Comparing median
+wall times, BLOOD was 6.7 times as fast at one request and 4.5 times
+as fast at four. BLOOD also used more client CPU time (0.53 to 0.83
+seconds) and more peak memory (13.15 to 15.17 MiB) at four.
 
 On 1,000 pages, BLOOD's wall time ranges overlap. For this loopback
 shop, use one request at a time with BLOOD.

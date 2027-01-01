@@ -61,8 +61,8 @@ pub struct StatisticsSnapshot {
     pub stats_persisted_at_ms: Option<u64> = .None
     pub request_retry_histogram: Vec<u64> = []
     /// Observed HTTP status code counts: HTTP page responses (including 401/403/429/5xx) and
-    /// `robots.txt` 429 responses, counted once per HTTP response. Omits normal `robots.txt`
-    /// 200/4xx lookups, intermediate redirect hops, and Chromium page statuses.
+    /// 429s from robots.txt or the browser's main document. Omits ordinary robots.txt lookups,
+    /// intermediate redirect hops and other Chromium page statuses.
     pub requests_with_status_code: Map<u16, u64> = Map.new()
 }
 

@@ -30,3 +30,9 @@ The BLOOD implementation uses the published Apify API. It includes no Rust sourc
 
 Character encoding tables in `crawlee/charset_tables.blood` implement the
 WHATWG Encoding Standard (https://encoding.spec.whatwg.org/).
+
+The pacing rules in crawlee/pacing_suffixes.blood derive from the Public
+Suffix List (https://publicsuffix.org/list/public_suffix_list.dat), Mozilla
+Public License 2.0 (https://mozilla.org/MPL/2.0/). The generated file records
+the upstream revision and SHA-256 digest. To regenerate it from that snapshot:
+python3 scripts/pacing_suffixes.py public_suffix_list.dat > crawlee/pacing_suffixes.blood

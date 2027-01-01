@@ -42,7 +42,7 @@ pub struct CrawlStats {
     /// Requests excluded by crawl policy, without retries or a failed handler.
     pub requests_skipped: u64 = 0
     pub retries: u64 = 0
-    /// Requests left queued after a prolonged 429 on an HTTP page or a robots.txt lookup.
+    /// Requests left queued after a prolonged 429 on an HTTP page, browser document or robots.txt.
     /// Another `run` tries them again.
     pub requests_postponed: u64 = 0
     /// Requests left queued because max_throttled_domains was reached.

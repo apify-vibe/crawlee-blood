@@ -1,0 +1,17 @@
+namespace crawlee
+
+test "pacing uses longest suffix, wildcard, exception, private and ASCII IDN rules" {
+    assert pacing_registrable_domain("www.shop.example.co.uk") == "example.co.uk"
+    assert pacing_registrable_domain("a.b.c.ck") == "b.c.ck"
+    assert pacing_registrable_domain("a.www.ck") == "www.ck"
+    assert pacing_registrable_domain("cdn.city.kawasaki.jp") == "city.kawasaki.jp"
+    assert pacing_registrable_domain("x.y.z.kawasaki.jp") == "y.z.kawasaki.jp"
+    assert pacing_registrable_domain("a.shop.github.io") == "shop.github.io"
+    assert pacing_registrable_domain("a.shop.xn--0trq7p7nn.jp") == "shop.xn--0trq7p7nn.jp"
+    assert pacing_registrable_domain("a.shop.zz.ac") == "shop.zz.ac"
+    assert pacing_registrable_domain("a.shop.zzo.kr") == "shop.zzo.kr"
+    assert pacing_registrable_domain("x.a.internal") == "a.internal"
+    for host in ["co.uk", "github.io", "shop.ck", "www.ck", "localhost", "a..b.example"] {
+        assert pacing_registrable_domain(host) == host
+    }
+}

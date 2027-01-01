@@ -87,13 +87,30 @@ priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut po
         if cdp_field(message, "method").as_str() == .Some("Network.responseReceived") {
             let params = cdp_field(message, "params")
             if cdp_field(params, "type").as_str() == .Some("Document") && cdp_field(params, "frameId").as_str() == .Some(policies.frame.clone()) {
-                // A refused page can go on to another one, which must not hide that.
-                let was_refused = policies.status is .Some(status) && is_refusal(status)
-                if !was_refused { policies.status = cdp_field(cdp_field(params, "response"), "status").as_u64() }
+                let response = cdp_field(params, "response")
+                let status = cdp_field(response, "status").as_u64()
+                let was_refused = policies.status is .Some(previous) && is_refusal(previous)
+                if status == .Some(429) {
+                    policies.status = status
+                    if document_retry_after(cdp_field(response, "headers")) is .Some(wait) {
+                        policies.retry_after_ms = .Some(std.num.max(policies.retry_after_ms ?? 0, wait))
+                    }
+                } else if !was_refused { policies.status = status }
             }
         }
         break message
     }
+}
+
+priv fn document_retry_after(headers: std.json.Value) -> Option<u64> needs { std.sys.Clock } {
+    let .Object { keys, values } = headers else { return .None }
+    for i in 0..keys.len() {
+        if std.text.ascii_lower_str(keys[i]) != "retry-after" { continue }
+        let .Some(value) = values[i].as_str() else { return .None }
+        let .Some(ns) = http.parse_retry_after_ns(value) else { return .None }
+        return .Some(ns / 1_000_000)
+    }
+    .None
 }
 
 priv fn loaded_document(message: std.json.Value) -> Option<str> {
@@ -205,14 +222,14 @@ priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
     let deadline = http.read_deadline(std.sys.Clock.now(), 10000)
     let _ = cdp_call(mut socket, deadline, 1, "Page.enable", "{}", mut policies)?
     let _ = cdp_call(mut socket, deadline, 2, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, mut policies)?
-    let watches_status = policies.config.session_pool is .Some(_)
-    if policies.config.respect_robots_txt || watches_status {
-        let frame = cdp_call(mut socket, deadline, 5, "Page.getFrameTree", "{}", mut policies)?
-        let root = cdp_field(cdp_field(frame, "frameTree"), "frame")
-        policies.frame = cdp_field(root, "id").as_str() ?? ""
-        if policies.frame.is_empty() { fail CdpError { message: "Missing main frame" } }
+    let frame = cdp_call(mut socket, deadline, 5, "Page.getFrameTree", "{}", mut policies)?
+    let root = cdp_field(cdp_field(frame, "frameTree"), "frame")
+    policies.frame = cdp_field(root, "id").as_str() ?? ""
+    if policies.frame.is_empty() { fail CdpError { message: "Missing main frame" } }
+    let _ = cdp_call(mut socket, deadline, 8, "Network.enable", "{}", mut policies)?
+    if policies.recheck.remove(url) {
+        let _ = cdp_call(mut socket, deadline, 9, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#, mut policies)?
     }
-    if watches_status { let _ = cdp_call(mut socket, deadline, 8, "Network.enable", "{}", mut policies)? }
     if policies.config.respect_robots_txt {
         let patterns = r#"{"patterns":[{"resourceType":"Document","requestStage":"Request"}]}"#
         let _ = cdp_call(mut socket, deadline, 6, "Fetch.enable", patterns, mut policies)?

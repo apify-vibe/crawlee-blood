@@ -93,6 +93,35 @@ test "throttling reads the longest matching crawl delay and stretches the prior 
     }
 }
 
+test "throttling groups registrable domains unless a more specific root wins" {
+    let defaults = ThrottlingOptions {}
+    assert pacing_key(defaults, "https://Shop.A.Example.CO.UK.:8443/x") == "example.co.uk"
+    assert pacing_group(defaults, "a.shop.github.io") == "shop.github.io"
+    assert pacing_group(defaults, "co.uk") == "co.uk"
+    for host in ["localhost", "127.0.0.1", "192.168.0.1", "[::1]", "[::ffff:127.0.0.1]"] {
+        assert pacing_group(defaults, host) == host
+    }
+    let groups = ThrottlingOptions { group_subdomains_of: ["co.uk", "SHOP.Example.co.uk."] }
+    assert pacing_group(groups, "a.shop.example.co.uk") == "shop.example.co.uk"
+    assert pacing_group(groups, "a.notshop.example.co.uk") == "co.uk"
+    assert pacing_group(groups, "other.example.org") == "example.org"
+    groups.group_by_registrable_domain = false
+    assert pacing_group(groups, "a.shop.example.co.uk") == "shop.example.co.uk"
+    assert pacing_group(groups, "other.example.org") == "other.example.org"
+}
+
+test "throttling applies a listed sibling's delay without pausing a different tenant" {
+    provide { std.sys.Clock.Test } {
+        let context = queued(["https://a.one.github.io/1", "http://b.one.github.io:81/2",
+            "https://two.github.io/1", "https://two.github.io/2"])
+        let pacer = new_pacer(2000, DAY_MS, ThrottlingOptions { domains: .Some(["c.one.github.io"]) })
+        assert next_at(mut pacer, mut context) == "https://a.one.github.io/1 at 0"
+        assert next_at(mut pacer, mut context) == "https://two.github.io/1 at 0"
+        assert next_at(mut pacer, mut context) == "https://two.github.io/2 at 0"
+        assert next_at(mut pacer, mut context) == "http://b.one.github.io:81/2 at 2"
+    }
+}
+
 test "throttling groups only complete suffixes, with a list and a minimum delay" {
     provide { std.sys.Clock.Test } {
         let context = queued(["https://a.example.co.uk/1", "http://b.example.co.uk:81/2",
@@ -112,15 +141,15 @@ test "throttling groups only complete suffixes, with a list and a minimum delay"
 
 test "throttling leaves excess domains queued without spending a request slot" {
     provide { std.sys.Clock.Test } {
-        let context = queued(["http://a.test/1", "http://b.test/1", "http://a.test/2"])
+        let context = queued(["http://a.example.co.uk/1", "http://other.co.uk/1", "http://b.example.co.uk/2"])
         let pacer = new_pacer(0, DAY_MS, ThrottlingOptions { max_throttled_domains: 1 })
         pacer.limits = RunLimits { remaining: 2 }
-        assert next_at(mut pacer, mut context) == "http://a.test/1 at 0"
-        assert next_at(mut pacer, mut context) == "http://a.test/2 at 0"
+        assert next_at(mut pacer, mut context) == "http://a.example.co.uk/1 at 0"
+        assert next_at(mut pacer, mut context) == "http://b.example.co.uk/2 at 0"
         assert pacer.over_limit == 1
         assert return_to_queue(mut pacer, mut context) == 0
         let again = new_pacer(0, DAY_MS)
-        assert next_at(mut again, mut context) == "http://b.test/1 at 0"
+        assert next_at(mut again, mut context) == "http://other.co.uk/1 at 0"
     }
 }
 

@@ -8,7 +8,7 @@ pub enum RouteError {
     HandlerFailed { message: str }
     /// Retry within the normal request budget. A session owner can rotate it in `on_retry`.
     /// `HttpCrawler` makes it when a proxy refuses or can't be reached.
-    /// `BrowserCrawler` with a session pool makes it from status 401, 403 and 429.
+    /// `BrowserCrawler` with a session pool makes it from status 401 or 403.
     Session { message: str }
     /// Mark this request handled without retrying it or calling the failed handler.
     Skipped { message: str }
@@ -17,10 +17,8 @@ pub enum RouteError {
     Critical { message: str }
     /// Every other attempt would fail too, so the request fails at once.
     Permanent { message: str }
-    /// The site asks for fewer requests. `HttpCrawler` then pauses all requests to the host, for
-    /// `retry_after_ms` if the site named a time, and tries again without counting it as a retry.
-    /// It makes this error from status 429, and handlers can return it too. Other crawlers treat it
-    /// like `HandlerFailed`.
+    /// A 429 pauses the HTTP pacing group or browser host without spending a retry.
+    /// Only `HttpCrawler` also applies the pause when a handler returns this error.
     RateLimited { message: str, retry_after_ms: Option<u64> }
 }
 

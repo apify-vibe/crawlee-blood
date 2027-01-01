@@ -8,14 +8,23 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
-    let .Some(attempt) = std.mem.replace(mut used, .None) else {
-        return render_page(port, url, mut policies) catch { error => fail RouteError.HandlerFailed { message: error.message.clone() } }
-    }
-    defer used = .Some(attempt)
     policies.status = .None
-    let page = try render_in_context(port, url, mut policies, attempt.session, mut attempt.changed)
+    policies.retry_after_ms = .None
+    let page = match std.mem.replace(mut used, .None) {
+        .None => try render_page(port, url, mut policies)
+        .Some(attempt) => {
+            let result = try render_in_context(port, url, mut policies, attempt.session, mut attempt.changed)
+            attempt.is_blocked = policies.status == .Some(429)
+            used = .Some(attempt)
+            result
+        }
+    }
     // Even if the page then didn't finish loading. The error retires the session.
-    if policies.status is .Some(status) && is_refusal(status) {
+    if policies.status == .Some(429) {
+        if used is .None { let _ = policies.recheck.insert(url.clone()) }
+        fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: policies.retry_after_ms }
+    }
+    if used is .Some(_) && policies.status is .Some(status) && is_refusal(status) {
         fail RouteError.Session { message: "$url responded with status $status" }
     }
     match move page {

@@ -52,12 +52,11 @@ pub struct HttpCrawlerOptions {
     pub max_decoded_bytes: u64 = http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
     /// Look up the CrawleeBlood rules once per origin before fetching a page.
     pub respect_robots_txt: bool = false
-    /// The shortest time between the starts of two requests to the same host. This and the pause
-    /// after a 429 go by the host of the queued URL: a page that redirects to another host counts
-    /// for the first one.
+    /// Minimum time between starts in one pacing group. Both this delay and a 429 pause
+    /// use the group of the queued URL, even after a redirect.
     pub same_domain_delay_ms: u64 = 0
     pub throttling: ThrottlingOptions = ThrottlingOptions {}
-    /// How long a host may answer nothing but 429, including the pause it asks for. After that its
+    /// How long a group may answer nothing but 429, including the pause it asks for. After that its
     /// requests stay in the queue, and the crawl ends without them.
     pub max_rate_limit_ms: u64 = 900_000
     /// Gives each attempt a session, which keeps cookies between requests. Status 401, 403 or 429
@@ -260,7 +259,7 @@ priv fn settle(
 
 /// Fetches and parses in batches of up to `concurrency` pages (clamped to 1 through 64).
 /// Handlers run in queue order after each batch, so only the caller updates the shared context.
-/// With `same_domain_delay_ms` a batch holds at most one page of each host.
+/// With `same_domain_delay_ms` a batch holds at most one page per pacing group.
 pub fn HttpCrawler.run_concurrent(crawler: HttpCrawler, mut context: Context, concurrency: u64) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {

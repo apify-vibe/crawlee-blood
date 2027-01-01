@@ -9,9 +9,11 @@ priv struct BrowserPolicies {
     decision: Result<bool, RouteError> = .Ok(true)
     extra_ns: u64 = 0
     command: i64 = 10
-    /// The HTTP status of the main frame's latest document, or of the first one that was refused.
-    /// Only looked at with a session pool.
+    /// A later navigation must not hide a refusal. A 429 also pauses the queued host.
     status: Option<u64> = .None
+    retry_after_ms: Option<u64> = .None
+    /// With a shared browser context even a 429 can carry an explicit cache lifetime.
+    recheck: Set<str> = Set.new()
 }
 
 /// A site answers so if it doesn't want the session.
@@ -21,6 +23,7 @@ priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
+    if !policies.config.respect_robots_txt { return true }
     let url = http.parse_url(address) catch {
         _ => fail RouteError.Permanent { message: "Invalid HTTP URL" }
     }
@@ -38,7 +41,7 @@ priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies, mut
     policies.extra_ns = 0
     let page = try attempt_text(port, address, mut policies, mut session)
     // The site refused the session, wherever the page wanted to go after that.
-    if page is .Err(error) && error is .Session(_) { fail error.clone() }
+    if page is .Err(error) && (error is .Session(_) || error is .RateLimited { .. }) { fail error.clone() }
     match policies.decision {
         .Err(error) => fail error.clone()
         .Ok(false) => return .None

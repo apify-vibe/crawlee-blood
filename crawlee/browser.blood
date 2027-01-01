@@ -10,8 +10,11 @@ pub struct BrowserCrawler {
     pub respect_robots_txt: bool = false
     /// Permissions for fetching robots.txt. These do not sandbox Chromium.
     pub robots_client: http.ClientFetchConfig = http.ClientFetchConfig {}
+    /// Budget for consecutive HTTP 429 responses from documents or robots.txt. A wait beyond this
+    /// budget leaves requests for the queued host pending until the next run.
+    pub max_rate_limit_ms: u64 = 900_000
     /// Gives each attempt a session, as in `HttpCrawler`, and a browser context of its own with the
-    /// session's cookies. Status 401, 403 or 429 then fails the attempt and retires the session.
+    /// session's cookies. Status 401 or 403 fails the attempt. Those and 429 retire the session.
     /// Without it all pages share the cookies, storage and cache of one tab.
     pub session_pool: Option<SessionPoolOptions> = .None
     /// Only for trusted local fixtures in a locked-down, offline container.
@@ -119,35 +122,16 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (Contex
     }
     // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
     resume_sessions(mut context, config.session_pool, .None)
-    if crawler.respect_robots_txt {
-        let checked = crawl_browser(crawler, config, port, mut context, save)
-        return BrowserRun { stats: checked, pid: child.pid() }
-    }
-    let handler = crawler.handler
-    let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, save) { request, inner =>
-        let policies = BrowserPolicies { config: config.clone() }
-        let session = take_session(mut inner, config)
-        let outcome = match try attempt_text(port, request.url, mut policies, mut session) {
-            .Ok(text) => {
-                let call = begin_handler(mut inner, std.sys.Clock.now())
-                let returned = handler(request, text, mut inner).clone()
-                end_handler(mut inner, call, move returned, crawler.options.request_handler_timeout_ms, std.sys.Clock.now())
-            }
-            .Err(error) => .Err(error.clone())
-        }
-        end_session(mut inner, move session, outcome)
-        outcome
-    }
+    let stats = crawl_browser(crawler, config, port, mut context, save)
     BrowserRun { stats, pid: child.pid() }
 }
 
-/// Only policy lookups can pause the host on a 429. With a session pool, a page's own 429 changes the
-/// session instead.
+/// A 429 pauses the host of the queued URL, including when a redirect led to the refusal.
 priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port: u16, mut context: Context, save: (Context, u64) -> bool) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
 {
     let policies = BrowserPolicies { config: config.clone() }
-    let pacer = new_pacer(0, config.max_rate_limit_ms)
+    let pacer = new_pacer(0, crawler.max_rate_limit_ms, ThrottlingOptions { group_by_registrable_domain: false })
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
     let handler = crawler.handler

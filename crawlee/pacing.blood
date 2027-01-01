@@ -2,8 +2,10 @@
 namespace crawlee
 
 pub struct ThrottlingOptions {
-    /// Bare domain names whose subdomains share one clock. Longest match wins.
+    /// Bare domains that override automatic grouping. The longest matching root wins.
     pub group_subdomains_of: Vec<str> = []
+    /// Share a clock and 429 backoff across each registrable domain. False keeps ungrouped hosts separate.
+    pub group_by_registrable_domain: bool = true
     /// Restrict regular delays to these hosts or groups. Every 429 still pauses its domain.
     pub domains: Option<Vec<str>> = .None
     /// With no list, leave further domains queued for another run.
@@ -190,6 +192,7 @@ priv fn pacing_name(value: str) -> str {
 
 priv fn pacing_group(options: ThrottlingOptions, host: str) -> str {
     let name = pacing_name(host)
+    if is_ip_host(name) { return name }
     let group = ""
     for domain in options.group_subdomains_of {
         let root = pacing_name(domain)
@@ -197,7 +200,8 @@ priv fn pacing_group(options: ThrottlingOptions, host: str) -> str {
             group = root
         }
     }
-    if group.is_empty() { name } else { group }
+    if !group.is_empty() { return group }
+    if options.group_by_registrable_domain { pacing_registrable_domain(name) } else { name }
 }
 
 priv fn pacing_key(options: ThrottlingOptions, url: str) -> str {

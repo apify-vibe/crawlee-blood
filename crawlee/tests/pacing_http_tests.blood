@@ -1,0 +1,46 @@
+namespace crawlee.tests
+
+priv fn crawl_siblings(groups: Vec<str>) -> SiteCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_url_and_status)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, max_rate_limit_ms: 1000
+        throttling: crawlee.ThrottlingOptions {
+            group_subdomains_of: groups.clone()
+            domains: .Some([])
+        }
+    })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([
+        crawlee.Request.new("http://api.example.co.uk:$port/closed"),
+        crawlee.Request.new("http://www.example.co.uk:$port/data"),
+        crawlee.Request.new("http://www.other.co.uk:$port/page/1"),
+    ])
+    scope {
+        let server = fork { serve_site(listener)? }
+        let stats = crawler.run(mut context)
+        let stop = try crawlee.fetch("http://127.0.0.1:$port/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stop?
+        SiteCrawl { context, stats, hits }
+    }
+}
+
+@timeout(ms: 20000)
+test "throttling shares a 429 between siblings unless an explicit group separates them" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, SitemapRedirectLookup } {
+        let grouped = crawl_siblings([])?
+        assert grouped.hits == ["/closed", "/page/1"]
+        assert grouped.stats == crawlee.CrawlStats { requests_finished: 1, requests_postponed: 2 }
+
+        let split = crawl_siblings(["www.example.co.uk"])?
+        assert split.hits == ["/closed", "/data", "/page/1"]
+        assert split.stats == crawlee.CrawlStats { requests_finished: 2, requests_postponed: 1 }
+    }
+}

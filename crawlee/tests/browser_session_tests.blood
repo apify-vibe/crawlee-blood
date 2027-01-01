@@ -45,6 +45,9 @@ priv fn page_for(path: str, seen: u64, away: str) -> str {
     if path.starts_with("/part/") { return answer("200 OK", ["c${path[6..]}=1; Path=/"], "") }
     if path.starts_with("/away/") { return answer("302 Found", ["trip=1"], "", "$away/landing") }
     if path.starts_with("/refused/") && seen == 0 { return page(["mark=1; Path=/"], "", "${path[9..]} Refused") }
+    if path == "/limited" && seen == 0 {
+        return page(["mark=1; Path=/"], "", "429 Limited\r\nrEtRy-AfTeR: 1")
+    }
     match path {
         "/login" => answer("302 Found", ["user=ann; Path=/; HttpOnly"], "", "/home")
         "/logout" => answer("302 Found", ["user=; Path=/; Max-Age=0"], "", "/home")
@@ -63,6 +66,10 @@ priv fn page_for(path: str, seen: u64, away: str) -> str {
         "/jump" => page(["mark=1; Path=/"], "<script>location.replace('/private')</script><img src='/never'>", "403 Refused")
         "/onward" => page(["mark=1; Path=/"], "<script>location.replace('/moved')</script><img src='/never'>", "403 Refused")
         "/framed" => answer("200 OK", [], "<link rel=icon href='data:,'><body>framed<iframe src='/refused/401'></iframe>")
+        "/limited-frame" => answer("200 OK", [], "<link rel=icon href='data:,'><body>ok<iframe src='/closed'></iframe>")
+        "/limited-jump" => page([], "<script>location.replace('/limited')</script><img src='/never'>", "429 Limited\r\nRetry-After: 3600")
+        "/closed" => page(["mark=1; Path=/"], "", "429 Limited\r\nRetry-After: 3600")
+        "/empty" => answer("429 Limited", [], "")
         "/spins" => page(["spins=1; Path=/"], "<script>while (true) {}</script>")
         "/robots.txt" => answer("200 OK", [], "User-agent: *\nDisallow: /private\n")
         _ => page()
@@ -138,7 +145,7 @@ priv fn visit_with(mut context: Context, paths: [str], pool: Option<SessionPoolO
 }
 
 /// The same with another handler, which may take `handler_timeout_ms`.
-priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError>, handler_timeout_ms: u64, mut context: Context, paths: [str], pool: Option<SessionPoolOptions>, robots: bool, retries: u64, storage_dir: str, port: u16) -> SessionVisit
+priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError>, handler_timeout_ms: u64, mut context: Context, paths: [str], pool: Option<SessionPoolOptions>, robots: bool, retries: u64, storage_dir: str, port: u16, max_rate_limit_ms: u64 = 900_000) -> SessionVisit
     needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.ClientError }
 {
@@ -154,6 +161,7 @@ priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError
     crawler.respect_robots_txt = robots
     crawler.robots_client = ON_LOOPBACK
     crawler.session_pool = pool
+    crawler.max_rate_limit_ms = max_rate_limit_ms
     crawler.on_failed(save_reason)
     let rows_before = context.dataset.items.len()
     scope {
@@ -282,10 +290,10 @@ test "without a pool the browser's tab shares everything, and the handler gets a
 @timeout(ms: 60000)
 test "a refused page retires its browser session, and the retry starts without the cookies" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
-        for (status, robots) in [(401u64, true), (403, false), (403, true), (429, false), (429, true)] {
+        for (status, robots) in [(401u64, true), (403, false), (403, true)] {
             let context = Context.new()
             let visit = visit_with(mut context, ["/js", "/refused/$status", "/end"], pool_with(1), robots)?
-            // With robots.txt the retry comes after the last page.
+            // The retry comes after the last page.
             visit.hits.sort()
             assert visit.hits == ["/end", "/js", "/refused/$status", "/refused/$status js=1"]
             assert visit.stats == .Some(CrawlStats { requests_finished: 3, retries: 1 })
@@ -296,6 +304,87 @@ test "a refused page retires its browser session, and the retry starts without t
             assert failed.rows[0].contains("/refused/$status responded with status $status")
             assert last.sessions.sessions.is_empty()
         }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser document 429 honors Retry-After without consuming a retry and retires the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            for pool in [pool_with(1), .None] {
+                let context = Context.new()
+                let start = std.sys.Clock.now()
+                // The explicit one-second pause fits. The two-second fallback would exceed the budget.
+                let visit = visit_by(save_shown, 60_000, mut context, ["/limited", "/show"], pool, robots, 0, "", 0, 1500)?
+                assert std.sys.Clock.now() - start >= 1_000_000_000
+                assert visit.stats == .Some(CrawlStats { requests_finished: 2 })
+                let cookie = if pool is .None { " mark=1" } else { "" }
+                assert visit.hits == ["/limited", "/limited$cookie", "/show$cookie"]
+                assert visit.rows.len() == 2 && context.requests.is_finished()
+                let snap = context.statistics.snapshot(std.sys.Clock.now())
+                assert snap.requests_with_status_code.get_cloned(429u16) == .Some(1)
+                assert context.statistics.error_tracker_retry.total() == 1
+            }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser document 429 beyond budget leaves the host queued and ignores child-frame refusals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            for (path, budget) in [("/closed", 900_000u64), ("/empty", 0)] {
+                let context = Context.new()
+                let pool: Option<SessionPoolOptions> = if robots { pool_with(1) } else { .None }
+                let visit = visit_by(save_shown, 60_000, mut context, [path.clone(), "/show"], pool, robots, 0, "", 0, budget)?
+                assert visit.stats == .Some(CrawlStats { requests_postponed: 2 })
+                assert visit.hits == [path.clone()] && visit.rows.is_empty()
+                assert context.sessions.sessions.is_empty() && context.requests.pending_count() == 2
+                let snap = context.statistics.snapshot(std.sys.Clock.now())
+                assert snap.requests_with_status_code.get_cloned(429u16) == .Some(1)
+            }
+            let context = Context.new()
+            let framed = visit_with(mut context, ["/limited-frame"], pool_with(1), robots, 0)?
+            assert framed.hits == ["/limited-frame", "/closed"]
+            assert framed.stats == .Some(CrawlStats { requests_finished: 1 })
+            assert context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code.is_empty()
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser document 429 checkpoint restores both the refused page and its sibling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let dir = new_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let context = Context.new()
+        let paused = visit_by(save_shown, 60_000, mut context, ["/limited", "/show"], kept_pool(true), true, 0, dir, 0, 0)?
+        assert paused.stats == .Some(CrawlStats { requests_postponed: 2 })
+        assert paused.hits == ["/limited"] && paused.rows.is_empty()
+
+        // A fresh listener at the same address refuses its first /limited request again.
+        let resumed = Context.load(dir)?
+        assert resumed.requests.pending_count() == 2 && resumed.sessions.saved.is_empty()
+        let done = visit_with(mut resumed, [], kept_pool(true), true, 0, dir, paused.port)?
+        assert done.hits == ["/limited", "/limited", "/show"]
+        assert done.stats == .Some(CrawlStats { requests_finished: 2 })
+        let saved = Context.load(dir)?
+        assert saved.requests.is_finished() && saved.dataset.items.len() == 2
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser document 429 keeps the longer pause after a script navigates to a second 429" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let context = Context.new()
+        let visit = visit_by(save_shown, 60_000, mut context, ["/limited-jump", "/show"], pool_with(1), true, 0, "", 0, 2500)?
+        assert visit.hits == ["/limited-jump", "/limited"]
+        assert visit.stats == .Some(CrawlStats { requests_postponed: 2 })
+        assert visit.rows.is_empty() && context.sessions.sessions.is_empty()
     }
 }
 
