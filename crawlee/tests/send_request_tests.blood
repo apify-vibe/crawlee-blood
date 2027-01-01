@@ -139,3 +139,57 @@ test "send_request rolls back failed handlers and does not replay a parent after
         }
     }
 }
+
+priv fn extra_write_crawler() -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, request_handler_timeout_ms: 1, max_rate_limit_ms: 0, max_request_retries: 2
+    })
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+@timeout(ms: 20000)
+test "send_request rolls back a late handler or a 429 without replaying a successful write" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, SteppingClock(1_000_001), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for limited in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let crawler = extra_write_crawler()
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.with_key("$site/page/1", "parent")])
+            if limited { let _ = context.add_requests([crawlee.Request.new("$site/page/2")]) }
+            scope {
+                let server = fork { serve_site(listener)? }
+                let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
+                    visit.push_data(std.json.Value.Str("uncommitted"))
+                    visit.crawl.store.set("draft", std.json.Value.Null)
+                    let _ = visit.add_requests([crawlee.Request.new("$site/child")])
+                    let write = crawlee.Request.new("$site/data")
+                    write.method = if limited { "PATCH" } else { "POST" }
+                    let reply = try visit.send_request(write)
+                    let page = reply?
+                    if page.status != 200 { return .Err(.Permanent { message: "write failed" }) }
+                    if limited { return .Err(.RateLimited { message: "slow down", retry_after_ms: .Some(5000) }) }
+                    .Ok(())
+                }
+                let stop = try crawlee.fetch("$site/stop", 10_000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                assert hits == ["/page/1", "/data"]
+                assert context.store.get("draft") is .None
+                assert context.add_requests([crawlee.Request.new("$site/child")]) == 1
+                let rows = recorded(context)
+                assert rows.len() == 1
+                if limited {
+                    assert stats == crawlee.CrawlStats { requests_failed: 1, requests_postponed: 1 }
+                    assert rows == ["parent failed: slow down"]
+                } else {
+                    assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                    assert rows[0].starts_with("parent failed: Request handler timed out")
+                }
+            }
+        }
+    }
+}
