@@ -1,0 +1,37 @@
+namespace crawlee
+
+/// Fixed browser and platform pairs for HTTP requests. Choosing a profile changes no transport settings.
+@derive(Copy, Eq, Show)
+pub enum BrowserFingerprint {
+    ChromeWindows
+    ChromeAndroid
+    EdgeWindows
+    FirefoxLinux
+    SafariMacos
+    SafariIos
+}
+
+pub fn BrowserFingerprint.user_agent(profile: BrowserFingerprint) -> str {
+    match profile {
+        .ChromeWindows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        .ChromeAndroid => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        .EdgeWindows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+        .FirefoxLinux => "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+        .SafariMacos => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
+        .SafariIos => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+    }
+}
+
+/// A fresh map for Request.headers. The HTTP client decides which content codings it can decode.
+pub fn BrowserFingerprint.headers(profile: BrowserFingerprint) -> Map<str, str> {
+    let accept = match profile {
+        .ChromeWindows | .ChromeAndroid | .EdgeWindows => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
+        .FirefoxLinux => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        .SafariMacos | .SafariIos => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("User-Agent", profile.user_agent())
+    headers.insert("Accept", accept)
+    headers.insert("Accept-Language", if profile == .FirefoxLinux { "en-US,en;q=0.5" } else { "en-US,en;q=0.9" })
+    headers
+}

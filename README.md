@@ -164,6 +164,27 @@ the parent request's retry rules, including a pause on the parent's host for
 `RateLimited`. Once you send a POST or PATCH, the crawler won't retry the
 parent. Rolling back handler writes can't undo HTTP calls or cookie changes.
 
+### Choose browser headers for an HTTP request
+
+Use a [browser fingerprint](crawlee/fingerprint.blood) to generate a fresh
+map of `User-Agent`, `Accept` and `Accept-Language` headers for a new request.
+For just the user-agent string, call `profile.user_agent()`.
+
+```blood
+let profile = crawlee.BrowserFingerprint.FirefoxLinux
+let request = crawlee.Request.new("https://example.org/")
+request.headers = profile.headers()
+request.headers.insert("Accept-Language", "cs")
+let _ = context.add_requests([request])
+```
+
+The six profiles use fixed sample versions. Assigning the map replaces
+any existing headers. Use the same profile on each request that needs it.
+A redirect to another origin, even from HTTP to HTTPS on the same host,
+drops all three headers. With robots enabled, the crawler still sends
+`User-Agent: CrawleeBlood`.
+These headers leave the TLS handshake, HTTP transport and Chromium unchanged.
+
 ### Keep retries from duplicating rows
 
 All three crawlers roll back a failed handler's in-memory dataset appends,
