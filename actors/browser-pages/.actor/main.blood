@@ -63,7 +63,7 @@ priv fn collect(request: crawlee.Request, text: str, mut context: crawlee.Contex
     let value = result.get("text") ?? std.json.Value.Null
     if value.as_str() is .None { return .Err(.Permanent { message: "Chromium could not render this page" }) }
     let row = std.json.object()
-    row.push("url", request.user_data.clone())
+    row.push("url", request.user_data)
     row.push("text", value)
     context.push_data(row.finish())
     .Ok(())
@@ -83,7 +83,7 @@ priv fn snapshot(request: crawlee.Request, mut context: crawlee.HttpContext) -> 
     .Ok(())
 }
 
-priv fn run(actor: apify_sdk.Actor, local_test: bool)
+priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
@@ -151,7 +151,7 @@ pub fn main() -> u8 {
             return 1
         }
         let local_test = !actor.is_at_home() && (std.os.env("APIFY_TEST_LOOPBACK") ?? "") == "1"
-        let outcome = try run(actor, local_test)
+        let outcome = try run(mut actor, local_test)
         actor.exit()
         if outcome is .Err(error) {
             std.sys.Stdio.eprintln(error.message)

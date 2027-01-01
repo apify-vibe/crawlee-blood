@@ -14,7 +14,7 @@ priv fn collect(_request: crawlee.Request, text: str, mut context: crawlee.Conte
     .Ok(())
 }
 
-priv fn run(actor: apify_sdk.Actor)
+priv fn run(mut actor: apify_sdk.Actor)
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
@@ -55,7 +55,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Invalid Actor environment")
             return 1
         }
-        let outcome = try run(actor)
+        let outcome = try run(mut actor)
         actor.exit()
         if outcome is .Err(error) {
             std.sys.Stdio.eprintln(error.message)

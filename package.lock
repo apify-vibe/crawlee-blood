@@ -4,8 +4,8 @@ Lock {
       name: "apify_client"
       url: "https://github.com/apify-vibe/apify-client-blood.git"
       version: "0.0.1"
-      commit: "f4f331225c18bbcb9291bade5099473c572cf8f7"
-      hash: "blake3:9f46f180c22b6e0330a18e16507b6f538307fae8147330693c6896b9964cea82"
+      commit: "3c3adace8d54ca2bf0901b0738a7d5f4a2517d45"
+      hash: "blake3:1ff22e9df582c7d81d4478f4953ccdc5aa79bc3d4c65ee7b0a0fc1c8c8ee0b0c"
       path: "client"
       deps: ["html", "http", "tls"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -14,11 +14,11 @@ Lock {
       name: "apify_sdk"
       url: "https://github.com/apify-vibe/apify-sdk-blood.git"
       version: "0.0.1"
-      commit: "0aa8839ca7496bfc9d9864015a8552b7babf06af"
-      hash: "blake3:30606c4bca08df4ce66678e6187e5dc21ba9cbf5289cf21343b847a208ae605c"
+      commit: "34d57701f26fe4836e67d3de5057ab489f3372a4"
+      hash: "blake3:fcbf15ad387af2d70d1fe7fe11a812b7806198842fbd15e1f9848f18a5bc76c1"
       path: "sdk"
-      deps: ["apify_client", "html", "http", "tls"]
-      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+      deps: ["apify_client", "html", "http", "regex", "tls"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
       name: "brotli"
@@ -57,6 +57,15 @@ Lock {
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:245700435de6d6a1007a35778e382963ac56afad661491534338b2658ca22230"
       path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:42f8434bc39f7cae8ecae7c61b4977fda13f4e53e66e8e8e7f281e5a90e6071b"
+      path: "pkg/regex"
     }
     LockedDep {
       name: "schedule"
