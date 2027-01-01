@@ -177,15 +177,21 @@ let options = crawlee.HttpCrawlerOptions { proxies: .Some(proxies) }
 
 Each attempt uses one proxy for the page and its redirects. Without a session pool
 the proxies take turns. With one, a session keeps its proxy for life. The robots.txt
-lookup before a page uses the proxy whose turn is next. The crawler never connects
-directly when a proxy is set. `page.proxy` names the proxy without its login.
+lookup before a page uses the proxy whose turn is next, so an older session can load
+the page through another one. The crawler never connects directly when a proxy is set.
+`page.proxy` names the proxy without its login.
 
 `ProxyConfiguration.from_function` takes a function instead of a list. It gets the
-id of the session, if there is one, and a number that goes up.
+id of the session, if there is one, and a number that goes up. The robots.txt lookup
+comes before the session and has no id. If your function looks at the id, even a new
+session can get another proxy than its lookup.
 
-- If a proxy refuses the request or can't be reached, its session is retired and the
-  retry takes another proxy, within `max_request_retries`. POST and PATCH aren't
-  retried. An invalid proxy URL or a bad certificate fails the request at once.
+- **If a proxy refuses, can't be reached or loses the tunnel before TLS is up**, its
+  session is retired and the retry takes another proxy, within `max_request_retries`.
+- **If the connection breaks later**, the request is retried as without a proxy. The
+  session keeps its proxy, and its error score goes up by 1.
+- POST and PATCH aren't retried. An invalid proxy URL or a bad certificate fails the
+  request at once, and so does an `Expect` or `Proxy-Authorization` header on a request.
 - If all sessions of a full pool have a proxy that failed for the request, a new
   one replaces the session with the highest error score.
 - **Only `http://` proxy URLs work.** HTTPS pages go through a CONNECT tunnel.
