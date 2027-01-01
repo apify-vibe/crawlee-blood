@@ -25,6 +25,8 @@ class Page:
     faults: tuple = ()
     # If set, the page never works.
     always: str | None = None
+    # The handler saves the page and its links, then fails on the first attempt.
+    handler_fails: bool = False
     # How the good answer is sent: "plain", "chunked", "until_close", "slow" or "drip". Dripping takes
     # as long as `stall_s`, without ever pausing for long.
     delivery: str = "plain"
@@ -50,6 +52,9 @@ class FaultSite:
         self.hits = []
         self.lock = Lock()
         self._asked = Counter()
+        self._open = 0
+        # The most requests at the same time.
+        self.peak = 0
 
     def begin(self, path):
         page = self.pages.get(path)
@@ -61,7 +66,14 @@ class FaultSite:
                 fault = page.always or (page.faults[turn] if turn < len(page.faults) else None)
             hit = Hit(path, fault, time.monotonic())
             self.hits.append(hit)
+            self._open += 1
+            self.peak = max(self.peak, self._open)
         return page, hit
+
+    def end(self, hit):
+        with self.lock:
+            hit.ended = time.monotonic()
+            self._open -= 1
 
     def settle(self, grace_s):
         """Wait until every connection has ended. Returns the requests that are still open after that."""
@@ -118,7 +130,7 @@ def serve(site, address="127.0.0.1"):
             except OSError:
                 pass  # The client left first.
             finally:
-                hit.ended = time.monotonic()
+                site.end(hit)
 
         def head(self, page, **framing):
             headers = {"Content-Type": "text/html; charset=utf-8", **page.headers, **framing}
@@ -212,6 +224,9 @@ BROKEN_MARKUP = (
 )
 
 
+HANDLER_FAILS = b"<meta name=handler content=fail-last>"
+
+
 def page_body(i, links, broken=None):
     anchors = " ".join(f'<a href="{link}">link</a>' for link in links)
     # Cut-off answers lose the end marker, so a client that accepts one is noticed.
@@ -251,6 +266,9 @@ def random_site(seed, size, max_faults):
             dead.add(i)
         elif roll < 0.40:
             page.faults = tuple(rng.choice(FAULTS) for _ in range(rng.randint(1, max_faults)))
+        elif roll < 0.50:
+            page.handler_fails = True
+            page.body = page.body.replace(b"<title>", HANDLER_FAILS + b"<title>", 1)
         pages[f"/p/{i}"] = page
     alive, failed, todo = set(), set(), [0]
     while todo:

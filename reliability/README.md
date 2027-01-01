@@ -14,10 +14,12 @@ scripts/test.sh reliability parity                           # only the comparis
 ## Soak
 
 Each round builds a random site of 250 pages from its seed, and crawls it with [a BLOOD program](../examples/fault_probe.blood).
-The seed also picks the concurrency (1 to 64), robots.txt checks and a request limit that splits the crawl into many runs.
+The seed also picks the concurrency (1 to 64), `run_concurrent` or `run_autoscaled`, robots.txt checks and a request
+limit that splits the crawl into many runs.
 Pages form a tree, so a lost page also loses everything behind it.
 
-About a third of the pages fail one to three times before they work, and 4% never work. The server
+About a third of the pages fail one to three times before they work, and 4% never work. On another 10% the handler
+saves the page and its links and then fails, so the retry must not save them twice. The server
 
 - answers with 401, 403, 500, 502, 503 or 504
 - doesn't answer, stops in the middle of the headers, or stops in the middle of the body, until the client gives up
@@ -29,8 +31,9 @@ A round passes if
 
 - every page that works was saved once, with its title and the marker at its end
 - every page that never works reached `on_failed` once, after all its retries
-- the statistics add up to the same numbers
-- no page was fetched again after it had worked, and nothing was fetched that no page links to
+- the statistics and the retry counts add up to the same numbers
+- no page was fetched again after it had worked, except once after a failed handler, and nothing was fetched that no
+  page links to
 - no connection stayed open past the timeout, and the crawl ended within two minutes
 
 Status 429 isn't part of the soak, because each one pauses the whole crawl. The parity test has it.

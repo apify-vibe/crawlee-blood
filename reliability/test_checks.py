@@ -14,6 +14,8 @@ class ProblemTests(unittest.TestCase):
     def setUp(self):
         pages, self.alive, self.failed = random_site(7, 80, soak.MAX_FAULTS)
         self.assertTrue(self.failed)
+        for page in pages.values():
+            page.handler_fails = False
         self.site = FaultSite(pages, stall_s=1)
         self.origin = "http://127.0.0.1:1"
         self.job = {"maxRequests": 1000}
@@ -74,6 +76,14 @@ class ProblemTests(unittest.TestCase):
                 self.assert_found("times after it worked")
                 self.site.hits.pop()
 
+    def test_a_failed_handler_may_fetch_its_page_once_more(self):
+        path = self.site.hits[0].path
+        self.site.pages[path].handler_fails = True
+        self.site.hits.append(Hit(path, None, 1, 1.01, True))
+        self.assertEqual(self.found(), [])
+        self.site.hits.append(Hit(path, None, 2, 2.01, True))
+        self.assert_found("times after it worked")
+
     def test_an_answer_that_came_too_late_may_be_fetched_again(self):
         path = self.site.hits[0].path
         self.site.hits[0] = Hit(path, None, 0, 0.9, True)
@@ -121,9 +131,7 @@ class ProblemTests(unittest.TestCase):
             soak.crawl(60, deadline=0.2)
 
     def test_same_seed_same_site(self):
-        again = random_site(7, 80, soak.MAX_FAULTS)
-        self.assertEqual(again[0], self.site.pages)
-        self.assertEqual(again[1:], (self.alive, self.failed))
+        self.assertEqual(random_site(7, 80, soak.MAX_FAULTS), random_site(7, 80, soak.MAX_FAULTS))
         self.assertEqual(soak.options_for(7), soak.options_for(7))
 
 

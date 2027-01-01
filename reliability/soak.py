@@ -36,6 +36,9 @@ def options_for(seed):
         job["respectRobots"] = True
     if rng.random() < 0.4:
         job["maxRequests"] = rng.randint(5, 60)
+    # Drawn last, so that older seeds keep the rest of their options.
+    if rng.random() < 0.4:
+        job["autoscaled"] = True
     return job
 
 
@@ -103,11 +106,14 @@ def problems(rows, site, origin, alive, failed, job):
         path = f"/p/{i}"
         if not any(hit.complete for hit in hits[path]):
             found.append(f"server: {path} was never sent completely")
+        # A handler that fails after saving needs the page once more, unless an earlier try failed.
+        allowed = 1 if site.pages[path].handler_fails else 0
         # An answer that took half the timeout may have come too late for the client.
         for first in hits[path]:
             if first.complete and first.ended is not None and first.ended - first.started < TIMEOUT_MS / 2000:
-                if later := [hit for hit in hits[path] if hit is not first and hit.started >= first.started]:
-                    found.append(f"server: {path} was fetched {len(later)} times after it worked")
+                later = [hit for hit in hits[path] if hit is not first and hit.started >= first.started]
+                if len(later) > allowed:
+                    found.append(f"server: {path} was fetched {len(later)} times after it worked, expected {allowed}")
                 break
     for i in failed:
         path = f"/p/{i}"
@@ -136,7 +142,7 @@ def play(seed, pages):
         rows = crawl({**job, "urls": [f"{origin}/p/0"]})
         found = problems(rows, site, origin, alive, failed, job)
     return job, found, {
-        "pages": len(alive) + len(failed), "failed": len(failed), "requests": len(site.hits),
+        "pages": len(alive) + len(failed), "failed": len(failed), "requests": len(site.hits), "peak": site.peak,
         "faults": Counter(hit.fault for hit in site.hits if hit.fault), "seconds": time.monotonic() - started,
     }
 
@@ -176,6 +182,7 @@ def main(arguments):
                     requests += seen["requests"]
                     faults += seen["faults"]
                     line = (f"{seen['pages']} pages, {seen['failed']} dead, {seen['requests']} requests, "
+                            f"up to {seen['peak']} at once, "
                             f"{seen['seconds']:.1f} s")
                 print(f"seed {played}: {line}, {json.dumps(job)}", flush=True)
                 for problem in found[:10]:

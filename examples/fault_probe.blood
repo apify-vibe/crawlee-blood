@@ -14,6 +14,8 @@ priv struct Job {
     max_depth: Option<u64> = .None
     delay_ms: u64 = 0
     respect_robots: bool = false
+    /// Start at `concurrency` and let the load decide, instead of keeping it.
+    autoscaled: bool = false
     /// 0 repeats until a run does nothing.
     runs: u64 = 0
 }
@@ -35,14 +37,16 @@ priv fn page_row(request: crawlee.Request, page: crawlee.Page) -> std.json.Value
     row.finish()
 }
 
-/// The fixture picks the failure by path: before or after the row was saved, on the first attempt.
+/// The fixture picks the failure, before or after the row was saved, on the first attempt. Scenarios
+/// name it in the path, so that the other crawlers can do the same. The soak puts it in the page.
 priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
     if request.url.contains("/fail-first/") && request.retry_count == 0 {
         return .Err(.HandlerFailed { message: "first attempt" })
     }
     context.push_data(page_row(request, context.page))
     let _ = context.enqueue_links()
-    if request.url.contains("/fail-last/") && request.retry_count == 0 {
+    let marked = context.page.document.select("meta[name=handler][content=fail-last]") ?? []
+    if (request.url.contains("/fail-last/") || !marked.is_empty()) && request.retry_count == 0 {
         return .Err(.HandlerFailed { message: "first attempt, after saving" })
     }
     .Ok(())
@@ -92,8 +96,18 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         })
         crawler.on_failed(note_failed)
         let run: u64 = 0
+        // Short intervals, so that the width changes many times in one crawl. Almost half of the
+        // requests fail on purpose, and with the default error limit that would keep the width at 1.
+        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions {
+            initial_concurrency: job.concurrency, max_concurrency: 64, sample_interval_ms: 5, scale_interval_ms: 20,
+            max_client_error_percent: 70
+        })
         loop {
-            let stats = crawler.run_concurrent(mut context, job.concurrency)
+            let stats = if job.autoscaled {
+                crawler.run_autoscaled(mut context, mut pool)
+            } else {
+                crawler.run_concurrent(mut context, job.concurrency)
+            }
             context.push_data(stats_row(stats))
             run += 1
             let done = stats.requests_finished + stats.requests_failed + stats.requests_skipped
