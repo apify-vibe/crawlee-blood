@@ -156,7 +156,9 @@ fall back to UTF-8 with replacement characters. Responses stay compressed
 if the server sends compressed data.
 
 `BrowserCrawler` reuses one
-Chromium tab and passes rendered body text to the handler. A URL or text over 1 MiB fails.
+Chromium tab and passes rendered body text to the handler. The DevTools
+connection accepts incoming frames and messages up to 16 MiB each, including
+JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
 This port lacks session pools, proxies, sitemaps,
 autoscaling, adaptive crawling, and automatic crawl recovery.

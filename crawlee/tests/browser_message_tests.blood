@@ -1,0 +1,27 @@
+namespace crawlee.tests
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "browser crawler handles large URLs and rendered text without truncation" {
+    provide { std.sys.Host } {
+        let context = crawlee.Context.new()
+        // A long navigation URL with a tiny result, then a short URL whose
+        // result exceeds both the default 1 MiB frame and 4 MiB message limits.
+        let padding = std.text.repeat("x", 1_048_576)
+        let long_url = "data:text/html,<!--$padding-->tail"
+        let long_text = "data:text/html,<body><script>document.body.textContent='abcd'.repeat(1048576)+'tail'</script>"
+        assert context.add_requests([
+            crawlee.Request.with_key(long_url, "url"),
+            crawlee.Request.with_key(long_text, "text"),
+        ]) == 2
+        let crawler = crawlee.BrowserCrawler.new(save_text, crawlee.CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.on_failed(save_error)
+        let run = crawler.run(mut context)?
+        assert run.stats == crawlee.CrawlStats { requests_finished: 2 }
+        assert context.store.get("url") == .Some(std.json.Value.Str("tail"))
+        let expected = std.text.repeat("abcd", 1_048_576)
+        expected.push("tail")
+        assert context.store.get("text") == .Some(std.json.Value.Str(expected))
+    }
+}

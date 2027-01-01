@@ -146,7 +146,13 @@ pub fn rendered_text(port: u16, url: str) -> str
         let endpoint = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             discover_page(port)?
         }
-        let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000 }
+        // Chromium can send an entire URL or rendered body in one frame.
+        // Bound both individual frames and reassembled CDP replies at 16 MiB.
+        let limit: u64 = 16 * 1024 * 1024
+        let config = http.WsDialConfig {
+            allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000,
+            client: http.WsClientConfig { max_frame_bytes: limit, max_message_bytes: limit },
+        }
         let socket = http.WsConn.connect(endpoint, [], .None, config) catch {
             err => fail CdpError { message: "DevTools connection failed: $err" }
         }
