@@ -55,7 +55,7 @@ priv fn cdp_command(id: i64, method: str, params: str) -> str fails { CdpError }
 }
 
 priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut policies: BrowserPolicies) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
     fails { CdpError }
 {
     loop {
@@ -89,7 +89,7 @@ priv fn loaded_document(message: std.json.Value) -> Option<str> {
 /// Chromium interleaves events and replies on the same connection. Reply
 /// envelopes omit the JSON-RPC version, so inspect their IDs directly.
 priv fn cdp_call(mut socket: http.WsConn, deadline: u64, id: i64, method: str, params: str, mut policies: BrowserPolicies) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
     fails { CdpError }
 {
     let payload = cdp_command(id, method, params)?
@@ -144,7 +144,7 @@ priv fn evaluate_text(reply: std.json.Value) -> str fails { CdpError } {
 /// Navigate the first page of a local Chromium instance and read its rendered
 /// text, including synchronous script changes and load event handlers.
 pub fn rendered_text(port: u16, url: str) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { CdpError }
 {
     let unchecked = BrowserPolicies {}
@@ -152,7 +152,7 @@ pub fn rendered_text(port: u16, url: str) -> str
 }
 
 priv fn render_page(port: u16, url: str, mut policies: BrowserPolicies) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { CdpError }
 {
     provide { http.LiteralLookup, tls.Unaudited } {
