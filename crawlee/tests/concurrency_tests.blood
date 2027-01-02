@@ -83,6 +83,36 @@ test "concurrency four overlaps requests without exceeding four or duplicating l
     }
 }
 
+priv fn stop_second_batch(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/page/2") { return .Err(.Critical { message: "stop now" }) }
+    save_url_and_status(request, mut context)
+}
+
+@timeout(ms: 20000)
+test "fixed workers stop at the current batch and preserve the queue for an inline restart" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("$site/page/$n") for n in 0..5])
+        let crawler = local_crawler(stop_second_batch)
+        let resume = local_crawler(save_url_and_status)
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stopped = crawler.run_concurrent(mut context, 2)
+            let finished = provide { std.tasks.Tasks.Deterministic } { resume.run_concurrent(mut context, 2) }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert stopped == crawlee.CrawlStats { requests_finished: 2, critical_error: .Some("stop now") }
+            assert finished == crawlee.CrawlStats { requests_finished: 3 }
+            hits.sort()
+            assert hits == ["/page/0", "/page/1", "/page/2", "/page/2", "/page/3", "/page/3", "/page/4"]
+        }
+    }
+}
+
 @timeout(ms: 20000)
 test "concurrent validation keeps a failed slot in order and retries only the transient failure" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {

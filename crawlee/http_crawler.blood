@@ -305,6 +305,69 @@ priv fn drive_with_handler(
 {
     if context.store.recording { return CrawlStats {} }
     let config = crawler.options
+    // Inline providers cannot wait for background workers. Sessions, proxies
+    // and robots need the caller to assign routes before workers start.
+    if initial <= 1 || std.tasks.Tasks.width() == 1 || config.respect_robots_txt ||
+        config.session_pool is .Some(_) || config.proxies is .Some(_) {
+        return drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler) { ctx, batch, options =>
+            unchecked_pages(mut ctx, batch, options)
+        }
+    }
+    let jobs = std.sync.Channel.new<BatchJob>(initial)
+    let results = std.sync.Channel.new<BatchResult>(initial)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move results)
+    let hop = hop_options(config)
+    scope {
+        let workers = fork {
+            let _ = std.tasks.run_workers<u64>(initial - 1) { _ =>
+                batch_worker(jobs, results, hop)
+                0u64
+            }
+        }
+        let stats = drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler) { _ctx, batch, _options =>
+            pooled_pages(batch, hop, jobs, results)
+        }
+        std.sync.Channel.close(jobs)
+        workers.join_ok()
+        stats
+    }
+}
+
+priv struct BatchJob {
+    index: u64
+    wire: http.ClientRequest
+}
+
+priv struct BatchResult {
+    index: u64
+    attempt: Attempt
+}
+
+priv fn batch_worker(jobs: std.sync.Channel<BatchJob>, results: std.sync.Channel<BatchResult>, hop: HopOptions)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    while (try jobs.recv()) is .Ok(job) {
+        let BatchJob { index, wire } = move job
+        let attempt = load_attempt(move wire, hop, Route {})
+        let sent = results.send(BatchResult { index, attempt })
+        assert sent is .Ok(_)
+    }
+}
+
+priv fn drive_fixed(
+    crawler: HttpCrawler,
+    mut context: Context,
+    initial: u64,
+    measure: bool,
+    save: (mut Context, u64) -> bool,
+    next_limit: (BatchLoad, mut RequestQueue) -> u64,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+    fetch_batch: (mut Context, [Request], HttpCrawlerOptions) -> Vec<Attempt>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let config = crawler.options
     let policies: Map<str, CachedRobots> = Map.new()
     let limit = initial
     let pacer = http_pacer(config)
@@ -326,7 +389,7 @@ priv fn drive_with_handler(
         let attempts = if config.respect_robots_txt {
             checked_pages(mut context, batch, config, mut policies, mut pacer)
         } else {
-            unchecked_pages(mut context, batch, config)
+            fetch_batch(mut context, batch, config)
         }
         let activity = dispatch_attempts(
             crawler, mut context, mut stats, mut pacer, mut policies,
@@ -470,6 +533,35 @@ priv fn dispatch_attempts(
     limit_batch(mut pacer, batch, refused, outstanding)
     if measure { activity.dispatch_ns = std.sys.Clock.now() - dispatch_start }
     activity
+}
+
+/// Run slot zero on the caller. Drain this batch before dispatch so a critical
+/// stop can still prevent every request in the next batch.
+priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<BatchJob>, results: std.sync.Channel<BatchResult>) -> Vec<Attempt>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let attempts = [Attempt {} for _ in 0..batch.len()]
+    let pending = 0u64
+    for index in 1..batch.len() {
+        match try wire_request(batch[index], hop) {
+            .Err(error) => attempts[index].loaded = .Some(.Err(error))
+            .Ok(wire) => {
+                let sent = jobs.send(BatchJob { index, wire })
+                assert sent is .Ok(_)
+                pending += 1
+            }
+        }
+    }
+    attempts[0] = match try wire_request(batch[0], hop) {
+        .Err(error) => Attempt { loaded: .Some(.Err(error)) }
+        .Ok(wire) => load_attempt(move wire, hop, Route {})
+    }
+    for _ in 0..pending {
+        let assert .Ok(reply) = try results.recv()
+        let BatchResult { index, attempt } = move reply
+        attempts[index] = move attempt
+    }
+    attempts
 }
 
 priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions) -> Vec<Attempt>
