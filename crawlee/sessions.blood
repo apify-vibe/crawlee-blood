@@ -511,8 +511,8 @@ priv fn use_session(mut context: Context, options: HttpCrawlerOptions, i: u64, f
         return SessionUse { session: context.sessions.sessions[i].clone() }
     }
     context.sessions.sessions[i].has_selection = false
+    // A direct run clears the active route but keeps the number for the next proxied run.
     context.sessions.sessions[i].selected_proxy = .None
-    if options.proxies is .None { context.sessions.sessions[i].proxy_number = .None }
     if options.proxies is .Some(config) && context.sessions.sessions[i].proxy_number is .None {
         let id = context.sessions.sessions[i].id()
         context.sessions.sessions[i].proxy_number = .Some(next_number(mut context.proxies, config, .Some(id), failed))

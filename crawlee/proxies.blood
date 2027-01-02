@@ -83,8 +83,8 @@ pub fn ProxyRotation.new() -> ProxyRotation {
 pub fn ProxyRotation.pick(mut rotation: ProxyRotation, config: ProxyConfiguration) -> Proxy {
     if uses_source(config) {
         // This legacy API promises a proxy. A direct choice or failure must not open a connection.
-        let .Ok(.Some(url)) = try rotation.new_url(config) else { return Proxy { url: "" } }
-        return Proxy { url, allow_private_ips: config.allow_private_ips }
+        let .Ok(.Some(info)) = try select_proxy(mut rotation, config, .None, [], no_provider) else { return Proxy { url: "" } }
+        return Proxy { url: info.url.clone(), allow_private_ips: config.allow_private_ips }
     }
     let number = next_number(mut rotation, config, .None, [])
     proxy_at(config, .None, number)

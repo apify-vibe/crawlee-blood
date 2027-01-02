@@ -709,10 +709,13 @@ Without a pool, each attempt takes a turn. `from_entries` checks URL syntax.
 The crawler checks the protocol and login before sending a request.
 
 For a function, pass a stable source ID and the callback, for example
-`ProxyConfiguration.with_url_function("regional", choose)`. Its first call gets
-number 0. Keep the ID when reusing the same source across runs. Change it when
-replacing the source so live sessions select again. An empty ID selects again
-on each run. The pool never writes the ID to disk.
+`ProxyConfiguration.with_url_function("regional", choose)`. Each new context
+starts its rotation counter at 0. If you replace the source in the same context,
+the new callback gets the next number in that rotation.
+
+Keep the ID when reusing the same source across runs. Change it when replacing
+the source so live sessions select again. With an empty ID, sessions select
+again on each run. The pool never writes the ID to disk.
 
 - `with_new_url_function` returns a parsed URL or `.None`.
 - `with_url_function` returns a fallible URL string. An empty string or

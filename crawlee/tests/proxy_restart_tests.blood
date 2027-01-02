@@ -150,6 +150,22 @@ test "proxy source mandatory pick never indexes an empty list or opens a direct 
     assert (try proxy_endpoint(second.pick(error))) is .Err(_)
 }
 
+priv fn conflicting_login(_previous: Option<ProxyInfo>, number: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    let assert .Ok(info) = try ProxyInfo.parse("http://user@proxy.example")
+    if number == 0 { info.username = "other" }
+    if number == 1 { info.password = .Some("missing-from-url") }
+    .Ok(.Some(info))
+}
+
+test "proxy source mandatory pick rejects conflicting credentials and advances once per turn" {
+    let rotation = ProxyRotation.new()
+    let config = ProxyConfiguration.from_source("conflicting_login", conflicting_login)
+    assert (try proxy_endpoint(rotation.pick(config))) is .Err(_)
+    assert (try proxy_endpoint(rotation.pick(config))) is .Err(_)
+    let valid = rotation.pick(config)
+    assert "$valid" == "http://proxy.example:80" && rotation.next == 3
+}
+
 priv fn alternating_route(number: u64) -> Result<Option<str>, InvalidProxy> {
     if number % 2 == 0 { return .Ok(.None) }
     .Ok(.Some("http://one.example"))

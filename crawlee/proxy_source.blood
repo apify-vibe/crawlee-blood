@@ -29,7 +29,7 @@ pub fn ProxyConfiguration.from_entries(entries: [Option<str>]) -> ProxyConfigura
     config
 }
 
-/// Supply a parsed URL or select a direct connection. The first call gets number zero.
+/// Supply a parsed URL or select a direct connection. The callback gets the rotation's next number.
 pub fn ProxyConfiguration.with_new_url_function(source_id: str, run: fn(u64) -> Option<std.url.Url>) -> ProxyConfiguration {
     ProxyConfiguration { source_id: source_id.clone(), source: .Some(.Parsed(run)) }
 }
@@ -41,7 +41,7 @@ pub fn ProxyConfiguration.with_url_function(source_id: str, run: fn(u64) -> Resu
 }
 
 /// Select a proxy for a new session or refresh a saved proxy with current credentials.
-/// The callback receives the previous proxy, if any, and its zero-based call number.
+/// The callback receives the previous proxy, if any, and the rotation's next number.
 pub fn ProxyConfiguration.from_source(
     source_id: str, run: fn(Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
 ) -> ProxyConfiguration {
