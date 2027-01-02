@@ -199,7 +199,7 @@ for it like a browser, and then unpacks the answer.
 `HttpCrawlerOptions.crawlee_compat` defaults to `false`. Setting it to `true`
 enables all the changes below together. In these [loopback scenarios](docs/parity.md#safe-by-default-crawlee-compat-mode-matches),
 the results then match both Crawlee for JavaScript and Crawlee for Python, except for the last
-one in the table, where those two differ.
+two in the table, where those two differ.
 
 | Scenario | Default | With `crawlee_compat` |
 |---|---|---|
@@ -210,11 +210,17 @@ one in the table, where those two differ.
 | A page redirects to a path disallowed by `robots.txt` | Check the target and skip it | Check only the queued URL and follow the redirect |
 | The same redirect with a gzip-compressed `robots.txt` | Unpack the rules and skip the target | Unpack the rules but check only the queued URL |
 | A proxy answers a plain HTTP page with 407 | Count it as a refusal and retry, with another proxy if there is one | Give the proxy's error page to the handler, like Crawlee for JavaScript. Crawlee for Python fails the request |
+| A page gets a 429 | Pause the host as long as `Retry-After` asks for and keep the retries | Retry at once, before other requests, and count it as a retry, like Crawlee for JavaScript |
 
 The [compressed pages table](#compressed-pages) covers the other four cases.
 
+**Without the pause, a server that is overloaded gets the next request at once.** If you set
+`same_domain_delay_ms` or any of the `throttling` options, the crawler pauses in compatibility mode too. Crawlee for
+JavaScript does the same with `sameDomainDelaySecs` or a `ThrottlingRequestManager`. A 429 for `robots.txt` counts as
+a site without rules in this mode.
+
 **A retry can repeat a write.** A server may have created an order before
-returning 500. POST retries require `HandlerFailed` and remaining
+returning 500. POST retries require `HandlerFailed` or a 429, and remaining
 `max_request_retries`. PATCH and interrupted writes keep their usual safeguards.
 
 **A redirect can expose custom headers to another site.** Keep credentials
@@ -353,7 +359,6 @@ provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crawlee_impit.Nativ
     defer impit.stop()
     let options = crawlee.HttpCrawlerOptions {
         native_transport: .Some(impit.transport())
-        session_pool: .Some(crawlee.SessionPoolOptions {})
     }
     // Make the crawler with these options and run it in here.
 }
@@ -517,7 +522,7 @@ external effects need their own safeguards against duplicates.
 
 All three crawlers accept these `RouteError` variants from a request handler.
 
-- `Session` uses the request's retry budget. With a [session pool](#keep-cookies-and-change-sessions)
+- `Session` uses the request's retry budget. Unless the [session pool](#keep-cookies-and-change-sessions) is off,
   `HttpCrawler` and `BrowserCrawler` retire the session, so the next attempt gets
   another one. Otherwise use `on_retry` to replace session information.
 - `Skipped` marks the request handled and increments `requests_skipped`.
@@ -600,6 +605,9 @@ handler process still has a deadline.
 
 ### Keep cookies and change sessions
 
+All three crawlers have a session pool, as in Crawlee for JavaScript. Set `session_pool` to change its limits,
+or to `.None` to turn it off:
+
 ```blood
 let options = crawlee.HttpCrawlerOptions {
     session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 20 })
@@ -607,8 +615,8 @@ let options = crawlee.HttpCrawlerOptions {
 let crawler = crawlee.HttpCrawler.new(move router, options)
 ```
 
-With `session_pool`, `HttpCrawler` gives each attempt a session, which keeps
-cookies between requests and across redirects. A failure adds 1 to its error
+`HttpCrawler` gives each attempt a session, which keeps
+cookies between requests and across redirects. Without the pool every request starts without cookies. A failure adds 1 to its error
 score, a success takes off 0.5, and at 3 the session is blocked. Status 401, 403
 or 429 retires it at once, so the next attempt gets another one. By default a
 session lasts for 50 uses or 50 minutes.
@@ -739,10 +747,12 @@ let crawler = crawlee.BrowserCrawler.new(handler)
 crawler.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 20 })
 ```
 
-Each attempt then gets a browser context of its own with the session's cookies. The
+Each attempt gets a browser context of its own with the session's cookies. The
 context ends with the attempt, and the session keeps the cookies, also those set by
 redirects, scripts and subresources. Nothing else stays: every page starts with an
-empty cache and `localStorage`, even in the same session.
+empty cache and `localStorage`, even in the same session. With `.None` all pages share
+one tab with its cookies, storage and cache. That loads less, and it's closer to Crawlee for
+JavaScript, where all pages of a browser share them by default.
 
 - With a pool, status 401 or 403 fails the attempt with `RouteError.Session`
   and retires the session, even if a script navigates away. Without a pool,
@@ -899,7 +909,6 @@ let sdk = apify_sdk.ProxyConfiguration.apify([])?
 let proxies = crawlee.ProxyConfiguration.from_apify(sdk.new_url()?)?
 let options = crawlee.HttpCrawlerOptions {
     proxies: .Some(proxies)
-    session_pool: .Some(crawlee.SessionPoolOptions {})
 }
 ```
 
@@ -1021,8 +1030,9 @@ or load an older checkpoint without them, the pool assigns a new fingerprint.
   restart each tier begins with its first proxy, and each request in the first tier.
 - If the record is damaged, `Context.load` fails with a `StorageError`. Delete the
   file to start with new sessions.
-- To remove saved sessions, configure a `session_pool` with `persist_enabled: false`
-  and save a checkpoint. Without a pool, checkpoints preserve the loaded sessions.
+- **To keep saved sessions, every crawler that goes on with the checkpoint needs `persist_enabled: true`.**
+  The default pool doesn't have it, so its next checkpoint removes them. With `session_pool: .None`
+  checkpoints preserve the loaded sessions.
   An interrupted save can leave a temporary file containing cookies on disk.
 - To keep the sessions under a key of your own, or in another key-value store, call
   `context.set_session_place(place)` before the crawl, with a
@@ -1233,8 +1243,7 @@ once after a 429 if the method and the domain's wait budget permit it.
 A second 429 fails that request and still pauses the domain. The count resets
 each run. By default, only the wait budget applies.
 
-The loopback parity probe caps waits at one second and sets the 429 retry
-limit to the job's retry count. It compares request order and outcomes.
+The parity test compares the order of requests after a 429 and their outcomes.
 It doesn't measure whether clients wait the same amount of time.
 
 After a 429, the domain can use half its previous batch width, rounded
@@ -1444,8 +1453,8 @@ in `<meta>`, is read as UTF-8 with replacement characters. An unknown label in t
 Crawlee for JavaScript, unless the page starts with a byte order mark.
 
 `BrowserCrawler` reuses one
-Chromium tab, or opens one per attempt with a [session pool](#keep-cookies-and-change-sessions)
-or [proxies](#use-proxies-in-the-browser), and passes rendered body text to the handler. The DevTools
+Chromium process and opens a tab per attempt. Without a [session pool](#keep-cookies-and-change-sessions)
+and [proxies](#use-proxies-in-the-browser) it reuses one tab. It passes rendered body text to the handler. The DevTools
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 

@@ -29,7 +29,7 @@ priv struct Job {
     max_depth: Option<u64> = .None
     delay_ms: u64 = 0
     respect_robots: bool = false
-    /// How many sessions share the cookies. Without it there are none.
+    /// How many sessions share the cookies. Without it the crawler's default applies.
     sessions: Option<u64> = .None
     /// The method of a second request that the handler sends before it saves the page, to the URL of
     /// the page with "-extra" at the end.
@@ -195,7 +195,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if proxies is .None && !job.proxies.is_empty() { return 2 }
         let router = crawlee.Router.new<crawlee.HttpContext>()
         router.add_default_handler(save)
-        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        let options = crawlee.HttpCrawlerOptions {
             max_request_retries: job.max_retries
             max_requests: job.max_requests ?? u64.MAX
             max_depth: job.max_depth ?? u64.MAX
@@ -204,17 +204,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             respect_robots_txt: job.respect_robots
             same_domain_delay_ms: job.delay_ms
             crawlee_compat: job.compat
-            // The loopback shop can ask for an hour. Bound both the wait and
-            // the number of rate-limit retries across all probe scenarios.
-            throttling: crawlee.ThrottlingOptions {
-                max_rate_limit_retries: .Some(job.max_retries)
-                cap_retry_after: true
-                max_delay_ms: 1000
-            }
-            session_pool: if job.sessions is .Some(count) { .Some(crawlee.SessionPoolOptions { max_pool_size: count }) } else { .None }
             proxies
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-        })
+        }
+        if job.sessions is .Some(count) { options.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: count }) }
+        let crawler = crawlee.HttpCrawler.new(move router, options)
         crawler.on_failed(note_failed)
         let run: u64 = 0
         // Short intervals, so that the width changes many times in one crawl. Almost half of the

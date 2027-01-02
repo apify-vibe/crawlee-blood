@@ -14,8 +14,8 @@ Every other difference is a parity bug. It stands under [Differences to fix](#di
 
 ## Scenarios
 
-The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 164 scenarios, 145 do the
-same as Crawlee for JavaScript, and 19 don't. [parity.md](parity.md) has what each crawler did, also where only
+The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 164 scenarios, 144 do the
+same as Crawlee for JavaScript, and 20 don't. [parity.md](parity.md) has what each crawler did, also where only
 Crawlee for Python differs.
 
 The test reads this table. It fails for a difference that isn't here, and for one that is here but is gone.
@@ -33,6 +33,7 @@ The test reads this table. It fails for a difference that isn't here, and for on
 | robots.txt | Probable JS bug | Redirects to pages that robots.txt forbids |
 | robots.txt with gzip | Probable JS bug | Redirects to pages that robots.txt forbids |
 | proxy refuses with 407 | Probable JS bug | The error page of a proxy |
+| 429 with Retry-After: 3600 | Probable JS bug | No pause after a 429 |
 | POST with bytes | Probable JS bug | Queued requests with bytes |
 | PUT with bytes | Probable JS bug | Queued requests with bytes |
 | order with one retry | Probable JS bug | Where a retry goes in the queue |
@@ -42,8 +43,8 @@ The test reads this table. It fails for a difference that isn't here, and for on
 | extra POST before the handler fails | Extra | No repeated POST |
 | custom header and a redirect to another host | Extra | Headers and payloads stay on their origin |
 
-`crawlee_compat: true` turns eleven of them off: the compressed pages, both for robots.txt, the error page of a proxy,
-handlers that block, and the three extras. BLOOD then does what JavaScript does, and the test checks that too.
+`crawlee_compat: true` turns twelve of them off: the compressed pages, both for robots.txt, the error page of a proxy,
+the 429, handlers that block, and the three extras. BLOOD then does what JavaScript does, and the test checks that too.
 
 ## Optimizations
 
@@ -61,6 +62,8 @@ handlers that block, and the three extras. BLOOD then does what JavaScript does,
 | Charset labels and byte order marks | `iconv-lite` resolves the label. It doesn't know `iso-2022-jp`, so the page fails. A byte order mark is ignored: a UTF-8 page sent as `iso-8859-1` gives `CafÃ©`, and a UTF-16 page without a label has no title. `€` in a page sent as `iso-8859-1` becomes a control character | Follows the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/), as browsers do. A mark decides before the label, and `iso-8859-1` means `windows-1252` | The crawler saves text that nobody sees in a browser. [Crawlee for Rust][rs] does the same as BLOOD under "Charset labels", but counts it as a design difference, because JavaScript chose `iconv-lite` |
 | Redirects to pages that robots.txt forbids | With `respectRobotsTxtFile` only the queued URL is checked. A redirect to a forbidden path is followed, and its page reaches the handler | Checks every hop and skips the page | The option says that it skips URLs that aren't allowed. The site gets a request that its robots.txt forbids |
 | The error page of a proxy | When a proxy refuses a plain HTTP request with 407, its error page goes to the handler as the page | Counts as a proxy that refuses, and the retry takes another one | The dataset gets the text of the proxy under the URL of the site |
+| No pause after a 429 | The request is tried again at once, as an ordinary retry, whatever `Retry-After` says. Only with `sameDomainDelaySecs` or a `ThrottlingRequestManager` the crawler waits. A 429 for robots.txt allows every page | The host gets a pause as long as `Retry-After` asks for, or one that grows, and the request keeps its retries. If the pause is longer than `max_rate_limit_ms`, the requests stay in the queue. With `crawlee_compat` and without `same_domain_delay_ms` or `throttling` it does what JavaScript does | JavaScript [logs a warning](https://github.com/apify/crawlee/blob/v4.0.2/packages/basic-crawler/src/internals/basic-crawler.ts#L2633) that it doesn't honour `Retry-After` and names the option that would. A server that has too many requests gets the next one at once, and the retries are used up before the pause is over |
+| Uses of a session | A use counts when the attempt ends, so attempts that run together can take a session past `maxUsageCount` | A use counts when the attempt starts | The option says how often a session may be used |
 | Queued requests with bytes | `Request` accepts a `Uint8Array` as its payload. A queued request with one is never sent, and no handler hears of it | Sends the bytes as they are | The request is lost, and the crawl counts neither a success nor a failure. The [schema](https://github.com/apify/crawlee/blob/v4.0.2/packages/core/src/request.ts#L37) names `Uint8Array` |
 | Where a retry goes in the queue | The queue in memory hands out a request that failed again at once, before those that were added after it | It goes to the end of the queue | The crawler puts it back [without `forefront`](https://github.com/apify/crawlee/blob/v4.0.2/packages/basic-crawler/src/internals/basic-crawler.ts#L3022) and asks for the front only after a rate limit. The queue gives it a new `orderNo`, but fetches by insertion order. [Crawlee for Rust][rs] lists the same bug under "Where a reclaimed request goes in the in-memory queue" |
 
@@ -76,15 +79,16 @@ handlers that block, and the three extras. BLOOD then does what JavaScript does,
 
 ## Extras
 
-The first three are safe defaults, which JavaScript doesn't have. `crawlee_compat` turns the first two off.
+The first five are safe defaults, which JavaScript doesn't have. `crawlee_compat` turns the first two off.
 
 | Extra | What it does | Why keep it |
 |---|---|---|
 | No repeated POST | A POST isn't sent again after a 500, or after its handler failed. JavaScript retries it | The server may have acted on the first one, so a retry can order twice |
 | Headers and payloads stay on their origin | A redirect to another origin drops custom headers, and one that would take a payload there fails. JavaScript sends both | Custom headers and payloads can hold private data, and the redirect decides who gets them |
 | Private addresses and plain HTTP need permission | `client.allow_private_ips` and `client.allow_http` are off by default. JavaScript asks any address | A link or a redirect can't make the crawler read a service on your own network |
+| A browser context for each session | `BrowserCrawler` opens each attempt in a context of its own, with the cookies of its session. So a page finds no cookie, `localStorage` or cached file of a page with another session. In JavaScript all pages of a browser share one context, unless `useIncognitoPages` is set. `session_pool: .None` gives BLOOD's pages one tab, which shares everything | A session stands for one visitor. In a shared context the login of one session goes along with the pages of another. The price is that each page loads its files anew |
+| Saved sessions need permission | Checkpoints hold the sessions only with `persist_enabled`. JavaScript writes them to the key-value store | The record has the cookies as plain text, logins too |
 | A name for robots.txt | With `respect_robots_txt` the crawler says `User-Agent: CrawleeBlood` and looks for rules for that name, then for `*`. JavaScript checks the rules for `*` and sends the headers of a browser | A site can allow or block this crawler by name, which RFC 9309 expects |
-| A pause after every 429 | The host gets a pause as long as `Retry-After` asks for, or one that grows. JavaScript retries at once unless `sameDomainDelaySecs` or a `ThrottlingRequestManager` is set, and logs a warning that it ignores `Retry-After`. The three 429 scenarios compare the order of requests only, with short limits that the probe sets | A server that says it has too many requests shouldn't get the next one at once |
 | `crawlee_compat` | Turns off the defaults that protect a crawl, so that it does what JavaScript does | For a crawler that is ported and has to give the same rows |
 
 ## Differences to fix
@@ -93,7 +97,6 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 
 | Area | Crawlee for JavaScript | BLOOD today |
 |---|---|---|
-| Session pool | Every crawler has one, so cookies last between requests and a blocked session is replaced | `session_pool` is `.None` by default. Changing it waits for the benchmark with four clients, because it changes the code that is measured |
 | Options of a request | `maxRetries`, `noRetry`, `skipNavigation`, `alwaysEnqueue`, `useExtendedUniqueKey` | None of them. `Request.with_key` can stand in for the last two |
 | Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `ignoreHttpErrorStatusCodes`, `additionalHttpErrorStatusCodes`, `blockedStatusCodes`, `suggestResponseEncoding`, `forceResponseEncoding`, `onSkippedRequest`, `keepAlive`, `retryOnBlocked`, `statusMessageCallback` | None of them |
 | Link filters | Globs with the syntax of `minimatch`, and regular expressions | Globs in which only `*` has a meaning |

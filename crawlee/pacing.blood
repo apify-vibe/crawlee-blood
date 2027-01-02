@@ -1,6 +1,7 @@
 /// Per-domain scheduling for HttpCrawler. All times use the monotonic clock.
 namespace crawlee
 
+@derive(Eq)
 pub struct ThrottlingOptions {
     /// Bare domains that override automatic grouping. The longest matching root wins.
     pub group_subdomains_of: Vec<str> = []
@@ -73,6 +74,16 @@ priv fn reserve_rate_limit_retry(mut pacer: Pacer, key: str) -> bool {
     if count >= limit { return false }
     pacer.rate_limit_retries.insert(key.clone(), count + 1)
     true
+}
+
+/// Whether a 429 is an ordinary failure, without a pause and with its retry first. Crawlee for JavaScript paces one only
+/// if `sameDomainDelaySecs` or a `ThrottlingRequestManager` is set, so `crawlee_compat` looks for the same here.
+priv fn retries_at_once(config: HttpCrawlerOptions, outcome: Result<(), RouteError>) -> bool {
+    outcome is .Err(.RateLimited { .. }) && !paces_limits(config)
+}
+
+priv fn paces_limits(config: HttpCrawlerOptions) -> bool {
+    !config.crawlee_compat || config.same_domain_delay_ms > 0 || config.throttling != ThrottlingOptions {}
 }
 
 priv enum Turn {

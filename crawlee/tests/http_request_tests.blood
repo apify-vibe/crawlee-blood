@@ -899,7 +899,8 @@ test "untyped text waits for 100 Continue and withholds the body on a simultaneo
         defer std.sys.Net.close_quiet(move listener)
         let request = untyped_post("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send")
         request.headers.insert("Expect", "100-continue")
-        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+        // A download uses no session. With the default pool BLOOD 0.0.29 refuses to compile this test.
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, session_pool: .None }
         for refuse in [false, true] {
             scope {
                 let server = fork { expect_post(listener, refuse)? }
@@ -922,7 +923,7 @@ test "untyped text waits for 100 Continue and withholds the body on a simultaneo
             assert result?.status == 200
         }
         // A timeout after sending POST is permanent. Replaying could duplicate the write.
-        let short = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 50 }
+        let short = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 50, session_pool: .None }
         let result = try crawlee.download(request, short, 8) { _ => true }
         assert result is .Err(.Permanent { message }) && message.contains("timed out")
     }

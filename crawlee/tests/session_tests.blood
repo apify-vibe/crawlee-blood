@@ -399,6 +399,16 @@ priv fn crawl_requests(requests: [crawlee.Request], pool_size: u64, concurrency:
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.ClientError }
 {
+    crawl_requests_with(crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, max_request_retries: retries, respect_robots_txt: robots
+        session_pool: if pool_size > 0 { .Some(crawlee.SessionPoolOptions { max_pool_size: pool_size, max_usage_count }) } else { .None }
+    }, requests, concurrency)?
+}
+
+priv fn crawl_requests_with(options: crawlee.HttpCrawlerOptions, requests: [crawlee.Request], concurrency: u64) -> (SiteCrawl, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
     let second = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port: 0 }, std.sys.ListenOptions { backlog: 8 })?
@@ -407,10 +417,7 @@ priv fn crawl_requests(requests: [crawlee.Request], pool_size: u64, concurrency:
     let other = "http://127.0.0.2:${std.sys.Net.local_port(second)?}"
     let router = crawlee.Router.new<crawlee.HttpContext>()
     router.add_default_handler(note_session)
-    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
-        client: LOCAL, timeout_ms: 2000, max_request_retries: retries, respect_robots_txt: robots
-        session_pool: if pool_size > 0 { .Some(crawlee.SessionPoolOptions { max_pool_size: pool_size, max_usage_count }) } else { .None }
-    })
+    let crawler = crawlee.HttpCrawler.new(move router, options)
     let context = crawlee.Context.new()
     for request in requests {
         let absolute = request.clone()
@@ -468,6 +475,26 @@ test "cookies stay with their host when a redirect leaves it and comes back" {
             let (crawl, other) = crawl_with_sessions(["/away"], 1, concurrency, robots)?
             assert pages_in(crawl.hits) == ["/away", "/back trip=1"]
             assert pages_in(other) == ["/landing"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "an HTTP crawler keeps the cookie of a redirect by default, and a new page gets another session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for (width, has_pool) in [(1u64, true), (1, false), (4, true), (4, false)] {
+            let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
+            if !has_pool { options.session_pool = .None }
+            let (crawl, _) = crawl_requests_with(options, [crawlee.Request.new("/login"), crawlee.Request.new("/page")], width)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+            let hits = crawl.hits.clone()
+            hits.sort()
+            assert hits == ["/home${if has_pool { " user=ann" } else { "" }}", "/login", "/page"]
+            let rows = recorded(crawl.context)
+            if has_pool {
+                assert rows[0].starts_with("login session_") && rows[1].starts_with("page session_")
+                assert rows[0].split(" ")[1] != rows[1].split(" ")[1]
+            } else { assert rows == ["login none", "page none"] }
         }
     }
 }

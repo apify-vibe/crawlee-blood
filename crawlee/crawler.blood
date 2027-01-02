@@ -12,7 +12,7 @@ pub struct Context {
     priv queued_retries: u64 = 0
     /// Only the active request handler can add time to its own attempt.
     priv handler_window: Option<HandlerWindow> = .None
-    /// Stays empty unless a crawler has a `session_pool`. Later runs go on with it, and a
+    /// Stays empty if the crawler's `session_pool` is `.None`. Later runs go on with it, and a
     /// failed handler's rollback leaves it alone.
     priv sessions: SessionPool = SessionPool {}
     /// Out of the pool from before the handler until after the callbacks. `HttpContext.session` has it
@@ -79,7 +79,8 @@ pub struct BasicCrawler {
     priv on_failure: FailureHandlers = FailureHandlers {}
     /// Gives each attempt a session, see `Context.current_session`. The crawler itself sends nothing, so
     /// the handler passes on the cookies and says with `RouteError.Session` that a site blocked it.
-    pub session_pool: Option<SessionPoolOptions> = .None
+    /// On by default, as in Crawlee for JavaScript. `.None` turns it off.
+    pub session_pool: Option<SessionPoolOptions> = .Some(SessionPoolOptions {})
 }
 
 pub fn Context.new() -> Context {
@@ -214,6 +215,7 @@ priv fn crawl_timed(
 
 /// The sequential and concurrent crawlers share the same retry and failure policy. The callbacks still have
 /// the session of the attempt. What they return can retire it too, and then it goes back to the pool.
+/// With `retry_first` the retry goes to the front of the queue.
 priv fn finish_attempt(
     mut context: Context,
     mut stats: CrawlStats,
@@ -226,6 +228,7 @@ priv fn finish_attempt(
     outcome: Result<(), RouteError>,
     ended_at_ns: u64,
     started_write: Option<str> = .None,
+    retry_first: bool = false,
 ) {
     let verdict = outcome.clone()
     match outcome {
@@ -256,7 +259,7 @@ priv fn finish_attempt(
             }
             match retry {
                 .Ok(next) => {
-                    let reclaimed = try context.requests.reclaim(next.clone())
+                    let reclaimed = try context.requests.reclaim(next.clone(), retry_first)
                     assert reclaimed is .Ok(_)
                     if limits.remaining != u64.MAX { context.queued_retries += 1 }
                     stats.retries += 1

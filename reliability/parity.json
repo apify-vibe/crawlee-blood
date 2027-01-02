@@ -3287,7 +3287,7 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "BLOOD and JavaScript retry a before fetching b. Python fetches b before retrying a."
+  "why": "BLOOD and JavaScript retry a before fetching b. BLOOD waits two seconds before that, which the comparison doesn't show. Python fetches b before retrying a."
  },
  "429 with Retry-After: 1": {
   "blood": {
@@ -3313,15 +3313,12 @@
   },
   "verdict": "split",
   "matches": "js",
-  "why": "With a one-second Retry-After, BLOOD and JavaScript retry a before fetching b. Python fetches b first. The comparison checks request order only."
+  "why": "With a one-second Retry-After, BLOOD and JavaScript retry a before fetching b. Only BLOOD waits for that second. Python fetches b first. The comparison checks request order only."
  },
  "429 with Retry-After: 3600": {
   "blood": {
-   "result": [
-    "a failed",
-    "b 200 \"B\""
-   ],
-   "gets": "a a b"
+   "result": [],
+   "gets": "a"
   },
   "python": {
    "result": [
@@ -3337,9 +3334,16 @@
    ],
    "gets": "a a b"
   },
-  "verdict": "split",
+  "bloodCompat": {
+   "result": [
+    "a failed",
+    "b 200 \"B\""
+   ],
+   "gets": "a a b"
+  },
+  "verdict": "compat",
   "matches": "js",
-  "why": "With the bounded loopback probe settings, BLOOD and JavaScript request `a` twice before fetching `b`. Python fetches `b` between the first and second requests for `a`, with ten requests for `a` in total. The comparison checks outcomes and request order only."
+  "why": "The server asks for a pause of an hour, which is longer than `max_rate_limit_ms` allows. By default BLOOD sends nothing more to the host and leaves both requests in the queue for the next run. JavaScript asks for `a` again at once, and Python after `b`, until the retries are used up. With `crawlee_compat` BLOOD does the same as JavaScript."
  },
  "robots.txt": {
   "blood": {

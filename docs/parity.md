@@ -6,11 +6,9 @@ The other 43 are below.
 
 The runner sets one retry per request and a 2-second navigation timeout. Scenarios that share a crawl use
 a concurrency of four. Those that run alone use one. The two handler timeout scenarios set a separate
-1-second handler limit. By default both Crawlees use a session pool and BLOOD doesn't. In the scenarios about
-cookies and extra requests all three have a pool of one session.
-BLOOD's loopback probe sets `max_rate_limit_retries` to the job retry count, `cap_retry_after` to `true` and
-`max_delay_ms` to 1000. For 429 responses we compare outcomes and request order, not elapsed waits.
-These settings apply only to the probe.
+1-second handler limit. All three have their default session pool. In the scenarios about
+cookies and extra requests it holds one session.
+For 429 responses we compare outcomes and request order, not elapsed waits.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
 All three crawlers drop one trailing slash from the default request key. For example,
@@ -30,7 +28,7 @@ It covers HTTP crawls only, not `BrowserCrawler`. The reason for every differenc
 
 ## Safe by default, Crawlee compat mode matches
 
-BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 11 scenarios.
+BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 12 scenarios.
 
 | Scenario | Compat matches | BLOOD (default) | BLOOD (compat) | Python | JavaScript | Why |
 |---|---|---|---|---|---|---|
@@ -41,6 +39,7 @@ BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 
 | POST answered with 500 once | Both | `a failed`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}")` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | By default BLOOD never retries a POST, because the server may have acted on it before it failed. In compatibility mode it retries a 500 on POST like both Crawlees. |
 | custom header and a redirect to another host | Both | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | By default BLOOD drops custom headers on a change of origin. In compatibility mode it sends X-Test to b, as both Crawlees do. Custom headers can contain private data. |
 | handler blocks past its time limit | Both | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | The handler may take 1 second and blocks for 2.5 without an `await`. By default BLOOD rejects the overdue attempt and retries. In compatibility mode it commits the finished result as both Crawlees do. |
+| 429 with Retry-After: 3600 | JavaScript | no row, no failure<br>GET `a` | `a failed`<br>`b 200 "B"`<br>GET `a a b` | `a failed`<br>`b 200 "B"`<br>GET `a b a a a a a a a a a` | `a failed`<br>`b 200 "B"`<br>GET `a a b` | The server asks for a pause of an hour, which is longer than `max_rate_limit_ms` allows. By default BLOOD sends nothing more to the host and leaves both requests in the queue for the next run. JavaScript asks for `a` again at once, and Python after `b`, until the retries are used up. With `crawlee_compat` BLOOD does the same as JavaScript. |
 | robots.txt | Both | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b. |
 | robots.txt with gzip | Both | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b. |
 | extra POST before the handler fails | Both | `fail-last/a failed`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | The handler sends a POST and then fails once. By default BLOOD doesn't retry the page after that, because the POST would go out twice. In compatibility mode it retries the page and sends the POST again, as both Crawlees do. |
@@ -48,7 +47,7 @@ BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 32 scenarios (24 JavaScript, 8 Python).
+BLOOD does the same as one of them. 31 scenarios (23 JavaScript, 8 Python).
 
 | Scenario | Matches | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|---|
@@ -81,6 +80,5 @@ BLOOD does the same as one of them. 32 scenarios (24 JavaScript, 8 Python).
 | PUT with bytes | Python | `a 200 "T"`<br>Requests `PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `a 200 "T"`<br>Requests `PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | no row, no failure<br>no request recorded | BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no PUT for this queued request. |
 | order with one retry | Python | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c2 c3 c4 c5 c1` | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c2 c3 c4 c5 c1` | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c1 c2 c3 c4 c5` | JavaScript tries `c1` again at once. BLOOD and Python fetch the other pages first. |
 | handler waits past its time limit | Python | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a slow-always/c b` | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a slow-always/c b` | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-first/a slow-always/c slow-always/c b` | JavaScript tries a request again at once. BLOOD and Python go on with the next one first. The rows are the same. |
-| 429 once | JavaScript | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | BLOOD and JavaScript retry a before fetching b. Python fetches b before retrying a. |
-| 429 with Retry-After: 1 | JavaScript | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | With a one-second Retry-After, BLOOD and JavaScript retry a before fetching b. Python fetches b first. The comparison checks request order only. |
-| 429 with Retry-After: 3600 | JavaScript | `a failed`<br>`b 200 "B"`<br>GET `a a b` | `a failed`<br>`b 200 "B"`<br>GET `a b a a a a a a a a a` | `a failed`<br>`b 200 "B"`<br>GET `a a b` | With the bounded loopback probe settings, BLOOD and JavaScript request `a` twice before fetching `b`. Python fetches `b` between the first and second requests for `a`, with ten requests for `a` in total. The comparison checks outcomes and request order only. |
+| 429 once | JavaScript | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | BLOOD and JavaScript retry a before fetching b. BLOOD waits two seconds before that, which the comparison doesn't show. Python fetches b before retrying a. |
+| 429 with Retry-After: 1 | JavaScript | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | With a one-second Retry-After, BLOOD and JavaScript retry a before fetching b. Only BLOOD waits for that second. Python fetches b first. The comparison checks request order only. |

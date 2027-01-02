@@ -15,7 +15,8 @@ priv fn identified_get(url: str, timeout_ms: u64) -> http.ClientRequest fails { 
 }
 
 /// RFC 9309 section 2.3. Apply a redirected policy to the original origin.
-/// Status 429 pauses the host as it does for a page, and the lookup runs again after that.
+/// Status 429 pauses the host as it does for a page, and the lookup runs again after that. With `crawlee_compat`
+/// it means that there are no rules, like every other 4xx, as in Crawlee for JavaScript.
 /// A native transport sends the lookup with `browser`, the one of the page that it is for.
 priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, browser: Option<str>) -> Option<RobotsRules>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -33,7 +34,7 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, brows
     let response = send_with_redirects(move request, config.client, config.max_redirects, through, config.native_transport, browser) catch {
         error => fail hop_failure(error, "$origin/robots.txt lookup failed: $error", proxy)
     }
-    if response.status == 429 {
+    if response.status == 429 && !config.crawlee_compat {
         fail RouteError.RateLimited { message: "$origin/robots.txt responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
     }
     if response.is_ok() {

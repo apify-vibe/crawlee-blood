@@ -1,7 +1,7 @@
 namespace crawlee
 
-/// One headless Chromium process and tab per run. Each successful navigation
-/// passes the page's rendered body text to the handler.
+/// One headless Chromium process per run. Each attempt gets a tab of its own, unless there are neither sessions
+/// nor proxies. Each successful navigation passes the page's rendered body text to the handler.
 pub struct BrowserCrawler {
     priv handler: fn(Request, str, mut Context) -> Result<(), RouteError>
     priv options: CrawlerOptions
@@ -15,8 +15,9 @@ pub struct BrowserCrawler {
     pub max_rate_limit_ms: u64 = 900_000
     /// Gives each attempt a session, as in `HttpCrawler`, and a browser context of its own with the
     /// session's cookies. Status 401 or 403 fails the attempt. Those and 429 retire the session.
-    /// Without it all pages share the cookies, storage and cache of one tab.
-    pub session_pool: Option<SessionPoolOptions> = .None
+    /// On by default. With `.None` all pages share the cookies, storage and cache of one tab, which is
+    /// closer to Crawlee for JavaScript, where the pages of all sessions share those of their browser.
+    pub session_pool: Option<SessionPoolOptions> = .Some(SessionPoolOptions {})
     /// Send everything through these proxies, as in `HttpCrawler`: pages, what they load, and robots.txt.
     /// A session keeps its proxy. Without a session pool the proxies take turns, and each attempt gets a
     /// browser context of its own, so pages share nothing. A SOCKS5 proxy can't have a login here.

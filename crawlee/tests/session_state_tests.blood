@@ -264,7 +264,7 @@ test "sessions stay in the files until a crawler with a pool decides about them"
         context.save("storage")?
         let saved = std.sys.Fs.read_text(STATE_FILE)?
         // Such as a program that only adds seeds, or a crawler without sessions.
-        let between = resumed(HttpCrawlerOptions {})?
+        let between = resumed(HttpCrawlerOptions { session_pool: .None })?
         assert between.sessions.sessions.is_empty()
         assert between.store.get(SESSION_STATE_KEY) is .None
         between.save("storage")?
@@ -274,13 +274,15 @@ test "sessions stay in the files until a crawler with a pool decides about them"
         let again = Context.load_checkpoint("storage")?
         let _ = resume_sessions(mut again, options.session_pool, options.proxies)
         assert ids_in(again) == ids_in(context)
-        // A crawler that doesn't want them on disk removes them.
-        let without = resumed(pool_of(3))?
-        assert without.sessions.sessions.is_empty()
-        without.save("storage")?
-        assert files_in("storage")?.count { file => file.contains("SESSION_POOL") || file.contains("session_") } == 0
+        // A crawler that doesn't want them on disk removes them, and so does the default pool.
+        for options in [pool_of(3), HttpCrawlerOptions {}] {
+            let without = resumed(options)?
+            assert without.sessions.sessions.is_empty()
+            without.save("storage")?
+            assert files_in("storage")?.count { file => file.contains("SESSION_POOL") || file.contains("session_") } == 0
+            context.save("storage")?
+        }
         // So does a new crawl in the same directory.
-        context.save("storage")?
         Context.new().save("storage")?
         assert Context.load("storage")?.sessions.saved.is_empty()
         assert !std.sys.Fs.exists(STATE_FILE)?
@@ -680,8 +682,11 @@ test "a crawl whose handler stores a record of sessions stops, and the last chec
         let _ = context.add_requests([Request.new("http://a.test/")])
         let router = Router.new<Context>()
         router.add_default_handler(stores_forged_sessions)
+        let crawler = BasicCrawler.new(move router)
+        // Its own pool would remove the saved sessions.
+        crawler.session_pool = .None
         let reason = try {
-            let _ = BasicCrawler.new(move router).run_with_checkpoints(mut context, CheckpointOptions { storage_dir: "storage", interval_ms: 0 })?
+            let _ = crawler.run_with_checkpoints(mut context, CheckpointOptions { storage_dir: "storage", interval_ms: 0 })?
             ""
         } catch {
             StorageError { reason, .. } => reason.clone()
@@ -1289,7 +1294,7 @@ test "a crawler without a pool passes the sessions on, and one that opts in save
             provide { std.sys.MemFs } {
                 crawlee.crawl_with_cookies(2).save("storage")?
                 let context = crawlee.Context.load("storage")?
-                run_empty(mut context, crawlee.HttpCrawlerOptions {}, way, "other")?
+                run_empty(mut context, crawlee.HttpCrawlerOptions { session_pool: .None }, way, "other")?
                 assert saved_in(crawlee.Context.load("other")?) == saved_content()?
                 // Here the sessions are in memory only, and the program is killed after its first checkpoint.
                 let unsaved = crawlee.crawl_with(2, crawlee.opted_out(2))
@@ -1309,6 +1314,7 @@ test "a run that a handler starts on its own crawl changes nothing about the sav
                 let context = crawlee.Context.load("storage")?
                 let _ = context.add_requests([keyed("seed")])
                 let basic = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+                basic.session_pool = .None
                 let _ = basic.run_timed_with(mut context) { _request, inner =>
                     let _: Option<()> = try run_empty(mut inner, crawlee.opted_out(1), way, "storage")
                     .Ok(())

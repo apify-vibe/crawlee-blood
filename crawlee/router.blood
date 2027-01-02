@@ -19,6 +19,7 @@ pub enum RouteError {
     Permanent { message: str }
     /// A 429 pauses the HTTP pacing group or browser host without spending a retry.
     /// Only `HttpCrawler` also applies the pause when a handler returns this error.
+    /// With `crawlee_compat` it retries at once instead, which spends a retry.
     RateLimited { message: str, retry_after_ms: Option<u64> }
 }
 

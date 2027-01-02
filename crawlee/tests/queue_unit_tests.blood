@@ -22,3 +22,23 @@ test "the queue keeps the first version of a request only if a retry changed it"
     }
     assert queue.entries[1].request.retry_count == 3
 }
+
+test "requests that were reclaimed to the front one by one can be put in order" {
+    let queue = RequestQueue.new()
+    for key in ["a", "b", "c", "d"] { let _ = queue.add(Request.with_key("https://example.org/", key)) }
+    for _ in 0..3 { let _ = queue.fetch_next() }
+    queue.reclaim(Request.with_key("https://example.org/", "a"), true)?
+    let _ = queue.add_forefront(Request.with_key("https://example.org/", "link"))
+    queue.reclaim(Request.with_key("https://example.org/", "b"), true)?
+    queue.mark_handled(Request.with_key("https://example.org/", "c"))?
+    order_front(mut queue, ["a", "b", "c"])
+    let keys: Vec<str> = []
+    let places: Vec<u64> = []
+    while queue.fetch_next() is .Some(next) {
+        places.push(queue.entries[queue.entry_by_key.get_cloned_str(next.unique_key) ?? 0].forefront_seq)
+        keys.push(next.unique_key)
+    }
+    assert keys == ["a", "b", "link", "d"]
+    // A checkpoint restores the front by these numbers, highest first.
+    assert places[0] > places[1] && places[1] > places[2] && places[3] == 0
+}

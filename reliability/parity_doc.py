@@ -22,11 +22,9 @@ The other {different} are below.
 
 The runner sets one retry per request and a 2-second navigation timeout. Scenarios that share a crawl use
 a concurrency of four. Those that run alone use one. The two handler timeout scenarios set a separate
-1-second handler limit. By default both Crawlees use a session pool and BLOOD doesn't. In the scenarios about
-cookies and extra requests all three have a pool of one session.
-BLOOD's loopback probe sets `max_rate_limit_retries` to the job retry count, `cap_retry_after` to `true` and
-`max_delay_ms` to 1000. For 429 responses we compare outcomes and request order, not elapsed waits.
-These settings apply only to the probe.
+1-second handler limit. All three have their default session pool. In the scenarios about
+cookies and extra requests it holds one session.
+For 429 responses we compare outcomes and request order, not elapsed waits.
 The request handler saves the title and calls `enqueue_links` for the same hostname.
 
 All three crawlers drop one trailing slash from the default request key. For example,

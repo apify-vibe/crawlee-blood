@@ -155,6 +155,7 @@ priv fn run_window(
     handler: (Request, mut HttpContext) -> Result<(), RouteError>,
 ) -> CrawlStats needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs } {
     let options = crawler.options
+    let paces = paces_limits(options)
     let inline_fetch = std.tasks.Tasks.width() == 1
     let pacer = http_pacer(options)
     pacer.limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
@@ -197,7 +198,7 @@ priv fn run_window(
         let until: u64 = 0
         let capacity = pool.concurrency()
         if refill && !stopping && !draining {
-            while window.refusals == 0 && window.waiting.len() - window.ready.len() < capacity && window.waiting.len() < 2 * capacity {
+            while (window.refusals == 0 || !paces) && window.waiting.len() - window.ready.len() < capacity && window.waiting.len() < 2 * capacity {
                 let started = std.sys.Clock.now()
                 let opens = minute_limit(mut window.starts, pool.options.max_tasks_per_minute, started)
                 if opens != 0 && !window.waiting.is_empty() { until = opens; break }

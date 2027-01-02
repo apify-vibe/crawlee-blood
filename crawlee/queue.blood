@@ -128,10 +128,11 @@ pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fail
     queue.handled += 1
 }
 
-/// Puts a fetched request back with its changes, such as a higher `retry_count`.
-pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fails { NotInProgress } {
+/// Puts a fetched request back with its changes, such as a higher `retry_count`: at the end, or with `forefront`
+/// before everything that waits.
+pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request, forefront: bool = false) fails { NotInProgress } {
     let entry = entry_in_progress(queue, request.unique_key)?
-    let front = changed_seed(queue, queue.entries[entry].request, request)
+    let front = forefront || changed_seed(queue, queue.entries[entry].request, request)
     let before = std.mem.replace(mut queue.entries[entry].request, request)
     if before != queue.entries[entry].request && !queue.first_versions.contains_str(before.unique_key) {
         queue.first_versions.insert(before.unique_key.clone(), before)
@@ -145,6 +146,29 @@ pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request) fail
     } else {
         queue.entries[entry].forefront_seq = 0
         queue.pending.push_back(entry)
+    }
+}
+
+/// Requests that were reclaimed to the front one after the other stand there in reverse. This puts those that still
+/// wait into the order of `keys`, before everything else.
+priv fn order_front(mut queue: RequestQueue, keys: [str]) {
+    let first: Vec<u64> = []
+    for key in keys {
+        if queue.entry_by_key.get_cloned_str(key) is .Some(entry) && queue.entries[entry].state == .Pending { first.push(entry) }
+    }
+    // They are near the front, so the rest of a long queue stays where it is.
+    let others: Vec<u64> = []
+    let left = first.len()
+    while left > 0 && queue.pending.pop_front() is .Some(entry) {
+        if first.contains(entry) { left -= 1 } else { others.push(entry) }
+    }
+    others.reverse()
+    for entry in others { queue.pending.push_front(entry) }
+    first.reverse()
+    for entry in first {
+        queue.entries[entry].forefront_seq = queue.next_forefront
+        queue.next_forefront += 1
+        queue.pending.push_front(entry)
     }
 }
 

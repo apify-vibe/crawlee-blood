@@ -270,7 +270,7 @@ test "a reserved route is the one that its page would get, and comes back whole 
             }
         }
         let bare = Context.new()
-        let .Some(nothing) = reserve_route(mut bare, HttpCrawlerOptions {}, Request.new("http://shop.example/"))? else { assert false; return }
+        let .Some(nothing) = reserve_route(mut bare, HttpCrawlerOptions { session_pool: .None }, Request.new("http://shop.example/"))? else { assert false; return }
         assert nothing.route.session is .None && nothing.route.proxy is .None
     }
 }

@@ -1,0 +1,40 @@
+/// Crawlers have a session pool unless `session_pool` is `.None`. For `HttpCrawler` see `session_tests`.
+namespace crawlee
+
+test "a basic crawler has a session pool, and .None turns it off" {
+    provide { std.sys.Host } {
+        for has_pool in [true, false] {
+            let router = Router.new<Context>()
+            router.add_default_handler(use_it)
+            let crawler = BasicCrawler.new(move router)
+            if !has_pool { crawler.session_pool = .None }
+            let context = Context.new()
+            let _ = context.add_requests([Request.new("http://a.test/$name") for name in ["one", "two"]])
+            assert crawler.run(mut context) == CrawlStats { requests_finished: 2 }
+            let rows = rows_of(context)
+            if has_pool {
+                let ids = [row.split(" ")[2].clone() for row in rows]
+                assert ids[0].starts_with("session_") && ids[1].starts_with("session_") && ids[0] != ids[1]
+                assert context.sessions.sessions.len() == 2
+            } else {
+                assert rows == ["handler one none", "handler two none"]
+                assert context.sessions.sessions.is_empty()
+            }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser crawler has a session pool, and with .None its pages share one tab" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let by_default = BrowserCrawler.new(save_shown).session_pool
+        assert by_default is .Some(_)
+        for (pool, shown) in [(by_default, "/show"), (Option<SessionPoolOptions>.None, "/show user=ann")] {
+            let context = Context.new()
+            let visit = visit_with(mut context, ["/login", "/show"], pool, false)?
+            assert visit.hits == ["/login", "/home user=ann", shown.clone()]
+            assert context.sessions.sessions.len() == if pool is .Some(_) { 2 } else { 0 }
+        }
+    }
+}

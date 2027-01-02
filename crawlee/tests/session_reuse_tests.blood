@@ -237,6 +237,8 @@ test "nobody adds a session while a crawl runs, and an added one starts unjudged
         let router = Router.new<Context>()
         router.add_default_handler(add_during)
         let crawler = BasicCrawler.new(move router)
+        // Only the added session may be in the pool below.
+        crawler.session_pool = .None
         crawler.on_failed(note_in_use)
         let context = Context.new()
         let _ = context.add_requests([Request.new("http://a.test/")])

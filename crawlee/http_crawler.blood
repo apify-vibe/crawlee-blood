@@ -39,6 +39,8 @@ pub struct HttpCrawlerOptions {
     /// redirects to paths that robots.txt disallows.
     /// Also misreads the compressed pages that both Crawlees misread, and gives the handler the 407 page
     /// of a proxy that refuses, like Crawlee for JavaScript.
+    /// Without `same_domain_delay_ms` and `throttling` a 429 causes no pause: the request is tried again at once,
+    /// before all others, and each time counts toward `max_request_retries`. One for robots.txt allows every page.
     pub crawlee_compat: bool = false
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
@@ -69,8 +71,9 @@ pub struct HttpCrawlerOptions {
     /// requests stay in the queue, and the crawl ends without them.
     pub max_rate_limit_ms: u64 = 900_000
     /// Gives each attempt a session, which keeps cookies between requests. Status 401, 403 or 429
-    /// retires it, so that the next attempt gets another one.
-    pub session_pool: Option<SessionPoolOptions> = .None
+    /// retires it, so that the next attempt gets another one. On by default, as in Crawlee for
+    /// JavaScript. `.None` turns it off, and then no cookie outlives its request.
+    pub session_pool: Option<SessionPoolOptions> = .Some(SessionPoolOptions {})
     /// Fill missing HTTP headers from the session's browser profile on pages and extra requests.
     pub use_fingerprint_headers: bool = false
     /// Plain HTTP and private addresses are refused unless this allows them.
@@ -159,7 +162,7 @@ pub fn HttpCrawler.on_failed(mut crawler: HttpCrawler, handler: fn(Request, Rout
 }
 
 /// Sets what runs before each retry, see `BasicCrawler.on_retry`. It doesn't run for a pause after
-/// status 429, because that isn't a retry.
+/// status 429, because that isn't a retry. With `crawlee_compat` it can be one, see there.
 pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
 }
@@ -168,7 +171,7 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
 /// server errors (5xx), failures of a proxy and a status that means blocked (401 or 403) are retried.
 /// Errors that stay, such as an invalid URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
 /// see `RouteError.RateLimited`. By default POST and PATCH aren't retried. Compatibility mode
-/// allows POST retries on HandlerFailed. Handlers see every other status, 404 too.
+/// allows POST retries on HandlerFailed, and retries a 429 without a pause. Handlers see every other status, 404 too.
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -219,7 +222,8 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
             try crawler.router.dispatch(req, mut visit)
         }
         let ended = std.sys.Clock.now()
-        if replayable(request) && outcome is .Err(err) {
+        let at_once = retries_at_once(crawler.options, outcome)
+        if !at_once && replayable(request) && outcome is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } && reserve_rate_limit_retry(mut pacer, request.unique_key) {
                 let retry_count = request.retry_count
                 end_attempt_session(mut context, outcome)
@@ -237,7 +241,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
                 continue
             }
         }
-        if outcome is .Err(.RateLimited { retry_after_ms, .. }) {
+        if !at_once && outcome is .Err(.RateLimited { retry_after_ms, .. }) {
             let host = host_index(mut pacer, request.url)
             pause_after_limit(mut pacer, host, retry_after_ms)
         }
@@ -281,14 +285,15 @@ priv fn settle(
         accept(mut pacer, request.url, outcome is .Ok(_))
     }
     let write: Option<str> = if extra_write is .Some(_) || replayable(request) { extra_write } else { .Some(request.method.clone()) }
-    let retry_post = crawler.options.crawlee_compat && outcome is .Err(.HandlerFailed(_))
+    let at_once = retries_at_once(crawler.options, outcome)
+    let retry_post = crawler.options.crawlee_compat && (at_once || outcome is .Err(.HandlerFailed(_)))
         && request.method != "PATCH" && write == .Some("POST")
-    // A 429 reaching settlement either exhausted its own budget or cannot be replayed.
-    let retries = if (write is .None || retry_post) && !(outcome is .Err(.RateLimited { .. })) { crawler.options.max_request_retries } else { 0u64 }
+    // Any other 429 reaching settlement either exhausted its own budget or cannot be replayed.
+    let retries = if (write is .None || retry_post) && (at_once || !(outcome is .Err(.RateLimited { .. }))) { crawler.options.max_request_retries } else { 0u64 }
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
         // A stop before the request went out, such as from the function of the session pool, leaves it waiting.
-        request, attempt, status_code, outcome, ended_at_ns, if is_sent { write } else { extra_write },
+        request, attempt, status_code, outcome, ended_at_ns, if is_sent { write } else { extra_write }, at_once,
     )
 }
 
@@ -467,6 +472,7 @@ priv fn dispatch_attempts(
     let activity = BatchLoad {}
     let dispatch_start = if measure { std.sys.Clock.now() } else { 0u64 }
     let refused: Vec<(u64, Option<u64>, bool)> = []
+    let again: Vec<str> = []
     for attempt in move attempts {
         let Attempt { started, session, proxy, loaded, reused_robots_error } = move attempt
         let req_attempt = req_attempts[i].clone()
@@ -527,7 +533,9 @@ priv fn dispatch_attempts(
                     crawler, batch[i], mut context, move page, move session, move proxy, mut policies, handler,
                 )
                 let ended = std.sys.Clock.now()
-                if outcome is .Err(err) && err is .RateLimited { retry_after_ms, .. } {
+                let at_once = retries_at_once(config, outcome)
+                if at_once { again.push(batch[i].unique_key.clone()) }
+                if !at_once && outcome is .Err(err) && err is .RateLimited { retry_after_ms, .. } {
                     // A completed extra write still pauses the domain, but must never run again.
                     let replay = write is .None && replayable(batch[i])
                         && reserve_rate_limit_retry(mut pacer, batch[i].unique_key)
@@ -572,6 +580,7 @@ priv fn dispatch_attempts(
     // Each goes in front of the others, so from last to first they keep their order.
     refused.reverse()
     limit_batch(mut pacer, batch, refused, outstanding)
+    if again.len() > 1 { order_front(mut context.requests, again) }
     if measure { activity.dispatch_ns = std.sys.Clock.now() - dispatch_start }
     activity
 }
