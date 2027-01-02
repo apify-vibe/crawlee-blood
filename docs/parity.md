@@ -29,22 +29,22 @@ It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks alto
 
 ## Different on purpose
 
-BLOOD differs from at least one Crawlee, and there is a reason for it. 5 scenarios.
+BLOOD differs from at least one Crawlee, and there is a reason for it. 1 scenario.
 
 | Scenario | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|
-| gzip body in two members | `a 200 "T"`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | A gzip file can have several parts, and RFC 1952 makes them one text. Both Crawlees stop after the first and save half a page. |
-| x-gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | RFC 9110 makes `x-gzip` the same as `gzip`. BLOOD unpacks it. Neither Crawlee finds the title or the end of the page. |
-| deflate body without a zlib header | `a 200 "T"`<br>GET `a` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | Some servers send `deflate` without the zlib header that the standard asks for. BLOOD reads both forms. Both Crawlees fail the page. |
-| deflate and gzip body | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | BLOOD undoes several codings in reverse order, as RFC 9110 says. Neither Crawlee finds the title or the end of the page. |
 | proxy refuses with 407 | `a failed`<br>GET `a (refused by the proxy), a (refused by the proxy)` | `a failed`<br>GET `a (refused by the proxy)` | `a 407 "Proxy login needed" end=None`<br>GET `a (refused by the proxy)` | BLOOD takes a 407 as a proxy that refuses, and retries. Python failed after one request to the refusing proxy. This crawl has only one proxy, so it doesn't show whether a retry would use another. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page. |
 
 ## Safe by default, Crawlee compat mode matches
 
-BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 6 scenarios.
+BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 10 scenarios.
 
 | Scenario | Compat matches | BLOOD (default) | BLOOD (compat) | Python | JavaScript | Why |
 |---|---|---|---|---|---|---|
+| gzip body in two members | Both | `a 200 "T"`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | `a 200 "T</" end=None`<br>GET `a` | A gzip file can have several parts, and RFC 1952 makes them one text. Both Crawlees stop after the first and save half a page. With crawlee_compat BLOOD makes the same mistake. |
+| x-gzip body | Both | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | RFC 9110 makes `x-gzip` the same as `gzip`. BLOOD unpacks it. Neither Crawlee finds the title or the end of the page. With crawlee_compat BLOOD makes the same mistake. |
+| deflate body without a zlib header | Both | `a 200 "T"`<br>GET `a` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | `a failed`<br>GET `a x2` | Some servers send `deflate` without the zlib header that the standard asks for. BLOOD reads both forms. Both Crawlees fail the page. With crawlee_compat BLOOD makes the same mistake. |
+| deflate and gzip body | Both | `a 200 "T"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | `a 200 null end=None`<br>GET `a` | BLOOD undoes several codings in reverse order, as RFC 9110 says. Neither Crawlee finds the title or the end of the page. With crawlee_compat BLOOD makes the same mistake. |
 | POST answered with 500 once | Both | `a failed`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}")` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/json, "{\"q\":\"café\"}") x2` | By default BLOOD never retries a POST, because the server may have acted on it before it failed. In compatibility mode it retries a 500 on POST like both Crawlees. |
 | custom header and a redirect to another host | Both | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | `a -> other:b 200 "B"`<br>GET `a (X-Test: 1), b (X-Test: 1)` | By default BLOOD drops custom headers on a change of origin. In compatibility mode it sends X-Test to b, as both Crawlees do. Custom headers can contain private data. |
 | handler blocks past its time limit | Both | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | `b 200 "B"`<br>`busy-first/a 200 "T"`<br>GET `busy-first/a b` | The handler may take 1 second and blocks for 2.5 without an `await`. By default BLOOD rejects the overdue attempt and retries. In compatibility mode it commits the finished result as both Crawlees do. |

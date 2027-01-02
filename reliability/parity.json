@@ -1583,8 +1583,14 @@
    ],
    "gets": "a"
   },
-  "verdict": "choice",
-  "why": "A gzip file can have several parts, and RFC 1952 makes them one text. Both Crawlees stop after the first and save half a page."
+  "bloodCompat": {
+   "result": [
+    "a 200 \"T</\" end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "compat",
+  "why": "A gzip file can have several parts, and RFC 1952 makes them one text. Both Crawlees stop after the first and save half a page. With crawlee_compat BLOOD makes the same mistake."
  },
  "x-gzip body": {
   "blood": {
@@ -1605,8 +1611,14 @@
    ],
    "gets": "a"
   },
-  "verdict": "choice",
-  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. BLOOD unpacks it. Neither Crawlee finds the title or the end of the page."
+  "bloodCompat": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "compat",
+  "why": "RFC 9110 makes `x-gzip` the same as `gzip`. BLOOD unpacks it. Neither Crawlee finds the title or the end of the page. With crawlee_compat BLOOD makes the same mistake."
  },
  "deflate body": {
   "blood": {
@@ -1647,8 +1659,14 @@
    ],
    "gets": "a x2"
   },
-  "verdict": "choice",
-  "why": "Some servers send `deflate` without the zlib header that the standard asks for. BLOOD reads both forms. Both Crawlees fail the page."
+  "bloodCompat": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2"
+  },
+  "verdict": "compat",
+  "why": "Some servers send `deflate` without the zlib header that the standard asks for. BLOOD reads both forms. Both Crawlees fail the page. With crawlee_compat BLOOD makes the same mistake."
  },
  "deflate and gzip body": {
   "blood": {
@@ -1669,8 +1687,14 @@
    ],
    "gets": "a"
   },
-  "verdict": "choice",
-  "why": "BLOOD undoes several codings in reverse order, as RFC 9110 says. Neither Crawlee finds the title or the end of the page."
+  "bloodCompat": {
+   "result": [
+    "a 200 null end=None"
+   ],
+   "gets": "a"
+  },
+  "verdict": "compat",
+  "why": "BLOOD undoes several codings in reverse order, as RFC 9110 says. Neither Crawlee finds the title or the end of the page. With crawlee_compat BLOOD makes the same mistake."
  },
  "br body": {
   "blood": {
