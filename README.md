@@ -670,6 +670,8 @@ let stats = crawler.run_with_session_setup(mut context, 4) { session =>
 options have it. The function runs after `create`, for the same sessions and with the same rules
 for errors. Sessions are set up one at a time, and no other request starts until one is done. Sessions that
 you add yourself are left alone.
+With robots rules on, a new session is set up only once robots.txt allows its page. If the proxies come from
+`from_entries` or a function of the run, which choose before the lookup, it's set up before that.
 
 All three crawlers have `run_with_session_setup`, and `run_with_session_setup_and_checkpoints`. `HttpCrawler` and
 `BasicCrawler` also have `run_with_session_setup_and_handler` for a handler that sends requests, and

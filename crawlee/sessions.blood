@@ -591,7 +591,7 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
     }
     set_up(mut made, limits, prepare)?
     if was_usable && made.state() != .Usable {
-        fail RouteError.HandlerFailed { message: "The function of the session pool made a session that can't be used" }
+        fail unusable_session()
     }
     // Only now, so that a function that fails costs no session.
     if replaced is .Some(old) { pool.sessions.retain { session => session.id != old } }
@@ -607,6 +607,10 @@ priv fn set_up(mut session: Session, pool: SessionPoolOptions, prepare: (mut Ses
     if outcome is .Ok(_) { outcome = prepare(mut session).clone() }
     session.is_judged = false
     if outcome is .Err(error) { fail error.clone() }
+}
+
+priv fn unusable_session() -> RouteError {
+    .HandlerFailed { message: "The function of the session pool made a session that can't be used" }
 }
 
 /// For the runs without a function of their own.

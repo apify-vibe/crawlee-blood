@@ -188,19 +188,56 @@ priv struct Reservation {
 }
 
 /// Takes the route of an attempt before the lookup, so that both go out with the same session, proxy and
-/// browser, however long the lookup takes. Nothing else may change the pool until the page is allowed or
-/// `give_back` runs. `None` if the request names a session that isn't there. Its page then fails after the lookup.
-priv fn reserve_route(mut context: Context, options: HttpCrawlerOptions, request: Request) -> Option<Reservation> needs { std.sys.Clock, std.sys.Random } {
+/// browser, however long the lookup takes. Nothing else may change the pool until `keep_route` or `give_back`
+/// runs. A new session hasn't had the setup of the run yet. If the function of the pool fails, so does the
+/// attempt, and nothing is looked up for it. `None` if the request names a session that isn't there. Its page fails
+/// too, but only after the lookup, because one that robots.txt forbids is skipped even then.
+priv fn reserve_route(mut context: Context, options: HttpCrawlerOptions, request: Request) -> Option<Reservation>
+    needs { std.sys.Clock, std.sys.Random }
+    fails { RouteError }
+{
     let sessions = context.sessions.clone()
     let proxies = context.proxies.clone()
     match try route_for(mut context, options, request) {
         .Ok(route) => .Some(Reservation { route, sessions, proxies })
-        .Err(_) => {
+        .Err(error) => {
+            if request.session_id is .None { fail error.clone() }
             context.sessions = sessions
             context.proxies = proxies
             .None
         }
     }
+}
+
+/// For a page that is allowed. Only now a new session runs the setup of the run, so that a page that robots.txt
+/// forbids logs nobody in. A setup that fails leaves no session, but uses up the turn, as in `choose_session`.
+priv fn keep_route(mut context: Context, move reservation: Reservation, prepare: (mut Session) -> Result<(), RouteError>) -> Route
+    needs { std.sys.Clock }
+    fails { RouteError }
+{
+    let Reservation { route, sessions, .. } = move reservation
+    let .Some(used) = route.session else { return route }
+    let id = used.session.id()
+    if position_of(sessions, id) < sessions.sessions.len() { return route }
+    let i = position_of(context.sessions, id)
+    let session = context.sessions.sessions[i].clone()
+    // The setup comes before the first use, and the lookup took time.
+    session.usage_count -= 1
+    session.wall_secs = unix_secs()
+    let was_usable = session.state() == .Usable
+    let outcome = prepare(mut session).clone()
+    session.is_judged = false
+    if outcome is .Ok(_) && was_usable && session.state() != .Usable { outcome = .Err(unusable_session()) }
+    if outcome is .Err(error) {
+        // The next attempt draws another session.
+        let source = context.sessions.source
+        context.sessions = sessions
+        context.sessions.source = source
+        fail error.clone()
+    }
+    session.usage_count += 1
+    context.sessions.sessions[i] = session.clone()
+    Route { session: .Some(SessionUse { session }), proxy: route.proxy.clone() }
 }
 
 /// For a page that doesn't go out. It uses up neither a session nor a turn.

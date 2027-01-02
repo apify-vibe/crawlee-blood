@@ -141,6 +141,61 @@ test "a session logs in before its first page, in every kind of run" {
 }
 
 @timeout(ms: 30000)
+test "a new session logs in after robots.txt allows its page, and only once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for mode in [SetupRun.Fixed(1), .Fixed(3), .Autoscaled] {
+            let options = member_options(1)
+            options.respect_robots_txt = true
+            let denied = crawlee.Context.new()
+            let (skipped, looked) = visit_members(options, mut denied, ["/hidden"], mode)?
+            assert skipped == crawlee.CrawlStats { requests_skipped: 1 } && [place_of(request) for request in looked] == ["/robots.txt"]
+            let context = crawlee.Context.new()
+            let (stats, requests) = visit_members(options, mut context, ["/a", "/hidden", "/b"], mode)?
+            assert stats == crawlee.CrawlStats { requests_finished: 2, requests_skipped: 1 }
+            // `log_in` has the same options, so each login looks at robots.txt for itself.
+            assert [place_of(request) for request in requests[0..4]] == ["/robots.txt", "/robots.txt", "/login", "/welcome"]
+            assert [member_of(request) for request in requests] == ["", "", "", "1", "1", "1"]
+            // The setup doesn't count as a use.
+            let single = options.clone()
+            single.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 1, max_usage_count: 1 })
+            let once = crawlee.Context.new()
+            let (used_once, seen) = visit_members(single, mut once, ["/a"], mode)?
+            assert used_once == crawlee.CrawlStats { requests_finished: 1 } && [place_of(request) for request in seen] == ["/robots.txt", "/robots.txt", "/login", "/welcome", "/a"]
+            // A failed login costs the session. The next attempt gets another one.
+            let again = options.clone()
+            again.max_request_retries = 1
+            let retried = crawlee.Context.new()
+            let (second, asked) = visit_members(again, mut retried, ["/a"], mode, 1)?
+            assert second == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+            assert [place_of(request) for request in asked] == ["/robots.txt", "/robots.txt", "/login", "/robots.txt", "/login", "/welcome", "/a"]
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "robots.txt, the login and the page go through the same proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for width in [1u64, 3] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let options = member_options(1)
+            let proxies = local_proxies(["http://$user:secret@127.0.0.1:$port" for user in ["one", "two"]])?
+            proxies.allow_private_ips = true
+            options.proxies = .Some(proxies)
+            options.respect_robots_txt = true
+            let context = crawlee.Context.new()
+            let _ = context.add_requests(pages(["http://shop.example/hidden", "http://shop.example/a"]))
+            let (stats, requests) = crawl_by_proxy(listener, port, options, mut context, width)?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+            assert [place_of(request) for request in requests] == ["/robots.txt", "/robots.txt", "/login", "/welcome", "/a"]
+            let owner = field(requests[0], "proxy-authorization")
+            for request in requests { assert !owner.is_empty() && field(request, "proxy-authorization") == owner }
+        }
+    }
+}
+
+@timeout(ms: 30000)
 test "a session whose login fails ends the attempt by its error, and no page goes out without one" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
         for mode in [SetupRun.Fixed(1), .Fixed(3), .Autoscaled] {

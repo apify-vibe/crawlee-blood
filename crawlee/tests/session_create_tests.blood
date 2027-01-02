@@ -267,19 +267,20 @@ priv fn crawl_unsent(mut context: Context, options: HttpCrawlerOptions, concurre
 @timeout(ms: 30000)
 test "a stop or a pause from a pool's function costs no request that never went out" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
-        for concurrency in [1u64, 2, 0] {
+        // With robots rules on, robots.txt isn't asked for before the function has made a session. It would fail here.
+        for (concurrency, respect_robots_txt) in [(1u64, false), (2, false), (0, false), (1, true), (4, true), (0, true)] {
             let stop = Context.new()
-            let stats = crawl_unsent(mut stop, HttpCrawlerOptions { client: ON_LOOPBACK, ..made_by(stopped, 5) }, concurrency)
+            let stats = crawl_unsent(mut stop, HttpCrawlerOptions { client: ON_LOOPBACK, respect_robots_txt, max_request_retries: 0, ..made_by(stopped, 5) }, concurrency)
             assert stats == CrawlStats { critical_error: .Some("no logins left") }
             assert stop.requests.pending_count() == 2 && stop.dataset.items.is_empty()
             // The same if the callback stops the crawl after the function failed. Crawlee's mode retries a POST.
             let retry = Context.new()
-            let compat = HttpCrawlerOptions { client: ON_LOOPBACK, crawlee_compat: true, ..made_by(refused_for_now, 5) }
+            let compat = HttpCrawlerOptions { client: ON_LOOPBACK, respect_robots_txt, crawlee_compat: true, ..made_by(refused_for_now, 5) }
             assert crawl_unsent(mut retry, compat, concurrency, true) == CrawlStats { critical_error: .Some("no logins left") }
             assert retry.requests.pending_count() == 2 && retry.dataset.items.is_empty()
             // Without a budget for pauses both fail, and the crawl ends.
             let pause = Context.new()
-            let options = HttpCrawlerOptions { client: ON_LOOPBACK, throttling: ThrottlingOptions { max_rate_limit_retries: .Some(0) }, ..made_by(paused, 5) }
+            let options = HttpCrawlerOptions { client: ON_LOOPBACK, respect_robots_txt, throttling: ThrottlingOptions { max_rate_limit_retries: .Some(0) }, ..made_by(paused, 5) }
             let paused_stats = crawl_unsent(mut pause, options, concurrency)
             assert paused_stats.critical_error is .None && paused_stats.requests_failed + paused_stats.requests_postponed == 2
             assert paused_stats.requests_finished == 0

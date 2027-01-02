@@ -222,12 +222,12 @@ test "in a full pool without a working proxy a new session replaces the least us
     }
 }
 
-test "a function that looks at the session id can give a lookup another proxy than the page" {
+test "without a reserved route the next proxy of a function is asked for without a session" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
         let options = proxied(ProxyConfiguration.from_function(url_from_arguments), 1)
         let context = Context.new()
         let .Some(lookup) = lookup_proxy(context, options, "key") else { assert false; return }
-        // The number is the same, but the lookup comes before the session, so it has no id.
+        // `lookup_proxy` only says whose turn is next. A lookup of robots.txt goes through a reserved route.
         assert lookup.url == "http://any-0.example"
         let attempt = start_attempt(mut context, options, "key")
         let .Some(used) = attempt.session else { assert false; return }
@@ -250,11 +250,10 @@ test "a reserved route is the one that its page would get, and comes back whole 
                         if n % 3 == 2 { request.session_id = .Some(context.sessions.sessions[0].id()) }
                         let uses = [session.usage_count() for session in context.sessions.sessions]
                         let next = context.proxies.next
-                        let denied = reserve_route(mut context, options, request)
+                        let denied = reserve_route(mut context, options, request)?
                         if denied is .Some(taken) { give_back(mut context, taken.clone()) }
                         assert [session.usage_count() for session in context.sessions.sessions] == uses && context.proxies.next == next
-                        let kept = reserve_route(mut context, options, request)
-                        let .Some(page) = kept else {
+                        let .Some(page) = reserve_route(mut context, options, request)? else {
                             // The named session is used up.
                             assert denied is .None && request.session_id is .Some(_) && context.proxies.next == next
                             continue
@@ -271,6 +270,46 @@ test "a reserved route is the one that its page would get, and comes back whole 
             }
         }
         let bare = Context.new()
-        assert reserve_route(mut bare, HttpCrawlerOptions {}, Request.new("http://shop.example/")) is .Some(nothing) && nothing.route.session is .None && nothing.route.proxy is .None
+        let .Some(nothing) = reserve_route(mut bare, HttpCrawlerOptions {}, Request.new("http://shop.example/"))? else { assert false; return }
+        assert nothing.route.session is .None && nothing.route.proxy is .None
+    }
+}
+
+/// Each look at it takes a nanosecond.
+priv layer TickingClock(start: u64): std.sys.Clock {
+    let time: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(start)
+
+    fn now() -> u64 {
+        time.with_mutex { mut at =>
+            at += 1
+            at
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        time.with_mutex { mut at => at += std.num.max(d.ns, 0).to_u64() }
+    }
+}
+
+test "robots rules that get too old during the check still count for the page" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, TickingClock(ROBOTS_TTL_NS), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let options = HttpCrawlerOptions { respect_robots_txt: true, ..proxied(numbered_proxies(2), 5) }
+        options.session_pool = .Some(SessionPoolOptions { max_pool_size: 5, reuse: .UseUntilFailure, max_age_ms: u64.MAX })
+        let context = Context.new()
+        let first = start_attempt(mut context, options, "first")
+        let url = url_of(first)
+        let cache: Map<str, CachedRobots> = Map.new()
+        // The next look is the last one at which these are fresh. A lookup would fail, because nobody knows the host.
+        cache.insert("http://shop.example", CachedRobots { fetched: std.sys.Clock.now() + 2 - ROBOTS_TTL_NS, rules: .Some(RobotsRules {}) })
+        let request = Request.new("http://shop.example/a")
+        let config = hop_options(options)
+        let pacer = new_pacer(0, 1000, ThrottlingOptions {})
+        let attempt = Attempt {}
+        let failures: Map<str, RouteError> = Map.new()
+        assert allow_page_hop(
+            mut context, request, wire_request(request, config)?, options, config, mut cache, mut pacer, mut attempt, mut failures, 0, no_provider, unprepared,
+        )
+        assert attempt.loaded is .None && attempt.proxy is .Some(used) && used.url == url && context.proxies.next == 1
     }
 }

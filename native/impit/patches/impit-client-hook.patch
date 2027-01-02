@@ -1,6 +1,7 @@
 impit has no setting for what BLOOD needs from the reqwest clients inside it, and reqwest has one for all of it.
 With this hook `clients.rs` turns unpacking off, because BLOOD looks at the status first and reads some files in
-another way, and gives HTTP/3 the addresses that BLOOD approved.
+another way, and gives HTTP/3 the addresses that BLOOD approved. `without_proxy_variables` is for the same direct
+clients: impit looks at the variables before it builds them and would leave HTTP/3 off.
 
 --- a/impit/src/impit.rs
 +++ b/impit/src/impit.rs
@@ -21,35 +22,67 @@ another way, and gives HTTP/3 the addresses that BLOOD approved.
 +}
 
  /// Impit is the main struct used to make (impersonated) requests.
-@@ -106,4 +118,5 @@
+@@ -106,4 +118,6 @@
      headers: Option<Vec<(String, String)>>,
      local_address: Option<IpAddr>,
 +    client_hook: Option<ClientHook>,
++    ignores_proxy_variables: bool,
  }
 
-@@ -121,4 +134,5 @@
+@@ -121,4 +135,6 @@
              headers: self.headers.clone(),
              local_address: self.local_address,
 +            client_hook: self.client_hook.clone(),
++            ignores_proxy_variables: self.ignores_proxy_variables,
          }
      }
-@@ -138,4 +152,5 @@
+@@ -138,4 +154,6 @@
              headers: None,
              local_address: None,
 +            client_hook: None,
++            ignores_proxy_variables: false,
          }
      }
-@@ -248,4 +263,9 @@
-     }
-
+@@ -245,14 +263,26 @@
+     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+         self.headers = Some(headers);
++        self
++    }
++
 +    pub fn with_client_hook(mut self, hook: ClientHook) -> Self {
 +        self.client_hook = Some(hook);
+         self
+     }
+
++    /// Never takes a proxy from the environment, so that such a variable doesn't turn HTTP/3 off either.
++    pub fn without_proxy_variables(mut self) -> Self {
++        self.ignores_proxy_variables = true;
 +        self
 +    }
 +
      /// Whether requests go through a proxy: the one set with [`with_proxy`](Self::with_proxy), or one
      /// that `reqwest` reads from the environment for HTTPS URLs.
-@@ -339,4 +359,8 @@
+     fn uses_proxy(&self) -> bool {
+         !self.proxy_url.is_empty()
+-            || ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+-                .iter()
+-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
++            || !self.ignores_proxy_variables
++                && ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
++                    .iter()
++                    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+     }
+
+@@ -324,4 +354,8 @@
+         if config.max_http_version == Version::HTTP_3 {
+             client = client.http3_prior_knowledge();
++        }
++
++        if config.ignores_proxy_variables {
++            client = client.no_proxy();
+         }
+
+@@ -339,4 +373,8 @@
          // Redirects are followed by `Impit::send`, so they can be configured per request.
          client = client.redirect(reqwest::redirect::Policy::none());
 +

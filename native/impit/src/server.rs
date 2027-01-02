@@ -231,7 +231,9 @@ async fn receive(mut response: Response, call: &Call) -> Result<Answer, Failure>
 /// impit keeps the cause of most errors only as text, with the names that rustls, hyper and hyper-util use.
 /// The second value says whether the connection was never made.
 fn classify(error: &ImpitError, way: Way) -> (Fault, bool) {
+    // quinn has only the message of the second one. The server's own reason for closing is in `ConnectionClosed`.
     const CERTIFICATE: &str = "InvalidCertificate";
+    const QUIC_CERTIFICATE: &str = "reason: \"invalid peer certificate: ";
     const TLS: [&str; 7] = [
         "AlertReceived", "PeerIncompatible", "PeerMisbehaved", "InvalidMessage", "InappropriateMessage",
         "InappropriateHandshakeMessage", "DecryptError",
@@ -252,7 +254,7 @@ fn classify(error: &ImpitError, way: Way) -> (Fault, bool) {
         | ImpitError::UrlMissingHostnameError(_)
         | ImpitError::UrlProtocolError(_) => (Fault::Invalid, false),
         ImpitError::ConnectError(detail) | ImpitError::ReqwestError(detail) => {
-            let certificate = detail.find(CERTIFICATE);
+            let certificate = detail.find(CERTIFICATE).or_else(|| detail.find(QUIC_CERTIFICATE));
             let tls = certificate.or_else(|| TLS.iter().filter_map(|name| detail.find(name)).min());
             let is_tls_of_proxy = match way {
                 Way::Direct | Way::Proxy => false,

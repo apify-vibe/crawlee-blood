@@ -248,22 +248,23 @@ impl Clients {
                 // BLOOD unpacks bodies itself. The headers stay those of the browser.
                 let client = client.no_gzip().no_brotli().no_zstd().no_deflate();
                 match &approved {
-                    Some(approved) => client.no_proxy().dns_resolver(approved.clone()),
+                    Some(approved) => client.dns_resolver(approved.clone()),
                     None => client,
                 }
             }
         }));
         let mut headers = self.config.headers.clone();
         // BLOOD follows redirects and keeps the cookies. impit never takes a proxy from the environment: either one
-        // is set here, or the hook turns them off.
+        // is set here, or the client ignores the variables, which would turn HTTP/3 off too.
         let mut builder = Impit::<reqwest::cookie::Jar>::builder()
             .with_redirect(RedirectBehavior::ManualRedirect)
             .with_ignore_tls_errors(self.config.ignore_tls_errors)
             .with_fallback_to_vanilla(self.config.vanilla_fallback)
             .with_client_hook(hook);
-        if let Some(proxy) = proxy {
-            builder = builder.with_proxy(proxy);
-        }
+        builder = match proxy {
+            Some(proxy) => builder.with_proxy(proxy),
+            None => builder.without_proxy_variables(),
+        };
         #[cfg(feature = "http3")]
         if approved.is_some() {
             builder = builder.with_http3();

@@ -44,7 +44,7 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, brows
     .None
 }
 
-/// Whether `check_policy` answers without a request.
+/// Whether the rules of this origin are here and not too old.
 priv fn has_policy(origin: str, cache: Map<str, CachedRobots>) -> bool needs { std.sys.Clock } {
     cache.get_view_str(origin) is .Some(entry) && std.sys.Clock.now() - entry.fetched < ROBOTS_TTL_NS
 }
@@ -53,12 +53,21 @@ priv fn check_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, br
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
+    if has_policy(http.origin(url), cache) { return apply_policy(url, cache) }
+    load_policy(url, config, proxy, browser, mut cache)?
+}
+
+/// For rules that `has_policy` has found.
+priv fn apply_policy(url: http.Url, cache: Map<str, CachedRobots>) -> bool {
+    cache.get_view_str(http.origin(url)) is .Some(entry) && entry.rules is .Some(rules) && robots_allowed(rules, url.target)
+}
+
+priv fn load_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, browser: Option<str>, mut cache: Map<str, CachedRobots>) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
     let origin = http.origin(url)
     let now = std.sys.Clock.now()
-    if cache.get_view_str(origin) is .Some(entry) && now - entry.fetched < ROBOTS_TTL_NS {
-        let .Some(rules) = entry.rules else { return false }
-        return robots_allowed(rules, url.target)
-    }
     let policy = read_policy(origin, config, proxy, browser)?
     let allowed = policy is .Some(rules) && robots_allowed(rules, url.target)
     cache.insert(origin, CachedRobots { fetched: now, rules: policy })
@@ -190,8 +199,19 @@ priv fn allow_page_hop(
             }
         }
     }
+    // Asked only once, because the rules can get too old between two looks at the clock.
+    let is_known = has_policy(origin, cache)
+    let reserved: Option<Reservation> = .None
     // Without a lookup nothing passes between the verdict and the page.
-    let reserved: Option<Reservation> = if hops > 0 || selected || has_policy(origin, cache) { .None } else { reserve_route(mut context, options, request) }
+    if hops == 0 && !selected && !is_known {
+        match try reserve_route(mut context, options, request) {
+            .Ok(taken) => reserved = taken.clone()
+            .Err(error) => {
+                attempt.loaded = .Some(.Err(error.clone()))
+                return false
+            }
+        }
+    }
     let planned = match reserved {
         .Some(taken) => taken.route.clone()
         .None => if hops > 0 || selected {
@@ -206,7 +226,9 @@ priv fn allow_page_hop(
             attempt.reused_robots_error = true
             Result<bool, RouteError>.Err(error)
         }
-        .None => try check_policy(url, config, proxy, impit_browser_of(planned.session), mut cache)
+        .None => if is_known { Result<bool, RouteError>.Ok(apply_policy(url, cache)) } else {
+            try load_policy(url, config, proxy, impit_browser_of(planned.session), mut cache)
+        }
     }
     if hops == 0 && pacer.options.respect_crawl_delay && verdict is .Ok(_) {
         if cache.get_view_str(origin) is .Some(entry) && entry.rules is .Some(rules) {
@@ -215,11 +237,8 @@ priv fn allow_page_hop(
     }
     match verdict {
         .Ok(true) => {
-            if reserved is .Some(_) {
-                attempt.session = planned.session.clone()
-                attempt.proxy = planned.proxy.clone()
-            } else if hops == 0 && !selected {
-                match try route_with(mut context, options, request, provider, prepare) {
+            if hops == 0 && !selected {
+                match if reserved is .Some(taken) { try keep_route(mut context, taken.clone(), prepare) } else { try route_with(mut context, options, request, provider, prepare) } {
                     .Ok(Route { session, proxy: taken }) => {
                         attempt.session = session
                         attempt.proxy = taken

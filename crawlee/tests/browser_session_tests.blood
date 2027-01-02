@@ -823,10 +823,15 @@ test "a browser session logs in before its first page" {
         crawler.disable_chromium_sandbox = true
         crawler.session_pool = pool_with(1)
         let options = HttpCrawlerOptions { client: ON_LOOPBACK, session_pool: pool_with(1) }
-        for together in [false, true] {
-            let context = Context.new()
-            let _ = context.add_requests([Request.new("$site/show"), Request.new("$site/end")])
-            check_browser_login(listener, site, crawler, options, mut context, together)?
+        crawler.robots_client = ON_LOOPBACK
+        for robots in [false, true] {
+            crawler.respect_robots_txt = robots
+            for together in [false, true] {
+                let context = Context.new()
+                if robots { let _ = context.add_requests([Request.new("$site/private")]) }
+                let _ = context.add_requests([Request.new("$site/show"), Request.new("$site/end")])
+                check_browser_login(listener, site, crawler, options, mut context, together)?
+            }
         }
     }
 }
@@ -855,8 +860,12 @@ priv fn check_browser_login(listener: std.os.Fd, site: str, crawler: BrowserCraw
         let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
         let hits = server.join()?
         let _ = stop?
-        assert hits == ["/login", "/home user=ann", "/show user=ann", "/end user=ann"]
-        assert run is .Some(result) && result.stats == CrawlStats { requests_finished: 2 }
+        // A provider is asked before robots.txt, and the login comes with its answer. Otherwise a forbidden page logs nobody in.
+        let places = [hit.clone() for hit in hits if hit != "/robots.txt"]
+        assert places == ["/login", "/home user=ann", "/show user=ann", "/end user=ann"]
+        let robots_at: Option<u64> = hits.find_index { hit => hit == "/robots.txt" }
+        assert robots_at == (if !crawler.respect_robots_txt { Option<u64>.None } else if together { .Some(2) } else { .Some(0) })
+        assert run is .Some(result) && result.stats == CrawlStats { requests_finished: 2, requests_skipped: if crawler.respect_robots_txt { 1 } else { 0 } }
     }
 }
 
