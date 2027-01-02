@@ -37,6 +37,9 @@ pub struct Request {
     /// `enqueue_links_with` and `SitemapRequestLoader` set it to their own strategy.
     @std.Json(omit_empty)
     pub enqueue_strategy: Option<EnqueueStrategy> = .None,
+    /// Queue the request even if its key is known. The queue puts 17 characters and `|` in front of the key, so that
+    /// it is a new one, and then resets this. Works in every handler.
+    pub always_enqueue: bool = false,
 }
 
 priv fn empty_user_data() -> std.json.Value {
@@ -73,17 +76,21 @@ priv fn payload_hash(payload: [u8]) -> str {
 
 priv const ID_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
-/// Puts 17 random characters and `|` in front of the key, so that no other request has the same one and the queue
-/// always takes it. Call it last. Handlers that are stored in a router have no random numbers, and give such a
-/// request a key of their own with `Request.with_key`.
-pub fn Request.always_enqueue(mut request: Request) needs { std.sys.Random } fails { std.sys.IoError } {
-    let random = std.sys.Random.bytes(17) catch { error => fail std.sys.io_of(error.code, "random") }
+/// 17 letters and digits, as in Crawlee for JavaScript.
+priv fn key_id(bytes: [u8]) -> str {
     let id = ""
-    for byte in random {
+    for byte in bytes[0..17] {
         let at = byte.to_u64() % ID_LETTERS.len()
         id.push(ID_LETTERS[at..at + 1])
     }
-    request.unique_key = "$id|${request.unique_key}"
+    id
+}
+
+/// Puts 17 random characters and `|` in front of the key, so that no other request has the same one. This is for a
+/// `RequestList`, which can't make a key for `always_enqueue`. Call it after everything else that changes the key.
+pub fn Request.draw_key(mut request: Request) needs { std.sys.Random } fails { std.sys.IoError } {
+    let random = std.sys.Random.bytes(17) catch { error => fail std.sys.io_of(error.code, "random") }
+    request.unique_key = "${key_id(random)}|${request.unique_key}"
 }
 
 /// What `max_request_retries` is for this request.

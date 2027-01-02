@@ -14,7 +14,7 @@ Every other difference is a parity bug. It stands under [Differences to fix](#di
 
 ## Scenarios
 
-The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 181 scenarios, 161 do the
+The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 182 scenarios, 162 do the
 same as Crawlee for JavaScript, and 20 don't. [parity.md](parity.md) has what each crawler did, also where only
 Crawlee for Python differs.
 
@@ -76,7 +76,7 @@ the 429, handlers that block, and the three extras. BLOOD then does what JavaScr
 | Where data goes | Storages are written to `./storage` unless `persistStorage` is off | Storages stay in memory. `run_with_checkpoints` and `Context.save` write them | Only functions that write files need `std.sys.Fs`, so a crawler without checkpoints can't touch the disk |
 | Parsing HTML | `htmlparser2`, which doesn't follow the HTML standard | Our own parser follows the standard, as browsers do. A `<tr>` in a `<table>` gets a `<tbody>`, and `select` leaves out the content of a `template`. `enqueue_links` follows links in templates, like JavaScript | A selector that works in a browser works here. [Crawlee for Rust][rs] differs in the same way under "Parsing HTML" |
 | The page of a request with `skipNavigation` | Reading `response`, `body` or `$` throws, and the request fails without a retry | `page` has status 0 and is empty | BLOOD has no getters that fail. [Crawlee for Rust][rs] differs in the same place under "`skipNavigation`" |
-| `alwaysEnqueue` in a handler | Works everywhere | `always_enqueue` needs `std.sys.Random`, which a handler stored in a `Router` doesn't have. It uses `Request.with_key` | A BLOOD function names what it uses, and a stored handler is one that uses nothing outside its context. The program knows which key is new |
+| `alwaysEnqueue` in a `RequestList` | The list takes the request and has made its key already | `RequestList` refuses `always_enqueue` and names `request.draw_key()?`, which makes such a key | A `Request` in BLOOD is plain data, and making a random key needs `std.sys.Random`. The queue makes its keys without it, because it sees all others. A list doesn't |
 | The HTTP client | `impit`, which looks like a browser in TLS and HTTP/2 | BLOOD's own client. `crawlee_impit` adds impit | impit is Rust code outside BLOOD, and nobody should need it to build a crawler. [Crawlee for Rust][rs] has the same under "Default HTTP client" |
 | Handlers with I/O | Any stored router function can call `sendRequest` | Stored `Router` functions are pure; handlers that call `send_request` use `run_*_with_handler` or an `HttpHandler` / `BasicHandler` / `BrowserHandler` service layer | BLOOD functions name their services in `needs`, and stored `fn` values carry none. Inline handlers and service layers work across `HttpCrawler`, `BasicCrawler`, and `BrowserCrawler` in every run mode (sequential without `Tasks`, concurrent, autoscaled, and checkpoints) without loosening BLOOD's effect system |
 
@@ -92,6 +92,7 @@ The first five are safe defaults, which JavaScript doesn't have. `crawlee_compat
 | A browser context for each session | `BrowserCrawler` opens each attempt in a context of its own, with the cookies of its session. So a page finds no cookie, `localStorage` or cached file of a page with another session. In JavaScript all pages of a browser share one context, unless `useIncognitoPages` is set. `session_pool: .None` gives BLOOD's pages one tab, which shares everything | A session stands for one visitor. In a shared context the login of one session goes along with the pages of another. The price is that each page loads its files anew |
 | Saved sessions need permission | Checkpoints hold the sessions only with `persist_enabled`. JavaScript writes them to the key-value store | The record has the cookies as plain text, logins too |
 | A name for robots.txt | With `respect_robots_txt` the crawler says `User-Agent: CrawleeBlood` and looks for rules for that name, then for `*`. JavaScript checks the rules for `*` and sends the headers of a browser | A site can allow or block this crawler by name, which RFC 9309 expects |
+| `always_enqueue` with a key of your own | The queue takes the request and puts its characters in front of your key. JavaScript throws if a request has both `uniqueKey` and `alwaysEnqueue` | Every `Request` in BLOOD has its key as a plain field, and nothing says who set it. The result is what both settings ask for: a new request whose key still names yours |
 | `crawlee_compat` | Turns off the defaults that protect a crawl, so that it does what JavaScript does | For a crawler that is ported and has to give the same rows |
 
 ## Differences to fix

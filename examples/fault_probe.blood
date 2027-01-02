@@ -107,6 +107,12 @@ priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Resu
         return .Err(.HandlerFailed { message: "first attempt" })
     }
     context.push_data(page_row(request, context.page))
+    if request.url.contains("/again/") && request.user_data.encode() == "{}" {
+        let again = crawlee.Request.new(request.url)
+        again.always_enqueue = true
+        again.user_data = std.json.Value.parse(r#"{"again":true}"#) ?? .Null
+        let _ = context.add_requests([again])
+    }
     let _ = context.enqueue_links()
     let marked = context.page.document.select("meta[name=handler][content=fail-last]") ?? []
     if (request.url.contains("/fail-last/") || !marked.is_empty()) && request.retry_count == 0 {
@@ -202,7 +208,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             request.no_retry = ask.no_retry
             request.skip_navigation = ask.skip_navigation
             if ask.use_extended_unique_key { request.use_extended_unique_key() }
-            if ask.always_enqueue { request.always_enqueue()? }
+            request.always_enqueue = ask.always_enqueue
             let _ = context.add_requests([request])
         }
         if job.handler_timeout_ms is .Some(limit) {

@@ -72,6 +72,8 @@ async def main(job) -> None:
         await context.push_data(dict(
             event="page", url=request.url, loadedUrl=request.loaded_url, status=context.http_response.status_code,
             title=first_text(context.soup, "title"), end=first_text(context.soup, "#end"), retries=request.retry_count))
+        if "/again/" in request.url and "again" not in request.user_data:
+            await context.add_requests([Request.from_url(request.url, always_enqueue=True, user_data={"again": True})])
         await context.enqueue_links(strategy="same-hostname")
         if "/fail-last/" in request.url and request.retry_count == 0:
             raise RuntimeError("first attempt, after saving")

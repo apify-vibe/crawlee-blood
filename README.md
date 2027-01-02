@@ -569,8 +569,10 @@ order.max_retries = .Some(5)
   costs no retry.
 - `use_extended_unique_key()` puts the method and a hash of the payload into the key, so the queue takes several forms
   for one URL. Call it after setting both.
-- `always_enqueue()` puts a random id in front of the key, so the queue takes the request even if it knows the URL.
-  Handlers in a `Router` have no random numbers. They give such a request a key of its own with `Request.with_key`.
+- With `always_enqueue` the queue takes the request even if it knows the URL. It puts 17 characters in front of the
+  key. This works everywhere, also in handlers and in the `transform` of `enqueue_links_with`. Only a `RequestList`
+  refuses it, because it is filled before there is a queue. Call `request.draw_key()?` for a seed instead, which puts
+  a random id in front of the key.
 - With `skip_navigation` the handler runs without a page. In an `HttpCrawler` `page.status` is 0 and `page.body` and
   `page.document` are empty, in a `BrowserCrawler` the text is empty. The request still gets a session and a proxy and
   is skipped if robots.txt forbids its URL.
@@ -1202,7 +1204,7 @@ when `max_requests` is small. The queue keeps the seeds that still need a turn.
 
 The queue owns every dispatched seed and its retries. In queue-first mode,
 if a retry hook changes a seed's data, that retry goes to the front.
-For repeated URLs, give each request a distinct key with `always_enqueue` or `Request.with_key`.
+For repeated URLs, give each request a distinct key with `Request.draw_key` or `Request.with_key`.
 
 For manual batches, call `job.refill(100)` and `crawler.run(mut job.context)`
 instead. This tops up to 100 waiting seeds before each run. Links

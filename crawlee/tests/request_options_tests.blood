@@ -27,20 +27,134 @@ test "an extended key has the method and the payload, as in Crawlee for JavaScri
     }
 }
 
-test "a request that is always enqueued gets a random key of its own" {
+test "a request draws a random key for a list" {
     provide { std.sys.Random.Live } {
-        let context = Context.new()
+        let list = RequestList.stream()
         for _ in 0..3 {
             let request = Request.new("https://example.org/a")
             request.use_extended_unique_key()
-            request.always_enqueue()?
+            request.draw_key()?
             let parts = request.unique_key.split("|")
-            assert parts.len() == 4 && parts[0].len() == 17 && parts[3] == "https://example.org/a"
-            let id: [u8] = parts[0]
-            for byte in id { assert std.text.is_ascii_alnum(byte) }
-            assert context.add_requests([request.clone()]) == 1
-            assert context.add_requests([request]) == 0
+            assert parts.len() == 4 && is_key_id(parts[0]) && parts[3] == "https://example.org/a"
+            assert list.add(request.clone())?
+            assert !list.add(request)?
         }
+        // The list doesn't know the queue, so it can't promise to add it always.
+        let flagged = Request.new("https://example.org/a")
+        flagged.always_enqueue = true
+        assert (try list.add(flagged.clone())) is .Err(StorageError { .. })
+        assert (try list.add_chunk([Request.new("https://example.org/b"), flagged], "next")) is .Err(StorageError { .. })
+        assert list.pending_count() == 3 && list.cursor() is .None
+    }
+}
+
+priv fn is_key_id(text: str) -> bool {
+    let bytes: [u8] = text
+    for byte in bytes { if !std.text.is_ascii_alnum(byte) { return false } }
+    bytes.len() == 17
+}
+
+priv fn again(url: str) -> Request {
+    let request = Request.new(url)
+    request.always_enqueue = true
+    request
+}
+
+test "the queue always takes a request with always_enqueue, under a key that it doesn't know" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let url = "https://example.org/a"
+        let context = Context.new()
+        assert context.add_requests([Request.new(url), again(url), again(url), Request.new(url)]) == 3
+        assert context.add_requests_forefront([again(url), again(url), Request.new(url)]) == 2
+        assert context.requests.add(again(url)) && context.requests.add_forefront(again(url))
+        let keys: Set<str> = Set.new()
+        for entry in context.requests.entries {
+            assert keys.insert(entry.request.unique_key.clone()) && !entry.request.always_enqueue && entry.request.url == url
+            let parts = entry.request.unique_key.split("|")
+            assert parts.len() == 1 || (parts.len() == 2 && is_key_id(parts[0]) && parts[1] == url)
+        }
+        assert keys.len() == 7
+        // A loaded queue goes on with new keys too, and a request that it knows stays known.
+        context.save("storage")?
+        let loaded = Context.load("storage")?
+        assert loaded.add_requests([again(url), again(url)]) == 2 && loaded.requests.total_count() == 9
+        assert loaded.add_requests([context.requests.entries[1].request.clone()]) == 0
+    }
+}
+
+test "a key for always_enqueue is never one that a list keeps for a waiting seed" {
+    let (start, child) = ("https://example.org/start", "https://example.org/child")
+    // The key that a queue with one request makes.
+    let other = Context.new()
+    assert other.add_requests([Request.new(start), again(child)]) == 2
+    let taken = other.requests.entries[1].request.unique_key.clone()
+    for forefront in [false, true] {
+        let job = RequestManagerTandem.new(RequestList.new([Request.new(start), Request.with_key("https://example.org/seed", taken)])?)
+        assert job.refill(1) == 1
+        // Between two runs, and then as a link that a handler adds at depth one.
+        let added = if forefront { job.context.add_requests_forefront([again(child)]) == 1 } else {
+            add_at_depth(mut job.context.requests, again(child), 1)
+        }
+        assert added && job.context.requests.entries[1].request.url == child
+        assert job.refill(3) == 1 && job.context.requests.total_count() == 3
+        assert job.context.requests.entries[2].request.unique_key == taken
+    }
+}
+
+test "always_enqueue works with a key of your own, which stays at the end" {
+    let context = Context.new()
+    for expected in [1u64, 1, 0] {
+        let request = Request.with_key("https://example.org/a", "mine")
+        request.always_enqueue = expected == 1
+        let _ = context.add_requests([Request.with_key("https://example.org/a", "mine")])
+        assert context.add_requests([request]) == expected
+    }
+    let keys = [entry.request.unique_key.clone() for entry in context.requests.entries]
+    assert keys.len() == 3 && keys[0] == "mine" && keys[1].ends_with("|mine") && keys[2].ends_with("|mine") && keys[1] != keys[2]
+}
+
+priv fn visit_again(request: Request, mut context: Context) -> Result<(), RouteError> {
+    context.push_data(.Str(request.unique_key.clone()))
+    if request.label is .None {
+        let next = again(request.url)
+        next.label = .Some("again")
+        let _ = context.add_requests([next])
+        if request.retry_count == 0 { return .Err(.HandlerFailed { message: "after adding" }) }
+    }
+    .Ok(())
+}
+
+test "a handler in a router adds its own URL again, once for each attempt that counts" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let router = Router.new<Context>()
+        router.add_default_handler(visit_again)
+        router.add_handler("again", visit_again)
+        let context = Context.new()
+        let _ = context.add_requests([Request.new("https://example.org/a")])
+        assert BasicCrawler.new(move router).run(mut context) == CrawlStats { requests_finished: 2, retries: 1 }
+        let keys = [item.as_str() ?? "" for item in context.dataset.get_data()]
+        assert keys.len() == 2 && keys[0] == "https://example.org/a" && keys[1].ends_with("|https://example.org/a")
+    }
+}
+
+priv fn mark_always(request: Request) -> Option<Request> {
+    let next = request.clone()
+    next.always_enqueue = true
+    .Some(next)
+}
+
+test "links are queued again if the transform asks for it" {
+    for forefront in [false, true] {
+        let page = Page { url: "https://example.org/", status: 200, headers: http.ClientHeaders.new(), body: "", document: crawlee.html.parse("<a href='/a'>1</a><a href='/a'>2</a><a href='/b'>3</a>") }
+        let visit = HttpContext {
+            crawl: Context.new(), request_url: page.url.clone(), page
+            sender: Sender { hop: hop_options(HttpCrawlerOptions {}, false), proxy: .None, policies: Map.new() }
+        }
+        let options = EnqueueLinksOptions { transform: .Some(mark_always), forefront }
+        assert visit.enqueue_links_with(options) == 3
+        assert visit.enqueue_links_with(options) == 3
+        assert visit.enqueue_links() == 2 && visit.enqueue_links() == 0
+        assert visit.enqueue_links_with(EnqueueLinksOptions { limit: .Some(1), ..options }) == 1
     }
 }
 

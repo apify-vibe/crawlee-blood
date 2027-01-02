@@ -50,6 +50,9 @@ const crawler = new CheerioCrawler({
             end: firstText($, '#end'),
             retries: request.retryCount,
         });
+        if (request.url.includes('/again/') && !request.userData.again) {
+            await context.addRequests([{ url: request.url, userData: { again: true }, alwaysEnqueue: true }]);
+        }
         if ($) await enqueueLinks({ strategy: 'same-hostname' });
         if (request.url.includes('/fail-last/') && request.retryCount === 0) throw new Error('first attempt, after saving');
         const slowMs = (job.handlerTimeoutMs ?? 0) * 2.5;

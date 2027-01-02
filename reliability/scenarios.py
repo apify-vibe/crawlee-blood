@@ -212,6 +212,7 @@ def main_site(port):
     send("two payloads for one URL", *forms)
     send("two payloads and useExtendedUniqueKey", *(replace(form, options={"useExtendedUniqueKey": True}) for form in forms))
     send("the same request twice and alwaysEnqueue", *[Ask("a", options={"alwaysEnqueue": True})] * 2)
+    add("handler adds its own URL with alwaysEnqueue", {"again/a": html()}, ("again/a",))
     send("skipNavigation", Ask("a", options={"skipNavigation": True}))
 
     add("handler fails first", {"fail-first/a": html()}, ("fail-first/a",))

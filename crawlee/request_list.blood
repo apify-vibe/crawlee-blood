@@ -25,10 +25,19 @@ pub fn RequestList.stream() -> RequestList {
 
 /// Returns false after close or if this key appeared earlier in the stream.
 pub fn RequestList.add(mut list: RequestList, move request: Request) -> bool fails { StorageError } {
-    if list.closed || list.seen.contains(request.unique_key) { return false }
+    if list.closed { return false }
+    check_own_key(request)?
+    if list.seen.contains(request.unique_key) { return false }
     let _ = stored_request(request, 0, .None, "request_list.json")?
     append_seed(mut list, move request)
     true
+}
+
+/// The list can't know what the queue has, and its keys must stay the same after a restart.
+priv fn check_own_key(request: Request) fails { StorageError } {
+    if request.always_enqueue {
+        fail StorageError { path: "request_list.json", reason: "${request.unique_key} has always_enqueue, which needs a queue. Use Request.draw_key" }
+    }
 }
 
 priv fn append_seed(mut list: RequestList, move request: Request) {
@@ -43,6 +52,7 @@ pub fn RequestList.add_chunk(mut list: RequestList, move requests: Vec<Request>,
     // Validate before changing either the list or its cursor.
     let chunk = RequestList.stream()
     for request in move requests {
+        check_own_key(request)?
         if !list.seen.contains(request.unique_key) { let _ = chunk.add(move request)? }
     }
     while chunk.pending.pop_front() is .Some(request) { append_seed(mut list, move request) }

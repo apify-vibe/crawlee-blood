@@ -3275,6 +3275,29 @@
    "gets": "a x2"
   }
  },
+ "handler adds its own URL with alwaysEnqueue": {
+  "blood": {
+   "result": [
+    "again/a 200 \"T\"",
+    "again/a 200 \"T\""
+   ],
+   "gets": "again/a x2"
+  },
+  "python": {
+   "result": [
+    "again/a 200 \"T\"",
+    "again/a 200 \"T\""
+   ],
+   "gets": "again/a x2"
+  },
+  "js": {
+   "result": [
+    "again/a 200 \"T\"",
+    "again/a 200 \"T\""
+   ],
+   "gets": "again/a x2"
+  }
+ },
  "skipNavigation": {
   "blood": {
    "result": [

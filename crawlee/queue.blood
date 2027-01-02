@@ -87,9 +87,12 @@ pub fn RequestQueue.add_forefront(mut queue: RequestQueue, move request: Request
 }
 
 priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64, forefront: bool = false) -> bool {
-    if queue.entry_by_key.contains_str(request.unique_key) { return false }
-    // During a tandem run the list will supply this key at its own position.
-    if queue.handoff is .Some(_) && queue.seeds.contains_str(request.unique_key) { return false }
+    if request.always_enqueue {
+        request.unique_key = own_key(queue, request.unique_key)
+        request.always_enqueue = false
+    }
+    // During a tandem run the list will supply its keys at their own position.
+    if knows_key(queue, request.unique_key) { return false }
     // Keep the reservation through handler rollback. The list releases it on transfer.
     if depth > 0 && queue.seeds.get_cloned_str(request.unique_key) is .Some(seed) {
         return add_at_depth(mut queue, move seed, 0, forefront)
@@ -110,6 +113,23 @@ priv fn add_at_depth(mut queue: RequestQueue, move request: Request, depth: u64,
         queue.pending.push_back(entry)
     }
     true
+}
+
+/// A key that neither the queue nor a list with waiting seeds knows, also between two runs. It comes from the number of
+/// requests, so no random numbers are needed, and a handler that runs again after a rollback gets the same one.
+priv fn own_key(queue: RequestQueue, unique_key: str) -> str {
+    let number = queue.entries.len()
+    while true {
+        let key = "${key_id(std.crypto.sha256("$number|$unique_key"))}|$unique_key"
+        if !queue.entry_by_key.contains_str(key) && !queue.seeds.contains_str(key) { return key }
+        number += 1
+    }
+    unique_key.clone()
+}
+
+/// Whether the queue has this key, or keeps it for a list that will supply it.
+priv fn knows_key(queue: RequestQueue, unique_key: str) -> bool {
+    queue.entry_by_key.contains_str(unique_key) || (queue.handoff is .Some(_) && queue.seeds.contains_str(unique_key))
 }
 
 /// Takes the next request. Finish it with `mark_handled` or `reclaim`. `.None` means that nothing

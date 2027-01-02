@@ -84,11 +84,10 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
                 continue
             }
             .Some(request) => {
-                if context.crawl.requests.entry_by_key.contains_str(request.unique_key) { continue }
-                if context.crawl.requests.handoff is .Some(_) && context.crawl.requests.seeds.contains_str(request.unique_key) {
-                    continue
+                if !request.always_enqueue {
+                    if knows_key(context.crawl.requests, request.unique_key) { continue }
+                    if !batch_seen.insert(request.unique_key.clone()) { continue }
                 }
-                if !batch_seen.insert(request.unique_key.clone()) { continue }
                 if is_full { note_skip(mut context.crawl, move request, .Limit) } else { accepted.push(move request) }
             }
         }
