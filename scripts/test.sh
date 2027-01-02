@@ -5,6 +5,7 @@
 #   scripts/test.sh actor            offline Actor and API integration tests only
 #   scripts/test-actors.sh           separate standalone Actor builds and tests (builds need network)
 #   scripts/test.sh reliability      soak crawls with injected faults, see reliability/README.md
+#   scripts/test.sh platform         offline tests of scripts/platform-browser-pages.sh
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page
 #   scripts/test.sh impit [COMMAND]  build native/impit (needs network) and test crawlee_impit offline
@@ -66,7 +67,7 @@ if [[ ${1:-} == impit || ${1:-} == impit-http3 ]]; then
 fi
 suite=(-e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash scripts/in-container.sh)
 
-if [[ ${1:-test} == test || ${1:-} == actor || ${1:-} == reliability ]]; then
+if [[ ${1:-test} == test || ${1:-} == actor || ${1:-} == reliability || ${1:-} == platform ]]; then
     fixture=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
 fi
 
@@ -97,6 +98,13 @@ if [[ $# == 0 || ${1:-} == reliability ]]; then
         tar -C /tmp -xf -
         exec python /reliability/run.py "$@"
     ' reliability "${@:2}"
+    if [[ $# != 0 ]]; then exit 0; fi
+fi
+
+if [[ $# == 0 || ${1:-} == platform ]]; then
+    echo "== Platform check against a pretend platform"
+    "${run[@]}" -v "$PWD/scripts:/scripts:ro" -v "$PWD/actors/browser-pages:/actors/browser-pages:ro" \
+        --entrypoint python "$fixture" -B /scripts/test_platform_browser_pages.py
     if [[ $# != 0 ]]; then exit 0; fi
 fi
 
