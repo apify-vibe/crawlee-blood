@@ -66,11 +66,12 @@ priv fn assign_proxy(mut session: Session, mut rotation: ProxyRotation, config: 
     provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
 ) fails { RouteError } {
     let info = select_proxy(mut rotation, config, .None, failed, provider)?
-    session.selection_id = config.source_id.clone()
-    remember_selection(mut session, info)
+    remember_selection(mut session, config, info)
 }
 
-priv fn remember_selection(mut session: Session, info: Option<ProxyInfo>) {
+priv fn remember_selection(mut session: Session, config: ProxyConfiguration, info: Option<ProxyInfo>) {
+    session.selection_id = config.source_id.clone()
+    session.allows_private_proxy = config.allow_private_ips
     session.proxy_number = .None
     session.has_selection = true
     session.selected_proxy = info.clone()

@@ -64,18 +64,20 @@ priv fn admit_hop(
     move slot: FetchSlot,
     move wire: http.ClientRequest,
     jobs: std.sync.Channel<FetchJob>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    prepare: (mut Session) -> Result<(), RouteError>,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     if options.respect_robots_txt {
         if !allow_page_hop(
             mut context, slot.request, wire, options, hop_options(options), mut window.policies,
-            mut pacer, mut slot.attempt, mut window.failures, slot.hops, no_provider,
+            mut pacer, mut slot.attempt, mut window.failures, slot.hops, provider, prepare,
         ) {
             if slot.attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals += 1 }
             window.ready.insert(slot.number, move slot)
             return
         }
     } else if slot.hops == 0 {
-        match try route_for(mut context, options, slot.request) {
+        match try route_with(mut context, options, slot.request, provider, prepare) {
             .Ok(Route { session, proxy }) => {
                 slot.attempt.session = session
                 slot.attempt.proxy = proxy
@@ -106,6 +108,7 @@ priv fn reserve_outstanding(mut pacer: Pacer, window: FetchWindow) {
 
 priv fn retire_pages(
     mut window: FetchWindow, mut context: Context, mut pacer: Pacer, mut stats: CrawlStats, crawler: HttpCrawler, stopping: bool,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
 ) -> BatchLoad needs { std.sys.Clock } {
     let requests: Vec<Request> = []
     let timings: Vec<RequestAttempt> = []
@@ -121,8 +124,8 @@ priv fn retire_pages(
     }
     let activity = dispatch_attempts(
         crawler, mut context, mut stats, mut pacer, mut window.policies,
-        requests, timings, move attempts, true, stopping, window.waiting,
-    ) { request, visit => try crawler.router.dispatch(request, mut visit) }
+        requests, timings, move attempts, true, stopping, window.waiting, handler,
+    )
     reserve_outstanding(mut pacer, window)
     window.failures = Map.new()
     activity
@@ -147,12 +150,15 @@ priv fn run_window(
     jobs: std.sync.Channel<FetchJob>,
     results: std.sync.Channel<FetchDone>,
     save: (mut Context, u64, bool) -> bool,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    prepare: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
 ) -> CrawlStats needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs } {
     let options = crawler.options
     let inline_fetch = std.tasks.Tasks.width() == 1
     let pacer = http_pacer(options)
     pacer.limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
-    if resume_sessions(mut context, options.session_pool, options.proxies) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
+    if resume_with(mut context, options.session_pool, options.proxies, provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     let window = FetchWindow {}
     let monitor = ResourceMonitor.new()
@@ -166,7 +172,7 @@ priv fn run_window(
     loop {
         let dispatch = window.ready.contains(window.retired)
         if dispatch {
-            record_batch(mut pending, retire_pages(mut window, mut context, mut pacer, mut stats, crawler, stopping))
+            record_batch(mut pending, retire_pages(mut window, mut context, mut pacer, mut stats, crawler, stopping, handler))
             if stats.critical_error is .Some(_) { stopping = true }
             refill = true
         }
@@ -214,7 +220,7 @@ priv fn run_window(
                 window.next += 1
                 let slot = FetchSlot { number, request, timing }
                 match move try wire_request(slot.request, hop_options(options)) {
-                    .Ok(wire) => admit_hop(mut window, mut context, mut pacer, options, move slot, move wire, jobs)
+                    .Ok(wire) => admit_hop(mut window, mut context, mut pacer, options, move slot, move wire, jobs, provider, prepare)
                     .Err(error) => {
                         slot.attempt.loaded = .Some(.Err(error))
                         window.ready.insert(number, move slot)
@@ -252,7 +258,7 @@ priv fn run_window(
         let FetchDone { slot, redirect } = move reply
         if !stopping && redirect is .Some(wire) {
             slot.hops += 1
-            admit_hop(mut window, mut context, mut pacer, options, move slot, wire.clone(), jobs)
+            admit_hop(mut window, mut context, mut pacer, options, move slot, wire.clone(), jobs, provider, prepare)
         } else {
             if slot.attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals += 1 }
             window.ready.insert(slot.number, move slot)

@@ -155,15 +155,7 @@ pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlSta
 pub fn BasicCrawler.run_timed(crawler: BasicCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Clock, std.sys.Random }
 {
-    crawl_timed(crawler, mut context) { _, _ => true }
-}
-
-priv fn call_router(crawler: BasicCrawler, request: Request, mut context: Context) -> Result<(), RouteError>
-    needs { std.sys.Clock }
-{
-    let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
-    let outcome = try crawler.router.dispatch(request, mut context)
-    end_handler(mut context, call, move outcome, std.sys.Clock.now())
+    crawler.run_timed_with(mut context) { request, inner => try crawler.router.dispatch(request, mut inner) }
 }
 
 /// Crawls queued requests with an inline handler closure that may use `std.sys.Clock`.
@@ -175,17 +167,31 @@ pub fn BasicCrawler.run_timed_with(
 ) -> CrawlStats
     needs { std.sys.Clock, std.sys.Random }
 {
+    crawl_timed(crawler, mut context, unprepared, handle) { _, _ => true }
+}
+
+/// The sequential loop. `save` is `save_if_due`.
+@inline
+priv fn crawl_timed(
+    crawler: BasicCrawler,
+    mut context: Context,
+    prepare: (mut Session) -> Result<(), RouteError>,
+    handle: (Request, mut Context) -> Result<(), RouteError>,
+    save: (mut Context, u64) -> bool,
+) -> CrawlStats
+    needs { std.sys.Clock, std.sys.Random }
+{
     // A handler may enqueue children, but must return before this same queue can be drained.
     if context.store.recording { return CrawlStats {} }
     let stats = CrawlStats {}
     let limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
-    if resume_sessions(mut context, crawler.session_pool, .None) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
+    if resume_with(mut context, crawler.session_pool, .None, no_provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     begin_crawl(mut context, std.sys.Clock.now())
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, crawler.options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let outcome = match begin_session(mut context, crawler.session_pool, request) {
+        let outcome = match begin_session(mut context, crawler.session_pool, request, prepare) {
             .Ok(_) => {
                 let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
                 let returned = handle(request, mut context)
@@ -195,36 +201,6 @@ pub fn BasicCrawler.run_timed_with(
         }
         finish_attempt(
             mut context, mut stats, mut limits, crawler.options.max_request_retries, crawler.on_failure,
-            request, attempt, .None, outcome, std.sys.Clock.now(),
-        )
-        if stats.critical_error is .Some(_) { break }
-    }
-    restore_pending(mut limits, mut context)
-    end_crawl(mut context, std.sys.Clock.now())
-    stats
-}
-
-/// The sequential loop. `save` is `save_if_due`.
-priv fn crawl_timed(crawler: BasicCrawler, mut context: Context, save: (mut Context, u64) -> bool) -> CrawlStats
-    needs { std.sys.Clock, std.sys.Random }
-{
-    // A handler may enqueue children, but must return before this same queue can be drained.
-    if context.store.recording { return CrawlStats {} }
-    let stats = CrawlStats {}
-    let options = crawler.options
-    let limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
-    if resume_sessions(mut context, crawler.session_pool, .None) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
-    begin_crawl(mut context, std.sys.Clock.now())
-    while next_candidate(mut limits, mut context) is .Some(request) {
-        count_dispatch(mut limits, request)
-        prepare_children(mut context, request, options.max_depth)
-        let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let outcome = match begin_session(mut context, crawler.session_pool, request) {
-            .Ok(_) => call_router(crawler, request, mut context)
-            .Err(error) => Result<(), RouteError>.Err(error.clone())
-        }
-        finish_attempt(
-            mut context, mut stats, mut limits, options.max_request_retries, crawler.on_failure,
             request, attempt, .None, outcome, std.sys.Clock.now(),
         )
         if stats.critical_error is .Some(_) { break }

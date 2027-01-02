@@ -1,0 +1,527 @@
+/// Sessions that log in by themselves, against a site on loopback.
+namespace crawlee.tests
+
+/// Each login gets a number of its own as the cookie `sid`, and only a page that brings one is shown. The listener
+/// can also be the proxy for shop.example, a name that nobody else knows. `refusals` logins fail first.
+priv fn serve_members(listener: std.os.Fd, refusals: u64 = 0) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    let logins: u64 = 0
+    loop {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_request(peer)?
+        if request.starts_with("STOP") { return requests }
+        requests.push(request.clone())
+        let path = place_of(request)
+        let reply = if path == "/login" {
+            logins += 1
+            if logins <= refusals { http_reply("503 Service Unavailable", "text/plain", "") } else {
+                "HTTP/1.1 302 Found\r\nSet-Cookie: sid=$logins; Path=/\r\nLocation: /welcome\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+        } else if path == "/robots.txt" { http_reply("200 OK", "text/plain", "User-agent: *\nDisallow: /hidden") }
+        else if member_of(request).is_empty() { http_reply("403 Forbidden", "text/plain", "") }
+        else { http_reply("200 OK", "text/html", "<title>$path</title>") }
+        std.sys.Net.send(peer, reply)?
+    }
+}
+
+/// The path of a request to the site or to a proxy.
+priv fn place_of(request: str) -> str {
+    let words = request.split(" ")
+    if words.len() < 2 { return "" }
+    if words[1].starts_with("/") { words[1].clone() } else { path_of(request) }
+}
+
+priv fn field(request: str, name: str) -> str {
+    for line in request.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].clone()) == name { return line[colon + 1..].trim() }
+    }
+    ""
+}
+
+/// The number of the login whose cookie this request has.
+priv fn member_of(request: str) -> str {
+    for cookie in field(request, "cookie").split("; ") { if cookie.starts_with("sid=") { return cookie[4..].clone() } }
+    ""
+}
+
+/// Logs in, unless the session still has its cookie.
+priv fn log_in(mut session: crawlee.Session, site: str, options: crawlee.HttpCrawlerOptions) -> Result<(), crawlee.RouteError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if session.cookie_header("$site/") is .Some(_) { return .Ok(()) }
+    let login = crawlee.Request.new("$site/login")
+    login.method = "POST"
+    login.payload = .Some("user=ann")
+    match try session.send_request(login, options) {
+        .Ok(page) => if page.status == 200 { .Ok(()) } else { .Err(.Permanent { message: "status ${page.status}" }) }
+        .Err(error) => .Err(error)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SetupRun { Fixed(u64), Handler, Autoscaled }
+
+priv fn member_crawler(options: crawlee.HttpCrawlerOptions) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, options)
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+priv fn member_options(max_pool_size: u64, retries: u64 = 0) -> crawlee.HttpCrawlerOptions {
+    crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 3000, max_request_retries: retries
+        session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size, persist_enabled: true })
+    }
+}
+
+priv fn run_members(options: crawlee.HttpCrawlerOptions, mut context: crawlee.Context, site: str, mode: SetupRun) -> crawlee.CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+{
+    let crawler = member_crawler(options)
+    match mode {
+        .Fixed(width) => crawler.run_with_session_setup(mut context, width) { session => log_in(mut session, site, options) }
+        .Handler => crawler.run_with_session_setup_and_handler(mut context, 2, { session => log_in(mut session, site, options) }) { request, visit =>
+            // The handler's own requests have the login too.
+            let extra = try visit.send_request(crawlee.Request.new("${request.url}/more"))
+            if extra is .Ok(_) { .Ok(()) } else { .Err(.Permanent { message: "no extra page" }) }
+        }
+        .Autoscaled => {
+            let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 3 })
+            crawler.run_autoscaled_with_session_setup(mut context, mut pool) { session => log_in(mut session, site, options) }
+        }
+    }
+}
+
+priv fn visit_members(options: crawlee.HttpCrawlerOptions, mut context: crawlee.Context, paths: [str], mode: SetupRun, refusals: u64 = 0) -> (crawlee.CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let site = "http://127.0.0.1:$port"
+    let _ = context.add_requests(pages(["$site$path" for path in paths]))
+    scope {
+        let server = fork { serve_members(listener, refusals)? }
+        let stats = run_members(options, mut context, site, mode)
+        stop_proxy(port)
+        (stats, server.join()?)
+    }
+}
+
+@timeout(ms: 60000)
+test "a session logs in before its first page, in every kind of run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for mode in [SetupRun.Fixed(1), .Fixed(4), .Handler, .Autoscaled] {
+            for robots in [false, true] {
+                let options = member_options(2)
+                options.respect_robots_txt = robots
+                let context = crawlee.Context.new()
+                let (stats, requests) = visit_members(options, mut context, ["/$i" for i in 0..6], mode)?
+                assert stats == crawlee.CrawlStats { requests_finished: 6 }
+                let logins: u64 = 0
+                for request in requests {
+                    let path = place_of(request)
+                    if path == "/login" {
+                        logins += 1
+                        assert request.starts_with("POST ") && request.ends_with("user=ann") && member_of(request).is_empty()
+                    } else if path != "/robots.txt" {
+                        // No page goes out without a login that came before.
+                        assert (std.num.parse_u64(member_of(request)) ?? 0) >= 1 && (std.num.parse_u64(member_of(request)) ?? 9) <= logins
+                    }
+                }
+                assert logins == 2
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a session whose login fails ends the attempt by its error, and no page goes out without one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for mode in [SetupRun.Fixed(1), .Fixed(3), .Autoscaled] {
+            let context = crawlee.Context.new()
+            // The next attempt gets a new session, which logs in again.
+            let (stats, requests) = visit_members(member_options(1, 1), mut context, ["/a"], mode, 1)?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+            assert [place_of(request) for request in requests] == ["/login", "/login", "/welcome", "/a"]
+            let refused = crawlee.Context.new()
+            let (failed, asked) = visit_members(member_options(1), mut refused, ["/a"], mode, 1)?
+            assert failed == crawlee.CrawlStats { requests_failed: 1 } && [place_of(request) for request in asked] == ["/login"]
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a session logs in through the proxy that its pages get" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for from_entries in [false, true] {
+            for width in [1u64, 3] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+                defer std.sys.Net.close_quiet(move listener)
+                let port = std.sys.Net.local_port(listener)?
+                let urls = ["http://$user:secret@127.0.0.1:$port" for user in ["one", "two"]]
+                let options = member_options(2)
+                let proxies = if from_entries { crawlee.ProxyConfiguration.from_entries([Option<str>.Some(url.clone()) for url in urls])? } else { local_proxies(urls)? }
+                proxies.allow_private_ips = true
+                options.proxies = .Some(proxies)
+                let context = crawlee.Context.new()
+                let _ = context.add_requests(pages(["http://shop.example/$i" for i in 0..4]))
+                let (stats, requests) = crawl_by_proxy(listener, port, options, mut context, width)?
+                assert stats == crawlee.CrawlStats { requests_finished: 4 }
+                // Which proxy login asked for which sid. They never mix.
+                let owners: Vec<str> = []
+                for request in requests {
+                    let owner = field(request, "proxy-authorization")
+                    assert !owner.is_empty() && request.contains(" http://shop.example/")
+                    if place_of(request) == "/login" { owners.push(owner) } else {
+                        assert owners[(std.num.parse_u64(member_of(request)) ?? 0) - 1] == owner
+                    }
+                }
+                assert owners.len() == 2 && owners[0] != owners[1]
+            }
+        }
+    }
+}
+
+priv fn crawl_by_proxy(listener: std.os.Fd, port: u16, options: crawlee.HttpCrawlerOptions, mut context: crawlee.Context, width: u64) -> (crawlee.CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    scope {
+        let server = fork { serve_members(listener)? }
+        let stats = run_members(options, mut context, "http://shop.example", .Fixed(width))
+        stop_proxy(port)
+        (stats, server.join()?)
+    }
+}
+
+/// Two runs with one checkpoint, then one whose setup refuses the session from it.
+priv fn run_three(options: crawlee.HttpCrawlerOptions, site: str, autoscaled: bool, folder: str) -> Vec<crawlee.CrawlStats>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let saves = crawlee.CheckpointOptions { storage_dir: folder.clone(), interval_ms: 0 }
+    let crawler = member_crawler(options)
+    let all: Vec<crawlee.CrawlStats> = []
+    for path in ["/a", "/b"] {
+        let context = if path == "/a" { crawlee.Context.new() } else { crawlee.Context.load(folder)? }
+        let _ = context.add_requests(pages(["$site$path"]))
+        let stats = if autoscaled {
+            let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2 })
+            crawler.run_autoscaled_with_session_setup_and_checkpoints(mut context, mut pool, saves, { session => log_in(mut session, site, options) })?
+        } else {
+            crawler.run_with_session_setup_and_checkpoints(mut context, saves, 2, { session => log_in(mut session, site, options) })?
+        }
+        all.push(stats)
+    }
+    let broken = crawlee.Context.load(folder)?
+    let _ = broken.add_requests(pages(["$site/c"]))
+    all.push(crawler.run_with_session_setup(mut broken, 1, { _session => .Err(.HandlerFailed { message: "account locked" }) }))
+    all
+}
+
+priv fn three_runs(listener: std.os.Fd, port: u16, autoscaled: bool, folder: str) -> (Option<Vec<crawlee.CrawlStats>>, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    scope {
+        let server = fork { serve_members(listener)? }
+        let ran: Option<Vec<crawlee.CrawlStats>> = try run_three(member_options(1), "http://127.0.0.1:$port", autoscaled, folder)
+        stop_proxy(port)
+        (ran, server.join()?)
+    }
+}
+
+@timeout(ms: 30000)
+test "a session from a checkpoint comes to the setup with its login" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for autoscaled in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let folder = "/tmp/crawlee-setup-${std.sys.Net.local_port(listener)?}"
+            defer { std.sys.Fs.remove_tree(folder) ?? () }
+            let port = std.sys.Net.local_port(listener)?
+            let (ran, requests) = three_runs(listener, port, autoscaled, folder)?
+            let .Some(all) = ran else { assert false; return }
+            assert all[0].requests_finished == 1 && all[1].requests_finished == 1
+            assert all[2].critical_error is .Some(reason) && reason.contains("account locked") && all[2].requests_finished == 0
+            assert [place_of(request) for request in requests] == ["/login", "/welcome", "/a", "/b"]
+        }
+    }
+}
+
+priv fn read_member(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    let cookies = if context.current_session() is .Some(session) { session.cookie_header(request.url) ?? "" } else { "" }
+    context.push_data(std.json.Value.Str(cookies))
+    .Ok(())
+}
+
+priv fn basic_members(listener: std.os.Fd, port: u16, with_handler: bool) -> (crawlee.CrawlStats, crawlee.Context, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let site = "http://127.0.0.1:$port"
+    let router = crawlee.Router.new<crawlee.Context>()
+    router.add_default_handler(read_member)
+    let crawler = crawlee.BasicCrawler.new(move router)
+    let options = member_options(1)
+    crawler.session_pool = options.session_pool
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["$site/a", "$site/b"]))
+    scope {
+        let server = fork { serve_members(listener)? }
+        let stats = if with_handler {
+            crawler.run_with_session_setup_and_handler(mut context, { session => log_in(mut session, site, options) }) { request, inner => read_member(request, mut inner) }
+        } else {
+            crawler.run_with_session_setup(mut context) { session => log_in(mut session, site, options) }
+        }
+        stop_proxy(port)
+        (stats, context, server.join()?)
+    }
+}
+
+@timeout(ms: 20000)
+test "sessions of a BasicCrawler log in too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for with_handler in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let (stats, context, requests) = basic_members(listener, std.sys.Net.local_port(listener)?, with_handler)?
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert [item.as_str() ?? "" for item in context.dataset.get_data()] == ["sid=1", "sid=1"]
+            assert [place_of(request) for request in requests] == ["/login", "/welcome"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a session without its proxy sends nothing, and a refusal retires it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = member_options(1)
+        let proxied = crawlee.HttpCrawlerOptions { proxies: .Some(local_proxies(["http://127.0.0.1:1"])?), ..options.clone() }
+        let own = crawlee.Session.new("own")?
+        let other = crawlee.Session.new("other")?
+        scope {
+            let server = fork { serve_members(listener)? }
+            let refused = try own.send_request(crawlee.Request.new("http://127.0.0.1:$port/a"), options)
+            assert refused is .Err(.HandlerFailed(_)) && own.state() == .Retired
+            let kept = try other.send_request(crawlee.Request.new("http://127.0.0.1:$port/b"), proxied)
+            assert kept is .Err(.Permanent { message }) && message.contains("no proxy yet") && other.state() == .Usable
+            stop_proxy(port)
+            assert [place_of(request) for request in server.join()?] == ["/a"]
+        }
+    }
+}
+
+/// Saves a session that the program added and no request has used. Then a run takes it from the checkpoint.
+priv fn run_added(listener: std.os.Fd, port: u16, proxies: crawlee.ProxyConfiguration, site: str, folder: str) -> (crawlee.CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError, crawlee.SessionError }
+{
+    let options = member_options(1)
+    let first = crawlee.Context.new()
+    first.add_session(crawlee.Session.new("own")?)?
+    let saved = member_crawler(options).run_with_checkpoints(mut first, crawlee.CheckpointOptions { storage_dir: folder.clone() })?
+    assert saved == crawlee.CrawlStats {}
+    let context = crawlee.Context.load(folder)?
+    for path in ["/a", "/b"] {
+        let request = crawlee.Request.new("$site$path")
+        request.session_id = .Some("own")
+        let _ = context.add_requests([request])
+    }
+    options.proxies = .Some(proxies.clone())
+    scope {
+        let server = fork { serve_members(listener)? }
+        let stats = run_members(options, mut context, site, .Fixed(1))
+        stop_proxy(port)
+        (stats, server.join()?)
+    }
+}
+
+@timeout(ms: 60000)
+test "a session that was added but never used logs in after a restart through the proxy of its pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for kind in ["list", "entries", "direct"] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let urls = ["http://$user:secret@127.0.0.1:$port" for user in ["one", "two"]]
+            let proxies = match kind {
+                "list" => local_proxies(urls)?
+                "entries" => crawlee.ProxyConfiguration.from_entries([Option<str>.Some(url.clone()) for url in urls])?
+                _ => crawlee.ProxyConfiguration.from_entries([.None, .Some(urls[0].clone())])?
+            }
+            proxies.allow_private_ips = true
+            let folder = "/tmp/crawlee-added-$port"
+            defer { std.sys.Fs.remove_tree(folder) ?? () }
+            let is_direct = kind == "direct"
+            let site = if is_direct { "http://127.0.0.1:$port" } else { "http://shop.example" }
+            let (stats, requests) = run_added(listener, port, proxies, site, folder)?
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert [place_of(request) for request in requests] == ["/login", "/welcome", "/a", "/b"]
+            let login = field(requests[0], "proxy-authorization")
+            assert login.is_empty() == is_direct
+            for request in requests { assert field(request, "proxy-authorization") == login }
+        }
+    }
+}
+
+/// A restored session keeps its user and gets the new password.
+priv fn account(old: Option<crawlee.ProxyInfo>, number: u64, port: u16, password: str) -> Result<Option<crawlee.ProxyInfo>, crawlee.InvalidProxy> {
+    let user = if old is .Some(info) { info.username.clone() } else { "user$number" }
+    match try crawlee.ProxyInfo.parse("http://$user:$password@127.0.0.1:$port") {
+        .Ok(info) => .Ok(.Some(info))
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+priv fn enter(mut session: crawlee.Session, options: crawlee.HttpCrawlerOptions) -> Result<(), crawlee.RouteError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    match try session.send_request(crawlee.Request.new("http://shop.example/login"), options) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn visit_more(request: crawlee.Request, mut page: crawlee.HttpContext) -> Result<(), crawlee.RouteError>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    match try page.send_request(crawlee.Request.new("${request.url}/more")) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+
+/// The run with everything: a provider whose password is `password`, a login each time, a handler that sends a
+/// request, and checkpoints.
+priv fn run_all(mut context: crawlee.Context, port: u16, password: str, folder: str, width: u64) -> crawlee.CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError, crawlee.InvalidProxy }
+{
+    // These don't say anything about proxies, but the session knows its own.
+    let plain = member_options(2)
+    let options = plain.clone()
+    let allowed = local_proxies(["http://127.0.0.1:1"])?
+    allowed.allow_private_ips = true
+    options.proxies = .Some(allowed)
+    let crawler = member_crawler(options)
+    let saves = Option<crawlee.CheckpointOptions>.Some(crawlee.CheckpointOptions { storage_dir: folder.clone(), interval_ms: 0 })
+    if width > 0 {
+        return crawler.run_with_callbacks(
+            mut context, width, saves, .Some("accounts"), { old, number => account(old, number, port, password) },
+            { session => enter(mut session, plain) }, { request, page => visit_more(request, mut page) },
+        )?
+    }
+    let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2 })
+    crawler.run_autoscaled_with_callbacks(
+        mut context, mut pool, saves, .Some("accounts"), { old, number => account(old, number, port, password) },
+        { session => enter(mut session, plain) }, { request, page => visit_more(request, mut page) },
+    )?
+}
+
+priv fn run_all_twice(port: u16, folder: str, width: u64) -> Vec<crawlee.CrawlStats>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError, crawlee.InvalidProxy }
+{
+    let first = crawlee.Context.new()
+    let _ = first.add_requests(pages(["http://shop.example/a$i" for i in 0..4]))
+    let before = run_all(mut first, port, "old", folder, width)?
+    let again = crawlee.Context.load(folder)?
+    let _ = again.add_requests(pages(["http://shop.example/b$i" for i in 0..4]))
+    [before, run_all(mut again, port, "new", folder, width)?]
+}
+
+priv fn all_requests(listener: std.os.Fd, port: u16, folder: str, width: u64) -> (Option<Vec<crawlee.CrawlStats>>, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    scope {
+        let server = fork { serve_members(listener)? }
+        let ran: Option<Vec<crawlee.CrawlStats>> = try run_all_twice(port, folder, width)
+        stop_proxy(port)
+        (ran, server.join()?)
+    }
+}
+
+@timeout(ms: 60000)
+test "one run takes a proxy provider, a session setup, a handler with requests and checkpoints together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        // Zero stands for autoscaling.
+        for width in [1u64, 3, 0] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let folder = "/tmp/crawlee-all-$port"
+            defer { std.sys.Fs.remove_tree(folder) ?? () }
+            let (ran, requests) = all_requests(listener, port, folder, width)?
+            assert ran == .Some([crawlee.CrawlStats { requests_finished: 4 }, crawlee.CrawlStats { requests_finished: 4 }])
+            let owners: Vec<str> = []
+            for request in requests {
+                let owner = field(request, "proxy-authorization")
+                let path = place_of(request)
+                assert !owner.is_empty()
+                if path == "/login" { owners.push(owner.clone()) } else {
+                    // The page, the handler's request and the login all had the same proxy login.
+                    assert owners[(std.num.parse_u64(member_of(request)) ?? 0) - 1] == owner
+                }
+            }
+            // Two sessions before the restart and the same two after it, with new passwords.
+            let credentials = [std.enc.base64_str("$user:$password", .Standard) for (user, password) in [("user0", "old"), ("user1", "old"), ("user0", "new"), ("user1", "new")]]
+            assert owners == ["Basic $value" for value in credentials]
+            assert requests.len() == 4 * 2 + 8 * 2
+        }
+    }
+}
+
+priv fn basic_twice(listener: std.os.Fd, port: u16, folder: str) -> (Option<Vec<str>>, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    scope {
+        let server = fork { serve_members(listener)? }
+        let ran: Option<Vec<str>> = try run_basic_twice("http://127.0.0.1:$port", folder)
+        stop_proxy(port)
+        (ran, server.join()?)
+    }
+}
+
+priv fn run_basic_twice(site: str, folder: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, crawlee.StorageError }
+{
+    let options = member_options(1)
+    let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>())
+    crawler.session_pool = options.session_pool
+    let saves = Option<crawlee.CheckpointOptions>.Some(crawlee.CheckpointOptions { storage_dir: folder.clone(), interval_ms: 0 })
+    let rows: Vec<str> = []
+    for path in ["/a", "/b"] {
+        let context = if path == "/a" { crawlee.Context.new() } else { crawlee.Context.load(folder)? }
+        let _ = context.add_requests(pages(["$site$path"]))
+        let stats = crawler.run_with_callbacks(mut context, saves, { session => log_in(mut session, site, options) }, { request, inner => read_member(request, mut inner) })?
+        assert stats == crawlee.CrawlStats { requests_finished: 1 }
+        rows = [item.as_str() ?? "" for item in context.dataset.get_data()]
+    }
+    rows
+}
+
+@timeout(ms: 20000)
+test "a BasicCrawler session keeps its login over a restart of a run with callbacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let folder = "/tmp/crawlee-basic-$port"
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let (rows, requests) = basic_twice(listener, port, folder)?
+        assert rows == .Some(["sid=1", "sid=1"]) && [place_of(request) for request in requests] == ["/login", "/welcome"]
+    }
+}

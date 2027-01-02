@@ -643,3 +643,36 @@ test "impit asks for compressed pages also without a browser" {
         assert header_of(seen.requests[0], "accept-encoding") == "gzip, deflate, br, zstd"
     }
 }
+
+@timeout(ms: 30000)
+test "a login of a session goes through impit with the browser of its pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = options_for(impit, .Some(.Firefox))
+        let crawler = crawler_for(options)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://127.0.0.1:$port/a")])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler.run_with_session_setup(mut context, 1) { session =>
+                match try session.send_request(crawlee.Request.new("http://127.0.0.1:$port/login"), options) {
+                    .Ok(_) => .Ok(())
+                    .Err(error) => .Err(error)
+                }
+            }
+            let stopped = try stop_site(port)
+            let requests = server.join()?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert [request.split(" ")[1].clone() for request in requests] == ["/login", "/home", "/a"]
+            assert header_of(requests[2], "cookie") == "user=ann; step=1"
+            let agent = header_of(requests[0], "user-agent")
+            assert agent.contains("Firefox/")
+            for request in requests { assert header_of(request, "user-agent") == agent }
+        }
+    }
+}

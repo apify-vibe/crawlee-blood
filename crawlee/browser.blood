@@ -105,9 +105,18 @@ pub fn BrowserCrawler.run_with_checkpoints(crawler: BrowserCrawler, mut context:
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, StorageError, CdpError }
 {
+    browse_saved(crawler, mut context, options, no_provider, unprepared)?
+}
+
+priv fn browse_saved(crawler: BrowserCrawler, mut context: Context, options: CheckpointOptions,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, StorageError, CdpError }
+{
     let saver = open_session_saver(mut context, crawler.session_pool, options)?
     if saver.migrated { return BrowserRun { stats: CrawlStats {}, pid: 0 } }
-    let run = run_browser(crawler, mut context, { current, until => save_if_due(mut saver, mut current, until) })?
+    let run = run_browser_with(crawler, mut context, { current, until => save_if_due(mut saver, mut current, until) }, .None, provider, prepare)?
     raise_failure(saver)?
     run
 }
@@ -116,11 +125,11 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (mut Co
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
 {
-    run_browser_with(crawler, mut context, save, worker, no_provider)?
+    run_browser_with(crawler, mut context, save, worker, no_provider, unprepared)?
 }
 
 priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (mut Context, u64) -> bool,
-    worker: Option<std.sys.Command>, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    worker: Option<std.sys.Command>, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> BrowserRun
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
@@ -140,16 +149,16 @@ priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (m
         session_pool: crawler.session_pool, proxies: crawler.proxies.clone()
     }
     // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
-    if resume_with(mut context, config.session_pool, config.proxies, provider) is .Some(reason) {
+    if resume_with(mut context, config.session_pool, config.proxies, provider, prepare) is .Some(reason) {
         return BrowserRun { stats: CrawlStats { critical_error: .Some(reason) }, pid: child.pid() }
     }
-    let stats = crawl_browser(crawler, config, port, mut context, save, worker, provider)
+    let stats = crawl_browser(crawler, config, port, mut context, save, worker, provider, prepare)
     BrowserRun { stats, pid: child.pid() }
 }
 
 /// A 429 pauses the host of the queued URL, including when a redirect led to the refusal.
 priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port: u16, mut context: Context, save: (mut Context, u64) -> bool, worker: Option<std.sys.Command>,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> CrawlStats
     needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
 {
@@ -164,7 +173,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         let session: Option<SessionUse> = .None
         let key = request.unique_key.clone()
         let selected = selects_route(config)
-        let early: Result<Route, RouteError> = if selected { try route_with(mut context, config, request, provider) } else {
+        let early: Result<Route, RouteError> = if selected { try route_with(mut context, config, request, provider, prepare) } else {
             .Ok(Route { proxy: lookup_proxy(context, config, key) })
         }
         policies.proxy_failed = false
@@ -178,7 +187,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         }
         // Same-document navigations need not emit a network event.
         let page: Result<Option<str>, RouteError> = match allowed {
-            .Ok(true) => match if selected { early } else { try route_with(mut context, config, request, provider) } {
+            .Ok(true) => match if selected { early } else { try route_with(mut context, config, request, provider, prepare) } {
                 .Ok(Route { session: taken, proxy }) => {
                     session = taken
                     policies.proxy = proxy

@@ -152,7 +152,7 @@ priv fn run_scoped(
     let active = crawler.clone()
     active.options.proxies = .Some(scoped_config(crawler.options.proxies, source_id, source))
     let limit = std.num.max(1, std.num.min(64, concurrency))
-    drive_with_handler(active, mut context, limit, false, { _, _ => true }, { _, _ => limit }, run) { request, visit =>
+    drive_with_handler(active, mut context, limit, false, { _, _ => true }, { _, _ => limit }, run, unprepared) { request, visit =>
         try active.router.dispatch(request, mut visit)
     }
 }
@@ -190,7 +190,7 @@ pub fn BrowserCrawler.run_with_proxy_source(
 {
     let active = crawler.clone()
     active.proxies = .Some(scoped_config(crawler.proxies, source_id, .Scoped))
-    run_browser_with(active, mut context, { _, _ => true }, .None, run)?
+    run_browser_with(active, mut context, { _, _ => true }, .None, run, unprepared)?
 }
 
 priv fn scoped_config(original: Option<ProxyConfiguration>, source_id: str, source: ProxySource) -> ProxyConfiguration {

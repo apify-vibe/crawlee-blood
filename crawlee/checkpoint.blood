@@ -103,9 +103,18 @@ pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Con
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
+    run_saved(crawler, mut context, options, unprepared, { request, inner => try crawler.router.dispatch(request, mut inner) })?
+}
+
+priv fn run_saved(crawler: BasicCrawler, mut context: Context, options: CheckpointOptions, prepare: (mut Session) -> Result<(), RouteError>,
+    handle: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
     let saver = open_session_saver(mut context, crawler.session_pool, options)?
     if saver.migrated { return CrawlStats {} }
-    let stats = crawl_timed(crawler, mut context) { current, until => save_if_due(mut saver, mut current, until) }
+    let stats = crawl_timed(crawler, mut context, prepare, handle) { current, until => save_if_due(mut saver, mut current, until) }
     raise_failure(saver)?
     stats
 }
@@ -134,6 +143,16 @@ pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut con
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, StorageError }
 {
+    scale_saved(crawler, mut context, mut pool, options, no_provider, unprepared, { request, visit => try crawler.router.dispatch(request, mut visit) })?
+}
+
+priv fn scale_saved(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, options: CheckpointOptions,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    prepare: (mut Session) -> Result<(), RouteError>, handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
     if context.in_transaction() {
         fail StorageError { path: options.storage_dir.clone(), reason: "cannot save while a handler transaction is active" }
     }
@@ -153,7 +172,7 @@ pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut con
     }
     if saver.migrated { return CrawlStats {} }
     pool.desired = target
-    let stats = scale_batches(crawler, mut context, mut pool) { current, until, busy =>
+    let stats = scale_batches(crawler, mut context, mut pool, provider, prepare, handler) { current, until, busy =>
         if busy { !checkpoint_due(saver, current, until) } else { save_if_due(mut saver, mut current, until) }
     }
     raise_failure(saver)?

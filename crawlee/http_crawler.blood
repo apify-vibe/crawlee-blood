@@ -302,7 +302,7 @@ priv fn drive_batches(
 ) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    drive_with_handler(crawler, mut context, initial, measure, save, next_limit, no_provider) { request, visit =>
+    drive_with_handler(crawler, mut context, initial, measure, save, next_limit, no_provider, unprepared) { request, visit =>
         try crawler.router.dispatch(request, mut visit)
     }
 }
@@ -314,7 +314,7 @@ priv fn drive_with_handler(
     measure: bool,
     save: (mut Context, u64) -> bool,
     next_limit: (BatchLoad, mut RequestQueue) -> u64,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
     handler: (Request, mut HttpContext) -> Result<(), RouteError>,
 ) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -325,8 +325,8 @@ priv fn drive_with_handler(
     // and robots need the caller to assign routes before workers start.
     if measure || initial <= 1 || std.tasks.Tasks.width() == 1 || config.respect_robots_txt ||
         config.session_pool is .Some(_) || config.proxies is .Some(_) {
-        return drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler, provider) { ctx, batch, options =>
-            unchecked_pages(mut ctx, batch, options, no_provider)
+        return drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler, provider, prepare) { ctx, batch, options =>
+            unchecked_pages(mut ctx, batch, options, no_provider, unprepared)
         }
     }
     let jobs = std.sync.Channel.new<BatchJob>(initial)
@@ -341,7 +341,7 @@ priv fn drive_with_handler(
                 0u64
             }
         }
-        let stats = drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler, provider) { _ctx, batch, _options =>
+        let stats = drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler, provider, prepare) { _ctx, batch, _options =>
             pooled_pages(batch, hop, jobs, results)
         }
         std.sync.Channel.close(jobs)
@@ -379,7 +379,7 @@ priv fn drive_fixed(
     save: (mut Context, u64) -> bool,
     next_limit: (BatchLoad, mut RequestQueue) -> u64,
     handler: (Request, mut HttpContext) -> Result<(), RouteError>,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
     fetch_batch: (mut Context, [Request], HttpCrawlerOptions) -> Vec<Attempt>,
 ) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -389,7 +389,7 @@ priv fn drive_fixed(
     let limit = initial
     let pacer = http_pacer(config)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
-    if resume_with(mut context, config.session_pool, config.proxies, provider) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
+    if resume_with(mut context, config.session_pool, config.proxies, provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(first) {
@@ -404,9 +404,9 @@ priv fn drive_fixed(
             req_attempts.push(begin_request_attempt(mut context, mut batch[idx], batch_started))
         }
         let attempts = if config.respect_robots_txt {
-            checked_pages(mut context, batch, config, mut policies, mut pacer, provider)
-        } else if selects_route(config) {
-            unchecked_pages(mut context, batch, config, provider)
+            checked_pages(mut context, batch, config, mut policies, mut pacer, provider, prepare)
+        } else if selects_route(config) || config.session_pool is .Some(_) {
+            unchecked_pages(mut context, batch, config, provider, prepare)
         } else {
             fetch_batch(mut context, batch, config)
         }
@@ -603,7 +603,7 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
 }
 
 priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -624,7 +624,7 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
     for i in 0..batch.len() {
         let route = Route {}
         if wires[i] is .Ok(_) {
-            match try route_with(mut context, config, batch[i], provider) {
+            match try route_with(mut context, config, batch[i], provider, prepare) {
                 .Ok(taken) => route = taken.clone()
                 .Err(error) => wires[i] = .Err(error.clone())
             }

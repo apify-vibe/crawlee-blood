@@ -99,7 +99,7 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
 /// re-enter the loop, with the session and proxy of their first hop. A page that is forbidden at once costs no
 /// session use. Each result keeps its original position for dispatch.
 priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>, mut pacer: Pacer,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -119,7 +119,7 @@ priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawl
         let allowed: Vec<(u64, http.ClientRequest)> = []
         for (i, wire) in move pending {
             if allow_page_hop(
-                mut context, batch[i], wire, options, config, mut cache, mut pacer, mut attempts[i], mut failures, hops, provider,
+                mut context, batch[i], wire, options, config, mut cache, mut pacer, mut attempts[i], mut failures, hops, provider, prepare,
             ) { allowed.push((i, wire)) }
         }
         if allowed.is_empty() { break }
@@ -160,7 +160,7 @@ priv fn allow_page_hop(
     mut attempt: Attempt,
     mut failures: Map<str, RouteError>,
     hops: u32,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Ok(url) = try http.parse_url(wire.url) else {
         attempt.loaded = .Some(.Err(.Permanent { message: "Invalid HTTP URL" }))
@@ -173,7 +173,7 @@ priv fn allow_page_hop(
     // A provider can fail or choose direct. Resolve it once, before any network call.
     let selected = selects_route(options)
     if hops == 0 && selected {
-        match try route_with(mut context, options, request, provider) {
+        match try route_with(mut context, options, request, provider, prepare) {
             .Ok(Route { session, proxy }) => {
                 attempt.session = session
                 attempt.proxy = proxy
@@ -202,7 +202,7 @@ priv fn allow_page_hop(
     match verdict {
         .Ok(true) => {
             if hops == 0 && !selected {
-                match try route_with(mut context, options, request, provider) {
+                match try route_with(mut context, options, request, provider, prepare) {
                     .Ok(Route { session, proxy: taken }) => {
                         attempt.session = session
                         attempt.proxy = taken

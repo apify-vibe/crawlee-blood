@@ -628,9 +628,54 @@ let pool = crawlee.SessionPoolOptions { max_pool_size: 20, create: crawlee.creat
 
 It gets each new session before its first request, and each one from a checkpoint with all
 that was saved. It can also call `set_user_data`, `set_limits` and `set_fingerprint`. It
-can't send requests. If it returns an error for a new session, the attempt fails with that
+can't send requests, see below for that. If it returns an error for a new session, the attempt fails with that
 error. For one from a checkpoint the run ends with a `critical_error` before the first request,
 and the saved sessions stay as they were. To drop a session there, call `session.retire()`.
+
+A session can also log in by itself. Pass a function to the run, which may send requests:
+
+```blood
+let options = crawlee.HttpCrawlerOptions { session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 5 }) }
+let crawler = crawlee.HttpCrawler.new(move router, options)
+let stats = crawler.run_with_session_setup(mut context, 4) { session =>
+    // One from a checkpoint may still have its login.
+    if session.cookie_header("https://shop.example/") is .Some(_) { return .Ok(()) }
+    let login = crawlee.Request.new("https://shop.example/login")
+    login.method = "POST"
+    login.headers.insert("Content-Type", "application/x-www-form-urlencoded")
+    login.payload = .Some("user=ann&password=$password")
+    match try session.send_request(login, options) {
+        .Ok(_) => .Ok(())
+        .Err(error) => .Err(error)
+    }
+}
+```
+
+`session.send_request` uses the cookies, the proxy and the browser headers of the session, and impit if the
+options have it. The function runs after `create`, for the same sessions and with the same rules
+for errors. Sessions are set up one at a time, and no other request starts until one is done. Sessions that
+you add yourself are left alone.
+
+All three crawlers have `run_with_session_setup`, and `run_with_session_setup_and_checkpoints`. `HttpCrawler` and
+`BasicCrawler` also have `run_with_session_setup_and_handler` for a handler that sends requests, and
+`HttpCrawler` has `run_autoscaled_with_session_setup`, with and without checkpoints.
+
+To use all of it in one run, call `run_with_callbacks`, or `run_autoscaled_with_callbacks`. It takes a
+function that chooses proxies, as in `run_with_proxy_source`, the session setup, the handler and checkpoints:
+
+```blood
+let saves = crawlee.CheckpointOptions { storage_dir: "storage" }
+let stats = crawler.run_with_callbacks(
+    mut context, 4, .Some(saves), .Some("accounts"),
+    { old, number => choose_proxy(old, number) },
+    { session => log_in(mut session, options) },
+    { request, page => handle(request, mut page) },
+)?
+```
+
+Each session gets its proxy first, so its login and its pages use the same one, also after a restart with
+new credentials. `.None` instead of `"accounts"` takes the proxies of the options. `BasicCrawler` has no proxies, and
+`BrowserCrawler` keeps its own handler, so their `run_with_callbacks` leave those out.
 
 `BasicCrawler` has the same pool, for handlers that fetch pages in their own way:
 

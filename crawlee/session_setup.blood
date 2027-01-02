@@ -1,0 +1,234 @@
+/// Sets up sessions with requests, such as a login, which a function stored in `SessionPoolOptions.create` can't send.
+///
+/// ```blood
+/// let options = crawlee.HttpCrawlerOptions { session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 5 }) }
+/// let crawler = crawlee.HttpCrawler.new(move router, options)
+/// let stats = crawler.run_with_session_setup(mut context, 4) { session =>
+///     let login = crawlee.Request.new("https://shop.example/login")
+///     login.method = "POST"
+///     login.payload = .Some("user=ann&password=...")
+///     match try session.send_request(login, options) {
+///         .Ok(_) => .Ok(())
+///         .Err(error) => .Err(error)
+///     }
+/// }
+/// ```
+///
+/// All of these run like the function without `session_setup` in its name. `set_up` runs for each session that the
+/// pool makes, after `SessionPoolOptions.create`, and for each one from a checkpoint. The session has its proxy
+/// by then. One session is set up at a time, and no other request starts meanwhile. An error means the same as
+/// for `create_session`. Sessions that the program adds itself are left alone.
+namespace crawlee
+
+/// Sends a request as this session: with its cookies and headers, through its proxy and by the rules of `options`,
+/// which should be those of the crawler, apart from the proxies: the session has its own. It follows redirects and keeps all cookies. A status of 401, 403 or 429
+/// retires the session. There are no retries and no pacing. Check the status of the page, because one like 404 is
+/// no error.
+pub fn Session.send_request(mut session: Session, request: Request, options: HttpCrawlerOptions) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let hop = hop_options(options, false)
+    let wire = wire_request(request, hop)?
+    // The session knows its proxy also if a provider of the run chose it, which `options` doesn't show.
+    let proxy: Option<Proxy> = match session.selected_proxy {
+        .Some(info) => .Some(Proxy { url: info.url.clone(), allow_private_ips: session.allows_private_proxy, passes_407: options.crawlee_compat })
+        .None => .None
+    }
+    if proxy is .None && !session.has_selection && options.proxies is .Some(_) {
+        // Going out directly would show the site another address.
+        fail RouteError.Permanent { message: "Session ${session.id} has no proxy yet" }
+    }
+    let sender = Sender { hop, proxy, policies: Map.new() }
+    let used = Option<SessionUse>.Some(SessionUse { session: session.clone() })
+    let result = try send_extra(move wire, mut sender, mut used)
+    if move used is .Some(attempt) {
+        session = attempt.session
+        if attempt.is_blocked || result is .Err(.Session(_)) { session.retire() }
+    }
+    result?
+}
+
+/// Everything together, as in Crawlee for Rust: where the proxies come from, how sessions are set up, what the
+/// handler does and where checkpoints go. All three functions may send requests and wait.
+///
+/// With a `source_id` the crawler asks `proxy` for each new or restored session, see `run_with_proxy_source`. With
+/// `None` it takes the proxies from its options. `set_up` comes after that, so a login uses the proxy of the pages,
+/// also after a restart with new credentials. `handler` takes the place of the router, see `run_with_handler`.
+/// `checkpoints` are those of `run_with_checkpoints`.
+pub fn HttpCrawler.run_with_callbacks(
+    crawler: HttpCrawler, mut context: Context, concurrency: u64, checkpoints: Option<CheckpointOptions>, source_id: Option<str>,
+    proxy: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    set_up: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    let active = prepared_crawler(crawler, source_id)
+    let limit = std.num.max(1, std.num.min(64, concurrency))
+    let .Some(options) = checkpoints else {
+        return drive_with_handler(active, mut context, limit, false, { _, _ => true }, { _, _ => limit }, proxy, set_up, handler)
+    }
+    let saver = open_session_saver(mut context, active.options.session_pool, options)?
+    if saver.migrated { return CrawlStats {} }
+    let stats = drive_with_handler(
+        active, mut context, limit, false, { current, until => save_if_due(mut saver, mut current, until) },
+        { _, _ => limit }, proxy, set_up, handler,
+    )
+    raise_failure(saver)?
+    stats
+}
+
+/// The same with autoscaling.
+pub fn HttpCrawler.run_autoscaled_with_callbacks(
+    crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, checkpoints: Option<CheckpointOptions>, source_id: Option<str>,
+    proxy: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    set_up: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    let active = prepared_crawler(crawler, source_id)
+    if checkpoints is .Some(options) { return scale_saved(active, mut context, mut pool, options, proxy, set_up, handler)? }
+    if context.in_transaction() { return CrawlStats {} }
+    context.requests.autoscaled_target = .Some(pool.desired_concurrency())
+    scale_batches(active, mut context, mut pool, proxy, set_up, handler) { _, _, _ => true }
+}
+
+/// The same for handlers that fetch pages in their own way. This crawler has no proxies.
+pub fn BasicCrawler.run_with_callbacks(
+    crawler: BasicCrawler, mut context: Context, checkpoints: Option<CheckpointOptions>,
+    set_up: (mut Session) -> Result<(), RouteError>,
+    handle: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    let .Some(options) = checkpoints else { return crawl_timed(crawler, mut context, set_up, handle) { _, _ => true } }
+    run_saved(crawler, mut context, options, set_up, handle)?
+}
+
+/// The same for Chromium, whose handler stays the one of the crawler.
+pub fn BrowserCrawler.run_with_callbacks(
+    crawler: BrowserCrawler, mut context: Context, checkpoints: Option<CheckpointOptions>, source_id: Option<str>,
+    proxy: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    set_up: (mut Session) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, StorageError, CdpError }
+{
+    let active = prepared_browser(crawler, source_id)
+    let .Some(options) = checkpoints else {
+        return run_browser_with(active, mut context, { _, _ => true }, .None, proxy, set_up)?
+    }
+    browse_saved(active, mut context, options, proxy, set_up)?
+}
+
+priv fn prepared_crawler(crawler: HttpCrawler, source_id: Option<str> = .None) -> HttpCrawler {
+    let active = crawler.clone()
+    active.options.proxies = proxies_for_setup(crawler.options.proxies, source_id)
+    active
+}
+
+priv fn prepared_browser(crawler: BrowserCrawler, source_id: Option<str> = .None) -> BrowserCrawler {
+    let active = crawler.clone()
+    active.proxies = proxies_for_setup(crawler.proxies, source_id)
+    active
+}
+
+priv fn proxies_for_setup(proxies: Option<ProxyConfiguration>, source_id: Option<str>) -> Option<ProxyConfiguration> {
+    let chosen: Option<ProxyConfiguration> = match source_id {
+        .Some(id) => .Some(scoped_config(proxies, id, .Scoped))
+        .None => proxies.clone()
+    }
+    let .Some(config) = chosen else { return .None }
+    .Some(ProxyConfiguration { is_for_setup: true, ..config })
+}
+
+pub fn HttpCrawler.run_with_session_setup(crawler: HttpCrawler, mut context: Context, concurrency: u64, set_up: (mut Session) -> Result<(), RouteError>) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    crawler.run_with_session_setup_and_handler(mut context, concurrency, set_up, { request, visit => try crawler.router.dispatch(request, mut visit) })
+}
+
+/// See `run_with_handler` too.
+pub fn HttpCrawler.run_with_session_setup_and_handler(
+    crawler: HttpCrawler, mut context: Context, concurrency: u64, set_up: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let limit = std.num.max(1, std.num.min(64, concurrency))
+    drive_with_handler(prepared_crawler(crawler), mut context, limit, false, { _, _ => true }, { _, _ => limit }, no_provider, set_up, handler)
+}
+
+pub fn HttpCrawler.run_with_session_setup_and_checkpoints(
+    crawler: HttpCrawler, mut context: Context, options: CheckpointOptions, concurrency: u64, set_up: (mut Session) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    crawler.run_with_callbacks(mut context, concurrency, .Some(options.clone()), .None, no_provider, set_up, { request, visit => try crawler.router.dispatch(request, mut visit) })?
+}
+
+pub fn HttpCrawler.run_autoscaled_with_session_setup(
+    crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, set_up: (mut Session) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+{
+    if context.in_transaction() { return CrawlStats {} }
+    context.requests.autoscaled_target = .Some(pool.desired_concurrency())
+    scale_batches(prepared_crawler(crawler), mut context, mut pool, no_provider, set_up, { request, visit => try crawler.router.dispatch(request, mut visit) }) { _, _, _ => true }
+}
+
+pub fn HttpCrawler.run_autoscaled_with_session_setup_and_checkpoints(
+    crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, options: CheckpointOptions, set_up: (mut Session) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    scale_saved(prepared_crawler(crawler), mut context, mut pool, options, no_provider, set_up, { request, visit => try crawler.router.dispatch(request, mut visit) })?
+}
+
+pub fn BasicCrawler.run_with_session_setup(crawler: BasicCrawler, mut context: Context, set_up: (mut Session) -> Result<(), RouteError>) -> CrawlStats
+    needs { std.sys.Clock, std.sys.Random }
+{
+    crawler.run_with_session_setup_and_handler(mut context, set_up, { request, inner => try crawler.router.dispatch(request, mut inner) })
+}
+
+/// See `run_timed_with` too.
+pub fn BasicCrawler.run_with_session_setup_and_handler(
+    crawler: BasicCrawler, mut context: Context, set_up: (mut Session) -> Result<(), RouteError>, handle: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Clock, std.sys.Random }
+{
+    crawl_timed(crawler, mut context, set_up, handle) { _, _ => true }
+}
+
+pub fn BasicCrawler.run_with_session_setup_and_checkpoints(
+    crawler: BasicCrawler, mut context: Context, options: CheckpointOptions, set_up: (mut Session) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    run_saved(crawler, mut context, options, set_up, { request, inner => try crawler.router.dispatch(request, mut inner) })?
+}
+
+/// Chromium gets the cookies, but it has its own TLS and headers, unlike `Session.send_request`.
+pub fn BrowserCrawler.run_with_session_setup(crawler: BrowserCrawler, mut context: Context, set_up: (mut Session) -> Result<(), RouteError>) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    run_browser_with(prepared_browser(crawler), mut context, { _, _ => true }, .None, no_provider, set_up)?
+}
+
+pub fn BrowserCrawler.run_with_session_setup_and_checkpoints(
+    crawler: BrowserCrawler, mut context: Context, options: CheckpointOptions, set_up: (mut Session) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, StorageError, CdpError }
+{
+    browse_saved(prepared_browser(crawler), mut context, options, no_provider, set_up)?
+}

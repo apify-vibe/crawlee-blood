@@ -47,7 +47,7 @@ priv fn no_setup() -> CreateSession { CreateSession { run: leave_as_made } }
 
 /// For `SessionPoolOptions.create`. The function gets a session with its id, a fingerprint and the limits of the
 /// pool, and can give it cookies, data, limits or another fingerprint. One from a checkpoint comes with all that
-/// was saved. It can't send requests, so log in before the crawl. If it fails for a new
+/// was saved. It can't send requests, for that use `run_with_session_setup`. If it fails for a new
 /// session, so does the attempt, by the rules for `RouteError`. If it fails for one from a checkpoint, the run ends
 /// with a `critical_error` before the first request. Call `retire` to drop such a session.
 pub fn create_session(run: fn(mut Session) -> Result<(), RouteError>) -> CreateSession {
@@ -110,6 +110,8 @@ pub struct Session {
     priv known_proxy: Option<SavedProxy> = .None
     priv selected_proxy: Option<ProxyInfo> = .None
     priv has_selection: bool = false
+    /// `ProxyConfiguration.allow_private_ips` for `selected_proxy`.
+    priv allows_private_proxy: bool = false
     priv selection_id: str = ""
     /// The age and the Unix time in seconds when the crawler last looked. Handlers have no clock.
     priv age_ns: u64 = 0
@@ -464,16 +466,16 @@ priv fn take_session(mut context: Context, options: HttpCrawlerOptions, unique_k
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
-    take_session_with(mut context, options, unique_key, no_provider)?
+    take_session_with(mut context, options, unique_key, no_provider, unprepared)?
 }
 
-priv fn take_session_with(mut context: Context, options: HttpCrawlerOptions, unique_key: str, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> Option<SessionUse>
+priv fn take_session_with(mut context: Context, options: HttpCrawlerOptions, unique_key: str, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>) -> Option<SessionUse>
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
     let .Some(limits) = options.session_pool else { return .None }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
-    let i = choose_session(mut context.sessions, limits, options.proxies, failed, mut context.proxies, provider)?
+    let i = choose_session(mut context.sessions, limits, options.proxies, failed, mut context.proxies, provider, prepare)?
     .Some(use_session(mut context, options, i, failed, provider)?)
 }
 
@@ -517,10 +519,7 @@ priv fn use_session(mut context: Context, options: HttpCrawlerOptions, i: u64, f
         let id = context.sessions.sessions[i].id()
         context.sessions.sessions[i].proxy_number = .Some(next_number(mut context.proxies, config, .Some(id), failed))
     }
-    if options.proxies is .Some(config) && context.sessions.sessions[i].proxy_number is .Some(number) {
-        let id = context.sessions.sessions[i].id()
-        context.sessions.sessions[i].selected_proxy = try ProxyInfo.parse(proxy_at(config, .Some(id), number).url)
-    }
+    if options.proxies is .Some(config) { show_proxy(mut context.sessions.sessions[i], config) }
     context.sessions.sessions[i].known_proxy = proxy_of(context.sessions.sessions[i], options.proxies)
     context.sessions.sessions[i].usage_count += 1
     SessionUse { session: context.sessions.sessions[i].clone() }
@@ -534,7 +533,7 @@ priv fn proxy_of(session: Session, proxies: Option<ProxyConfiguration>) -> Optio
 
 /// The position of a usable session, by the rule of `reuse`. If all in a full pool have a proxy that failed
 /// for the request, a new one takes the place of the least useful that the pool made itself.
-priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxies: Option<ProxyConfiguration>, failed: Vec<str>, mut rotation: ProxyRotation, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> u64
+priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxies: Option<ProxyConfiguration>, failed: Vec<str>, mut rotation: ProxyRotation, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>) -> u64
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
@@ -583,8 +582,14 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
         wall_secs: unix_secs()
     }
     let was_usable = made.state() == .Usable
-    if proxies is .Some(config) && uses_source(config) { assign_proxy(mut made, mut rotation, config, failed, provider)? }
-    set_up(mut made, limits)?
+    // Before the functions run, because a login has to come from the address that the pages will come from.
+    if proxies is .Some(config) {
+        if uses_source(config) { assign_proxy(mut made, mut rotation, config, failed, provider)? } else {
+            made.proxy_number = .Some(next_number(mut rotation, config, .Some(made.id()), failed))
+            show_proxy(mut made, config)
+        }
+    }
+    set_up(mut made, limits, prepare)?
     if was_usable && made.state() != .Usable {
         fail RouteError.HandlerFailed { message: "The function of the session pool made a session that can't be used" }
     }
@@ -595,12 +600,23 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
     pool.sessions.len() - 1
 }
 
-/// Calls the function of the pool for a session that no attempt has yet.
-priv fn set_up(mut session: Session, pool: SessionPoolOptions) fails { RouteError } {
+/// Calls the function of the pool and then the one of the run, for a session that no attempt has yet.
+priv fn set_up(mut session: Session, pool: SessionPoolOptions, prepare: (mut Session) -> Result<(), RouteError>) fails { RouteError } {
     let run = pool.create.run
     let outcome = run(mut session).clone()
+    if outcome is .Ok(_) { outcome = prepare(mut session).clone() }
     session.is_judged = false
     if outcome is .Err(error) { fail error.clone() }
+}
+
+/// For the runs without a function of their own.
+priv fn unprepared(mut _session: Session) -> Result<(), RouteError> { .Ok(()) }
+
+/// Lets `Session.proxy_info` say which proxy of a list or a function the session has.
+priv fn show_proxy(mut session: Session, config: ProxyConfiguration) {
+    let .Some(number) = session.proxy_number else { return }
+    session.selected_proxy = try ProxyInfo.parse(proxy_at(config, .Some(session.id()), number).url)
+    session.allows_private_proxy = config.allow_private_ips
 }
 
 priv fn next_in_turn(mut pool: SessionPool, positions: Vec<u64>) -> u64 {
@@ -661,10 +677,10 @@ priv fn new_source() -> SessionSource needs { std.sys.Clock, std.sys.Random } {
 }
 
 /// Gives an attempt of a `BasicCrawler` its session.
-priv fn begin_session(mut context: Context, pool: Option<SessionPoolOptions>, request: Request) -> Result<(), RouteError>
+priv fn begin_session(mut context: Context, pool: Option<SessionPoolOptions>, request: Request, prepare: (mut Session) -> Result<(), RouteError>) -> Result<(), RouteError>
     needs { std.sys.Clock, std.sys.Random }
 {
-    match try route_for(mut context, HttpCrawlerOptions { session_pool: pool }, request) {
+    match try route_with(mut context, HttpCrawlerOptions { session_pool: pool }, request, no_provider, prepare) {
         .Ok(Route { session, .. }) => {
             context.attempt_session = return_session(mut context, session)
             .Ok(())

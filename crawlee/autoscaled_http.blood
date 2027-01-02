@@ -24,12 +24,15 @@ pub fn HttpCrawler.run_autoscaled(crawler: HttpCrawler, mut context: Context, mu
 {
     if context.in_transaction() { return CrawlStats {} }
     context.requests.autoscaled_target = .Some(pool.desired_concurrency())
-    scale_batches(crawler, mut context, mut pool) { _, _, _ => true }
+    scale_batches(crawler, mut context, mut pool, no_provider, unprepared, { request, visit => try crawler.router.dispatch(request, mut visit) }) { _, _, _ => true }
 }
 
 /// With outstanding requests, the callback only checks whether admission can continue.
 /// With an empty window it saves if due and reports whether the crawl can continue.
-priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool, save: (mut Context, u64, bool) -> bool) -> CrawlStats
+priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    prepare: (mut Session) -> Result<(), RouteError>, handler: (Request, mut HttpContext) -> Result<(), RouteError>, save: (mut Context, u64, bool) -> bool,
+) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
 {
     let jobs = std.sync.Channel.new<FetchJob>(0)
@@ -39,7 +42,7 @@ priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: Auto
     let width = pool.options.max_concurrency
     let config = hop_options(crawler.options)
     // Inline providers cannot wait for the caller to feed their channel.
-    if std.tasks.Tasks.width() == 1 { return run_window(crawler, mut context, mut pool, jobs, results, save) }
+    if std.tasks.Tasks.width() == 1 { return run_window(crawler, mut context, mut pool, jobs, results, save, provider, prepare, handler) }
     scope {
         let workers = fork {
             let _ = std.tasks.run_workers<u64>(width) { _ =>
@@ -47,7 +50,7 @@ priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: Auto
                 0u64
             }
         }
-        let stats = run_window(crawler, mut context, mut pool, jobs, results, save)
+        let stats = run_window(crawler, mut context, mut pool, jobs, results, save, provider, prepare, handler)
         std.sync.Channel.close(jobs)
         workers.join_ok()
         stats

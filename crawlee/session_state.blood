@@ -381,11 +381,11 @@ priv fn put_cookie(mut session: Session, cookie: SavedCookie, now_secs: i64) {
 priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random }
 {
-    resume_with(mut context, pool, proxies, no_provider)
+    resume_with(mut context, pool, proxies, no_provider, unprepared)
 }
 
 priv fn resume_with(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>,
-    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
     let .Some(limits) = pool else { return .None }
     // A context can be handed to another crawler. Never reuse a direct choice under a new proxy requirement.
@@ -412,7 +412,7 @@ priv fn resume_with(mut context: Context, pool: Option<SessionPoolOptions>, prox
     let proxy_numbers = numbers_by_label(proxies)
     let sessions: Vec<Session> = []
     let next_proxy = context.proxies.next
-    let rotation = ProxyRotation { next: next_proxy }
+    let rotation = ProxyRotation { next: next_proxy, tier_next: context.proxies.tier_next.clone() }
     for old in saved {
         let from_source = proxies is .Some(config) && uses_source(config)
         let proxy_number: Option<u64> = if from_source { .None } else {
@@ -467,28 +467,41 @@ priv fn resume_with(mut context: Context, pool: Option<SessionPoolOptions>, prox
                 match try select_proxy(mut rotation, config, previous, [], provider) {
                     .Ok(info) => {
                         if info is .Some(p) && p.password is .None { continue }
-                        session.selection_id = config.source_id.clone()
-                        remember_selection(mut session, info)
+                        remember_selection(mut session, config, info)
                     }
                     .Err(_) => {
                         context.sessions.saved = saved.clone()
                         return .Some("The proxy source failed to restore a session")
                     }
                 }
-            } else if old.usage_count > 0 { continue }
+            } else if old.usage_count > 0 { continue } else if config.is_for_setup {
+                // No request has used it, but its login has to come from where its pages will.
+                if (try assign_proxy(mut session, mut rotation, config, [], provider)) is .Err(_) {
+                    context.sessions.saved = saved.clone()
+                    return .Some("The proxy source failed to restore a session")
+                }
+            }
         }
         for cookie in old.cookies {
             if cookie.expires_at is .Some(end) && end <= session.wall_secs { continue }
             put_cookie(mut session, cookie, session.wall_secs)
         }
-        if (try set_up(mut session, limits)) is .Err(error) {
+        if !from_source && proxies is .Some(config) {
+            if session.proxy_number is .None && config.is_for_setup {
+                rotation.next = std.num.max(rotation.next, next_proxy)
+                session.proxy_number = .Some(next_number(mut rotation, config, .Some(session.id()), []))
+                session.known_proxy = proxy_of(session, proxies)
+            }
+            show_proxy(mut session, config)
+        }
+        if (try set_up(mut session, limits, prepare)) is .Err(error) {
             let reason = "Session ${old.id} from the checkpoint can't be set up: $error"
             context.sessions.saved = saved.clone()
             context.statistics.error_tracker.add_route_error(.Critical { message: reason.clone() })
             return .Some(reason)
         }
         if session.state() != .Usable { continue }
-        if proxy_number is .Some(number) { next_proxy = std.num.max(next_proxy, number + 1) }
+        if session.proxy_number is .Some(number) { next_proxy = std.num.max(next_proxy, number + 1) }
         session.order = sessions.len() + 1
         sessions.push(session)
     }
@@ -511,6 +524,7 @@ priv fn resume_with(mut context: Context, pool: Option<SessionPoolOptions>, prox
         sessions.sort_by_key { session => session.order }
     }
     context.proxies.next = std.num.max(next_proxy, rotation.next)
+    context.proxies.tier_next = rotation.tier_next.clone()
     context.sessions.source = .Some(source)
     // Sessions that the program added after loading come after those of the checkpoint.
     let added = std.mem.replace(mut context.sessions.sessions, [])

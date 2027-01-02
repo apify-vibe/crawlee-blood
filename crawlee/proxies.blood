@@ -41,6 +41,9 @@ pub struct ProxyConfiguration {
     priv tier_ends: Vec<u64> = []
     priv choose: Option<ProxyFunction> = .None
     priv apify: Option<ApifySessionUrl> = .None
+    /// Whether the run has a setup that can send requests. A restored session that no request has used then gets
+    /// its proxy before that, not with its first page.
+    priv is_for_setup: bool = false
     /// Whether a proxy may have a private address, such as one on this machine. It's refused by
     /// default. `HttpCrawlerOptions.client` has a setting of its own for the pages.
     pub allow_private_ips: bool = false
@@ -132,16 +135,16 @@ priv fn route_for(mut context: Context, options: HttpCrawlerOptions, request: Re
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
-    route_with(mut context, options, request, no_provider)?
+    route_with(mut context, options, request, no_provider, unprepared)?
 }
 
-priv fn route_with(mut context: Context, options: HttpCrawlerOptions, request: Request, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> Route
+priv fn route_with(mut context: Context, options: HttpCrawlerOptions, request: Request, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>) -> Route
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
     let session: Option<SessionUse> = match request.session_id {
         .Some(id) => .Some(take_named_with(mut context, options, id, provider)?)
-        .None => take_session_with(mut context, options, request.unique_key, provider)?
+        .None => take_session_with(mut context, options, request.unique_key, provider, prepare)?
     }
     let proxy = next_proxy(mut context, options, session, request.unique_key, provider)?
     Route { session, proxy }
