@@ -1,0 +1,598 @@
+/// Sandboxed, environment-scrubbed Chromium launcher and CDP page renderer.
+///
+/// Chromium runs with its Linux sandbox enabled (never `--no-sandbox`), with an
+/// explicit minimal environment containing zero `APIFY_*` variables, and with all
+/// network egress forced through the Actor's loopback proxy. Each page runs in a
+/// disposable `BrowserContext` and extracts rendered text and JavaScript-created
+/// links from an isolated V8 world.
+namespace example
+
+priv const DEFAULT_PAGE_TIMEOUT_MS: u64 = 15_000
+priv const SETTLE_CAP_MS: u64 = 1_500
+priv const MAX_RENDERED_TEXT_BYTES: u64 = 1_048_576
+priv const MAX_EXTRACTED_LINKS: u64 = 200
+
+priv const EXTRACT_JS: str = r#"(() => {
+    const links = [];
+    const seen = new Set();
+    for (const el of document.querySelectorAll('a[href]')) {
+        const href = el.href;
+        if (typeof href === 'string' && href.length > 0 && !seen.has(href)) {
+            seen.add(href);
+            links.push(href);
+            if (links.length >= 200) break;
+        }
+    }
+    let pendingRefresh = false;
+    for (const m of document.querySelectorAll('meta[http-equiv]')) {
+        if ((m.getAttribute('http-equiv') || '').trim().toLowerCase() !== 'refresh') continue;
+        const content = (m.getAttribute('content') || '').trim();
+        const match = /^([0-9]+(?:\.[0-9]+)?)\s*;\s*(?:url\s*=\s*)?['"]?([^'"]+)['"]?$/i.exec(content);
+        if (match && Number(match[1]) <= 1 && match[2].trim().length > 0) {
+            pendingRefresh = true;
+            break;
+        }
+    }
+    const text = document.body ? document.body.innerText : '';
+    return JSON.stringify({ url: window.location.href, text, links, pendingRefresh });
+})()"#
+
+priv struct RenderedPage {
+    url: str
+    text: str
+    links: Vec<str>
+}
+
+priv struct PageState {
+    policy: EgressPolicy
+    robots: Map<str, CachedPolicy>
+    frame: str = ""
+    active_loader: str = ""
+    scheduled_nav: bool = false
+    loading_nav: bool = false
+    decision: Result<bool, crawlee.RouteError> = .Ok(true)
+    status: Option<u64> = .None
+    retry_after_ms: Option<u64> = .None
+    in_flight: Set<str> = Set.new()
+    command: i64 = 100
+}
+
+priv fn cdp_field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+priv fn spawn_sandboxed_chromium(profile: str, proxy_port: u16) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("/usr/bin/chromium")
+    cmd.cwd = profile.clone()
+    // Explicit scrubbed environment: zero APIFY_* credentials or parent env vars.
+    cmd.env = .Some([
+        "HOME=$profile",
+        "TMPDIR=$profile",
+        "XDG_CONFIG_HOME=$profile",
+        "XDG_CACHE_HOME=$profile",
+        "PATH=/usr/bin:/bin",
+        "LANG=C.UTF-8",
+    ])
+    cmd.args = [
+        "--headless",
+        "--no-first-run",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-crash-reporter",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--disable-quic",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--disable-gpu",
+        "--no-pings",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--proxy-server=http://127.0.0.1:$proxy_port",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--user-data-dir=$profile",
+        "about:blank",
+    ]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+priv fn wait_devtools_port(profile: str, mut child: std.sys.IoChild) -> u16
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, crawlee.CdpError }
+{
+    let path = "$profile/DevToolsActivePort"
+    for _ in 0..400 {
+        if child.wait_within(25_000_000)? is .Some(_) {
+            fail crawlee.CdpError { message: "Sandboxed Chromium exited before DevTools was ready" }
+        }
+        if !std.sys.Fs.exists(path)? { continue }
+        let contents = std.sys.Fs.read_text(path) ?? ""
+        let bytes: [u8] = contents
+        let stop = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+        if stop == bytes.len() { continue }
+        let port = std.num.parse_u64_radix(contents[0..stop], 10) ?? 0
+        if port > 0 && port <= 65535 { return port.to_u16() }
+        fail crawlee.CdpError { message: "Invalid DevTools port" }
+    }
+    fail crawlee.CdpError { message: "Timed out waiting for Chromium DevTools" }
+}
+
+priv fn devtools_version_ws(port: u16) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { crawlee.CdpError }
+{
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let text = provide { LoopbackLookup, tls.Unaudited, http.ClientFetch(cfg) } {
+        let req = http.ClientRequest.get("http://127.0.0.1:$port/json/version")
+            .with_timeout(http.ClientTimeout { total_ms: 2000 })
+        let resp = http.Client.execute(req) catch {
+            _ => fail crawlee.CdpError { message: "Could not reach Chromium DevTools" }
+        }
+        if resp.status != 200 {
+            fail crawlee.CdpError { message: "DevTools discovery returned HTTP ${resp.status}" }
+        }
+        resp.text() catch {
+            _ => fail crawlee.CdpError { message: "Invalid DevTools discovery response" }
+        }
+    }
+    let version = std.json.Value.parse(text) catch {
+        _ => fail crawlee.CdpError { message: "Malformed DevTools version payload" }
+    }
+    let ws = cdp_field(version, "webSocketDebuggerUrl").as_str() ?? ""
+    if !ws.starts_with("ws://127.0.0.1:$port/devtools/browser/") {
+        fail crawlee.CdpError { message: "Unexpected DevTools browser target" }
+    }
+    ws
+}
+
+priv fn dial_devtools(endpoint: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { crawlee.CdpError }
+{
+    let limit: u64 = 16 * 1024 * 1024
+    let cfg = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 2000,
+        client: http.WsClientConfig { max_frame_bytes: limit, max_message_bytes: limit },
+    }
+    provide { LoopbackLookup } {
+        http.WsConn.connect(endpoint, [], .None, cfg) catch {
+            err => fail crawlee.CdpError { message: "DevTools WebSocket failed: $err" }
+        }
+    }
+}
+
+priv fn encode_cdp(id: i64, method: str, params: str) -> str fails { crawlee.CdpError } {
+    let encoded = jsonrpc.encode_request(jsonrpc.Request {
+        id: jsonrpc.Id.int(id), method: method.clone(), params: .Some(params.clone())
+    }) catch {
+        _ => fail crawlee.CdpError { message: "Invalid parameters for $method" }
+    }
+    let prefix = r#"{"jsonrpc":"2.0","#
+    if !encoded.starts_with(prefix) { fail crawlee.CdpError { message: "Unexpected JSON-RPC envelope" } }
+    let out = "{"
+    out.push(encoded[prefix.len()..])
+    out
+}
+
+priv fn parse_retry_after_header(headers: std.json.Value) -> Option<u64> needs { std.sys.Clock } {
+    let .Object { keys, values } = headers else { return .None }
+    for i in 0..keys.len() {
+        if std.text.ascii_lower_str(keys[i]) != "retry-after" { continue }
+        let .Some(raw) = values[i].as_str() else { return .None }
+        let .Some(ns) = http.parse_retry_after_ns(raw) else { return .None }
+        return .Some(ns / 1_000_000)
+    }
+    .None
+}
+
+priv fn loaded_loader(message: std.json.Value, main_frame: str) -> Option<str> {
+    if cdp_field(message, "method").as_str() != .Some("Page.lifecycleEvent") { return .None }
+    let params = cdp_field(message, "params")
+    if !main_frame.is_empty() && cdp_field(params, "frameId").as_str() != .Some(main_frame.clone()) { return .None }
+    if cdp_field(params, "name").as_str() != .Some("load") { return .None }
+    cdp_field(params, "loaderId").as_str()
+}
+
+/// Enforce URL scheme, private-network policy, and `robots.txt` for every request paused by CDP
+/// (main navigation, HTTP/JS/meta redirects, iframes, and subresources).
+priv fn handle_paused_request(mut socket: http.WsConn, deadline: u64, params: std.json.Value, mut state: PageState)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { crawlee.CdpError }
+{
+    let req = cdp_field(params, "request")
+    let url = cdp_field(req, "url").as_str() ?? ""
+    let kind = cdp_field(params, "resourceType").as_str() ?? ""
+    let frame = cdp_field(params, "frameId").as_str() ?? ""
+    let id = cdp_field(params, "requestId").as_str() ?? ""
+
+    let is_doc = kind == "Document"
+    let decision: Result<bool, crawlee.RouteError> = if !is_doc && (url.starts_with("data:") || url.starts_with("blob:")) {
+        .Ok(true)
+    } else if !url_allowed_by_policy(url, state.policy) {
+        .Err(.Permanent { message: "Blocked disallowed URL" })
+    } else {
+        try check_robots(url, state.policy, mut state.robots, deadline)
+    }
+
+    let reply = std.json.object()
+    reply.push("requestId", std.json.Value.Str(id))
+    let method = "Fetch.continueRequest"
+    if !(decision is .Ok(true)) {
+        if is_doc && frame == state.frame {
+            state.decision = decision.clone()
+        }
+        method = "Fetch.failRequest"
+        reply.push("errorReason", std.json.Value.Str("BlockedByClient"))
+    }
+    state.command += 1
+    let payload = encode_cdp(state.command, method, reply.finish().encode())?
+    socket.send_text(payload, deadline) catch {
+        err => fail crawlee.CdpError { message: "$method send failed: $err" }
+    }
+}
+
+priv fn next_cdp_event(mut socket: http.WsConn, deadline: u64, context_name: str, mut state: PageState, intercept: bool) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { crawlee.CdpError }
+{
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            fail crawlee.CdpError { message: "$context_name timed out" }
+        }
+        let event = socket.next_event(deadline) catch {
+            err => fail crawlee.CdpError { message: "$context_name receive failed: $err" }
+        }
+        let text = match event {
+            .Some(.Message(.Text(data))) => data.clone()
+            .None | .Some(.Closed(_)) => fail crawlee.CdpError { message: "DevTools disconnected during $context_name" }
+            _ => continue
+        }
+        let message = std.json.Value.parse(text) catch {
+            _ => fail crawlee.CdpError { message: "Malformed DevTools message during $context_name" }
+        }
+        let ev_method = cdp_field(message, "method").as_str() ?? ""
+        if intercept && ev_method == "Fetch.requestPaused" {
+            handle_paused_request(mut socket, deadline, cdp_field(message, "params"), mut state)?
+            continue
+        }
+        if intercept && !state.frame.is_empty() {
+            let params = cdp_field(message, "params")
+            let is_main = cdp_field(params, "frameId").as_str() == .Some(state.frame.clone())
+            if is_main && ev_method == "Page.frameScheduledNavigation" {
+                let delay = cdp_field(params, "delay")
+                let immediate = match delay.as_u64() {
+                    .Some(secs) => secs <= 1
+                    .None => match delay.as_f64() {
+                        .Some(secs) => secs <= 1.0
+                        .None => false
+                    }
+                }
+                if immediate { state.scheduled_nav = true }
+            } else if is_main && ev_method == "Page.frameClearedScheduledNavigation" {
+                state.scheduled_nav = false
+            } else if is_main && ev_method == "Page.frameRequestedNavigation" {
+                state.scheduled_nav = true
+            } else if is_main && ev_method == "Page.frameStartedNavigating" {
+                state.loading_nav = true
+                state.scheduled_nav = false
+                if cdp_field(params, "loaderId").as_str() is .Some(loader) && !loader.is_empty() {
+                    state.active_loader = loader
+                }
+            } else if is_main && ev_method == "Page.frameStartedLoading" {
+                state.loading_nav = true
+            } else if is_main && ev_method == "Page.lifecycleEvent" {
+                let ev_name = cdp_field(params, "name").as_str() ?? ""
+                if ev_name == "init" {
+                    if cdp_field(params, "loaderId").as_str() is .Some(loader) {
+                        state.active_loader = loader
+                    }
+                    state.loading_nav = true
+                    state.scheduled_nav = false
+                } else if ev_name == "load" {
+                    if cdp_field(params, "loaderId").as_str() == .Some(state.active_loader.clone()) {
+                        state.loading_nav = false
+                    }
+                }
+            }
+        }
+        if intercept && ev_method == "Network.requestWillBeSent" {
+            let req_id = cdp_field(cdp_field(message, "params"), "requestId").as_str() ?? ""
+            if !req_id.is_empty() { let _ = state.in_flight.insert(req_id) }
+        }
+        if intercept && (ev_method == "Network.loadingFinished" || ev_method == "Network.loadingFailed") {
+            let req_id = cdp_field(cdp_field(message, "params"), "requestId").as_str() ?? ""
+            if !req_id.is_empty() { let _ = state.in_flight.remove(req_id) }
+        }
+        if intercept && ev_method == "Network.responseReceived" {
+            let params = cdp_field(message, "params")
+            if cdp_field(params, "type").as_str() == .Some("Document")
+                && cdp_field(params, "frameId").as_str() == .Some(state.frame.clone()) {
+                let response = cdp_field(params, "response")
+                let status = cdp_field(response, "status").as_u64()
+                if status == .Some(429) {
+                    state.status = status
+                    if parse_retry_after_header(cdp_field(response, "headers")) is .Some(wait) {
+                        state.retry_after_ms = .Some(std.num.max(state.retry_after_ms ?? 0, wait))
+                    }
+                } else if state.status != .Some(429) {
+                    state.status = status
+                }
+            }
+        }
+        break message
+    }
+}
+
+priv fn cdp_send(mut socket: http.WsConn, deadline: u64, id: i64, method: str, params: str, mut state: PageState, intercept: bool) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { crawlee.CdpError }
+{
+    let payload = encode_cdp(id, method, params)?
+    socket.send_text(payload, deadline) catch {
+        err => fail crawlee.CdpError { message: "$method send failed: $err" }
+    }
+    let loaded: Vec<str> = []
+    let result = loop {
+        let reply = next_cdp_event(mut socket, deadline, method, mut state, intercept)?
+        if loaded_loader(reply, state.frame) is .Some(loader) { loaded.push(loader.clone()) }
+        let reply_id = cdp_field(reply, "id").as_i64()
+        if reply_id is .Some(other) && other != id { continue }
+        if (try reply.get("error")) is .Ok(error) {
+            let reason = cdp_field(error, "message").as_str() ?? "protocol error"
+            fail crawlee.CdpError { message: "$method failed: $reason" }
+        }
+        if reply_id is .None { continue }
+        break reply.get("result") catch {
+            _ => fail crawlee.CdpError { message: "Missing result from $method" }
+        }
+    }
+    if method == "Page.navigate" {
+        if cdp_field(result, "errorText").as_str() is .Some(reason) {
+            fail crawlee.CdpError { message: "Navigation failed: $reason" }
+        }
+        if cdp_field(result, "loaderId").as_str() is .Some(loader) {
+            if state.active_loader.is_empty() { state.active_loader = loader }
+            if !(state.decision is .Ok(true)) { return result }
+            if !loaded.contains(state.active_loader) {
+                loop {
+                    let event = next_cdp_event(mut socket, deadline, method, mut state, intercept)?
+                    if !(state.decision is .Ok(true)) { break }
+                    if loaded_loader(event, state.frame) == .Some(state.active_loader.clone()) { break }
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn parse_extracted(raw: str, policy: EgressPolicy) -> RenderedPage fails { crawlee.RouteError } {
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => fail crawlee.RouteError.Permanent { message: "Chromium extraction returned invalid JSON" }
+    }
+    let .Some(final_url) = cdp_field(parsed, "url").as_str() else {
+        fail crawlee.RouteError.Permanent { message: "Chromium extraction missing final URL" }
+    }
+    let .Some(text) = cdp_field(parsed, "text").as_str() else {
+        fail crawlee.RouteError.Permanent { message: "Chromium extraction missing text" }
+    }
+    if !url_allowed_by_policy(final_url, policy) {
+        fail crawlee.RouteError.Permanent { message: "Final URL violated egress policy" }
+    }
+    if text.len() > MAX_RENDERED_TEXT_BYTES {
+        fail crawlee.RouteError.Permanent { message: "Rendered text exceeds 1 MiB limit" }
+    }
+    let links: Vec<str> = []
+    let raw_links = cdp_field(parsed, "links")
+    let count = std.num.min(raw_links.len(), MAX_EXTRACTED_LINKS)
+    for i in 0..count {
+        let entry = raw_links.at(i) ?? std.json.Value.Null
+        if entry.as_str() is .Some(href) {
+            links.push(href.clone())
+        }
+    }
+    RenderedPage { url: final_url, text, links }
+}
+
+/// Render one page in a fresh disposable `BrowserContext` with real JavaScript,
+/// returning `None` if `robots.txt` disallowed the URL or a redirect target.
+priv fn render_page_isolated(
+    devtools_port: u16,
+    target_url: str,
+    policy: EgressPolicy,
+    mut robots: Map<str, CachedPolicy>,
+    page_timeout_ms: u64,
+) -> Option<RenderedPage>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { crawlee.RouteError }
+{
+    // Start the single per-page timeout budget before robots.txt lookup so the
+    // deadline bounds robots.txt, navigation, redirects, subresources, and extraction.
+    let deadline = http.read_deadline(std.sys.Clock.now(), page_timeout_ms)
+    if !check_robots(target_url, policy, mut robots, deadline)? { return .None }
+
+    let state = PageState { policy: policy.clone(), robots: robots.clone() }
+
+    let rendered: Result<RenderedPage, crawlee.RouteError> = provide { tls.Unaudited } {
+        let browser_ws = devtools_version_ws(devtools_port) catch {
+            err => fail crawlee.RouteError.Permanent { message: err.message.clone() }
+        }
+        let browser_sock = dial_devtools(browser_ws) catch {
+            err => fail crawlee.RouteError.Permanent { message: err.message.clone() }
+        }
+        defer browser_sock.close(http.WsClose.normal(), 500)
+
+        let dummy = PageState { policy: policy.clone(), robots: Map.new() }
+        let made = cdp_send(mut browser_sock, deadline, 1, "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#, mut dummy, false) catch {
+            err => fail crawlee.RouteError.Permanent { message: err.message.clone() }
+        }
+        let ctx_id_val = cdp_field(made, "browserContextId")
+        let owner = std.json.object()
+        owner.push("browserContextId", ctx_id_val)
+        let in_ctx = owner.finish().encode()
+        defer {
+            let dispose_deadline = http.read_deadline(std.sys.Clock.now(), 3000)
+            let unused = PageState { policy: policy.clone(), robots: Map.new() }
+            let _ = try cdp_send(mut browser_sock, dispose_deadline, 4, "Target.disposeBrowserContext", in_ctx, mut unused, false)
+        }
+
+        let dl_params = "${in_ctx[0..in_ctx.len() - 1]},\"behavior\":\"deny\"}"
+        let _ = cdp_send(mut browser_sock, deadline, 3, "Browser.setDownloadBehavior", dl_params, mut dummy, false) catch {
+            err => fail crawlee.RouteError.Permanent { message: err.message.clone() }
+        }
+
+        let tab_params = "${in_ctx[0..in_ctx.len() - 1]},\"url\":\"about:blank\"}"
+        let created = cdp_send(mut browser_sock, deadline, 2, "Target.createTarget", tab_params, mut dummy, false) catch {
+            err => fail crawlee.RouteError.Permanent { message: err.message.clone() }
+        }
+        let target_id = cdp_field(created, "targetId").as_str() ?? ""
+        if target_id.is_empty() {
+            fail crawlee.RouteError.Permanent { message: "Chromium did not return a target ID" }
+        }
+
+        let page_res: Result<str, crawlee.CdpError> = try {
+            let page_sock = dial_devtools("ws://127.0.0.1:$devtools_port/devtools/page/$target_id")?
+            defer page_sock.close(http.WsClose.normal(), 500)
+            let _ = cdp_send(mut page_sock, deadline, 1, "Page.enable", "{}", mut state, true)?
+            let _ = cdp_send(mut page_sock, deadline, 2, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, mut state, true)?
+            let tree = cdp_send(mut page_sock, deadline, 3, "Page.getFrameTree", "{}", mut state, true)?
+            state.frame = cdp_field(cdp_field(cdp_field(tree, "frameTree"), "frame"), "id").as_str() ?? ""
+            if state.frame.is_empty() { fail crawlee.CdpError { message: "Missing main frame" } }
+            let _ = cdp_send(mut page_sock, deadline, 4, "Network.enable", "{}", mut state, true)?
+            let ua = std.json.object()
+            ua.push("userAgent", std.json.Value.Str(ROBOTS_AGENT))
+            let _ = cdp_send(mut page_sock, deadline, 5, "Network.setUserAgentOverride", ua.finish().encode(), mut state, true)?
+            let _ = cdp_send(mut page_sock, deadline, 6, "Fetch.enable", r#"{"patterns":[{"requestStage":"Request"}]}"#, mut state, true)?
+            state.active_loader = ""
+            state.scheduled_nav = false
+            state.loading_nav = false
+            let nav = std.json.object()
+            nav.push("url", std.json.Value.Str(target_url.clone()))
+            let _ = cdp_send(mut page_sock, deadline, 7, "Page.navigate", nav.finish().encode(), mut state, true)?
+
+            let final_json = ""
+            let refresh_hops: u64 = 0
+            loop {
+                if state.status == .Some(429) {
+                    fail crawlee.CdpError { message: "Rate limited" }
+                }
+                if !(state.decision is .Ok(true)) {
+                    fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                }
+                while (state.scheduled_nav || state.loading_nav) && state.decision is .Ok(true) && state.status != .Some(429) {
+                    let _ = next_cdp_event(mut page_sock, deadline, "pending navigation", mut state, true)?
+                }
+                if !(state.decision is .Ok(true)) {
+                    fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                }
+                // Wait briefly for in-flight boot fetch() calls started during load, without exceeding page deadline.
+                let settle_until = std.num.min(deadline, http.read_deadline(std.sys.Clock.now(), SETTLE_CAP_MS))
+                while !state.in_flight.is_empty() && !state.scheduled_nav && !state.loading_nav && state.decision is .Ok(true) && std.sys.Clock.now() < settle_until {
+                    if (try next_cdp_event(mut page_sock, settle_until, "settle", mut state, true)) is .Err(_) {
+                        break
+                    }
+                }
+                if !(state.decision is .Ok(true)) {
+                    fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                }
+                if state.scheduled_nav || state.loading_nav { continue }
+
+                // Evaluate in an isolated V8 world so untrusted page scripts cannot spoof JSON/Array/Set.
+                state.command += 1
+                let world_req = std.json.object()
+                world_req.push("frameId", std.json.Value.Str(state.frame.clone()))
+                world_req.push("worldName", std.json.Value.Str("crawlee_extract"))
+                let world = match try cdp_send(mut page_sock, deadline, state.command, "Page.createIsolatedWorld", world_req.finish().encode(), mut state, true) {
+                    .Ok(w) => w
+                    .Err(err) => {
+                        if !(state.decision is .Ok(true)) {
+                            fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                        }
+                        if state.scheduled_nav || state.loading_nav { continue }
+                        fail err
+                    }
+                }
+                if !(state.decision is .Ok(true)) {
+                    fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                }
+                if state.scheduled_nav || state.loading_nav { continue }
+
+                let exec_id = cdp_field(world, "executionContextId").as_i64() ?? 0
+                state.command += 1
+                let eval_req = std.json.object()
+                eval_req.push("contextId", std.json.Value.from_i64(exec_id))
+                eval_req.push("expression", std.json.Value.Str(EXTRACT_JS))
+                eval_req.push("returnByValue", std.json.Value.Bool(true))
+                let eval_reply = match try cdp_send(mut page_sock, deadline, state.command, "Runtime.evaluate", eval_req.finish().encode(), mut state, true) {
+                    .Ok(r) => r
+                    .Err(err) => {
+                        if !(state.decision is .Ok(true)) {
+                            fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                        }
+                        if state.scheduled_nav || state.loading_nav { continue }
+                        fail err
+                    }
+                }
+                if !(state.decision is .Ok(true)) {
+                    fail crawlee.CdpError { message: "Navigation blocked by policy" }
+                }
+                if state.scheduled_nav || state.loading_nav { continue }
+                if (try eval_reply.get("exceptionDetails")) is .Ok(_) {
+                    fail crawlee.CdpError { message: "Page extraction threw an exception" }
+                }
+                let .Some(value) = cdp_field(cdp_field(eval_reply, "result"), "value").as_str() else {
+                    fail crawlee.CdpError { message: "Page extraction did not return a string" }
+                }
+                let pending_refresh = match try std.json.Value.parse(value) {
+                    .Ok(parsed) => cdp_field(parsed, "pendingRefresh").as_bool() ?? false
+                    .Err(_) => false
+                }
+                if pending_refresh && refresh_hops < 5 {
+                    refresh_hops += 1
+                    let prev_loader = state.active_loader.clone()
+                    while state.decision is .Ok(true) && (state.active_loader == prev_loader || state.loading_nav || state.scheduled_nav) {
+                        let _ = next_cdp_event(mut page_sock, deadline, "meta refresh", mut state, true)?
+                    }
+                    continue
+                }
+                final_json = value
+                break
+            }
+            final_json
+        }
+
+        // Propagate cached robots.txt entries back to the caller.
+        robots = state.robots.clone()
+
+        if state.status == .Some(429) {
+            fail crawlee.RouteError.RateLimited {
+                message: "$target_url responded with status 429"
+                retry_after_ms: state.retry_after_ms
+            }
+        }
+        match state.decision {
+            .Ok(false) => return .None
+            .Err(err) => fail err.clone()
+            .Ok(true) => ()
+        }
+        let raw_json = match page_res {
+            .Ok(text) => text
+            .Err(err) => fail crawlee.RouteError.Permanent { message: err.message.clone() }
+        }
+        if state.status is .Some(code) && (code < 200 || code >= 300) {
+            fail crawlee.RouteError.Permanent { message: "$target_url responded with status $code" }
+        }
+        .Ok(parse_extracted(raw_json, policy)?)
+    }
+
+    match move rendered {
+        .Ok(page) => .Some(page)
+        .Err(err) => fail err
+    }
+}

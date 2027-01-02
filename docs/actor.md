@@ -77,22 +77,33 @@ calculation. Keep external URLs, scripts, and HTML out of this example.
 ```
 
 Supply 1 to 10 public HTTPS URLs. `maxRequests` limits the crawl to 1 to 10
-distinct requests across the start URLs and links on the original host.
-`HttpCrawler` checks robots.txt, rejects private destinations on each hop
-and waits at least 500 ms between request starts on a host.
+distinct requests across the start URLs and same-host links discovered from
+the rendered DOM, including links created by JavaScript. The Actor waits at
+least 500 ms between request starts on a host in production and pauses a host
+for its `Retry-After` interval on HTTP 429 (from either a page or
+`robots.txt`), deferring remaining requests for that host if the pause exceeds
+the 30 s rate-limit budget.
 
-`BrowserCrawler` uses Chromium to lay out simplified copies of the pages.
-It saves the final `url` and rendered `text` for each successful request.
-The Actor rejects decoded pages larger than 1 MiB. It saves successful
-rows before reporting failed or postponed requests with a nonzero exit
-code. It also fails if it has no pages to render.
+Chromium runs with its Linux sandbox enabled (never `--no-sandbox`) and an
+explicit minimal environment containing no `APIFY_*` credentials or parent
+environment variables. All browser network egress goes through a local proxy
+that allows only HTTPS (`CONNECT`) to public IP addresses and dials verified
+IPs directly to prevent private-network access and DNS rebinding. CDP request
+interception enforces egress policy and cached RFC 9309 `robots.txt` rules
+across navigations, HTTP, JavaScript and meta-refresh redirects, iframes, and
+subresources.
 
-Chromium runs without its sandbox. It opens only a built-in renderer that
-parses the downloaded HTML in an inert template. The renderer copies text
-and selected structural elements into the document, dropping attributes.
-It skips hidden elements and never runs page scripts or loads external
-resources. Pages that need JavaScript or stylesheets may have missing
-or extra text. Use this experimental example only in an isolated container.
+Each request renders in a disposable `BrowserContext` (downloads denied, no
+shared cookies or storage) and extracts the final `url`, rendered `text`, and
+links from an isolated V8 world. A single per-page timeout (15 s default)
+bounds `robots.txt` lookup, navigation, redirects, subresources, script
+execution, and extraction. The Actor rejects rendered text larger than 1 MiB,
+saves successful rows before reporting failed or postponed requests with a
+nonzero exit code, and fails if no pages were rendered. Offline tests in
+`scripts/test-actors.sh` run with `--network none`, `--read-only`,
+`--cap-drop ALL`, `--security-opt no-new-privileges`, and
+`scripts/chromium-seccomp.json` (Podman's default seccomp profile with only
+`chroot` permitted inside Chromium's nested user namespace).
 
 ### [Queue receipt](../actors/storage/.actor/main.blood)
 

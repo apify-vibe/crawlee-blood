@@ -1,4 +1,28 @@
+/// Standalone Apify Actor that renders external public HTTPS pages in sandboxed
+/// Chromium with their real JavaScript, discovers links created by JavaScript, and
+/// enforces robots.txt, private-network, environment-isolation, and timeout controls.
 namespace example
+
+priv const SAME_HOST_DELAY_MS: u64 = 500
+priv const MAX_RATE_LIMIT_MS: u64 = 30_000
+priv const DEFAULT_RATE_LIMIT_MS: u64 = 2_000
+
+priv struct HostPace {
+    last_start_ns: Option<u64> = .None
+    backoff_until_ns: u64 = 0
+    refused_since_ns: Option<u64> = .None
+    pauses: u64 = 0
+    given_up: bool = false
+}
+
+priv fn host_key_for_url(raw_url: str) -> str {
+    let .Ok(parsed) = try std.url.parse(raw_url) else { return "" }
+    let host = std.text.ascii_lower_str(strip_brackets(parsed.host))
+    while host.ends_with(".") && !host.is_empty() {
+        host = host[0..host.len() - 1].clone()
+    }
+    host
+}
 
 @derive(std.Json)
 priv struct Start {
@@ -12,79 +36,25 @@ priv struct Input {
     max_requests: u64
 }
 
-priv layer LoopbackLookup: http.HostLookup {
-    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
-        if host == "127.0.0.1" { return [host.clone()] }
-        fail http.FetchError.NoAddress { host: host.clone() }
+priv fn effective_page_timeout_ms(local_test: bool) -> u64 needs { std.sys.Env } {
+    if local_test {
+        let raw = std.os.env("APIFY_TEST_PAGE_TIMEOUT_MS") ?? ""
+        let ms = std.num.parse_u64_radix(raw, 10) ?? 0
+        if ms >= 1000 && ms <= 15_000 { return ms }
     }
+    DEFAULT_PAGE_TIMEOUT_MS
 }
 
-// Chromium may have no sandbox in a container. Give it only a fixed document.
-// Parse downloaded bytes in an inert template. Never insert the template or
-// copy a URL, script, style, event handler or other attribute into the page.
-priv const RENDER: str = r#"
-const template = document.createElement('template');
-template.innerHTML = new TextDecoder().decode(Uint8Array.from(atob(snapshot), c => c.charCodeAt(0)));
-const keep = new Set('article aside blockquote br code dd details div dl dt em footer h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section span strong summary table tbody td tfoot th thead tr ul'.split(' '));
-const skip = new Set('head title script style template noscript iframe object embed svg math'.split(' '));
-function render(parent, container) {
-    for (const child of parent.childNodes) {
-        if (child.nodeType === Node.TEXT_NODE) {
-            container.append(child.data);
-            continue;
-        }
-        if (child.nodeType !== Node.ELEMENT_NODE || skip.has(child.localName) || child.hasAttribute('hidden')) continue;
-        const style = child.getAttribute('style') || '';
-        if (/(^|;)\s*(display\s*:\s*none|visibility\s*:\s*hidden)\s*(!important\s*)?(;|$)/i.test(style)) continue;
-        let target = container;
-        if (keep.has(child.localName)) {
-            target = document.createElement(child.localName);
-            container.append(target);
-        }
-        render(child, target);
+priv fn enqueue_discovered(mut queue: crawlee.RequestQueue, from_url: str, links: [str], policy: EgressPolicy) {
+    for link in links {
+        if !url_allowed_by_policy(link, policy) { continue }
+        if !crawlee.url_matches_strategy(link, from_url, .SameHostname) { continue }
+        let _ = queue.add(crawlee.Request.new(link))
     }
-}
-render(template.content, document.body);
-const output = document.createElement('pre');
-output.textContent = JSON.stringify({text: document.body.innerText});
-document.body.replaceChildren(output);
-"#
-
-priv fn snapshot_url(source: [u8]) -> str {
-    let encoded = std.enc.base64_str(source, .Standard)
-    let policy = "default-src 'none'; script-src 'nonce-cmVuZGVy'; base-uri 'none'; form-action 'none'"
-    let page: [u8] = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"$policy\"><body><script nonce=\"cmVuZGVy\">const snapshot='$encoded';$RENDER</script>"
-    let data = std.enc.base64_str(page, .Standard)
-    "data:text/html;charset=utf-8;base64,$data"
-}
-
-priv fn collect(request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
-    let result = std.json.Value.parse(text) ?? std.json.Value.Null
-    let value = result.get("text") ?? std.json.Value.Null
-    if value.as_str() is .None { return .Err(.Permanent { message: "Chromium could not render this page" }) }
-    let row = std.json.object()
-    row.push("url", request.user_data)
-    row.push("text", value)
-    context.push_data(row.finish())
-    .Ok(())
-}
-
-priv fn snapshot(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
-    let page = context.page
-    if page.status < 200 || page.status >= 300 || page.body.len() > 1_048_576 {
-        return .Err(.Permanent { message: "Expected a successful page up to 1 MiB" })
-    }
-    let row = std.json.object()
-    row.push("url", .Str(page.url.clone()))
-    row.push("key", .Str(request.unique_key.clone()))
-    row.push("body", .Str(page.body.clone()))
-    context.push_data(row.finish())
-    let _ = context.enqueue_links(.Some("link"))
-    .Ok(())
 }
 
 priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
     fails { apify_client.ActorError }
 {
     let raw = actor.get_input()?
@@ -94,58 +64,177 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
     if input.start_urls.is_empty() || input.start_urls.len() > 10 || input.max_requests == 0 || input.max_requests > 10 {
         fail apify_client.ActorError { message: "Supply 1 to 10 start URLs and maxRequests between 1 and 10" }
     }
-    let fetch = crawlee.Context.new()
+
+    let allowed_ports: Vec<u16> = []
+    let queue = crawlee.RequestQueue.new()
+    let context = crawlee.Context.new()
     for start in input.start_urls {
-        let url = std.url.parse(start.url) catch {
+        let parsed = std.url.parse(start.url) catch {
             _ => fail apify_client.ActorError { message: "Invalid start URL" }
         }
-        let allowed = if local_test { url.scheme == "http" && url.host == "127.0.0.1" } else { url.scheme == "https" }
-        if !allowed || !url.userinfo.is_empty() { fail apify_client.ActorError { message: "Disallowed start URL" } }
-        let _ = fetch.add_requests([crawlee.Request.new(url.text)])
+        if !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+            fail apify_client.ActorError { message: "Disallowed start URL" }
+        }
+        if local_test {
+            if parsed.scheme != "http" || parsed.host != "127.0.0.1" {
+                fail apify_client.ActorError { message: "Disallowed start URL" }
+            }
+            let port = parsed.port ?? 80u16
+            if port == 0 { fail apify_client.ActorError { message: "Disallowed start URL" } }
+            if !allowed_ports.contains(port) { allowed_ports.push(port) }
+        } else if parsed.scheme != "https" || is_blocked_hostname(parsed.host) {
+            fail apify_client.ActorError { message: "Disallowed start URL" }
+        }
+        let _ = queue.add(crawlee.Request.new(parsed.text))
     }
-    // Keep document and redirect checks in the HTTP transport. Fixture mode
-    // permits only loopback requests and never follows redirects.
-    let options = crawlee.HttpCrawlerOptions {
-        max_requests: input.max_requests
-        max_request_retries: 0
-        respect_robots_txt: true
-        same_domain_delay_ms: 500
-        max_rate_limit_ms: 30_000
+
+    let page_timeout_ms = effective_page_timeout_ms(local_test)
+    let policy = EgressPolicy {
+        local_test
+        allowed_ports
+        tunnel_timeout_ms: std.num.min(PROXY_TUNNEL_TIMEOUT_MS, page_timeout_ms)
+        idle_timeout_ms: std.num.min(PROXY_IDLE_TIMEOUT_MS, page_timeout_ms)
     }
-    if local_test {
-        options.client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-        options.max_redirects = 0
+
+    // Bind loopback egress proxy before starting Chromium.
+    let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 }) catch {
+        _ => fail apify_client.ActorError { message: "Could not start egress proxy" }
     }
-    let router = crawlee.Router.new<crawlee.HttpContext>()
-    router.add_default_handler(snapshot)
-    let crawler = crawlee.HttpCrawler.new(move router, options)
-    let stats = if local_test {
-        provide { LoopbackLookup } { crawler.run(mut fetch) }
-    } else { crawler.run(mut fetch) }
-    let browser = crawlee.Context.new()
-    for page in fetch.dataset.get_data() {
-        let body = page.get("body") ?? std.json.Value.Null
-        let key = page.get("key") ?? std.json.Value.Null
-        let request = crawlee.Request.with_key(snapshot_url(body.as_str() ?? ""), key.as_str() ?? "")
-        request.user_data = page.get("url") ?? std.json.Value.Null
-        let _ = browser.add_requests([move request])
+    defer std.sys.Net.close_quiet(move proxy_listener)
+    let proxy_port = std.sys.Net.local_port(proxy_listener) catch {
+        _ => fail apify_client.ActorError { message: "Could not read egress proxy port" }
     }
-    if stats.requests_finished == 0 { fail apify_client.ActorError { message: "No pages to render" } }
-    let chromium = crawlee.BrowserCrawler.new(collect, crawlee.CrawlerOptions { max_request_retries: 0 })
-    chromium.disable_chromium_sandbox = true
-    let result = chromium.run(mut browser) catch {
-        _ => fail apify_client.ActorError { message: "Could not launch Chromium" }
+
+    let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
+    let profile = "/tmp/crawlee-chromium-$owner-$nonce"
+    std.sys.Fs.create_dir_mode(profile, 0o700) catch {
+        _ => fail apify_client.ActorError { message: "Could not create Chromium profile directory" }
     }
-    let rows = browser.dataset.get_data()
+    defer { std.sys.Fs.remove_tree(profile) ?? () }
+
+    let stop = std.sync.Atomic.new(false)
+    let finished: u64 = 0
+    let failed: u64 = 0
+    let postponed: u64 = 0
+
+    let crawl_err: Option<str> = scope {
+        let proxy_task = fork { run_egress_proxy(proxy_listener, policy, stop) }
+        let outcome: Option<str> = try {
+            let child = spawn_sandboxed_chromium(profile, proxy_port) catch {
+                _ => fail apify_client.ActorError { message: "Could not launch sandboxed Chromium" }
+            }
+            defer std.sys.IoChild.abort(move child)
+            let devtools_port = wait_devtools_port(profile, mut child) catch {
+                crawlee.CdpError { message } => fail apify_client.ActorError { message: message.clone() }
+                _ => fail apify_client.ActorError { message: "Could not read Chromium DevTools port" }
+            }
+
+            let robots: Map<str, CachedPolicy> = Map.new()
+            let hosts: Map<str, HostPace> = Map.new()
+            let handled: u64 = 0
+            while handled < input.max_requests {
+                let .Some(request) = queue.fetch_next() else { break }
+                let host = host_key_for_url(request.url)
+                let pace = hosts.get_cloned_str(host) ?? HostPace {}
+                if pace.given_up {
+                    queue.mark_handled(request) catch {
+                        crawlee.NotInProgress {} => fail apify_client.ActorError { message: "Queue tracking error" }
+                    }
+                    handled += 1
+                    postponed += 1
+                    continue
+                }
+                let wait_until = pace.backoff_until_ns
+                if !local_test {
+                    if pace.last_start_ns is .Some(prev) {
+                        wait_until = std.num.max(wait_until, prev + SAME_HOST_DELAY_MS * 1_000_000)
+                    }
+                }
+                let now_before = std.sys.Clock.now()
+                if wait_until > now_before {
+                    let wait_ms = ((wait_until - now_before) + 999_999) / 1_000_000
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+                pace.last_start_ns = .Some(std.sys.Clock.now())
+                hosts.insert(host.clone(), pace.clone())
+
+                let result = try render_page_isolated(devtools_port, request.url, policy, mut robots, page_timeout_ms)
+                queue.mark_handled(request) catch {
+                    crawlee.NotInProgress {} => fail apify_client.ActorError { message: "Queue tracking error" }
+                }
+                handled += 1
+                match move result {
+                    .Ok(.Some(page)) => {
+                        pace.refused_since_ns = .None
+                        pace.pauses = 0
+                        pace.given_up = false
+                        hosts.insert(host.clone(), pace)
+                        let row = std.json.object()
+                        row.push("url", .Str(page.url.clone()))
+                        row.push("text", .Str(page.text))
+                        context.push_data(row.finish())
+                        enqueue_discovered(mut queue, page.url, page.links, policy)
+                        finished += 1
+                    }
+                    .Ok(.None) => {
+                        pace.refused_since_ns = .None
+                        pace.pauses = 0
+                        pace.given_up = false
+                        hosts.insert(host.clone(), pace)
+                    }
+                    .Err(.RateLimited { retry_after_ms, .. }) => {
+                        let now = std.sys.Clock.now()
+                        let since = pace.refused_since_ns ?? now
+                        pace.refused_since_ns = .Some(since)
+                        let fallback_ms = DEFAULT_RATE_LIMIT_MS
+                        for _ in 0..pace.pauses {
+                            if fallback_ms >= 60_000 { break }
+                            fallback_ms *= 2
+                        }
+                        pace.pauses += 1
+                        let pause_ms = match retry_after_ms {
+                            .Some(ms) if ms > 0 => ms
+                            _ => fallback_ms
+                        }
+                        let pause_ns = std.num.min(pause_ms, 86_400_000) * 1_000_000
+                        let until_ns = now + pause_ns
+                        if until_ns > pace.backoff_until_ns {
+                            pace.backoff_until_ns = until_ns
+                        }
+                        if pace.backoff_until_ns - since > MAX_RATE_LIMIT_MS * 1_000_000 {
+                            pace.given_up = true
+                        }
+                        hosts.insert(host.clone(), pace)
+                        postponed += 1
+                    }
+                    .Err(_) => failed += 1
+                }
+            }
+            .None
+        } catch {
+            apify_client.ActorError { message } => .Some(message)
+        }
+        stop.store(true, .SeqCst)
+        proxy_task.join_ok()
+        outcome
+    }
+
+    if crawl_err is .Some(message) {
+        fail apify_client.ActorError { message }
+    }
+    let rows = context.dataset.get_data()
     for row in rows { actor.push_data(row)? }
     std.sys.Stdio.write_out("Items saved: ${rows.len()}\n") ?? ()
-    if stats.requests_failed != 0 || stats.requests_postponed != 0 || result.stats.requests_finished != stats.requests_finished {
+    if finished == 0 {
+        fail apify_client.ActorError { message: "No pages rendered" }
+    }
+    if failed != 0 || postponed != 0 {
         fail apify_client.ActorError { message: "Some pages failed or were postponed" }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         let .Ok(actor) = try apify_sdk.Actor.init() else {
             std.sys.Stdio.eprintln("Invalid Actor environment")
             return 1

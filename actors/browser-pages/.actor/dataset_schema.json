@@ -9,7 +9,7 @@
             },
             "text": {
                 "type": "string",
-                "description": "Text after Chromium lays out the simplified page."
+                "description": "Rendered text after Chromium executes the page's JavaScript."
             }
         },
         "required": [

@@ -34,5 +34,9 @@ done
 echo "== browser-pages Actor"
 project="actors/browser-pages"
 image=$("$engine" build -q --target tests -f "$project/.actor/Dockerfile" "$project")
-"${run[@]}" -v "$PWD/scripts/test_browser_pages.py:/test.py:ro" "$image" python3 -B /test.py
+# Keep --cap-drop ALL and --security-opt no-new-privileges. Podman's default seccomp
+# profile gates chroot on CAP_SYS_CHROOT even inside a nested unprivileged user
+# namespace; scripts/chromium-seccomp.json is that default profile with only chroot
+# allowed so Chromium's namespace + chroot + seccomp-BPF sandbox runs with zero caps.
+"${run[@]}" --security-opt "seccomp=$PWD/scripts/chromium-seccomp.json" -v "$PWD/scripts/test_browser_pages.py:/test.py:ro" "$image" python3 -B /test.py
 echo 'OK: standalone Actors'

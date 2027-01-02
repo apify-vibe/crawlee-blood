@@ -42,8 +42,9 @@ COPY --chown=blood:blood .actor/*.blood ./.actor/
 RUN blood check --offline && blood lint --offline && blood build --release --offline example.main -o /work/actor
 
 FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS actor
-RUN apt-get update && apt-get install -y --no-install-recommends chromium \
+RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-sandbox \
     && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 blood
 COPY --from=dependencies /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=dependencies /work/actor /usr/local/bin/actor

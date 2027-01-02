@@ -33,8 +33,8 @@ Lock {
       name: "crawlee"
       url: "https://github.com/apify-vibe/crawlee-blood.git"
       version: "0.0.1"
-      commit: "b0ef1dfa7893e5646c921b1921bca1e3c2cd82c4"
-      hash: "blake3:3178494dc0fbeb9ad3f6789a58fe8d38973e5561acdc226c4f85800085a33bf8"
+      commit: "93e10210a38eeb20a5b53cdce50dd55b65ce314d"
+      hash: "blake3:119ef1e492c6d679e4df67434ca7fb6872a1d4e2beb8be5ea0ea3bf82b7d3a8a"
       path: "crawlee"
       deps: ["brotli", "html", "http", "jsonrpc", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
