@@ -63,6 +63,7 @@ priv fn run_gate(listener: std.os.Fd, gate: Gate) -> Vec<str> needs { std.sys.Ne
         let bytes: [u8] = target
         let slash = std.bytes.find_byte(bytes, 0, bytes.len(), '/')
         let path = target[slash..target.len()].clone()
+        if target == "cold.example/robots.txt" { std.sys.Clock.sleep(std.time.millis(3000)) }
         if path == "/slow" { std.sys.Clock.sleep(std.time.millis(1500)) }
         if gate is .Tunnel && words[0] == "CONNECT" {
             let _ = try std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n\r\n")
@@ -442,5 +443,72 @@ test "browser proxy checks refuse mixed private and public DNS answers unless pr
 
         std.sys.DnsTable.set("browser-proxy.example", ["100.63.57.80"])
         assert (try check_browser_proxy("https://shop.example/", restricted)) is .Ok(_)
+    }
+}
+
+priv fn accept_page(_request: Request, mut _visit: HttpContext) -> Result<(), RouteError> { .Ok(()) }
+
+/// A session that is too old by the time the slow robots.txt of cold.example arrives.
+priv fn short_lived() -> Option<SessionPoolOptions> {
+    .Some(SessionPoolOptions { max_pool_size: 5, reuse: .UseUntilFailure, max_age_ms: 2000 })
+}
+
+/// Crawls one page whose robots.txt is fast and one whose robots.txt is slow. Returns what each of two proxies was asked for.
+priv fn crawl_warm_then_cold(concurrency: u64) -> (CrawlStats, Vec<str>, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, InvalidProxy }
+{
+    let one = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move one)
+    let two = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move two)
+    let (a, b) = (std.sys.Net.local_port(one)?, std.sys.Net.local_port(two)?)
+    let proxies = ProxyConfiguration.new(["http://127.0.0.1:$a", "http://127.0.0.1:$b"])?
+    proxies.allow_private_ips = true
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(accept_page)
+    let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        client: ON_LOOPBACK, timeout_ms: 10_000, max_request_retries: 0, respect_robots_txt: true
+        session_pool: short_lived(), proxies: .Some(proxies)
+    })
+    let context = Context.new()
+    let _ = context.add_requests([Request.new("http://warm.example/show"), Request.new("http://cold.example/show")])
+    scope {
+        let server = fork { run_gate(one, .Serve)? }
+        let other_server = fork { run_gate(two, .Serve)? }
+        let stats = crawler.run_concurrent(mut context, concurrency)
+        let stop = try stop_gate(a)
+        let other_stop = try stop_gate(b)
+        let served = server.join()
+        let others = other_server.join()?
+        stop?
+        other_stop?
+        let hits = [hit.split(" ")[0].clone() for hit in served?]
+        hits.sort()
+        (stats, hits, others)
+    }
+}
+
+@timeout(ms: 60000)
+test "a page goes through the proxy of its robots lookup, even if the session gets too old meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for concurrency in [1u64, 4] {
+            let (stats, hits, others) = crawl_warm_then_cold(concurrency)?
+            assert stats == CrawlStats { requests_finished: 2 }
+            assert hits == ["cold.example/robots.txt", "cold.example/show", "warm.example/robots.txt", "warm.example/show"]
+            assert others.is_empty()
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "a browser page goes through the proxy of its robots lookup, even if the session gets too old meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let context = Context.new()
+        let visit = crawl_gates(mut context, ["http://warm.example/show", "http://cold.example/show"], .Serve, .Some(.Serve), short_lived(), true, 0)?
+        assert visit.stats == .Some(CrawlStats { requests_finished: 2 })
+        assert [hit.split(" ")[0].clone() for hit in visit.first] == ["warm.example/show", "cold.example/show"]
+        assert visit.second.is_empty() && visit.lookups == 2
     }
 }

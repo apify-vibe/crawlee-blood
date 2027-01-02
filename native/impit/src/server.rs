@@ -20,6 +20,10 @@ use crate::KEY_LEN;
 
 /// Stands for no limit. Also what the relay gives each address then.
 const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
+/// For telling BLOOD how a body in parts has ended.
+const REPORT_LIMIT: Duration = Duration::from_millis(500);
+/// For passing on a whole answer, from memory to the same machine.
+const WHOLE_LIMIT: Duration = Duration::from_secs(30);
 
 pub async fn listen(config: Config, key: [u8; KEY_LEN]) -> std::io::Result<u16> {
     let relay = Relay::listen(config.local_address).await?;
@@ -53,7 +57,9 @@ async fn serve(mut stream: TcpStream, clients: &Clients, key: &[u8; KEY_LEN]) ->
             if call.in_parts {
                 pass_on(call, body, clients, &mut output).await
             } else {
-                write_result(&mut output, exchange(call, body, clients).await).await
+                let result = exchange(call, body, clients).await;
+                // BLOOD reads this at once, or it is stuck.
+                tokio::time::timeout(WHOLE_LIMIT, write_result(&mut output, result)).await.unwrap_or(Ok(()))
             }
         } => written,
         // BLOOD sends nothing more, so it has given up and closed the connection.
@@ -75,11 +81,19 @@ pub async fn exchange(call: Call, body: Vec<u8>, clients: &Clients) -> Result<An
     tokio::time::timeout(limit, answer).await.unwrap_or_else(|_| Err(Fault::Timeout.into()))
 }
 
-/// The same for an answer in parts. Each goes to BLOOD before the next one is read, so a slow reader slows the
-/// server down and nothing piles up here.
+/// The same for an answer in parts. The limit holds for the reader too: if it doesn't take the parts in time, the
+/// connection ends in the middle of one.
 async fn pass_on(call: Call, body: Vec<u8>, clients: &Clients, output: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+    let deadline = Instant::now() + limit_of(&call);
+    // A moment more, so that a server that is too slow still gets its error through.
+    let passing = pass_parts(call, body, clients, output, deadline);
+    tokio::time::timeout_at(deadline + REPORT_LIMIT, passing).await.unwrap_or(Ok(()))
+}
+
+/// Each part goes to BLOOD before the next one is read, so a slow reader slows the server down and nothing
+/// piles up here.
+async fn pass_parts(call: Call, body: Vec<u8>, clients: &Clients, output: &mut (impl AsyncWrite + Unpin), deadline: Instant) -> std::io::Result<()> {
     let limit = limit_of(&call);
-    let deadline = Instant::now() + limit;
     let opened = tokio::time::timeout_at(deadline, try_routes(&call, &body, clients, limit)).await;
     let mut response = match opened.unwrap_or_else(|_| Err(Fault::Timeout.into())) {
         Ok(response) => response,
@@ -431,6 +445,23 @@ mod tests {
         let mut output = Vec::new();
         pass_on(call, Vec::new(), &clients, &mut output).await.unwrap();
         assert_eq!(output[..2], [crate::wire::FAILURE, Fault::Timeout as u8]);
+    }
+
+    /// It stays connected, but reads nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_that_stalls_ends_with_the_time_limit() {
+        let (address, _) = answering(Box::leak("x".repeat(900).into_boxed_str())).await;
+        let clients = Clients::new(Config::default(), Relay::listen(None).await.unwrap());
+        // Too small for the head, and for the body after the head.
+        for room in [16, 200] {
+            let (mut output, _reader) = tokio::io::duplex(room);
+            let call = Call { in_parts: true, ..call(format!("http://{address}/"), "chrome_142", address, 300) };
+            let began = Instant::now();
+            let passing = pass_on(call, Vec::new(), &clients, &mut output);
+            let ended = tokio::time::timeout(Duration::from_secs(5), passing).await;
+            assert!(ended.is_ok(), "room for {room}");
+            assert!(began.elapsed() >= Duration::from_millis(300));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

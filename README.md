@@ -361,8 +361,9 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
   one is still open. The exception is a proxy with `https://`: impit looks up its name again, because
   it needs the name for the certificate.
 - Redirects, cookies, sessions, proxies, retries and robots.txt work as before. robots.txt is read
-  through impit too, as the browser of the session that gets the page. Both still say
-  `User-Agent: CrawleeBlood`.
+  through impit too, as the browser of the session that gets the page. With robots rules on, both still say
+  `User-Agent: CrawleeBlood`, the name that the rules are checked for. Crawlee for Rust sends the browser's user
+  agent instead.
 - `crawlee.fetch` takes the transport as its last argument, looks like Chrome 142 and unpacks the answer.
 - Sitemaps have a `native_transport` of their own, in `SitemapOptions` and `SitemapDiscoverOptions`. They look
   like Chrome 142 too and still say `User-Agent: CrawleeBlood`.
@@ -749,9 +750,9 @@ connects directly.
 `page.proxy` names the proxy without its login.
 
 `ProxyConfiguration.from_function` takes a function instead of a list. It gets the
-id of the session, if there is one, and a number that goes up. It can run twice with
-the same arguments, once for the robots.txt lookup and once for the page, so give the
-same answer both times.
+id of the session, if there is one, and a number that goes up. It can run more than
+once with the same arguments, for example after robots.txt has forbidden a page, so
+give the same answer each time.
 
 To allow direct connections, include `.None` in an optional list.
 

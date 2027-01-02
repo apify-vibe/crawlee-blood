@@ -190,11 +190,14 @@ priv fn allow_page_hop(
             }
         }
     }
-    let planned = if hops > 0 || selected {
-        Route { session: attempt.session.clone(), proxy: attempt.proxy.clone() }
-    } else if has_policy(origin, cache) {
-        Route { proxy: lookup_proxy(context, options, key) }
-    } else { lookup_route(mut context, options, request) }
+    // Without a lookup nothing passes between the verdict and the page.
+    let reserved: Option<Reservation> = if hops > 0 || selected || has_policy(origin, cache) { .None } else { reserve_route(mut context, options, request) }
+    let planned = match reserved {
+        .Some(taken) => taken.route.clone()
+        .None => if hops > 0 || selected {
+            Route { session: attempt.session.clone(), proxy: attempt.proxy.clone() }
+        } else { Route { proxy: lookup_proxy(context, options, key) } }
+    }
     let proxy = planned.proxy.clone()
     // Two logins at one address are two proxies. This key never leaves the function.
     let route = "$origin ${proxy_key(proxy)}"
@@ -212,7 +215,10 @@ priv fn allow_page_hop(
     }
     match verdict {
         .Ok(true) => {
-            if hops == 0 && !selected {
+            if reserved is .Some(_) {
+                attempt.session = planned.session.clone()
+                attempt.proxy = planned.proxy.clone()
+            } else if hops == 0 && !selected {
                 match try route_with(mut context, options, request, provider, prepare) {
                     .Ok(Route { session, proxy: taken }) => {
                         attempt.session = session
@@ -227,11 +233,13 @@ priv fn allow_page_hop(
             true
         }
         .Ok(false) => {
+            if reserved is .Some(taken) { give_back(mut context, taken.clone()) }
             if hops == 0 && selected { cancel_usage(mut context, mut attempt.session) }
             false
         }
         .Err(error) => {
             let loaded = Result<Page, RouteError>.Err(error.clone())
+            if reserved is .Some(taken) { give_back(mut context, taken.clone()) }
             if hops == 0 { note_proxy(mut context, options, key, proxy, loaded) }
             attempt.loaded = .Some(loaded)
             failures.insert(route, error.clone())

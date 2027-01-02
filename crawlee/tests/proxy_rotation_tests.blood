@@ -235,7 +235,7 @@ test "a function that looks at the session id can give a lookup another proxy th
     }
 }
 
-test "a robots lookup has the session and the proxy that its page gets, and uses up neither" {
+test "a reserved route is the one that its page would get, and comes back whole if the page doesn't go out" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
         for reuse in [SessionReuse.Random, .RoundRobin, .UseUntilFailure] {
             for max_pool_size in 1u64..4 {
@@ -250,23 +250,27 @@ test "a robots lookup has the session and the proxy that its page gets, and uses
                         if n % 3 == 2 { request.session_id = .Some(context.sessions.sessions[0].id()) }
                         let uses = [session.usage_count() for session in context.sessions.sessions]
                         let next = context.proxies.next
-                        let lookup = lookup_route(mut context, options, request)
-                        assert proxy_key(lookup_route(mut context, options, request).proxy) == proxy_key(lookup.proxy)
+                        let denied = reserve_route(mut context, options, request)
+                        if denied is .Some(taken) { give_back(mut context, taken.clone()) }
                         assert [session.usage_count() for session in context.sessions.sessions] == uses && context.proxies.next == next
-                        let .Ok(page) = try route_for(mut context, options, request) else {
-                            // The named session is used up. Its lookup goes through the next proxy.
-                            assert lookup.session is .None && lookup.proxy is .Some(_)
+                        let kept = reserve_route(mut context, options, request)
+                        let .Some(page) = kept else {
+                            // The named session is used up.
+                            assert denied is .None && request.session_id is .Some(_) && context.proxies.next == next
                             continue
                         }
-                        let .Some(planned) = lookup.session else { assert false; return }
-                        let .Some(used) = page.session else { assert false; return }
-                        assert planned.session.id() == used.session.id() && proxy_key(lookup.proxy) == proxy_key(page.proxy)
+                        let .Some(used) = page.route.session else { assert false; return }
+                        assert used.session.proxy_number is .Some(_) && page.route.proxy is .Some(_)
+                        assert [session.usage_count() for session in context.sessions.sessions] != uses
+                        // After the first draw the same session comes out again.
+                        if denied is .Some(taken) && n > 0 && taken.route.session is .Some(first) {
+                            assert first.session.id() == used.session.id() && proxy_key(taken.route.proxy) == proxy_key(page.route.proxy)
+                        }
                     }
                 }
             }
         }
         let bare = Context.new()
-        let nothing = lookup_route(mut bare, HttpCrawlerOptions {}, Request.new("http://shop.example/"))
-        assert nothing.session is .None && nothing.proxy is .None
+        assert reserve_route(mut bare, HttpCrawlerOptions {}, Request.new("http://shop.example/")) is .Some(nothing) && nothing.route.session is .None && nothing.route.proxy is .None
     }
 }

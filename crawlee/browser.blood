@@ -173,10 +173,11 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         let session: Option<SessionUse> = .None
         let key = request.unique_key.clone()
         let selected = selects_route(config)
-        let early: Result<Route, RouteError> = if selected { try route_with(mut context, config, request, provider, prepare) } else {
-            // Without the session, because the lookup hasn't taken it.
-            .Ok(Route { proxy: if config.respect_robots_txt { lookup_route(mut context, config, request).proxy } else { lookup_proxy(context, config, key) } })
-        }
+        let reserved: Option<Reservation> = if config.respect_robots_txt && !selected { reserve_route(mut context, config, request) } else { .None }
+        let early: Result<Route, RouteError> = if selected { try route_with(mut context, config, request, provider, prepare) } else if reserved is .Some(taken) {
+            // The session follows when the page is allowed.
+            .Ok(Route { proxy: taken.route.proxy.clone() })
+        } else { .Ok(Route { proxy: lookup_proxy(context, config, key) }) }
         policies.proxy_failed = false
         let allowed: Result<bool, RouteError> = match early {
             .Ok(route) => {
@@ -188,7 +189,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         }
         // Same-document navigations need not emit a network event.
         let page: Result<Option<str>, RouteError> = match allowed {
-            .Ok(true) => match if selected { early } else { try route_with(mut context, config, request, provider, prepare) } {
+            .Ok(true) => match if selected { early } else if reserved is .Some(taken) { Result<Route, RouteError>.Ok(taken.route.clone()) } else { try route_with(mut context, config, request, provider, prepare) } {
                 .Ok(Route { session: taken, proxy }) => {
                     session = taken
                     policies.proxy = proxy
@@ -198,9 +199,11 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
             }
             .Ok(false) => {
                 if selected { cancel_usage(mut context, mut session) }
+                if reserved is .Some(taken) { give_back(mut context, taken.clone()) }
                 .Ok(.None)
             }
             .Err(error) => {
+                if reserved is .Some(taken) { give_back(mut context, taken.clone()) }
                 // In a lookup only the proxy makes this error.
                 policies.proxy_failed = error is .Session(_)
                 .Err(error.clone())

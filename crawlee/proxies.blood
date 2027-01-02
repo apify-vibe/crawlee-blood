@@ -72,7 +72,7 @@ pub fn ProxyConfiguration.new(urls: [str]) -> ProxyConfiguration fails { Invalid
 /// Asks `choose` for the URL of each proxy. It gets the session id and a number. Each session has one
 /// number for life, and without a session pool each attempt gets the next one. The function has to
 /// give the same answer for the same arguments. An invalid URL fails the request for good. The
-/// robots.txt lookup before a page comes before its session, so there the id is `None`.
+/// robots.txt lookup before a page uses the proxy of the page.
 pub fn ProxyConfiguration.from_function(choose: fn(Option<str>, u64) -> str) -> ProxyConfiguration {
     ProxyConfiguration { choose: .Some(ProxyFunction { run: choose }) }
 }
@@ -180,23 +180,33 @@ priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: O
     .Some(Proxy { passes_407: options.crawlee_compat, ..proxy_at(config, .None, number) })
 }
 
-/// What `route_for` would take now, without taking it: for the robots.txt lookup before the first hop, when
-/// the attempt has no session yet. So the lookup goes out with the session, the proxy and the browser that
-/// its page gets, and a page that robots.txt forbids uses none of them up. If there is no such session, the
-/// page fails after the lookup, which then uses the proxy whose turn is next. Lookups after a redirect use
-/// what the attempt has.
-priv fn lookup_route(mut context: Context, options: HttpCrawlerOptions, request: Request) -> Route needs { std.sys.Clock, std.sys.Random } {
-    // `route_for` has to draw the same session again.
-    if options.session_pool is .Some(_) && context.sessions.source is .None { context.sessions.source = .Some(new_source()) }
+/// A route that is taken before the robots.txt lookup of its page, and the pool and the turns from before.
+priv struct Reservation {
+    route: Route
+    sessions: SessionPool
+    proxies: ProxyRotation
+}
+
+/// Takes the route of an attempt before the lookup, so that both go out with the same session, proxy and
+/// browser, however long the lookup takes. Nothing else may change the pool until the page is allowed or
+/// `give_back` runs. `None` if the request names a session that isn't there. Its page then fails after the lookup.
+priv fn reserve_route(mut context: Context, options: HttpCrawlerOptions, request: Request) -> Option<Reservation> needs { std.sys.Clock, std.sys.Random } {
     let sessions = context.sessions.clone()
     let proxies = context.proxies.clone()
-    let route = try route_for(mut context, options, request)
-    context.sessions = sessions
-    context.proxies = proxies
-    match move route {
-        .Ok(found) => found
-        .Err(_) => Route { proxy: lookup_proxy(context, options, request.unique_key) }
+    match try route_for(mut context, options, request) {
+        .Ok(route) => .Some(Reservation { route, sessions, proxies })
+        .Err(_) => {
+            context.sessions = sessions
+            context.proxies = proxies
+            .None
+        }
     }
+}
+
+/// For a page that doesn't go out. It uses up neither a session nor a turn.
+priv fn give_back(mut context: Context, move reservation: Reservation) {
+    context.sessions = reservation.sessions
+    context.proxies = reservation.proxies
 }
 
 /// The proxy whose turn is next, without taking the turn. With a list, a new session, or an attempt without
