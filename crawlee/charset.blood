@@ -1,4 +1,5 @@
-/// WHATWG Encoding Standard text decoder (https://encoding.spec.whatwg.org/).
+/// WHATWG Encoding Standard text decoder (https://encoding.spec.whatwg.org/),
+/// with `iconv-lite` fallback tables for rare charset labels (matching Crawlee for JS and crawlee-rs).
 namespace crawlee
 
 @derive(Copy, Eq)
@@ -8,6 +9,14 @@ priv enum Encoding {
     Utf16Be
     Windows1252
     SingleByte { index: u64 }
+    IconvHighByte { index: u64 }
+    IconvFullByte { index: u64 }
+    Utf32Le
+    Utf32Be
+    Utf32Auto
+    Cesu8
+    Utf7
+    Utf7Imap
     UserDefined
     Replacement
     ShiftJis
@@ -29,12 +38,18 @@ priv enum Iso2022State {
     Escape
 }
 
-/// A BOM overrides transport metadata. For HTML with no declared (or unrecognized) charset,
-/// inspect the first 1024 bytes for meta declarations before assuming `suggested` or UTF-8.
+/// A BOM overrides transport metadata (except for an explicit UTF-32 header, whose LE BOM
+/// `FF FE 00 00` starts with the UTF-16LE BOM). For HTML with no declared (or unrecognized)
+/// charset, inspect the first 1024 bytes for meta declarations before assuming `suggested` or UTF-8.
 /// With `forced` nothing else decides.
 priv fn decode_body(response: http.ClientResponse, suggested: Option<Encoding> = .None, forced: Option<Encoding> = .None) -> str {
     let bytes: [u8] = response.body
     if forced is .Some(encoding) { return decode_with(without_mark(bytes, encoding), encoding) }
+    let content_type = std.text.ascii_lower_str(response.header("content-type") ?? "")
+    let encoding = resolve_encoding(charset_parameter(content_type))
+    if encoding is .Some(.Utf32Le) || encoding is .Some(.Utf32Be) || encoding is .Some(.Utf32Auto) {
+        return decode_with(bytes, encoding ?? .Utf8)
+    }
     if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
         return std.text.from_utf8_lossy(bytes[3..])
     }
@@ -42,8 +57,6 @@ priv fn decode_body(response: http.ClientResponse, suggested: Option<Encoding> =
         if bytes[0] == 0xff && bytes[1] == 0xfe { return decode_wide(bytes[2..], false) }
         if bytes[0] == 0xfe && bytes[1] == 0xff { return decode_wide(bytes[2..], true) }
     }
-    let content_type = std.text.ascii_lower_str(response.header("content-type") ?? "")
-    let encoding = resolve_encoding(charset_parameter(content_type))
     if encoding is .None && (content_type.is_empty() || content_type.contains("html")) {
         encoding = meta_encoding(bytes[0..std.num.min(bytes.len(), 1024)])
     }
@@ -66,10 +79,13 @@ priv fn has_byte_order_mark(bytes: [u8]) -> bool {
     bytes.len() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))
 }
 
-/// Resolves any official WHATWG Encoding Standard label (case-insensitive after trimming
-/// leading and trailing ASCII whitespace `\t\n\f\r `) to its canonical decoder.
+/// Resolves any official WHATWG Encoding Standard label first (case-insensitive after
+/// trimming leading and trailing ASCII whitespace `\t\n\f\r `), then falls back to `iconv-lite`
+/// labels (DOS/Mac and other single-byte code pages, UTF-32, CESU-8, UTF-7, UTF-7-IMAP).
 priv fn resolve_encoding(label: str) -> Option<Encoding> {
-    let normalized = std.text.ascii_lower_str(trim_ascii_whitespace(label))
+    let trimmed = trim_ascii_whitespace(label)
+    if trimmed.is_empty() { return .None }
+    let normalized = std.text.ascii_lower_str(trimmed)
     match normalized {
         "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" => .Some(.Utf8)
         "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16" | "utf-16le" => .Some(.Utf16Le)
@@ -131,6 +147,87 @@ priv fn resolve_encoding(label: str) -> Option<Encoding> {
         "chinese" | "csgb2312" | "csiso58gb231280" | "gb2312" | "gb_2312"
         | "gb_2312-80" | "gbk" | "iso-ir-58" | "x-gbk" | "gb18030" => .Some(.Gb18030)
         "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => .Some(.Big5)
+        _ => resolve_iconv_encoding(normalized)
+    }
+}
+
+/// Canonicalizes a label as `iconv-lite` does (strip trailing `:YYYY` and non-alphanumerics)
+/// after rejecting non-ASCII or control bytes so WHATWG whitespace rules stay intact.
+priv fn resolve_iconv_encoding(lower: str) -> Option<Encoding> {
+    let bytes: [u8] = lower
+    for b in bytes {
+        if b < 0x20 || b >= 0x80 { return .None }
+    }
+    let end = bytes.len()
+    if end >= 5 && bytes[end - 5] == ':'
+        && is_ascii_digit(bytes[end - 4]) && is_ascii_digit(bytes[end - 3])
+        && is_ascii_digit(bytes[end - 2]) && is_ascii_digit(bytes[end - 1])
+    {
+        end -= 5
+    }
+    let key = ""
+    for i in 0..end {
+        let b = bytes[i]
+        if (b >= 'a' && b <= 'z') || is_ascii_digit(b) {
+            std.text.push_scalar(mut key, b.to_u32())
+        }
+    }
+    if key.is_empty() { return .None }
+    let .Some(tag) = find_iconv_tag(key) else { return .None }
+    parse_iconv_tag(tag)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn find_iconv_tag(key: str) -> Option<str> {
+    let bytes: [u8] = ICONV_LABELS
+    let low: u64 = 0
+    let high = bytes.len()
+    while low < high {
+        let start = low + (high - low) / 2
+        while start > low && bytes[start - 1] != '\n' { start -= 1 }
+        let end = std.bytes.find_byte(bytes, start, high, '\n')
+        let space = std.bytes.find_byte(bytes, start, end, ' ')
+        match std.Ord.cmp(ICONV_LABELS[start..space], key) {
+            .Less => low = end + 1
+            .Equal => return .Some(ICONV_LABELS[space + 1..end].clone())
+            .Greater => high = start
+        }
+    }
+    .None
+}
+
+priv fn parse_iconv_tag(tag: str) -> Option<Encoding> {
+    if tag.starts_with("h:") {
+        let idx: Option<u64> = try std.num.parse_u64(tag[2..])
+        return match idx {
+            .Some(index) => .Some(.IconvHighByte { index })
+            .None => .None
+        }
+    }
+    if tag.starts_with("f:") {
+        let idx: Option<u64> = try std.num.parse_u64(tag[2..])
+        return match idx {
+            .Some(index) => .Some(.IconvFullByte { index })
+            .None => .None
+        }
+    }
+    match tag {
+        "w:utf8" => .Some(.Utf8)
+        "w:utf16le" => .Some(.Utf16Le)
+        "w:utf16be" => .Some(.Utf16Be)
+        "w:w1252" => .Some(.Windows1252)
+        "w:sjis" => .Some(.ShiftJis)
+        "w:eucjp" => .Some(.EucJp)
+        "w:gb18030" => .Some(.Gb18030)
+        "w:euckr" => .Some(.EucKr)
+        "w:big5" => .Some(.Big5)
+        "u32le" => .Some(.Utf32Le)
+        "u32be" => .Some(.Utf32Be)
+        "u32" => .Some(.Utf32Auto)
+        "cesu8" => .Some(.Cesu8)
+        "u7" => .Some(.Utf7)
+        "u7imap" => .Some(.Utf7Imap)
         _ => .None
     }
 }
@@ -142,6 +239,14 @@ priv fn decode_with(bytes: [u8], encoding: Encoding) -> str {
         .Utf16Be => decode_wide(bytes, true)
         .Windows1252 => std.text.from_windows_1252(bytes)
         .SingleByte { index } => decode_single_byte(bytes, index)
+        .IconvHighByte { index } => decode_iconv_high_byte(bytes, index)
+        .IconvFullByte { index } => decode_iconv_full_byte(bytes, index)
+        .Utf32Le => strip_bom(decode_utf32(bytes, .Some(false)))
+        .Utf32Be => strip_bom(decode_utf32(bytes, .Some(true)))
+        .Utf32Auto => strip_bom(decode_utf32(bytes, .None))
+        .Cesu8 => strip_bom(decode_cesu8(bytes))
+        .Utf7 => decode_utf7(bytes, false)
+        .Utf7Imap => decode_utf7(bytes, true)
         .UserDefined => decode_user_defined(bytes)
         .Replacement => if bytes.is_empty() { "" } else { "\u{fffd}" }
         .ShiftJis => decode_shift_jis(bytes)
@@ -256,9 +361,9 @@ priv fn meta_encoding(prefix: [u8]) -> Option<Encoding> {
         if label.is_empty() { continue }
         let .Some(encoding) = resolve_encoding(label) else { continue }
         return match encoding {
-            // WHATWG HTML prescan: UTF-16 labels in <meta> map to UTF-8,
+            // WHATWG HTML prescan: UTF-16 (and UTF-32) labels in <meta> map to UTF-8,
             // and x-user-defined in <meta> maps to windows-1252.
-            .Utf16Le | .Utf16Be => .Some(.Utf8)
+            .Utf16Le | .Utf16Be | .Utf32Le | .Utf32Be | .Utf32Auto => .Some(.Utf8)
             .UserDefined => .Some(.Windows1252)
             _ => .Some(encoding)
         }
@@ -301,6 +406,239 @@ priv fn decode_single_byte(bytes: [u8], table_index: u64) -> str {
         std.text.push_scalar(mut out, code)
     }
     out
+}
+
+priv fn decode_iconv_high_byte(bytes: [u8], table_index: u64) -> str {
+    let out = ""
+    for b in bytes {
+        let code = if b < 0x80 { b.to_u32() } else { iconv_high_byte_lookup(table_index, b) }
+        std.text.push_scalar(mut out, code)
+    }
+    out
+}
+
+priv fn decode_iconv_full_byte(bytes: [u8], table_index: u64) -> str {
+    let out = ""
+    for b in bytes {
+        std.text.push_scalar(mut out, iconv_full_byte_lookup(table_index, b))
+    }
+    out
+}
+
+priv fn strip_bom(text: str) -> str {
+    if text.starts_with("\u{feff}") { text[3..].clone() } else { text }
+}
+
+/// Pairs UTF-16 code units into a UTF-8 string, replacing unpaired surrogates with U+FFFD.
+priv fn decode_utf16_units(units: [u16]) -> str {
+    let out = ""
+    let lead_surrogate: Option<u32> = .None
+    for raw in units {
+        let unit = raw.to_u32()
+        if lead_surrogate is .Some(lead) {
+            lead_surrogate = .None
+            if unit >= 0xdc00 && unit <= 0xdfff {
+                std.text.push_scalar(mut out, 0x10000 + ((lead - 0xd800) << 10) + (unit - 0xdc00))
+                continue
+            }
+            std.text.push_scalar(mut out, 0xfffd)
+        }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            lead_surrogate = .Some(unit)
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            std.text.push_scalar(mut out, 0xfffd)
+        } else {
+            std.text.push_scalar(mut out, unit)
+        }
+    }
+    if lead_surrogate is .Some(_) {
+        std.text.push_scalar(mut out, 0xfffd)
+    }
+    out
+}
+
+/// Byte order heuristic matching `iconv-lite`'s `utf32` auto codec: BOM first,
+/// then first 100 4-byte units scored by BMP minus invalid; LE on ties.
+priv fn detect_utf32_big_endian(bytes: [u8]) -> bool {
+    if bytes.len() >= 4 {
+        if bytes[0] == 0xff && bytes[1] == 0xfe && bytes[2] == 0 && bytes[3] == 0 { return false }
+        if bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0xfe && bytes[3] == 0xff { return true }
+    }
+    let score_be: i64 = 0
+    let score_le: i64 = 0
+    let chunks = std.num.min(bytes.len() / 4, 100)
+    for i in 0..chunks {
+        let base = i * 4
+        let b0 = bytes[base]
+        let b1 = bytes[base + 1]
+        let b2 = bytes[base + 2]
+        let b3 = bytes[base + 3]
+        if b0 != 0 || b1 > 0x10 { score_be -= 1 }
+        if b3 != 0 || b2 > 0x10 { score_le -= 1 }
+        if b0 == 0 && b1 == 0 && (b2 != 0 || b3 != 0) { score_be += 1 }
+        if (b0 != 0 || b1 != 0) && b2 == 0 && b3 == 0 { score_le += 1 }
+    }
+    score_be > score_le
+}
+
+priv fn decode_utf32(bytes: [u8], endian: Option<bool>) -> str {
+    let big = endian ?? detect_utf32_big_endian(bytes)
+    let out = ""
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let base = i * 4
+        let code: u32 = if big {
+            (bytes[base].to_u32() << 24)
+                | (bytes[base + 1].to_u32() << 16)
+                | (bytes[base + 2].to_u32() << 8)
+                | bytes[base + 3].to_u32()
+        } else {
+            bytes[base].to_u32()
+                | (bytes[base + 1].to_u32() << 8)
+                | (bytes[base + 2].to_u32() << 16)
+                | (bytes[base + 3].to_u32() << 24)
+        }
+        let valid = code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+        std.text.push_scalar(mut out, if valid { code } else { 0xfffd })
+    }
+    if bytes.len() % 4 != 0 {
+        std.text.push_scalar(mut out, 0xfffd)
+    }
+    out
+}
+
+/// CESU-8 as `iconv-lite` decodes it: UTF-8 of UTF-16 code units, with `C0 80` as NUL.
+priv fn decode_cesu8(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let acc: u32 = 0
+    let cont_bytes: u8 = 0
+    let acc_bytes: u8 = 0
+    for byte in bytes {
+        if (byte & 0xc0) != 0x80 {
+            if cont_bytes > 0 {
+                units.push(0xfffd)
+                cont_bytes = 0
+            }
+            if byte < 0x80 {
+                units.push(byte.to_u16())
+            } else if byte < 0xe0 {
+                acc = (byte & 0x1f).to_u32()
+                cont_bytes = 1
+                acc_bytes = 1
+            } else if byte < 0xf0 {
+                acc = (byte & 0x0f).to_u32()
+                cont_bytes = 2
+                acc_bytes = 1
+            } else {
+                units.push(0xfffd)
+            }
+        } else if cont_bytes > 0 {
+            acc = (acc << 6) | (byte & 0x3f).to_u32()
+            cont_bytes -= 1
+            acc_bytes += 1
+            if cont_bytes == 0 {
+                let overlong = (acc_bytes == 2 && acc < 0x80 && acc > 0) || (acc_bytes == 3 && acc < 0x800)
+                units.push(if overlong { 0xfffd } else { acc.to_u16() })
+            }
+        } else {
+            units.push(0xfffd)
+        }
+    }
+    if cont_bytes > 0 { units.push(0xfffd) }
+    decode_utf16_units(units)
+}
+
+priv fn is_utf7_base64(byte: u8, imap: bool) -> bool {
+    (byte >= 'A' && byte <= 'Z')
+        || (byte >= 'a' && byte <= 'z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '+'
+        || byte == '/'
+        || (imap && byte == ',')
+}
+
+priv fn utf7_sextet(byte: u8) -> u32 {
+    if byte >= 'A' && byte <= 'Z' { return (byte - 'A').to_u32() }
+    if byte >= 'a' && byte <= 'z' { return (byte - 'a' + 26).to_u32() }
+    if byte >= '0' && byte <= '9' { return (byte - '0' + 52).to_u32() }
+    if byte == '+' { return 62 }
+    63
+}
+
+priv fn push_utf7_ascii(mut units: Vec<u16>, run: [u8]) {
+    for byte in run {
+        units.push(if byte < 0x80 { byte.to_u16() } else { 0xfffd })
+    }
+}
+
+priv fn decode_utf7_base64(mut units: Vec<u16>, run: [u8]) {
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let decoded: Vec<u8> = []
+    for byte in run {
+        acc = (acc << 6) | utf7_sextet(byte)
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            decoded.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    let start = units.len()
+    let pairs = decoded.len() / 2
+    for i in 0..pairs {
+        let unit: u16 = ((decoded[i * 2].to_u16()) << 8) | decoded[i * 2 + 1].to_u16()
+        if i == 0 && unit == 0xfeff && units.len() == start { continue }
+        units.push(unit)
+    }
+}
+
+/// UTF-7 (RFC 2152) and UTF-7-IMAP (RFC 3501) as `iconv-lite` and `crawlee-rs` decode them.
+priv fn decode_utf7(bytes: [u8], imap: bool) -> str {
+    let shift: u8 = if imap { '&' } else { '+' }
+    let units: Vec<u16> = []
+    let in_base64 = false
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if !in_base64 {
+            if byte == shift {
+                push_utf7_ascii(mut units, bytes[last..i])
+                last = i + 1
+                in_base64 = true
+            }
+            i += 1
+        } else if !is_utf7_base64(byte, imap) {
+            if i == last && byte == '-' {
+                units.push(shift.to_u16())
+            } else {
+                decode_utf7_base64(mut units, bytes[last..i])
+            }
+            if byte == '-' {
+                last = i + 1
+                i += 1
+            } else {
+                last = i
+            }
+            in_base64 = false
+        } else {
+            i += 1
+        }
+    }
+    let rest: Vec<u16> = []
+    if !in_base64 {
+        push_utf7_ascii(mut units, bytes[last..])
+    } else {
+        let run = bytes[last..]
+        let whole = run.len() - (run.len() % 8)
+        decode_utf7_base64(mut units, run[0..whole])
+        decode_utf7_base64(mut rest, run[whole..])
+    }
+    let final_units: Vec<u16> = []
+    let start_idx: u64 = if !units.is_empty() && units[0] == 0xfeff { 1 } else { 0 }
+    for idx in start_idx..units.len() { final_units.push(units[idx]) }
+    for unit in rest { final_units.push(unit) }
+    decode_utf16_units(final_units)
 }
 
 priv fn decode_user_defined(bytes: [u8]) -> str {

@@ -1491,17 +1491,19 @@ the same elements for 155 valid selectors and reject 34 malformed selectors. Nam
 unsupported.
 
 The [text decoder](crawlee/charset.blood) implements the WHATWG Encoding
-Standard across all 40 encodings and the strict 228-label table: UTF-8,
+Standard across all 40 encodings and the 228-label table first (UTF-8,
 UTF-16LE/BE, all 28 single-byte encodings, `x-user-defined`, `replacement`,
-and the CJK multi-byte encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`,
-`EUC-KR`, `GBK`/`gb18030`, and `Big5` with HKSCS). It checks a byte order
-mark first, then the HTTP `Content-Type` charset, and finally HTML `<meta>`
-declarations in the first 1,024 bytes (mapping UTF-16 labels in `<meta>` to
-UTF-8 and `x-user-defined` to Windows-1252). It follows the strict 228-label
-WHATWG table and no longer accepts four non-standard aliases from earlier
-revisions (`utf16le`, `utf16be`, `latin-1`, and `latin-2`). A page without a label, or with an unknown one
-in `<meta>`, is read as UTF-8 with replacement characters. An unknown label in the header fails the attempt, as in
-Crawlee for JavaScript, unless the page starts with a byte order mark.
+and the CJK multi-byte encodings `Shift_JIS`, `EUC-JP`, `ISO-2022-JP`,
+`EUC-KR`, `GBK`/`gb18030`, and `Big5` with HKSCS), then falls back to the
+`iconv-lite` labels that Crawlee for JavaScript accepts (DOS, Mac and other
+single-byte code pages, UTF-32, CESU-8, UTF-7 and UTF-7-IMAP). It checks a
+byte order mark first (except for an explicit UTF-32 header, which handles its
+own BOM), then the HTTP `Content-Type` charset, and finally HTML `<meta>`
+declarations in the first 1,024 bytes (mapping UTF-16 and UTF-32 labels in
+`<meta>` to UTF-8 and `x-user-defined` to Windows-1252). A page without a
+label, or with an unknown one in `<meta>`, is read as UTF-8 with replacement
+characters. An unknown label in the header fails the attempt, as in Crawlee
+for JavaScript, unless the page starts with a byte order mark.
 
 `BrowserCrawler` reuses one
 Chromium process and opens a tab per attempt. Without a [session pool](#keep-cookies-and-change-sessions)

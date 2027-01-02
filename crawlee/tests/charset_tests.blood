@@ -276,10 +276,98 @@ test "charset resolves all 228 official WHATWG labels with ASCII whitespace trim
     // Non-ASCII whitespace (NBSP) and vertical tab (0x0B) are NOT trimmed per WHATWG.
     assert resolve_encoding("\u{0b}utf-8") is .None
     assert resolve_encoding("\u{a0}utf-8") is .None
-    // Non-WHATWG labels are rejected.
-    for bogus in ["", "unknown", "utf-32", "latin-1", "latin-2", "utf16le", "utf16be", "iso-8859-12"] {
+    // Labels neither WHATWG nor iconv-lite know are rejected.
+    for bogus in ["", "unknown", "no-such-charset", "iso-8859-12", "cp9999"] {
         assert resolve_encoding(bogus) is .None
     }
+}
+
+test "charset resolves rare iconv-lite labels for DOS, Mac, UTF-32, CESU-8 and UTF-7" {
+    // WHATWG wins first for overlapping labels.
+    assert resolve_encoding("latin1") == .Some(.Windows1252)
+    assert resolve_encoding("macintosh") == .Some(.SingleByte { index: SB_MACINTOSH })
+    assert resolve_encoding("Shift_JIS") == .Some(.ShiftJis)
+    // iconv-lite fallback labels, aliases, punctuation and :YYYY suffix stripping.
+    assert resolve_encoding("binary") == .Some(.Windows1252)
+    assert resolve_encoding("ucs2") == .Some(.Utf16Le)
+    assert resolve_encoding("utf16le") == .Some(.Utf16Le)
+    assert resolve_encoding("utf16be") == .Some(.Utf16Be)
+    assert resolve_encoding("base64") == .Some(.Utf8)
+    assert resolve_encoding("base64url") == .Some(.Utf8)
+    assert resolve_encoding("hex") == .Some(.Utf8)
+    assert resolve_encoding("latin-1") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("latin-2") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("windows-1252:1998") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("CP437") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("IBM-850") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("mac-roman") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("maccenteuro") is .Some(.IconvHighByte { .. })
+    assert resolve_encoding("iso646-jp") is .Some(.IconvFullByte { .. })
+    assert resolve_encoding("UTF-32") == .Some(.Utf32Auto)
+    assert resolve_encoding("ucs-4") == .Some(.Utf32Auto)
+    assert resolve_encoding("utf-32le") == .Some(.Utf32Le)
+    assert resolve_encoding("utf-32be") == .Some(.Utf32Be)
+    assert resolve_encoding("cesu-8") == .Some(.Cesu8)
+    assert resolve_encoding("utf-7") == .Some(.Utf7)
+    assert resolve_encoding("UNICODE-1-1-UTF-7") == .Some(.Utf7)
+    assert resolve_encoding("utf-7-imap") == .Some(.Utf7Imap)
+}
+
+test "charset decodes DOS, Mac and other iconv-lite single-byte code pages" {
+    // Golden outputs from iconv-lite 0.7.4.
+    assert text_body("text/plain; charset=cp437", concat_bytes(b"caf", [0x82, 0x20, 0xc9, 0xcd, 0xbb], []))? == "café ╔═╗"
+    assert text_body("text/plain; charset=IBM-850", concat_bytes(b"caf", [0x82, 0x20, 0xa5], []))? == "café Ñ"
+    assert text_body("text/plain; charset=cp852", [0x9f, 0xe6])? == "čŠ"
+    assert text_body("text/plain; charset=cp858", [0xd5])? == "€"
+    assert text_body("text/plain; charset=cp737", [0x80, 0x98])? == "Αα"
+    assert text_body("text/plain; charset=cp775", [0xb5, 0xd0])? == "Ąą"
+    assert text_body("text/plain; charset=macroman", [0x8e, 0xdb])? == "é¤"
+    assert text_body("text/plain; charset=maccenteuro", [0x84, 0x89])? == "ĄČ"
+    assert text_body("text/plain; charset=macgreek", [0xa1, 0xe0])? == "Γύ"
+    assert text_body("text/plain; charset=macturkish", [0xda, 0xdd])? == "Ğı"
+    assert text_body("text/plain; charset=maciceland", [0xdc, 0xdd])? == "Ðð"
+    assert text_body("text/plain; charset=hproman8", [0xa5, 0xba])? == "Ë¤"
+    // Full 256-entry tables that remap bytes below 0x80 (e.g. iso646jp 0x5c -> ¥, 0x7e -> ‾).
+    assert text_body("text/plain; charset=iso646-jp", [0x5c, 0x7e])? == "¥‾"
+    assert text_body("text/plain; charset=cp864", [0x25, 0x9d])? == "٪\u{fefb}"
+    assert text_body("text/plain; charset=viscii", [0x02, 0x80])? == "\u{1eb2}\u{1ea0}"
+    assert text_body("text/plain; charset=tcvn", [0x80, 0xa8])? == "Àă"
+    assert text_body("text/plain; charset=armscii8", [0xb2, 0xb3])? == "Աա"
+    assert text_body("text/plain; charset=koi8-t", [0x80, 0xe1])? == "қА"
+    assert text_body("text/plain; charset=mik", [0x80, 0xa0])? == "Аа"
+    assert text_body("text/plain; charset=pt154", [0x80, 0xc0])? == "ҖА"
+    assert text_body("text/plain; charset=rk1048", [0x81, 0xc0])? == "ЃА"
+}
+
+test "charset decodes UTF-32LE, UTF-32BE and auto-detected UTF-32 including BOMs and errors" {
+    assert text_body("text/plain; charset=utf-32le", [0x68, 0, 0, 0, 0x69, 0, 0, 0])? == "hi"
+    assert text_body("text/plain; charset=utf-32le", [0xff, 0xfe, 0, 0, 0x68, 0, 0, 0, 0x69, 0, 0, 0])? == "hi"
+    assert text_body("text/plain; charset=utf-32be", [0, 0, 0xfe, 0xff, 0, 0, 0, 0x68, 0, 0, 0, 0x69])? == "hi"
+    assert text_body("text/plain; charset=utf-32", [0xff, 0xfe, 0, 0, 0x68, 0, 0, 0, 0x69, 0, 0, 0])? == "hi"
+    assert text_body("text/plain; charset=utf-32", [0, 0, 0xfe, 0xff, 0, 0, 0, 0x68, 0, 0, 0, 0x69])? == "hi"
+    assert text_body("text/plain; charset=utf32", [0, 0, 0, 0x68, 0, 0, 0, 0x69])? == "hi"
+    assert text_body("text/plain; charset=ucs-4", [0x00, 0xf6, 0x01, 0x00])? == "\u{1f600}"
+    // Incomplete trailing bytes, code point beyond U+10FFFF, and surrogate code unit -> U+FFFD.
+    assert text_body("text/plain; charset=utf-32", [0x68, 0, 0, 0, 0x69, 0])? == "h\u{fffd}"
+    assert text_body("text/plain; charset=utf-32le", [0, 0, 0x11, 0])? == "\u{fffd}"
+    assert text_body("text/plain; charset=utf-32le", [0x00, 0xd8, 0, 0])? == "\u{fffd}"
+    // HTML <meta charset=utf-32> maps to UTF-8 like UTF-16 labels.
+    assert text_body("text/html", concat_bytes(b"<meta charset=utf-32>", [0xc3, 0xa9], []))?.ends_with("é")
+}
+
+test "charset decodes UTF-7, UTF-7-IMAP and CESU-8 as in iconv-lite" {
+    assert text_body("text/plain; charset=UTF-7", bytes_of("Hi Mom -+Jjo--!"))? == "Hi Mom -\u{263a}-!"
+    assert text_body("text/plain; charset=utf-7", bytes_of("A+ImIDkQ."))? == "A\u{2262}\u{391}."
+    assert text_body("text/plain; charset=utf-7", bytes_of("1 +- 1"))? == "1 + 1"
+    assert text_body("text/plain; charset=utf-7", bytes_of("+2D3eAA-"))? == "\u{1f600}"
+    assert text_body("text/plain; charset=utf-7", bytes_of("+AGEAYgBjAGQ"))? == "abcd"
+    assert text_body("text/plain; charset=utf-7", bytes_of("+/v8AYQ-"))? == "a"
+    assert text_body("text/plain; charset=utf-7", concat_bytes(b"caf", [0xe9], []))? == "caf\u{fffd}"
+    assert text_body("text/plain; charset=utf-7-imap", bytes_of("&ZeVnLIqe-&-,"))? == "\u{65e5}\u{672c}\u{8a9e}&,"
+    assert text_body("text/plain; charset=utf-7-imap", bytes_of("&,,,-"))? == "\u{ffff}"
+    // CESU-8: U+1F600 as paired 3-byte surrogates, Modified UTF-8 NUL, and 4-byte UTF-8 rejected.
+    assert text_body("text/plain; charset=cesu-8", [0x61, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 0xc0, 0x80])? == "a\u{1f600}\u{0000}"
+    assert text_body("text/plain; charset=cesu-8", [0xf0, 0x9f, 0x98, 0x80])? == "\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
 }
 
 test "charset matches WHATWG TextDecoder on every byte 0x80..0xFF for all 28 single-byte encodings" {
@@ -735,6 +823,52 @@ test "an unknown encoding in the options fails only the pages that need it" {
                 assert stats == CrawlStats { requests_failed: 1, retries: 1 } && saved[0].contains("unsupported charset latin-9000")
             } else {
                 assert stats == CrawlStats { requests_finished: 1 } && saved[1] == expected
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP crawler accepts and decodes pages with rare iconv-lite charsets" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let utf32_le_bom: Vec<u8> = [0xff, 0xfe, 0, 0]
+        for b in b"<title>Hi</title>" {
+            utf32_le_bom.push(b); utf32_le_bom.push(0); utf32_le_bom.push(0); utf32_le_bom.push(0)
+        }
+        let utf32_be_bom: Vec<u8> = [0, 0, 0xfe, 0xff]
+        for b in b"<title>Be</title>" {
+            utf32_be_bom.push(0); utf32_be_bom.push(0); utf32_be_bom.push(0); utf32_be_bom.push(b)
+        }
+        let cases: [(str, str, Vec<u8>, str)] = [
+            ("cp437", "text/html; charset=cp437", concat_bytes(b"<title>Caf", [0x82], b"</title>"), "Café")
+            ("macroman", "text/html; charset=mac-roman", concat_bytes(b"<title>Caf", [0x8e], b"</title>"), "Café")
+            ("utf32le", "text/html; charset=utf-32", utf32_le_bom, "Hi")
+            ("utf32be", "text/html; charset=utf-32", utf32_be_bom, "Be")
+            ("utf7", "text/html; charset=utf-7", bytes_of("<title>Hi +Jjo-</title>"), "Hi \u{263a}")
+            ("cesu8", "text/html; charset=cesu-8", concat_bytes(b"<title>", [0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80], b"</title>"), "\u{1f600}")
+        ]
+        let routes: Vec<(str, str, Vec<u8>)> = []
+        for (name, content_type, body, _) in cases { routes.push(("/$name", content_type.clone(), body.clone())) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let router = Router.new<HttpContext>()
+        router.add_default_handler(save_charset_title_and_body)
+        let crawler = HttpCrawler.new(move router, HttpCrawlerOptions { max_request_retries: 0, timeout_ms: 5000, client: CHARSET_LOCAL })
+        let context = Context.new()
+        let requests: Vec<Request> = [Request.new("http://127.0.0.1:$port/$name") for (name, _, _, _) in cases]
+        let _ = context.add_requests(move requests)
+        scope {
+            let server = fork { serve_raw_routes(listener, routes)? }
+            let stats = crawler.run(mut context)
+            server.join()?
+            assert stats == CrawlStats { requests_finished: cases.len() }
+            let items = context.dataset.get_data()
+            assert items.len() == cases.len() * 3
+            for i in 0..cases.len() {
+                let (name, _, _, expected) = cases[i]
+                assert items[i * 3].as_str() == .Some(name.clone())
+                assert items[i * 3 + 1].as_str() == .Some(expected.clone())
             }
         }
     }

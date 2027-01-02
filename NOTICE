@@ -54,6 +54,11 @@ for Rust.
 Character encoding tables in `crawlee/charset_tables.blood` implement the
 WHATWG Encoding Standard (https://encoding.spec.whatwg.org/).
 
+Fallback character encoding tables in `crawlee/charset_iconv_tables.blood` come
+from iconv-lite (MIT License, Copyright (c) 2011 Alexander Shtuchkin). To
+regenerate the file inside the benchmark image:
+node scripts/iconv_charsets.mjs /bench/js/node_modules > crawlee/charset_iconv_tables.blood
+
 The file name extensions in crawlee/mime_types.blood come from mime-types (MIT License, Copyright (c) 2014
 Jonathan Ong, Copyright (c) 2015 Douglas Christopher Wilson) and mime-db (MIT License, Copyright (c) 2014 Jonathan
 Ong, Copyright (c) 2015-2022 Douglas Christopher Wilson), by way of Crawlee for Rust. To regenerate the file:
