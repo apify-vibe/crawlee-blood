@@ -289,8 +289,7 @@ case "$1" in
 esac
 """
 ENGINE = """#!/bin/sh
-echo "engine $*" | tr -s '\\n ' ' ' >> "$STATE/calls"
-echo >> "$STATE/calls"
+printf '%s\\n' "$(echo "engine $*" | tr -s '\\n ' ' ')" >> "$STATE/calls"
 case "$*" in
     build*) echo image ;;
     *--markdown*) exec python /tmp/web/bench/public.py --markdown ;;
