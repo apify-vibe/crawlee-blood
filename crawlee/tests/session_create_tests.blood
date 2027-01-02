@@ -60,6 +60,22 @@ priv fn check_refusal(options: HttpCrawlerOptions, retries: u64) needs { std.sys
     assert context.sessions.sessions.is_empty() && context.dataset.items.len() == 1
 }
 
+/// The page "page" would replace the session `id`, whose proxy failed for it.
+priv fn check_late_refusal(mut context: Context, options: HttpCrawlerOptions, id: str, retires: bool)
+    needs { std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { RouteError }
+{
+    let turn = context.proxies.next
+    let draws = if context.sessions.source is .Some(source) { source.draws } else { 0 }
+    let reserved = reserve_route(mut context, options, Request.with_key("http://shop.example/", "page"))?
+    assert context.session(id) is .None
+    let .Some(taken) = move reserved else { assert false; return }
+    let kept: Option<Route> = try keep_route(mut context, move taken) { session => if retires { retired(mut session) } else { refused(mut session) } }
+    assert kept is .None && context.sessions.sessions.len() == 1
+    assert context.session(id) is .Some(old) && old.usage_count() == 1
+    assert context.proxies.next == turn + 1 && context.sessions.source is .Some(source) && source.draws == draws + 1
+}
+
 test "a pool's function that fails ends the attempt by its error and costs no other session" {
     provide { std.sys.Host } {
         check_refusal(made_by(refused), 0)
@@ -76,6 +92,8 @@ test "a pool's function that fails ends the attempt by its error and costs no ot
             let failed: Option<Option<SessionUse>> = try take_session(mut context, HttpCrawlerOptions { proxies: proxies.clone(), session_pool: broken.session_pool }, "page")
             assert failed is .None && context.session(id) is .Some(_)
         }
+        // The same if the setup of the run fails after the lookup of robots.txt.
+        for retires in [false, true] { check_late_refusal(mut context, fine, id, retires)? }
     }
 }
 
