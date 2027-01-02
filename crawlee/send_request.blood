@@ -1,5 +1,74 @@
 namespace crawlee
 
+/// Capability-bearing request handler service for `HttpCrawler`.
+/// Implement a `layer` with whatever services the handler needs (such as `std.sys.Net` for
+/// `HttpContext.send_request`) and run it with `HttpCrawler.run_with_service` or its concurrent,
+/// autoscaled, and checkpointed variants.
+pub shareable service HttpHandler {
+    fn handle(request: Request, mut context: HttpContext) -> Result<(), RouteError>
+}
+
+/// Capability-bearing request handler service for `BasicCrawler`.
+/// Implement a `layer` with whatever services the handler needs (such as `std.sys.Net` for
+/// `Context.send_request`) and run it with `BasicCrawler.run_with_service` or
+/// `BasicCrawler.run_with_service_and_checkpoints`.
+pub shareable service BasicHandler {
+    fn handle(request: Request, mut context: Context) -> Result<(), RouteError>
+}
+
+/// Capability-bearing page handler service for `BrowserCrawler`.
+/// Implement a `layer` with whatever services the handler needs (such as `std.sys.Net` for
+/// `Context.send_request`) and run it with `BrowserCrawler.run_with_service` or
+/// `BrowserCrawler.run_with_service_and_checkpoints`.
+pub shareable service BrowserHandler {
+    fn handle(request: Request, text: str, mut context: Context) -> Result<(), RouteError>
+}
+
+/// Overrides for `HttpContext.send_request_with`, `Context.send_request`, and
+/// `Context.send_request_with`. Unset fields fall back to the active request and crawler options.
+pub struct SendRequestOptions {
+    /// Overrides the target URL. Defaults to the active attempt's URL in `send_request_with`.
+    /// Overriding `url` to another origin still inherits the base request's headers and payload
+    /// unless overridden, matching Crawlee for JavaScript.
+    pub url: Option<str> = .None
+    /// Overrides the HTTP method. Defaults to the base request's method.
+    pub method: Option<str> = .None
+    /// Headers merged over the base request's headers (ASCII case-insensitive replacement).
+    pub headers: Map<str, str> = Map.new()
+    /// Overrides the UTF-8 request body. Ignored when `payload_bytes` is set.
+    /// Changing the method to GET or HEAD without setting a payload drops any inherited body.
+    pub payload: Option<str> = .None
+    /// Overrides the raw binary request body.
+    pub payload_bytes: Option<Vec<u8>> = .None
+    /// Overrides the overall timeout in milliseconds across redirects and body reads.
+    pub timeout_ms: Option<u64> = .None
+    /// Overrides the maximum number of redirect hops when `follow_redirects` is true.
+    pub max_redirects: Option<u32> = .None
+    /// When `false`, returns 3xx responses directly without following redirects.
+    pub follow_redirects: bool = true
+    /// Uses the attempt's active session for cookies, headers, and retirement.
+    /// Set to `false` to send without reading or mutating the session.
+    pub use_session_pool: bool = true
+    /// Overrides the proxy URL for this request only. Failures do not mark the page's proxy failed.
+    pub proxy_url: Option<str> = .None
+    /// Forces a direct connection, ignoring both the page's proxy and `proxy_url`.
+    pub direct: bool = false
+    /// Overrides the HTTP client policy (such as `allow_http` or `allow_private_ips`).
+    pub client: Option<http.ClientFetchConfig> = .None
+}
+
+/// Runs one page at a time with an inline handler that inherits the caller's services, without
+/// requiring `std.tasks.Tasks`.
+pub fn HttpCrawler.run_sequential_with_handler(
+    crawler: HttpCrawler,
+    mut context: Context,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    run_pages_with_handler(crawler, mut context, { _, _ => true }, handler)
+}
+
 /// Stored router functions can't carry BLOOD services. This inline handler runs
 /// instead of the router, with the caller's services and the usual transaction.
 /// Use concurrency 1 for sequential requests or up to 64 for bounded batches.
@@ -15,6 +84,269 @@ pub fn HttpCrawler.run_with_handler(
     drive_with_handler(crawler, mut context, limit, false, { _, _ => true }, { _, _ => limit }, no_provider, unprepared, handler)
 }
 
+/// Like `run_with_handler`, with checkpoints at startup, at each interval, and at the end.
+pub fn HttpCrawler.run_with_handler_and_checkpoints(
+    crawler: HttpCrawler,
+    mut context: Context,
+    options: CheckpointOptions,
+    concurrency: u64,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    let saver = open_session_saver(mut context, crawler.options.session_pool, options)?
+    if saver.migrated { return CrawlStats {} }
+    let limit = std.num.max(1, std.num.min(64, concurrency))
+    let stats = if limit > 1 {
+        drive_with_handler(
+            crawler, mut context, limit, false,
+            { current, until => save_if_due(mut saver, mut current, until) },
+            { _, _ => limit }, no_provider, unprepared, handler,
+        )
+    } else {
+        run_pages_with_handler(crawler, mut context, { current, until => save_if_due(mut saver, mut current, until) }, handler)
+    }
+    raise_failure(saver)?
+    stats
+}
+
+/// Like `run_autoscaled`, with an inline handler that can call `HttpContext.send_request`.
+pub fn HttpCrawler.run_autoscaled_with_handler(
+    crawler: HttpCrawler,
+    mut context: Context,
+    mut pool: AutoscaledPool,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+{
+    if context.in_transaction() { return CrawlStats {} }
+    context.requests.autoscaled_target = .Some(pool.desired_concurrency())
+    scale_batches(crawler, mut context, mut pool, no_provider, unprepared, handler) { _, _, _ => true }
+}
+
+/// Like `run_autoscaled_with_checkpoints`, with an inline handler that can call `HttpContext.send_request`.
+pub fn HttpCrawler.run_autoscaled_with_handler_and_checkpoints(
+    crawler: HttpCrawler,
+    mut context: Context,
+    mut pool: AutoscaledPool,
+    options: CheckpointOptions,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    scale_saved(crawler, mut context, mut pool, options, no_provider, unprepared, handler)?
+}
+
+/// Sequential `HttpCrawler` run dispatching each page to the provided `HttpHandler` service layer,
+/// without requiring `std.tasks.Tasks`. Returning `RouteError.NoHandler` falls back to the
+/// crawler's stored `Router`.
+pub fn HttpCrawler.run_with_service(crawler: HttpCrawler, mut context: Context) -> CrawlStats
+    needs { HttpHandler, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    crawler.run_sequential_with_handler(mut context) { request, visit => dispatch_http_service(crawler, request, mut visit) }
+}
+
+/// Concurrent `HttpCrawler` run dispatching each page to the provided `HttpHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored `Router`.
+pub fn HttpCrawler.run_concurrent_with_service(crawler: HttpCrawler, mut context: Context, concurrency: u64) -> CrawlStats
+    needs { HttpHandler, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if concurrency <= 1 { return crawler.run_with_service(mut context) }
+    crawler.run_with_handler(mut context, concurrency) { request, visit => dispatch_http_service(crawler, request, mut visit) }
+}
+
+/// Checkpointed `HttpCrawler` run dispatching each page to the provided `HttpHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored `Router`.
+pub fn HttpCrawler.run_with_service_and_checkpoints(
+    crawler: HttpCrawler,
+    mut context: Context,
+    options: CheckpointOptions,
+    concurrency: u64 = 1,
+) -> CrawlStats
+    needs { HttpHandler, std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    crawler.run_with_handler_and_checkpoints(mut context, options, concurrency) { request, visit => dispatch_http_service(crawler, request, mut visit) }?
+}
+
+/// Autoscaled `HttpCrawler` run dispatching each page to the provided `HttpHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored `Router`.
+pub fn HttpCrawler.run_autoscaled_with_service(crawler: HttpCrawler, mut context: Context, mut pool: AutoscaledPool) -> CrawlStats
+    needs { HttpHandler, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+{
+    crawler.run_autoscaled_with_handler(mut context, mut pool) { request, visit => dispatch_http_service(crawler, request, mut visit) }
+}
+
+/// Autoscaled and checkpointed `HttpCrawler` run dispatching each page to the provided `HttpHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored `Router`.
+pub fn HttpCrawler.run_autoscaled_with_service_and_checkpoints(
+    crawler: HttpCrawler,
+    mut context: Context,
+    mut pool: AutoscaledPool,
+    options: CheckpointOptions,
+) -> CrawlStats
+    needs { HttpHandler, std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, StorageError }
+{
+    crawler.run_autoscaled_with_handler_and_checkpoints(mut context, mut pool, options) { request, visit => dispatch_http_service(crawler, request, mut visit) }?
+}
+
+priv fn dispatch_http_service(crawler: HttpCrawler, request: Request, mut visit: HttpContext) -> Result<(), RouteError>
+    needs { HttpHandler }
+{
+    match HttpHandler.handle(request, mut visit) {
+        .Err(.NoHandler { .. }) => try crawler.router.dispatch(request, mut visit)
+        other => other
+    }
+}
+
+priv fn dispatch_basic_service(crawler: BasicCrawler, request: Request, mut context: Context) -> Result<(), RouteError>
+    needs { BasicHandler }
+{
+    match BasicHandler.handle(request, mut context) {
+        .Err(.NoHandler { .. }) => try crawler.router.dispatch(request, mut context)
+        other => other
+    }
+}
+
+priv fn dispatch_browser_service(crawler: BrowserCrawler, request: Request, text: str, mut context: Context) -> Result<(), RouteError>
+    needs { BrowserHandler }
+{
+    match BrowserHandler.handle(request, text, mut context) {
+        .Err(.NoHandler { .. }) => {
+            let stored = crawler.handler
+            stored(request, text, mut context).clone()
+        }
+        other => other
+    }
+}
+
+/// Runs `BasicCrawler` with an inline handler that inherits the caller's services (such as
+/// `std.sys.Net` for `Context.send_request`).
+@inline
+pub fn BasicCrawler.run_with_handler(
+    crawler: BasicCrawler,
+    mut context: Context,
+    handler: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Clock, std.sys.Random }
+{
+    crawl_timed(crawler, mut context, unprepared, handler) { _, _ => true }
+}
+
+/// Runs `BasicCrawler` with checkpoints and an inline handler that inherits the caller's services.
+pub fn BasicCrawler.run_with_handler_and_checkpoints(
+    crawler: BasicCrawler,
+    mut context: Context,
+    options: CheckpointOptions,
+    handler: (Request, mut Context) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    run_saved(crawler, mut context, options, unprepared, handler)?
+}
+
+/// Runs `BasicCrawler` dispatching each request to the provided `BasicHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored `Router`.
+pub fn BasicCrawler.run_with_service(crawler: BasicCrawler, mut context: Context) -> CrawlStats
+    needs { BasicHandler, std.sys.Clock, std.sys.Random }
+{
+    crawl_timed(crawler, mut context, unprepared, { request, inner => dispatch_basic_service(crawler, request, mut inner) }) { _, _ => true }
+}
+
+/// Runs `BasicCrawler` with checkpoints, dispatching each request to the provided `BasicHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored `Router`.
+pub fn BasicCrawler.run_with_service_and_checkpoints(
+    crawler: BasicCrawler,
+    mut context: Context,
+    options: CheckpointOptions,
+) -> CrawlStats
+    needs { BasicHandler, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
+{
+    run_saved(crawler, mut context, options, unprepared) { request, inner => dispatch_basic_service(crawler, request, mut inner) }?
+}
+
+/// Runs `BrowserCrawler` with an inline handler that inherits the caller's services and can call
+/// `Context.send_request` through the page's session, proxy, and robots.txt cache.
+pub fn BrowserCrawler.run_with_handler(
+    crawler: BrowserCrawler,
+    mut context: Context,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    run_browser_with(crawler, mut context, { _, _ => true }, .None, no_provider, unprepared, handler)?
+}
+
+/// Runs `BrowserCrawler` with checkpoints and an inline handler.
+pub fn BrowserCrawler.run_with_handler_and_checkpoints(
+    crawler: BrowserCrawler,
+    mut context: Context,
+    options: CheckpointOptions,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, StorageError, CdpError }
+{
+    browse_saved(crawler, mut context, options, no_provider, unprepared, handler)?
+}
+
+/// Runs `BrowserCrawler` with inline session setup and an inline page handler.
+pub fn BrowserCrawler.run_with_session_setup_and_handler(
+    crawler: BrowserCrawler,
+    mut context: Context,
+    set_up: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    run_browser_with(prepared_browser(crawler), mut context, { _, _ => true }, .None, no_provider, set_up, handler)?
+}
+
+/// Runs `BrowserCrawler` with a scoped proxy provider and an inline page handler.
+pub fn BrowserCrawler.run_with_proxy_source_and_handler(
+    crawler: BrowserCrawler,
+    mut context: Context,
+    source_id: str,
+    run: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    let active = crawler.clone()
+    active.proxies = .Some(scoped_config(crawler.proxies, source_id, .Scoped))
+    run_browser_with(active, mut context, { _, _ => true }, .None, run, unprepared, handler)?
+}
+
+/// Runs `BrowserCrawler` dispatching each rendered page to the provided `BrowserHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored page handler.
+pub fn BrowserCrawler.run_with_service(crawler: BrowserCrawler, mut context: Context) -> BrowserRun
+    needs { BrowserHandler, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    crawler.run_with_handler(mut context) { request, text, inner => dispatch_browser_service(crawler, request, text, mut inner) }?
+}
+
+/// Runs `BrowserCrawler` with checkpoints, dispatching each rendered page to the provided `BrowserHandler` service layer.
+/// Returning `RouteError.NoHandler` falls back to the crawler's stored page handler.
+pub fn BrowserCrawler.run_with_service_and_checkpoints(
+    crawler: BrowserCrawler,
+    mut context: Context,
+    options: CheckpointOptions,
+) -> BrowserRun
+    needs { BrowserHandler, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, StorageError, CdpError }
+{
+    crawler.run_with_handler_and_checkpoints(mut context, options) { request, text, inner => dispatch_browser_service(crawler, request, text, mut inner) }?
+}
+
 /// State that stays with a page across all of its handler's requests.
 priv struct Sender {
     hop: HopOptions
@@ -24,26 +356,213 @@ priv struct Sender {
     write: Option<str> = .None
 }
 
+priv fn basic_sender_for(session: Option<Session>) -> Sender {
+    let proxy: Option<Proxy> = match session {
+        .Some(active) => match active.selected_proxy {
+            .Some(info) => .Some(Proxy {
+                url: info.url.clone(),
+                allow_private_ips: active.allows_private_proxy,
+                passes_407: false,
+                ignore_tls_errors: info.ignore_tls_errors,
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+    Sender {
+        hop: hop_options(HttpCrawlerOptions {}, false),
+        proxy,
+        policies: Map.new(),
+    }
+}
+
 /// Sends an explicit request through the page's proxy and session, without
 /// queuing, pacing, or retrying it. Check the returned status for a 5xx on GET.
-/// Use from `run_with_handler`. By default a POST or PATCH prevents automatic
-/// replay of the parent request if the handler fails.
+/// By default a POST or PATCH prevents automatic replay of the parent request if the handler fails.
 pub fn HttpContext.send_request(mut context: HttpContext, request: Request) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    let wire = wire_request(request, context.sender.hop)?
+    execute_extra(request, SendRequestOptions {}, mut context.sender, mut context.session)?
+}
+
+/// Sends an extra request derived from the current page's request with optional overrides
+/// (URL, method, headers, body, timeout, redirects, proxy, session opt-out, or client policy).
+pub fn HttpContext.send_request_with(mut context: HttpContext, options: SendRequestOptions = SendRequestOptions {}) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let base = match context.origin_request {
+        .Some(origin) => origin.clone()
+        .None => Request.new(context.request_url)
+    }
+    let request = merge_send_request(base, options)?
+    execute_extra(request, options, mut context.sender, mut context.session)?
+}
+
+/// Sends an explicit extra request from an active `BasicCrawler` or `BrowserCrawler` handler.
+/// Uses the attempt's active session, proxy, and robots.txt policy when present.
+/// Fails outside an active handler or inside an `HttpCrawler` handler (use `HttpContext.send_request`
+/// there so the page's proxy, session, robots cache, and write guards stay attached).
+/// Pass `options` to override the proxy, client policy, timeout, redirects, or session usage.
+pub fn Context.send_request(
+    mut context: Context,
+    request: Request,
+    options: SendRequestOptions = SendRequestOptions {},
+) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    require_context_sender(context)?
+    let merged = merge_send_request(request, options)?
+    send_on_context(mut context, move merged, options)?
+}
+
+/// Sends an extra request derived from the active `BasicCrawler` or `BrowserCrawler` attempt's
+/// request with optional overrides. Fails outside an active handler or inside an `HttpCrawler`
+/// handler (use `HttpContext.send_request_with` there).
+pub fn Context.send_request_with(mut context: Context, options: SendRequestOptions = SendRequestOptions {}) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    require_context_sender(context)?
+    let base = match context.attempt_request {
+        .Some(active) => active.clone()
+        .None => fail RouteError.Permanent { message: "Missing active request for send_request_with" }
+    }
+    let merged = merge_send_request(base, options)?
+    send_on_context(mut context, move merged, options)?
+}
+
+priv fn require_context_sender(context: Context) fails { RouteError } {
+    if context.in_http_handler {
+        fail RouteError.Permanent { message: "Use HttpContext.send_request inside an HttpCrawler handler" }
+    }
+    if context.extra_sender is .None {
+        fail RouteError.Permanent { message: "Context.send_request can only be called inside an active BasicCrawler or BrowserCrawler handler" }
+    }
+}
+
+priv fn send_on_context(mut context: Context, move request: Request, options: SendRequestOptions) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    require_context_sender(context)?
+    let .Some(sender) = std.mem.replace(mut context.extra_sender, .None) else {
+        fail RouteError.Permanent { message: "Context.send_request can only be called inside an active BasicCrawler or BrowserCrawler handler" }
+    }
+    let result = try execute_extra(request, options, mut sender, mut context.attempt_session)
+    context.extra_sender = .Some(sender)
+    result?
+}
+
+priv fn merge_send_request(base: Request, options: SendRequestOptions) -> Request fails { RouteError } {
+    let url = match options.url {
+        .Some(override_url) => override_url.clone()
+        .None => base.url.clone()
+    }
+    if url.is_empty() { fail RouteError.Permanent { message: "Missing URL for send_request" } }
+    let method = match options.method {
+        .Some(override_method) => override_method.clone()
+        .None => base.method.clone()
+    }
+    let merged = base.clone()
+    merged.url = url
+    merged.method = method
+    if !options.headers.is_empty() {
+        for (name, value) in options.headers.entries() {
+            let target = std.text.ascii_lower_str(name)
+            let remove_keys: Vec<str> = []
+            for existing in merged.headers.keys_view() {
+                if std.text.ascii_lower_str(existing) == target { remove_keys.push(existing.clone()) }
+            }
+            for key in remove_keys { let _ = merged.headers.remove(key) }
+            merged.headers.insert(name.clone(), value.clone())
+        }
+    }
+    if options.payload_bytes is .Some(bytes) {
+        merged.payload = .None
+        merged.payload_bytes = .Some(bytes.clone())
+    } else if options.payload is .Some(text) {
+        merged.payload = .Some(text.clone())
+        merged.payload_bytes = .None
+    } else {
+        let lower_method = std.text.ascii_lower_str(merged.method)
+        if lower_method == "get" || lower_method == "head" {
+            merged.payload = .None
+            merged.payload_bytes = .None
+        }
+    }
+    merged
+}
+
+priv fn execute_extra(
+    request: Request,
+    options: SendRequestOptions,
+    mut sender: Sender,
+    mut session: Option<Session>,
+) -> Page
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let hop = sender.hop.clone()
+    if options.timeout_ms is .Some(ms) { hop.timeout_ms = ms }
+    if options.max_redirects is .Some(limit) { hop.max_redirects = limit }
+    hop.follow_redirects = options.follow_redirects
+    if options.client is .Some(client) { hop.client = client }
+
+    let override_proxy = false
+    let chosen_proxy = sender.proxy.clone()
+    if options.direct {
+        chosen_proxy = .None
+        override_proxy = true
+    } else if options.proxy_url is .Some(url) {
+        override_proxy = true
+        if url.trim().is_empty() {
+            fail RouteError.Permanent { message: "Empty proxy_url; set direct: true to bypass the proxy" }
+        }
+        let info = ProxyInfo.parse(url) catch {
+            err => fail RouteError.Permanent { message: err.reason.clone() }
+        }
+        let allow_private_proxy = hop.client.allow_private_ips || match sender.proxy {
+            .Some(existing) => existing.allow_private_ips
+            .None => false
+        }
+        chosen_proxy = .Some(Proxy {
+            url: info.url.clone(),
+            allow_private_ips: allow_private_proxy,
+            passes_407: hop.crawlee_compat,
+            ignore_tls_errors: info.ignore_tls_errors,
+        })
+    }
+    hop.has_proxies = chosen_proxy is .Some(_)
+
+    let wire = wire_request(request, hop)?
     // The handler already owns the merged session. Keep all cookie changes,
     // including Set-Cookie on redirects and errors, without returning it twice.
-    let used: Option<SessionUse> = match std.mem.replace(mut context.session, .None) {
-        .Some(session) => .Some(SessionUse { session })
-        .None => .None
+    let used: Option<SessionUse> = if options.use_session_pool {
+        match std.mem.replace(mut session, .None) {
+            .Some(active) => .Some(SessionUse { session: active })
+            .None => .None
+        }
+    } else {
+        .None
     }
-    let result = try send_extra(move wire, mut context.sender, mut used)
-    if result is .Err(.Session(_)) { context.sender.proxy_failed = true }
+
+    let saved_hop = std.mem.replace(mut sender.hop, hop)
+    let saved_proxy = std.mem.replace(mut sender.proxy, chosen_proxy)
+    let result = try send_extra(move wire, mut sender, mut used)
+    sender.hop = saved_hop
+    sender.proxy = saved_proxy
+
+    let failed_proxy = !override_proxy && result is .Err(.Session(_))
+    if failed_proxy { sender.proxy_failed = true }
     if move used is .Some(attempt) {
-        if attempt.is_blocked || context.sender.proxy_failed { attempt.session.retire() }
-        context.session = .Some(attempt.session)
+        if attempt.is_blocked || failed_proxy { attempt.session.retire() }
+        session = .Some(attempt.session)
+    }
+    if override_proxy && result is .Err(.Session { message }) {
+        fail RouteError.HandlerFailed { message: message.clone() }
     }
     result?
 }

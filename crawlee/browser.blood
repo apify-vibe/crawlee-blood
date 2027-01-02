@@ -117,18 +117,20 @@ pub fn BrowserCrawler.run_with_checkpoints(crawler: BrowserCrawler, mut context:
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, StorageError, CdpError }
 {
-    browse_saved(crawler, mut context, options, no_provider, unprepared)?
+    let stored = crawler.handler
+    browse_saved(crawler, mut context, options, no_provider, unprepared) { req, text, ctx => stored(req, text, mut ctx).clone() }?
 }
 
 priv fn browse_saved(crawler: BrowserCrawler, mut context: Context, options: CheckpointOptions,
     provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
 ) -> BrowserRun
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, StorageError, CdpError }
 {
     let saver = open_session_saver(mut context, crawler.session_pool, options)?
     if saver.migrated { return BrowserRun { stats: CrawlStats {}, pid: 0 } }
-    let run = run_browser_with(crawler, mut context, { current, until => save_if_due(mut saver, mut current, until) }, .None, provider, prepare)?
+    let run = run_browser_with(crawler, mut context, { current, until => save_if_due(mut saver, mut current, until) }, .None, provider, prepare, handler)?
     raise_failure(saver)?
     run
 }
@@ -137,11 +139,13 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (mut Co
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
 {
-    run_browser_with(crawler, mut context, save, worker, no_provider, unprepared)?
+    let stored = crawler.handler
+    run_browser_with(crawler, mut context, save, worker, no_provider, unprepared) { req, text, ctx => stored(req, text, mut ctx).clone() }?
 }
 
 priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (mut Context, u64) -> bool,
     worker: Option<std.sys.Command>, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
 ) -> BrowserRun
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
@@ -171,13 +175,14 @@ priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (m
     if resume_with(mut context, config.session_pool, config.proxies, provider, prepare) is .Some(reason) {
         return BrowserRun { stats: CrawlStats { critical_error: .Some(reason) }, pid: child.pid() }
     }
-    let stats = crawl_browser(crawler, config, port, mut context, save, worker, provider, prepare)
+    let stats = crawl_browser(crawler, config, port, mut context, save, worker, provider, prepare, handler)
     BrowserRun { stats, pid: child.pid() }
 }
 
 /// A 429 pauses the host of the queued URL, including when a redirect led to the refusal.
 priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port: u16, mut context: Context, save: (mut Context, u64) -> bool, worker: Option<std.sys.Command>,
     provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats
     needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
 {
@@ -185,7 +190,6 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
     let pacer = new_pacer(0, crawler.max_rate_limit_ms, ThrottlingOptions { group_by_registrable_domain: false })
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
-    let handler = crawler.handler
     begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(request) {
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
@@ -257,21 +261,38 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         }
         accept(mut pacer, request.url)
         prepare_children(mut context, request, crawler.options.max_depth)
+        let extra_write: Option<str> = .None
         let outcome = match move page {
             .Ok(.None) => Result<(), RouteError>.Err(.Skipped { message: "Disallowed by robots.txt" })
             .Ok(.Some(text)) => {
                 let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
+                context.attempt_request = .Some(request.clone())
+                context.extra_sender = .Some(Sender {
+                    hop: hop_options(config, false),
+                    proxy: policies.proxy.clone(),
+                    policies: std.mem.replace(mut policies.cache, Map.new()),
+                })
                 let returned = match worker {
                     .Some(command) => supervise(command, request, text, mut context)
-                    .None => handler(request, text, mut context).clone()
+                    .None => handler(request, text, mut context)
+                }
+                context.attempt_request = .None
+                if std.mem.replace(mut context.extra_sender, .None) is .Some(sender) {
+                    let Sender { proxy: through, policies: cache, write, proxy_failed, .. } = move sender
+                    policies.cache = cache
+                    extra_write = write
+                    if proxy_failed {
+                        note_proxy(mut context, config, key, through, .Err(.Session { message: "proxy failed" }))
+                    }
                 }
                 end_handler(mut context, call, move returned, std.sys.Clock.now())
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }
+        let retries = if extra_write is .None { crawler.options.max_request_retries } else { 0u64 }
         finish_attempt(
-            mut context, mut stats, mut pacer.limits, crawler.options.max_request_retries,
-            crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(),
+            mut context, mut stats, mut pacer.limits, retries,
+            crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(), extra_write,
         )
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }

@@ -30,6 +30,7 @@ pub struct HttpContext {
     /// What the page was fetched with, or `None` without a `session_pool`. Unless the handler marks
     /// it, success lowers its error score and an error raises it. Changes stay when the handler fails.
     pub session: Option<Session> = .None
+    priv origin_request: Option<Request> = .None
     priv sender: Sender
 }
 
@@ -117,6 +118,7 @@ priv struct HopOptions {
     use_fingerprint_headers: bool
     timeout_ms: u64
     max_redirects: u32
+    follow_redirects: bool = true
     respect_robots_txt: bool
     respect_crawl_delay: bool = false
     has_proxies: bool
@@ -177,6 +179,13 @@ pub fn HttpCrawler.new(move router: Router<HttpContext>, options: HttpCrawlerOpt
     HttpCrawler { router, options: options.clone() }
 }
 
+/// Dispatches one page through the crawler's stored router. Useful from inline handlers and
+/// `HttpHandler` service layers that handle selected labels with `send_request` and delegate
+/// the rest to the router.
+pub fn HttpCrawler.dispatch(crawler: HttpCrawler, request: Request, mut context: HttpContext) fails { RouteError } {
+    crawler.router.dispatch(request, mut context)?
+}
+
 /// Sets what runs once for a request that is given up on, with its last error.
 pub fn HttpCrawler.on_failed(mut crawler: HttpCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
     crawler.on_failure.failed = .Some(FailedHandler { run: handler })
@@ -204,9 +213,24 @@ pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
 priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context, u64) -> bool) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
+    run_pages_with_handler(crawler, mut context, save) { req, visit =>
+        try crawler.router.dispatch(req, mut visit)
+    }
+}
+
+priv fn run_pages_with_handler(
+    crawler: HttpCrawler,
+    mut context: Context,
+    save: (mut Context, u64) -> bool,
+    handler: (Request, mut HttpContext) -> Result<(), RouteError>,
+) -> CrawlStats
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
     if context.store.recording { return CrawlStats {} }
     if crawler.options.respect_robots_txt {
-        provide { std.tasks.Tasks.Deterministic } { return run_batches(crawler, mut context, 1, save) }
+        provide { std.tasks.Tasks.Deterministic } {
+            return drive_with_handler(crawler, mut context, 1, false, save, { _, _ => 1 }, no_provider, unprepared, handler)
+        }
     }
     let pacer = http_pacer(crawler.options)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
@@ -240,12 +264,10 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
         }
         let status_code = loaded_status_code(loaded)
         prepare_children(mut context, request, crawler.options.max_depth)
-        let (outcome, _) = dispatch_page(crawler, request, mut context, move loaded, move session, move through, mut policies) { req, visit =>
-            try crawler.router.dispatch(req, mut visit)
-        }
+        let (outcome, write) = dispatch_page(crawler, request, mut context, move loaded, move session, move through, mut policies, handler)
         let ended = std.sys.Clock.now()
         let at_once = retries_at_once(crawler.options, outcome)
-        if !at_once && replayable(request) && outcome is .Err(err) {
+        if !at_once && write is .None && replayable(request) && outcome is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } && reserve_rate_limit_retry(mut pacer, request.unique_key) {
                 let retry_count = request.retry_count
                 end_attempt_session(mut context, outcome)
@@ -267,7 +289,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
             let host = host_index(mut pacer, request.url)
             pause_after_limit(mut pacer, host, retry_after_ms)
         }
-        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, .None, false, is_sent)
+        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, write, false, is_sent)
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }
     }
@@ -738,13 +760,16 @@ priv fn dispatch_page(
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
             let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
+            context.in_http_handler = true
             let visit = HttpContext {
                 crawl: std.mem.replace(mut context, Context.new()), request_url: request.url.clone(), page, session,
+                origin_request: .Some(request.clone()),
                 sender: Sender { hop: hop_options(crawler.options, false), proxy, policies: std.mem.replace(mut policies, Map.new()) }
             }
             let returned = handler(request, mut visit)
             let HttpContext { crawl, session: marked, sender, .. } = move visit
             context = crawl
+            context.in_http_handler = false
             let outcome = end_handler(
                 mut context, call, move returned, std.sys.Clock.now(), crawler.options.crawlee_compat,
             )

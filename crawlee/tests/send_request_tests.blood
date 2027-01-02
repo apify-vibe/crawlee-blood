@@ -9,7 +9,7 @@ priv fn serve_extras(listener: std.os.Fd, refuses_rules_of_other: bool = false) 
         defer std.sys.Net.close_quiet(move peer)
         let request = read_request(peer)?
         if request.starts_with("STOP") { return hits }
-        let path = path_of(request)
+        let path = place_of(request)
         let is_refused = refuses_rules_of_other && request.starts_with("GET http://other.example/robots.txt ")
         hits.push(request)
         if is_refused {
@@ -300,6 +300,614 @@ test "a proxy that refuses the lookup of robots.txt never stands for a site with
                 assert !arrived && hits[hits.len() - 1].starts_with("GET http://other.example/robots.txt ")
                 for hit in hits { assert !hit.starts_with("GET http://other.example/data ") }
             }
+        }
+    }
+}
+
+priv layer LabelExtraHttpHandler(site: str): crawlee.HttpHandler
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    fn handle(request: crawlee.Request, mut visit: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+        if request.label == .Some("EXTRA") {
+            let reply = try visit.send_request(crawlee.Request.new("$site/data"))
+            let page = reply?
+            visit.push_data(std.json.Value.Str("extra:${page.status}:${page.body}"))
+            return .Ok(())
+        }
+        .Err(.NoHandler { label: request.label.clone() })
+    }
+}
+
+priv layer SessionBasicHandler(site: str): crawlee.BasicHandler
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    fn handle(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+        let extra = try context.send_request(
+            crawlee.Request.new("$site${request.url}"),
+            crawlee.SendRequestOptions { client: .Some(LOCAL), timeout_ms: .Some(2000) },
+        )
+        let page = extra?
+        context.push_data(std.json.Value.Str("${page.status}:${page.body}"))
+        .Ok(())
+    }
+}
+
+priv layer SessionBrowserHandler(extra_url: str): crawlee.BrowserHandler
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    fn handle(_request: crawlee.Request, text: str, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+        let reply = try context.send_request(crawlee.Request.new(extra_url))
+        let page = reply?
+        context.push_data(std.json.Value.Str("$text|${page.status}:${page.body}"))
+        .Ok(())
+    }
+}
+
+priv fn serve_options_site(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    loop {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_request(peer)?
+        if request.starts_with("GET /stop ") {
+            std.sys.Net.send(peer, http_reply("200 OK", "text/plain", "stopped"))?
+            return hits
+        }
+        hits.push(request.clone())
+        let path = place_of(request)
+        let response = match path {
+            "/origin" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=s1; Path=/\r\nContent-Length: 4\r\n\r\nbase"
+            "/redir" => "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n"
+            "/target" => http_reply("200 OK", "text/html", "reached")
+            "/cookie" => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: sid=s2; Path=/\r\nContent-Length: 2\r\n\r\nok"
+            "/block" => http_reply("403 Forbidden", "text/plain", "blocked")
+            "/data" => http_reply("200 OK", "text/plain", "data")
+            "/broken" => http_reply("500 Internal Server Error", "text/plain", "broken")
+            _ => http_reply("200 OK", "text/plain", "other")
+        }
+        std.sys.Net.send(peer, response)?
+    }
+}
+
+@timeout(ms: 20000)
+test "sequential HttpCrawler send_request works without Tasks and guards POST writes on 429" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+            client: LOCAL, max_request_retries: 2, max_rate_limit_ms: 0
+        })
+        crawler.on_failed(note_failure)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.with_key("$site/page/1", "seq-parent"), crawlee.Request.new("$site/page/2")])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler.run_sequential_with_handler(mut context) { _request, visit =>
+                visit.push_data(std.json.Value.Str("rolled back"))
+                let write = crawlee.Request.new("$site/data")
+                write.method = "POST"
+                let reply = try visit.send_request(write)
+                let _ = reply?
+                .Err(.RateLimited { message: "slow down", retry_after_ms: .Some(5000) })
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits == ["/page/1", "/data"]
+            assert stats == crawlee.CrawlStats { requests_failed: 1, requests_postponed: 1 }
+            assert recorded(context) == ["seq-parent failed: slow down"]
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpHandler service dispatches extra requests and falls back to stored Router across run modes" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let router = crawlee.Router.new<crawlee.HttpContext>()
+        router.add_default_handler(save_url_and_status)
+        let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, max_request_retries: 0 })
+
+        let dir = "/tmp/crawlee-send-req-service-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        scope {
+            let server = fork { serve_options_site(listener)? }
+            provide { LabelExtraHttpHandler(site.clone()) } {
+                let seq = crawlee.Context.new()
+                let tagged = crawlee.Request.new("$site/origin")
+                tagged.label = .Some("EXTRA")
+                let _ = seq.add_requests([tagged, crawlee.Request.new("$site/target")])
+                assert crawler.run_with_service(mut seq) == crawlee.CrawlStats { requests_finished: 2 }
+                assert recorded(seq) == ["extra:200:data", "200"]
+
+                let auto_ctx = crawlee.Context.new()
+                let tagged2 = crawlee.Request.new("$site/origin")
+                tagged2.label = .Some("EXTRA")
+                let _ = auto_ctx.add_requests([tagged2])
+                let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+                assert crawler.run_autoscaled_with_service(mut auto_ctx, mut pool) == crawlee.CrawlStats { requests_finished: 1 }
+                assert recorded(auto_ctx) == ["extra:200:data"]
+
+                let saved = crawlee.Context.new()
+                let tagged3 = crawlee.Request.new("$site/origin")
+                tagged3.label = .Some("EXTRA")
+                let _ = saved.add_requests([tagged3])
+                let saved_stats: Option<crawlee.CrawlStats> = try crawler.run_with_service_and_checkpoints(mut saved, crawlee.CheckpointOptions { storage_dir: dir.clone(), interval_ms: 0 }, 2)
+                assert saved_stats == .Some(crawlee.CrawlStats { requests_finished: 1 })
+                assert recorded(saved) == ["extra:200:data"]
+
+                let auto_saved = crawlee.Context.new()
+                let tagged4 = crawlee.Request.new("$site/origin")
+                tagged4.label = .Some("EXTRA")
+                let _ = auto_saved.add_requests([tagged4])
+                let pool2 = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+                let auto_saved_stats: Option<crawlee.CrawlStats> = try crawler.run_autoscaled_with_service_and_checkpoints(
+                    mut auto_saved, mut pool2, crawlee.CheckpointOptions { storage_dir: "$dir-auto", interval_ms: 0 },
+                )
+                assert auto_saved_stats == .Some(crawlee.CrawlStats { requests_finished: 1 })
+                assert recorded(auto_saved) == ["extra:200:data"]
+            }
+
+            // Inline handler delegating unlabeled pages back to stored Router via HttpCrawler.dispatch.
+            let mixed = crawlee.Context.new()
+            let _ = mixed.add_requests([crawlee.Request.new("$site/target")])
+            assert crawler.run_sequential_with_handler(mut mixed) { req, visit =>
+                try crawler.dispatch(req, mut visit)
+            } == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(mixed) == ["200"]
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let _ = server.join()?
+            let _ = stop?
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpContext.send_request_with inherits origin request and applies overrides" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+            client: LOCAL, max_request_retries: 0
+            session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+        })
+        let context = crawlee.Context.new()
+        let seed = crawlee.Request.new("$site/origin")
+        seed.method = "POST"
+        seed.headers.insert("X-Origin", "keep")
+        seed.headers.insert("X-Replace", "old")
+        seed.payload = .Some("secret-body")
+        let _ = context.add_requests([seed])
+
+        scope {
+            let server = fork { serve_options_site(listener)? }
+            let stats = crawler.run_sequential_with_handler(mut context) { _request, visit =>
+                // Switching method from POST to GET drops the inherited payload and merges headers case-insensitively.
+                let overrides = crawlee.SendRequestOptions { method: .Some("GET") }
+                overrides.headers.insert("x-replace", "new")
+                let same = try visit.send_request_with(overrides)
+                let p1 = same?
+                visit.push_data(std.json.Value.Str("same:${p1.status}"))
+
+                // follow_redirects: false returns 302 directly.
+                let manual = try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("$site/redir"), method: .Some("GET"), follow_redirects: false
+                })
+                let p2 = manual?
+                visit.push_data(std.json.Value.Str("redir:${p2.status}"))
+
+                // use_session_pool: false skips session cookies and does not retire the session on 403.
+                let anon = try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("$site/block"), method: .Some("GET"), use_session_pool: false
+                })
+                if !(anon is .Err(.HandlerFailed(_))) { return .Err(.Permanent { message: "expected 403 failure" }) }
+                if visit.session is .Some(s) && s.state() != .Usable {
+                    return .Err(.Permanent { message: "session retired despite use_session_pool: false" })
+                }
+
+                // Still sends session cookie on a normal extra request.
+                let with_jar = try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("$site/data"), method: .Some("GET")
+                })
+                let p3 = with_jar?
+                visit.push_data(std.json.Value.Str("jar:${p3.status}"))
+                .Ok(())
+            }
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(context) == ["same:200", "redir:302", "jar:200"]
+            assert hits.len() == 5
+            // hit[1]: GET /origin with merged headers, session cookie, and NO inherited POST body.
+            assert hits[1].starts_with("GET /origin ")
+            assert hits[1].contains("X-Origin: keep") && hits[1].contains("x-replace: new") && !hits[1].contains("old")
+            assert hits[1].contains("Cookie: sid=s1") && !hits[1].contains("secret-body")
+            // hit[3]: GET /block with use_session_pool: false has no Cookie header.
+            assert hits[3].starts_with("GET /block ") && !hits[3].contains("Cookie:")
+            // hit[4]: GET /data still carries the active session's cookie.
+            assert hits[4].starts_with("GET /data ") && hits[4].contains("Cookie: sid=s1")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HttpContext.send_request_with supports proxy_url and direct overrides without tainting page proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move second)
+        let direct_site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move direct_site)
+        let a = std.sys.Net.local_port(first)?
+        let b = std.sys.Net.local_port(second)?
+        let d = std.sys.Net.local_port(direct_site)?
+        let crawler = proxy_crawler(local_proxies(["http://127.0.0.1:$a"])?)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests(pages(["http://shop.example/page/1"]))
+        scope {
+            let one = fork { run_proxy(first, .Serve)? }
+            let two = fork { run_proxy(second, .Serve)? }
+            let srv = fork { serve_options_site(direct_site)? }
+            let stats = crawler.run_sequential_with_handler(mut context) { _req, visit =>
+                // Route through an explicit override proxy.
+                let via_b = (try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("http://shop.example/via-b"), proxy_url: .Some("http://127.0.0.1:$b")
+                }))?
+                // Force direct connection bypassing the page's proxy.
+                let via_direct = (try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("http://127.0.0.1:$d/data"), direct: true, client: .Some(LOCAL)
+                }))?
+                visit.push_data(std.json.Value.Str("${via_b.proxy ?? "none"}|${via_direct.proxy ?? "none"}|${via_direct.body}"))
+                .Ok(())
+            }
+            stop_proxy(a)
+            stop_proxy(b)
+            let stopped = try crawlee.fetch("http://127.0.0.1:$d/stop", 2000, LOCAL)
+            let p1 = one.join()
+            let p2 = two.join()
+            let direct_hits = srv.join()?
+            let h2 = p2?
+            let h1 = p1?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(context) == ["http://127.0.0.1:$b|none|data"]
+            assert [path_of(hit) for hit in h1] == ["/page/1"]
+            assert [path_of(hit) for hit in h2] == ["/via-b"]
+            assert direct_hits.len() == 1 && direct_hits[0].starts_with("GET /data ")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "BasicCrawler handlers call Context.send_request with session cookies, service layer, and POST rollback" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        let basic = crawlee.BasicCrawler.new(
+            crawlee.Router.new<crawlee.Context>(),
+            crawlee.CrawlerOptions { max_request_retries: 2 },
+        )
+        basic.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+
+        scope {
+            let server = fork { serve_options_site(listener)? }
+
+            // 1. Inline handler shares session cookies across queued attempts.
+            let ctx1 = crawlee.Context.new()
+            let _ = ctx1.add_requests([crawlee.Request.new("$site/origin"), crawlee.Request.new("$site/data")])
+            let stats1 = basic.run_with_handler(mut ctx1) { _req, ctx =>
+                let page = (try ctx.send_request_with(crawlee.SendRequestOptions { client: .Some(LOCAL), timeout_ms: .Some(2000) }))?
+                ctx.push_data(std.json.Value.Str("${page.status}:${page.body}"))
+                .Ok(())
+            }
+            assert stats1 == crawlee.CrawlStats { requests_finished: 2 }
+            assert recorded(ctx1) == ["200:base", "200:data"]
+
+            // 2. BasicHandler service layer works identically and falls back to stored Router on NoHandler.
+            let ctx2 = crawlee.Context.new()
+            let _ = ctx2.add_requests([crawlee.Request.with_key("/data", "svc-1")])
+            provide { SessionBasicHandler(site.clone()) } {
+                let stats2 = basic.run_with_service(mut ctx2)
+                assert stats2 == crawlee.CrawlStats { requests_finished: 1 }
+                assert recorded(ctx2) == ["200:data"]
+            }
+
+            // 2b. Checkpointed inline handler works with MemFs.
+            provide { std.sys.MemFs } {
+                let ctx_cp = crawlee.Context.new()
+                let _ = ctx_cp.add_requests([crawlee.Request.new("$site/data")])
+                let cp_stats: Option<crawlee.CrawlStats> = try basic.run_with_handler_and_checkpoints(
+                    mut ctx_cp, crawlee.CheckpointOptions { storage_dir: "/mem/basic-cp", interval_ms: 0 },
+                ) { _req, ctx =>
+                    let page = (try ctx.send_request_with(crawlee.SendRequestOptions { client: .Some(LOCAL), timeout_ms: .Some(2000) }))?
+                    ctx.push_data(std.json.Value.Str("${page.status}:${page.body}"))
+                    .Ok(())
+                }
+                assert cp_stats == .Some(crawlee.CrawlStats { requests_finished: 1 })
+                assert recorded(ctx_cp) == ["200:data"]
+            }
+
+            // 3. Failed POST extra request rolls back writes and does NOT replay the parent request.
+            let ctx3 = crawlee.Context.new()
+            let _ = ctx3.add_requests([crawlee.Request.new("$site/broken")])
+            let stats3 = basic.run_with_handler(mut ctx3) { _req, ctx =>
+                ctx.push_data(std.json.Value.Str("rolled back"))
+                let _ = (try ctx.send_request_with(crawlee.SendRequestOptions {
+                    method: .Some("POST"), payload: .Some("x"), client: .Some(LOCAL), timeout_ms: .Some(2000)
+                }))?
+                .Ok(())
+            }
+            assert stats3 == crawlee.CrawlStats { requests_failed: 1 }
+            assert recorded(ctx3).is_empty()
+
+            let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            let hits = server.join()?
+            let _ = stop?
+            assert hits.len() == 5
+            assert hits[0].starts_with("GET /origin ")
+            assert hits[1].starts_with("GET /data ") && hits[1].contains("Cookie: sid=s1")
+            assert hits[2].starts_with("GET /data ")
+            assert hits[3].starts_with("GET /data ")
+            assert hits[4].starts_with("POST /broken ")
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "BrowserCrawler inline and BrowserHandler service share session, proxy, and robots cache in Context.send_request" {
+    provide { std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let proxies = local_proxies(["http://user:secret@127.0.0.1:$port"])?
+
+        let crawler = crawlee.BrowserCrawler.new(busy_browser_page, crawlee.CrawlerOptions { max_request_retries: 2 })
+        crawler.disable_chromium_sandbox = true
+        crawler.respect_robots_txt = true
+        crawler.robots_client = http.ClientFetchConfig { allow_http: true }
+        crawler.proxies = .Some(proxies)
+        crawler.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+
+        let ctx1 = crawlee.Context.new()
+        let _ = ctx1.add_requests([crawlee.Request.new("http://shop.example/start")])
+
+        let ctx2 = crawlee.Context.new()
+        let _ = ctx2.add_requests([crawlee.Request.new("http://shop.example/start")])
+
+        scope {
+            let server = fork { serve_extras(listener)? }
+
+            // 1. Inline handler calls Context.send_request through the page's proxy, session, and robots cache.
+            let run1: Option<crawlee.BrowserRun> = try crawler.run_with_handler(mut ctx1) { _req, _text, ctx =>
+                let page = (try ctx.send_request(crawlee.Request.new("http://shop.example/extra")))?
+                let denied = try ctx.send_request(crawlee.Request.new("http://shop.example/deny"))
+                if !(denied is .Err(.Skipped(_))) { return .Err(.Permanent { message: "robots bypass in browser send_request" }) }
+                ctx.push_data(std.json.Value.Str("${page.status}:${page.body}:${page.proxy ?? "none"}"))
+                .Ok(())
+            }
+
+            // 2. BrowserHandler service layer works too.
+            let run2: Option<crawlee.BrowserRun> = provide { SessionBrowserHandler("http://shop.example/extra") } {
+                try crawler.run_with_service(mut ctx2)
+            }
+
+            stop_proxy(port)
+            let hits = server.join()?
+            let assert .Some(r1) = run1
+            let assert .Some(r2) = run2
+            assert r1.stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(ctx1) == ["200:done:http://127.0.0.1:$port"]
+            assert r2.stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(ctx2).len() == 1 && recorded(ctx2)[0].ends_with("|200:done")
+            // Both runs hit /robots.txt only once per run (reused between Chromium and Context.send_request).
+            let robots_hits: u64 = 0
+            let extra_with_cookie = false
+            for hit in hits {
+                if path_of(hit) == "/robots.txt" { robots_hits += 1 }
+                if path_of(hit) == "/extra" && hit.contains("Cookie: id=page") && hit.contains(LOGIN) {
+                    extra_with_cookie = true
+                }
+            }
+            assert robots_hits == 2
+            assert extra_with_cookie
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "Context.send_request fails inside HttpCrawler handlers and outside any handler" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let direct_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move direct_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+        let direct_port = std.sys.Net.local_port(direct_listener)?
+        let direct_url = "http://127.0.0.1:$direct_port/data"
+
+        // Standalone Context.send_request / send_request_with outside any handler fails without sending.
+        let standalone = crawlee.Context.new()
+        let out1 = try standalone.send_request(crawlee.Request.new(direct_url), crawlee.SendRequestOptions { client: .Some(LOCAL) })
+        let out2 = try standalone.send_request_with(crawlee.SendRequestOptions { url: .Some(direct_url.clone()), client: .Some(LOCAL) })
+        assert out1 is .Err(.Permanent(_)) && out2 is .Err(.Permanent(_))
+
+        // Inside an HttpCrawler handler with a proxy and retries, calling visit.crawl.send_request
+        // fails instead of bypassing the proxy, session, robots, or write guard.
+        let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_request_retries: 2,
+            proxies: .Some(local_proxies(["http://127.0.0.1:$proxy_port"])?),
+            session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }),
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://shop.example/page/1")])
+        scope {
+            let proxy_srv = fork { run_proxy(proxy_listener, .Serve)? }
+            let direct_srv = fork { serve_options_site(direct_listener)? }
+            let stats = crawler.run_sequential_with_handler(mut context) { _req, visit =>
+                let post = crawlee.Request.new(direct_url.clone())
+                post.method = "POST"
+                let direct_err = try visit.crawl.send_request(post, crawlee.SendRequestOptions { client: .Some(LOCAL) })
+                let with_err = try visit.crawl.send_request_with(crawlee.SendRequestOptions { url: .Some(direct_url.clone()), client: .Some(LOCAL) })
+                if !(direct_err is .Err(.Permanent(_))) || !(with_err is .Err(.Permanent(_))) {
+                    return .Err(.Permanent { message: "expected Context.send_request refusal inside HttpCrawler" })
+                }
+                .Err(.HandlerFailed { message: "handler failed after refused Context.send_request" })
+            }
+            stop_proxy(proxy_port)
+            let stopped = try crawlee.fetch("http://127.0.0.1:$direct_port/stop", 2000, LOCAL)
+            let p_hits = proxy_srv.join()
+            let d_hits = direct_srv.join()?
+            let proxy_hits = p_hits?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_failed: 1, retries: 2 }
+            assert d_hits.is_empty()
+            assert proxy_hits.len() == 3
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "send_request_with refuses empty proxy_url, keeps page session on failing proxy_url, and updates Expect route" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let proxy_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let direct_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move direct_listener)
+        let proxy_port = std.sys.Net.local_port(proxy_listener)?
+        let direct_port = std.sys.Net.local_port(direct_listener)?
+        // Bind and immediately close a loopback listener to obtain a closed port.
+        let closed_port = {
+            let closed_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move closed_listener)
+            std.sys.Net.local_port(closed_listener)?
+        }
+
+        let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_request_retries: 0,
+            proxies: .Some(local_proxies(["http://127.0.0.1:$proxy_port"])?),
+            session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }),
+        })
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://shop.example/page/1")])
+        scope {
+            let proxy_srv = fork { run_proxy(proxy_listener, .Serve)? }
+            let direct_srv = fork { serve_options_site(direct_listener)? }
+            let stats = crawler.run_sequential_with_handler(mut context) { _req, visit =>
+                // 1. Empty or blank proxy_url is refused instead of falling back to direct.
+                let empty = try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("http://127.0.0.1:$direct_port/data"), proxy_url: .Some("")
+                })
+                let blank = try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("http://127.0.0.1:$direct_port/data"), proxy_url: .Some("   ")
+                })
+                if !(empty is .Err(.Permanent(_))) || !(blank is .Err(.Permanent(_))) {
+                    return .Err(.Permanent { message: "empty proxy_url should fail permanently" })
+                }
+
+                // 2. Failing override proxy_url returns HandlerFailed and does not retire the page's active session.
+                let dead = try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("http://shop.example/after-dead"),
+                    proxy_url: .Some("http://127.0.0.1:$closed_port"),
+                })
+                if !(dead is .Err(.HandlerFailed(_))) {
+                    return .Err(.Permanent { message: "expected HandlerFailed from closed override proxy" })
+                }
+                if visit.session is .Some(s) && s.state() != .Usable {
+                    return .Err(.Permanent { message: "failing proxy_url retired the page session" })
+                }
+
+                // 3. direct: true clears hop.has_proxies so Expect is allowed on a direct override.
+                let direct_expect = crawlee.SendRequestOptions {
+                    url: .Some("http://127.0.0.1:$direct_port/data"),
+                    method: .Some("POST"),
+                    payload: .Some("hello"),
+                    direct: true,
+                    client: .Some(LOCAL),
+                }
+                direct_expect.headers.insert("Expect", "100-continue")
+                let ok_direct = (try visit.send_request_with(direct_expect))?
+                visit.push_data(std.json.Value.Str("direct-expect:${ok_direct.status}"))
+                .Ok(())
+            }
+            stop_proxy(proxy_port)
+            let stopped = try crawlee.fetch("http://127.0.0.1:$direct_port/stop", 2000, LOCAL)
+            let p_hits = proxy_srv.join()
+            let d_hits = direct_srv.join()?
+            let proxy_hits = p_hits?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert recorded(context) == ["direct-expect:200"]
+            assert [path_of(hit) for hit in proxy_hits] == ["/page/1"]
+            assert d_hits.len() == 1 && d_hits[0].starts_with("POST /data ")
+        }
+
+        // 4. Adding proxy_url on a direct crawler sets hop.has_proxies so Expect is refused.
+        let direct_crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_request_retries: 0,
+        })
+        let direct_site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move direct_site)
+        let site_port = std.sys.Net.local_port(direct_site)?
+        let ctx2 = crawlee.Context.new()
+        let _ = ctx2.add_requests([crawlee.Request.new("http://127.0.0.1:$site_port/origin")])
+        scope {
+            let srv2 = fork { serve_options_site(direct_site)? }
+            let stats2 = direct_crawler.run_sequential_with_handler(mut ctx2) { _req, visit =>
+                let proxied_expect = crawlee.SendRequestOptions {
+                    url: .Some("http://127.0.0.1:$site_port/data"),
+                    method: .Some("POST"),
+                    payload: .Some("hello"),
+                    proxy_url: .Some("http://127.0.0.1:$closed_port"),
+                }
+                proxied_expect.headers.insert("Expect", "100-continue")
+                match try visit.send_request_with(proxied_expect) {
+                    .Err(.Permanent { message }) if message.contains("Expect") => .Ok(())
+                    _ => .Err(.Permanent { message: "expected Expect refusal with proxy_url" })
+                }
+            }
+            let stop2 = try crawlee.fetch("http://127.0.0.1:$site_port/stop", 2000, LOCAL)
+            let _ = srv2.join()?
+            let _ = stop2?
+            assert stats2 == crawlee.CrawlStats { requests_finished: 1 }
+        }
+
+        // 5. Propagating a failing proxy_url error out of the handler retries with the same page session.
+        let retry_proxy = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move retry_proxy)
+        let retry_proxy_port = std.sys.Net.local_port(retry_proxy)?
+        let retry_crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+            client: LOCAL, timeout_ms: 2000, max_request_retries: 1,
+            proxies: .Some(local_proxies(["http://127.0.0.1:$retry_proxy_port"])?),
+            session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }),
+        })
+        let ctx3 = crawlee.Context.new()
+        let _ = ctx3.add_requests([crawlee.Request.new("http://shop.example/page/1")])
+        let seen_sessions: Vec<str> = []
+        scope {
+            let rp_srv = fork { run_proxy(retry_proxy, .Serve)? }
+            let stats3 = retry_crawler.run_sequential_with_handler(mut ctx3) { _req, visit =>
+                if visit.session is .Some(s) { seen_sessions.push(s.id.clone()) }
+                let _ = (try visit.send_request_with(crawlee.SendRequestOptions {
+                    url: .Some("http://shop.example/propagated-dead"),
+                    proxy_url: .Some("http://127.0.0.1:$closed_port"),
+                }))?
+                .Ok(())
+            }
+            stop_proxy(retry_proxy_port)
+            let rp_hits = rp_srv.join()?
+            assert stats3 == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+            assert rp_hits.len() == 2
+            assert seen_sessions.len() == 2 && seen_sessions[0] == seen_sessions[1]
         }
     }
 }

@@ -18,6 +18,11 @@ pub struct Context {
     /// Out of the pool from before the handler until after the callbacks. `HttpContext.session` has it
     /// while a handler of an `HttpCrawler` runs.
     priv attempt_session: Option<Session> = .None
+    /// Active request and extra-request sender while a `BasicCrawler` or `BrowserCrawler` handler runs.
+    priv attempt_request: Option<Request> = .None
+    priv extra_sender: Option<Sender> = .None
+    /// True while an `HttpCrawler` handler owns this context inside `HttpContext.crawl`.
+    priv in_http_handler: bool = false
     /// The turns of an `HttpCrawler`'s proxies. Checkpoints leave it out.
     priv proxies: ProxyRotation = ProxyRotation.new()
     pub dataset: Dataset
@@ -131,6 +136,13 @@ pub fn BasicCrawler.new(move router: Router<Context>, options: CrawlerOptions = 
     BasicCrawler { router, options }
 }
 
+/// Dispatches one request through the crawler's stored router. Useful from inline handlers and
+/// `BasicHandler` service layers that handle selected labels with `send_request` and delegate
+/// the rest to the router.
+pub fn BasicCrawler.dispatch(crawler: BasicCrawler, request: Request, mut context: Context) fails { RouteError } {
+    crawler.router.dispatch(request, mut context)?
+}
+
 /// Sets what runs once for a request that is given up on, with its last error.
 pub fn BasicCrawler.on_failed(mut crawler: BasicCrawler, handler: fn(Request, RouteError, mut Context) -> ()) {
     crawler.on_failure.failed = .Some(FailedHandler { run: handler })
@@ -192,17 +204,25 @@ priv fn crawl_timed(
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, crawler.options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
+        let extra_write: Option<str> = .None
         let outcome = match begin_session(mut context, crawler.session_pool, request, prepare) {
             .Ok(_) => {
                 let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
+                context.attempt_request = .Some(request.clone())
+                context.extra_sender = .Some(basic_sender_for(context.attempt_session))
                 let returned = handle(request, mut context)
+                context.attempt_request = .None
+                if std.mem.replace(mut context.extra_sender, .None) is .Some(sender) {
+                    extra_write = sender.write.clone()
+                }
                 end_handler(mut context, call, move returned, std.sys.Clock.now())
             }
             .Err(error) => Result<(), RouteError>.Err(error.clone())
         }
+        let retries = if extra_write is .None { crawler.options.max_request_retries } else { 0u64 }
         finish_attempt(
-            mut context, mut stats, mut limits, crawler.options.max_request_retries, crawler.on_failure,
-            request, attempt, .None, outcome, std.sys.Clock.now(),
+            mut context, mut stats, mut limits, retries, crawler.on_failure,
+            request, attempt, .None, outcome, std.sys.Clock.now(), extra_write,
         )
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }

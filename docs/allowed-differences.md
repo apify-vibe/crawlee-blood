@@ -76,6 +76,7 @@ the 429, handlers that block, and the three extras. BLOOD then does what JavaScr
 | Where data goes | Storages are written to `./storage` unless `persistStorage` is off | Storages stay in memory. `run_with_checkpoints` and `Context.save` write them | Only functions that write files need `std.sys.Fs`, so a crawler without checkpoints can't touch the disk |
 | Parsing HTML | `htmlparser2`, which doesn't follow the HTML standard | Our own parser follows the standard, as browsers do. A `<tr>` in a `<table>` gets a `<tbody>`, and `select` leaves out the content of a `template`. `enqueue_links` follows links in templates, like JavaScript | A selector that works in a browser works here. [Crawlee for Rust][rs] differs in the same way under "Parsing HTML" |
 | The HTTP client | `impit`, which looks like a browser in TLS and HTTP/2 | BLOOD's own client. `crawlee_impit` adds impit | impit is Rust code outside BLOOD, and nobody should need it to build a crawler. [Crawlee for Rust][rs] has the same under "Default HTTP client" |
+| Handlers with I/O | Any stored router function can call `sendRequest` | Stored `Router` functions are pure; handlers that call `send_request` use `run_*_with_handler` or an `HttpHandler` / `BasicHandler` / `BrowserHandler` service layer | BLOOD functions name their services in `needs`, and stored `fn` values carry none. Inline handlers and service layers work across `HttpCrawler`, `BasicCrawler`, and `BrowserCrawler` in every run mode (sequential without `Tasks`, concurrent, autoscaled, and checkpoints) without loosening BLOOD's effect system |
 
 ## Extras
 
@@ -84,7 +85,7 @@ The first five are safe defaults, which JavaScript doesn't have. `crawlee_compat
 | Extra | What it does | Why keep it |
 |---|---|---|
 | No repeated POST | A POST isn't sent again after a 500, or after its handler failed. JavaScript retries it | The server may have acted on the first one, so a retry can order twice |
-| Headers and payloads stay on their origin | A redirect to another origin drops custom headers, and one that would take a payload there fails. JavaScript sends both | Custom headers and payloads can hold private data, and the redirect decides who gets them |
+| Headers and payloads stay on their origin | A redirect to another origin drops custom headers, and one that would take a payload there fails. JavaScript sends both. An explicit `send_request_with` call that overrides `url` to another origin still inherits the page request's headers and payload unless overridden, matching JavaScript | Custom headers and payloads can hold private data, and the redirect decides who gets them |
 | Private addresses and plain HTTP need permission | `client.allow_private_ips` and `client.allow_http` are off by default. JavaScript asks any address | A link or a redirect can't make the crawler read a service on your own network |
 | A browser context for each session | `BrowserCrawler` opens each attempt in a context of its own, with the cookies of its session. So a page finds no cookie, `localStorage` or cached file of a page with another session. In JavaScript all pages of a browser share one context, unless `useIncognitoPages` is set. `session_pool: .None` gives BLOOD's pages one tab, which shares everything | A session stands for one visitor. In a shared context the login of one session goes along with the pages of another. The price is that each page loads its files anew |
 | Saved sessions need permission | Checkpoints hold the sessions only with `persist_enabled`. JavaScript writes them to the key-value store | The record has the cookies as plain text, logins too |
@@ -99,4 +100,3 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 |---|---|---|
 | Options of a request | `maxRetries`, `noRetry`, `skipNavigation`, `alwaysEnqueue`, `useExtendedUniqueKey` | None of them. `Request.with_key` can stand in for the last two |
 | Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `onSkippedRequest`, `keepAlive`, `statusMessageCallback` | None of them |
-| Extra requests | Every handler can call `sendRequest` | Only an inline handler can, see `run_with_handler` |

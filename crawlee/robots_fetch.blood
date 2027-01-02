@@ -112,9 +112,11 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
     let (response, is_cut) = send_with_session(wire, config.client, proxy, mut session, config.native_transport) catch {
         error => fail hop_failure(error, "$error", proxy)
     }
-    if next_hop(wire, response.status, response.headers, hops, config)? is .Some(target) {
-        spend_time(mut target, started)?
-        return .Redirect(target)
+    if config.follow_redirects {
+        if next_hop(wire, response.status, response.headers, hops, config)? is .Some(target) {
+            spend_time(mut target, started)?
+            return .Redirect(target)
+        }
     }
     let status = response.status
     mark_blocked(mut session, retires_session(config.rules, status))

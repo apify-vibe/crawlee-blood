@@ -286,13 +286,16 @@ compressors don't write them.
 
 ### Send an extra request from a handler
 
-Use [`run_with_handler`](crawlee/send_request.blood) when a page needs a second
-HTTP call. Pass the same services as for `run_concurrent`. The inline handler
-replaces the router for this run because stored BLOOD functions can't use
-network services. Set concurrency to 1 to fetch one page at a time.
+Every crawler supports extra HTTP calls from inline handlers (`run_sequential_with_handler`,
+`run_with_handler`, `run_with_handler_and_checkpoints`, `run_autoscaled_with_handler`,
+`run_autoscaled_with_handler_and_checkpoints`) and from capability-bearing service layers
+(`HttpHandler`, `BasicHandler`, `BrowserHandler`) via `run*_with_service*` in
+[`crawlee/send_request.blood`](crawlee/send_request.blood). Stored `Router` functions remain
+pure because BLOOD functions must declare their services in `needs`; an inline handler or
+service layer can delegate pure labels to `crawler.dispatch(request, mut context)`.
 
 ```blood
-let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
+let stats = crawler.run_sequential_with_handler(mut context) { _request, visit =>
     let result = try visit.send_request(crawlee.Request.new("https://example.org/details"))
     let details = result?
     visit.push_data(std.json.Value.Str(details.body.clone()))
@@ -300,8 +303,15 @@ let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
 }
 ```
 
-Supply the URL, method, headers, and body in a new `Request`. The call uses
-the page's proxy and session cookies, including cookies set by earlier calls.
+Use `visit.send_request_with(SendRequestOptions { ... })` on `HttpContext`, or
+`context.send_request` / `context.send_request_with` on `Context` in `BasicCrawler` and
+`BrowserCrawler`, to inherit the active request's URL, headers, proxy, robots cache, and
+session while overriding individual fields (`url`, `method`, `headers`, `payload`,
+`payload_bytes`, `timeout_ms`, `max_redirects`, `follow_redirects`, `use_session_pool`,
+`proxy_url`, `direct`, or `client`). Changing the method to GET or HEAD without setting a
+body drops any inherited payload.
+
+The call uses the page's proxy and session cookies, including cookies set by earlier calls.
 It returns a separate `Page` and uses the same address rules and
 timeout as a page fetch. Even in compatibility mode, it drops custom headers
 on cross-origin redirects and checks each target when robots rules are on. If you send a GET,

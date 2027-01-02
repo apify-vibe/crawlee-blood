@@ -125,10 +125,11 @@ pub fn BrowserCrawler.run_with_callbacks(
     fails { std.sys.IoError, StorageError, CdpError }
 {
     let active = prepared_browser(crawler, source_id)
+    let stored = active.handler
     let .Some(options) = checkpoints else {
-        return run_browser_with(active, mut context, { _, _ => true }, .None, proxy, set_up)?
+        return run_browser_with(active, mut context, { _, _ => true }, .None, proxy, set_up) { req, text, ctx => stored(req, text, mut ctx).clone() }?
     }
-    browse_saved(active, mut context, options, proxy, set_up)?
+    browse_saved(active, mut context, options, proxy, set_up) { req, text, ctx => stored(req, text, mut ctx).clone() }?
 }
 
 priv fn prepared_crawler(crawler: HttpCrawler, source_id: Option<str> = .None) -> HttpCrawler {
@@ -226,7 +227,9 @@ pub fn BrowserCrawler.run_with_session_setup(crawler: BrowserCrawler, mut contex
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, CdpError }
 {
-    run_browser_with(prepared_browser(crawler), mut context, { _, _ => true }, .None, no_provider, set_up)?
+    let active = prepared_browser(crawler)
+    let stored = active.handler
+    run_browser_with(active, mut context, { _, _ => true }, .None, no_provider, set_up) { req, text, ctx => stored(req, text, mut ctx).clone() }?
 }
 
 pub fn BrowserCrawler.run_with_session_setup_and_checkpoints(
@@ -235,5 +238,7 @@ pub fn BrowserCrawler.run_with_session_setup_and_checkpoints(
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, StorageError, CdpError }
 {
-    browse_saved(prepared_browser(crawler), mut context, options, no_provider, set_up)?
+    let active = prepared_browser(crawler)
+    let stored = active.handler
+    browse_saved(active, mut context, options, no_provider, set_up) { req, text, ctx => stored(req, text, mut ctx).clone() }?
 }
