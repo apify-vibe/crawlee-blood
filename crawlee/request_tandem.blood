@@ -195,6 +195,8 @@ priv fn restore_request_list(move state: RequestListState, storage_dir: str) -> 
         list.transferred.push(move key)
     }
     for request in move state.remaining {
+        // Older versions left these options in the data, and saved the list with them.
+        take_options(mut request, path)?
         if !list.add(move request)? {
             fail StorageError { path: path.clone(), reason: "duplicate request list key" }
         }

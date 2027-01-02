@@ -91,6 +91,11 @@ priv fn admit_hop(
             }
         }
     }
+    if slot.request.skip_navigation {
+        slot.attempt.loaded = .Some(.Ok(skipped_page(slot.request.url)))
+        window.ready.insert(slot.number, move slot)
+        return
+    }
     let sent = jobs.send(FetchJob { slot, wire })
     assert sent is .Ok(_)
 }

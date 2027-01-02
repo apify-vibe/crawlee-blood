@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 124 of 171 scenarios all three did the same.
-The other 47 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 131 of 180 scenarios all three did the same.
+The other 49 are below.
 
 The runner sets one retry per request and a 2-second navigation timeout. Scenarios that share a crawl use
 a concurrency of four. Those that run alone use one. The two handler timeout scenarios set a separate
@@ -47,7 +47,7 @@ BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 35 scenarios (27 JavaScript, 8 Python).
+BLOOD does the same as one of them. 37 scenarios (29 JavaScript, 8 Python).
 
 | Scenario | Matches | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|---|
@@ -78,10 +78,12 @@ BLOOD does the same as one of them. 35 scenarios (27 JavaScript, 8 Python).
 | link: in a template | JavaScript | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD and JavaScript follow the link inside the template. Python skips it. |
 | POST with bytes | Python | `a 200 "T"`<br>Requests `POST a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | no row, no failure<br>no request recorded | BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no POST for this queued request. |
 | PUT with bytes | Python | `a 200 "T"`<br>Requests `PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `a 200 "T"`<br>Requests `PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | no row, no failure<br>no request recorded | BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no PUT for this queued request. |
+| skipNavigation | JavaScript | `a 0 null end=None`<br>no request recorded | `a 200 "T"`<br>GET `a` | `a 0 null end=None`<br>no request recorded | BLOOD and JavaScript call the handler without fetching the page. Python has no such option and fetches it. |
 | order with one retry | Python | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c2 c3 c4 c5 c1` | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c2 c3 c4 c5 c1` | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c1 c2 c3 c4 c5` | JavaScript tries `c1` again at once. BLOOD and Python fetch the other pages first. |
 | handler waits past its time limit | Python | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a slow-always/c b` | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-always/c slow-first/a slow-always/c b` | `b 200 "B"`<br>`slow-always/c failed`<br>`slow-first/a 200 "T"`<br>GET `slow-first/a slow-first/a slow-always/c slow-always/c b` | JavaScript tries a request again at once. BLOOD and Python go on with the next one first. The rows are the same. |
 | 429 once | JavaScript | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | BLOOD and JavaScript retry a before fetching b. BLOOD waits two seconds before that, which the comparison doesn't show. Python fetches b before retrying a. |
 | 429 with Retry-After: 1 | JavaScript | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a b a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a a b` | With a one-second Retry-After, BLOOD and JavaScript retry a before fetching b. Only BLOOD waits for that second. Python fetches b first. The comparison checks request order only. |
+| skipNavigation and robots.txt | JavaScript | `no/but-this 0 null end=None`<br>GET `/robots.txt` | `no/but-this 200 "C"`<br>GET `/robots.txt no/but-this` | `no/but-this 0 null end=None`<br>GET `/robots.txt` | All three skip the URL that robots.txt forbids. BLOOD and JavaScript don't fetch the other one either. Python has no such option. |
 | 404 means blocked and 403 doesn't | JavaScript | `a 403 "A"`<br>`b failed`<br>GET `a b b` | `a failed`<br>`b failed`<br>GET `a b b b b b b b b b b` | `a 403 "A"`<br>`b failed`<br>GET `a b b` | `blocked_status_codes` has only 404. BLOOD and JavaScript give the 403 page to the handler. Python still fails it, and rotates sessions before using its retry budget. |
 | page of a protection service | JavaScript | `a 200 "A"`<br>`b failed`<br>GET `a b b` | `a 200 "A"`<br>`b failed`<br>GET `a b b b b b b b b b b` | `a 200 "A"`<br>`b failed`<br>GET `a b b` | With `retry_on_blocked` all three see that Incapsula answered with status 200. BLOOD and JavaScript retry once. Python rotates sessions before using its retry budget. |
 | suggested encoding | JavaScript | `a 200 "Žluť"`<br>`b 200 "Žluť"`<br>GET `a b` | `a 200 "�lu�"`<br>`b 200 "Žluť"`<br>GET `a b` | `a 200 "Žluť"`<br>`b 200 "Žluť"`<br>GET `a b` | Page a doesn't say that it is `windows-1250`, and `suggest_response_encoding` does. Page b has its own encoding. Python has no such option. |

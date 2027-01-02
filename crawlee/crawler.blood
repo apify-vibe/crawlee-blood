@@ -149,8 +149,8 @@ pub fn BasicCrawler.on_failed(mut crawler: BasicCrawler, handler: fn(Request, Ro
 }
 
 /// Sets what runs before each retry, with the error of the last attempt. It can change the request,
-/// such as its URL or label, but not its `unique_key` and `retry_count`. An error that it returns
-/// rolls back its own writes. The final callback keeps its writes. `Skipped` and `Critical`
+/// such as its URL or label, but not its `unique_key` and `retry_count`. With `no_retry` the request is given up on
+/// instead, and the failure callback gets it with the changes. An error that it returns rolls back its own writes. The final callback keeps its writes. `Skipped` and `Critical`
 /// bypass that callback to skip the request or stop the run, respectively.
 pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request, RouteError, mut Context) -> Result<(), RouteError>) {
     crawler.on_failure.retry = .Some(RetryHandler { run: handler })
@@ -219,7 +219,7 @@ priv fn crawl_timed(
             }
             .Err(error) => Result<(), RouteError>.Err(error.clone())
         }
-        let retries = if extra_write is .None { crawler.options.max_request_retries } else { 0u64 }
+        let retries = if extra_write is .None { retry_limit(request, crawler.options.max_request_retries) } else { 0u64 }
         finish_attempt(
             mut context, mut stats, mut limits, retries, crawler.on_failure,
             request, attempt, .None, outcome, std.sys.Clock.now(), extra_write,
@@ -235,7 +235,7 @@ priv fn crawl_timed(
 
 /// The sequential and concurrent crawlers share the same retry and failure policy. The callbacks still have
 /// the session of the attempt. What they return can retire it too, and then it goes back to the pool.
-/// With `retry_first` the retry goes to the front of the queue.
+/// With `retry_first` the retry goes to the front of the queue. `max_request_retries` comes from `retry_limit`.
 priv fn finish_attempt(
     mut context: Context,
     mut stats: CrawlStats,
@@ -268,6 +268,15 @@ priv fn finish_attempt(
                 prepare_retry(mut context, on_failure, request, error)
             } else {
                 Result<Request, RouteError>.Err(error.clone())
+            }
+            // The retry handler can give the request up. What it changed stays for the failure handler and the queue.
+            let last = request.clone()
+            if retry is .Ok(next) && next.no_retry {
+                last = next.clone()
+                last.retry_count = request.retry_count
+                let assert .Ok(entry) = try entry_in_progress(context.requests, last.unique_key)
+                replace_request(mut context.requests, entry, last.clone())
+                retry = .Err(error.clone())
             }
             // A stop says nothing about the session, but doesn't take back that it's blocked either.
             if retry is .Err(last) && !(error is .Session(_)) && (last is .Session(_) || last is .Critical(_)) { verdict = .Err(last.clone()) }
@@ -324,13 +333,13 @@ priv fn finish_attempt(
                         let run = handler.run
                         // The writes stay, but no crawler can run on this context meanwhile.
                         let start = begin_writes(mut context)
-                        run(request, last_error, mut context)
+                        run(last, last_error, mut context)
                         end_writes(mut context, start, .Ok(()))
                     }
-                    finish(mut context, request)
+                    finish(mut context, last)
                     stats.requests_failed += 1
                     complete_request_attempt(mut context, RequestOutcome {
-                        request: request.clone()
+                        request: last.clone()
                         attempt: attempt.clone()
                         ended_at_ns
                         status_code

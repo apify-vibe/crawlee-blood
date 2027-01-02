@@ -24,6 +24,15 @@ pub struct Request {
     /// can't be used any more, the attempt fails.
     @std.Json(omit_empty)
     pub session_id: Option<str> = .None,
+    /// How often this request is tried again after its first failure, instead of the crawler's `max_request_retries`.
+    @std.Json(omit_empty)
+    pub max_retries: Option<u64> = .None,
+    /// Give up after the first failure, whatever `max_retries` says. A pause after status 429 is no failure.
+    pub no_retry: bool = false,
+    /// Call the handler without fetching the page. robots.txt and the session still count, so the handler can send
+    /// requests of its own. An `HttpCrawler` passes a page with status 0 and nothing in it, a `BrowserCrawler` an
+    /// empty text. A `BasicCrawler` fetches nothing anyway.
+    pub skip_navigation: bool = false,
 }
 
 priv fn empty_user_data() -> std.json.Value {
@@ -38,6 +47,44 @@ pub fn Request.new(url: str, keep_url_fragment: bool = false) -> Request {
 
 pub fn Request.with_key(url: str, unique_key: str) -> Request {
     Request { url: url.clone(), unique_key: unique_key.clone() }
+}
+
+/// Makes the key `METHOD|hash|URL`, so that requests to one URL with other methods or payloads are not the same.
+/// The hash is empty without a payload. Call it after setting the method and the payload.
+pub fn Request.use_extended_unique_key(mut request: Request, keep_url_fragment: bool = false) {
+    let hash = match (request.payload, request.payload_bytes) {
+        (.Some(text), _) => if text.is_empty() { "" } else { payload_hash(text) }
+        (.None, .Some(bytes)) => payload_hash(bytes)
+        (.None, .None) => ""
+    }
+    let method = std.text.ascii_upper_str(request.method)
+    request.unique_key = "$method|$hash|${compute_unique_key(request.url, keep_url_fragment)}"
+}
+
+/// Eight characters, the same as in Crawlee for JavaScript.
+priv fn payload_hash(payload: [u8]) -> str {
+    let text = std.enc.base64_str(std.crypto.sha256(payload), .Standard)
+    text.replace("+", "").replace("/", "").replace("=", "")[0..8].clone()
+}
+
+priv const ID_LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/// Puts 17 random characters and `|` in front of the key, so that no other request has the same one and the queue
+/// always takes it. Call it last. Handlers that are stored in a router have no random numbers, and give such a
+/// request a key of their own with `Request.with_key`.
+pub fn Request.always_enqueue(mut request: Request) needs { std.sys.Random } fails { std.sys.IoError } {
+    let random = std.sys.Random.bytes(17) catch { error => fail std.sys.io_of(error.code, "random") }
+    let id = ""
+    for byte in random {
+        let at = byte.to_u64() % ID_LETTERS.len()
+        id.push(ID_LETTERS[at..at + 1])
+    }
+    request.unique_key = "$id|${request.unique_key}"
+}
+
+/// What `max_request_retries` is for this request.
+priv fn retry_limit(request: Request, crawler_limit: u64) -> u64 {
+    if request.no_retry { 0 } else { request.max_retries ?? crawler_limit }
 }
 
 pub fn Request.encode(request: Request) -> str {

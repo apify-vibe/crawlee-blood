@@ -157,7 +157,9 @@ priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawl
         for (i, wire) in move pending {
             if allow_page_hop(
                 mut context, batch[i], wire, options, config, mut cache, mut pacer, mut attempts[i], mut failures, hops, provider, prepare,
-            ) { allowed.push((i, wire)) }
+            ) {
+                if batch[i].skip_navigation { attempts[i].loaded = .Some(.Ok(skipped_page(batch[i].url))) } else { allowed.push((i, wire)) }
+            }
         }
         if allowed.is_empty() { break }
         let replies = std.tasks.for_n_bounded<HopReply>(allowed.len(), allowed.len()) { j =>

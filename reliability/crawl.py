@@ -23,7 +23,11 @@ def emit(**row) -> None:
 
 def request_of(ask) -> Request:
     payload = base64.b64decode(ask["payloadBase64"]) if "payloadBase64" in ask else ask.get("payload")
-    return Request.from_url(ask["url"], method=ask["method"], headers=ask["headers"], payload=payload)
+    # It has no option to skip the navigation.
+    names = {"maxRetries": "max_retries", "noRetry": "no_retry", "useExtendedUniqueKey": "use_extended_unique_key",
+             "alwaysEnqueue": "always_enqueue"}
+    options = {names[name]: value for name, value in ask.items() if name in names}
+    return Request.from_url(ask["url"], method=ask["method"], headers=ask["headers"], payload=payload, **options)
 
 
 def first_text(soup, selector):

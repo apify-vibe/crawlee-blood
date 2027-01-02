@@ -550,6 +550,30 @@ Use the storage methods on the supplied context. Replacing the whole context
 or a storage object bypasses this protection. File writes, API calls and other
 external effects need their own safeguards against duplicates.
 
+### Give one request its own options
+
+```blood
+let order = crawlee.Request.new("https://example.org/search")
+order.method = "POST"
+order.payload = .Some(r#"{"page":2}"#)
+order.use_extended_unique_key()
+order.max_retries = .Some(5)
+```
+
+- `max_retries` counts instead of the crawler's `max_request_retries`. With `no_retry` the first failure is the last,
+  also if `on_retry` sets it. `on_failed` then gets the request as `on_retry` left it. Neither makes a POST go out again that wouldn't otherwise, and a pause after a 429 still
+  costs no retry.
+- `use_extended_unique_key()` puts the method and a hash of the payload into the key, so the queue takes several forms
+  for one URL. Call it after setting both.
+- `always_enqueue()` puts a random id in front of the key, so the queue takes the request even if it knows the URL.
+  Handlers in a `Router` have no random numbers. They give such a request a key of its own with `Request.with_key`.
+- With `skip_navigation` the handler runs without a page. In an `HttpCrawler` `page.status` is 0 and `page.body` and
+  `page.document` are empty, in a `BrowserCrawler` the text is empty. The request still gets a session and a proxy and
+  is skipped if robots.txt forbids its URL.
+
+Checkpoints save all of this in the fields that Crawlee for JavaScript uses. JavaScript has the last option too, but
+fails the request if its handler reads the response.
+
 ### Handle a failed attempt
 
 All three crawlers accept these `RouteError` variants from a request handler.
@@ -1151,7 +1175,7 @@ when `max_requests` is small. The queue keeps the seeds that still need a turn.
 
 The queue owns every dispatched seed and its retries. In queue-first mode,
 if a retry hook changes a seed's data, that retry goes to the front.
-For repeated URLs, give each request a distinct key with `Request.with_key`.
+For repeated URLs, give each request a distinct key with `always_enqueue` or `Request.with_key`.
 
 For manual batches, call `job.refill(100)` and `crawler.run(mut job.context)`
 instead. This tops up to 100 waiting seeds before each run. Links
@@ -1183,7 +1207,11 @@ even when the queue has cleared the last postponement. Loading fails if a
 transferred key is missing from the queue.
 
 Use a JSON object for `user_data`. Set labels through `Request.label` and
-leave `user_data.__crawlee.crawlDepth` to the queue. An invalid seed raises
+leave `user_data.__crawlee.crawlDepth` to the queue. The names `sessionId`,
+`maxRetries` and `skipNavigation` in `user_data.__crawlee` are reserved too:
+set `session_id`, `max_retries` and `skip_navigation` on the request instead.
+Lists and queues that an older version saved with these names still load, and
+the values move to the fields. An invalid seed raises
 `StorageError` before the list accepts the chunk or advances its cursor.
 
 Each save rewrites all request files and transferred keys. With 100,000

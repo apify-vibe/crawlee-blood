@@ -23,10 +23,12 @@ priv const QUEUE_STATE_PREFIX: str = "__RQ_STATE_"
 priv const JSON_TYPE: str = "application/json; charset=utf-8"
 priv const TEXT_TYPE: str = "text/plain; charset=utf-8"
 priv const NULL_TYPE: str = "application/x-none"
-/// Crawlee's own part of `user_data`, and the fields in it for the depth and the session of a request.
+/// Crawlee's own part of `user_data`, and the fields in it that belong to a request.
 priv const CRAWLEE_DATA: str = "__crawlee"
 priv const CRAWL_DEPTH: str = "crawlDepth"
 priv const SESSION_ID: str = "sessionId"
+priv const MAX_RETRIES: str = "maxRetries"
+priv const SKIP_NAVIGATION: str = "skipNavigation"
 
 /// What the metadata files of all storages share. A key-value store has nothing else.
 @derive(std.Json)
@@ -506,13 +508,8 @@ pub fn RequestQueue.load(storage_dir: str) -> RequestQueue needs { std.sys.Fs } 
     for path in request_files(folder)? {
         let stored = read_json<StoredRequest>(path)?
         let depth = take_depth(mut stored, path)?
-        let session = take_own(mut stored, SESSION_ID)
         let request = from_stored(stored, path)?
-        // Crawlee for Python writes null if there is none.
-        if session is .Some(value) && !value.is_null() {
-            request.session_id = value.as_str()
-            if request.session_id is .None { fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$SESSION_ID isn't text" } }
-        }
+        take_options(mut request, path)?
         if stored.handled_at is .None {
             waiting.push((request, depth))
         } else if add_at_depth(mut queue, request.clone(), depth) {
@@ -610,6 +607,8 @@ priv fn stored_request(request: Request, depth: u64, move handled_at: Option<str
     let stored = to_stored(request, move handled_at, path)?
     put_depth(mut stored, depth, path)?
     put_own(mut stored, SESSION_ID, if request.session_id is .Some(id) { .Some(std.json.Value.Str(id.clone())) } else { .None }, path)?
+    put_own(mut stored, MAX_RETRIES, if request.max_retries is .Some(count) { .Some(std.json.Value.from_u64(count)) } else { .None }, path)?
+    put_own(mut stored, SKIP_NAVIGATION, if request.skip_navigation { .Some(std.json.Value.Bool(true)) } else { .None }, path)?
     stored
 }
 
@@ -649,6 +648,7 @@ priv fn to_stored(request: Request, move handled_at: Option<str>, path: str) -> 
         headers: request.headers.clone()
         user_data: user_data.finish()
         retry_count: request.retry_count
+        no_retry: request.no_retry
         handled_at
     }
 }
@@ -693,6 +693,7 @@ priv fn from_stored(stored: StoredRequest, path: str) -> Request fails { Storage
         label
         user_data: user_data.finish()
         retry_count: stored.retry_count
+        no_retry: stored.no_retry
     }
 }
 
@@ -727,22 +728,54 @@ priv fn put_own(mut stored: StoredRequest, name: str, value: Option<std.json.Val
 
 /// Takes the depth out again, so that a loaded request is the one that was saved.
 priv fn take_depth(mut stored: StoredRequest, path: str) -> u64 fails { StorageError } {
-    let .Some(value) = take_own(mut stored, CRAWL_DEPTH) else { return 0 }
+    let .Some(value) = take_own(mut stored.user_data, CRAWL_DEPTH) else { return 0 }
     let .Some(depth) = value.as_u64() else {
         fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$CRAWL_DEPTH isn't a whole number" }
     }
     depth
 }
 
-priv fn take_own(mut stored: StoredRequest, name: str) -> Option<std.json.Value> {
+/// Moves the options that files keep in `user_data.__crawlee` to the fields of the request.
+priv fn take_options(mut request: Request, path: str) fails { StorageError } {
+    let has_session = request.session_id is .Some(_)
+    if take_option(mut request, SESSION_ID, has_session, path)? is .Some(value) {
+        request.session_id = value.as_str()
+        if request.session_id is .None { fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$SESSION_ID isn't text" } }
+    }
+    let has_limit = request.max_retries is .Some(_)
+    if take_option(mut request, MAX_RETRIES, has_limit, path)? is .Some(value) {
+        request.max_retries = value.as_u64()
+        if request.max_retries is .None { fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$MAX_RETRIES isn't a whole number" } }
+    }
+    let skips = request.skip_navigation
+    if take_option(mut request, SKIP_NAVIGATION, skips, path)? is .Some(value) {
+        let .Some(wanted) = value.as_bool() else {
+            fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$SKIP_NAVIGATION isn't true or false" }
+        }
+        request.skip_navigation = wanted
+    }
+}
+
+/// If the field of the request is set too, nobody knows which of the two counts.
+priv fn take_option(mut request: Request, name: str, is_set: bool, path: str) -> Option<std.json.Value> fails { StorageError } {
+    let found = take_own(mut request.user_data, name)
+    // Crawlee for Python writes null if there is none.
+    if found is .Some(value) && value.is_null() { return .None }
+    if found is .Some(_) && is_set {
+        fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${request.unique_key} has a $name, and the request has one too" }
+    }
+    found
+}
+
+priv fn take_own(mut user_data: std.json.Value, name: str) -> Option<std.json.Value> {
     let crawlee_data = std.json.object()
     let found: Option<std.json.Value> = .None
-    if stored.user_data.get_view(CRAWLEE_DATA) is .Some(data) && data is .Object { keys, values } {
+    if user_data.get_view(CRAWLEE_DATA) is .Some(data) && data is .Object { keys, values } {
         for index in 0..keys.len() {
             if keys[index] == name { found = .Some(values[index].clone()) } else { crawlee_data.push(keys[index], values[index]) }
         }
     }
-    if found is .Some(_) { stored.user_data = with_crawlee_data(stored.user_data, crawlee_data.finish()) }
+    if found is .Some(_) { user_data = with_crawlee_data(user_data, crawlee_data.finish()) }
     found
 }
 

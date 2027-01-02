@@ -4,6 +4,7 @@ namespace crawlee
 pub struct Page {
     /// Where the page came from, after redirects and without the fragment.
     pub url: str
+    /// 0 if the request has `skip_navigation`. Then `url` is the one of the request, and the rest is empty.
     pub status: u16
     /// As the server sent them. If the body came compressed, `Content-Encoding` and `Content-Length` are
     /// left out, because they describe the compressed bytes.
@@ -252,8 +253,8 @@ priv fn run_pages_with_handler(
             .Ok(wire) => match try route_for(mut context, crawler.options, request) {
                 .Ok(Route { session: taken, proxy }) => {
                     session = taken
-                    is_sent = true
-                    let result = try load_wire(wire, hop, proxy, mut session)
+                    is_sent = !request.skip_navigation
+                    let result = if is_sent { try load_wire(wire, hop, proxy, mut session) } else { .Ok(skipped_page(request.url)) }
                     note_proxy(mut context, crawler.options, request.unique_key, proxy, result)
                     through = proxy
                     result
@@ -301,7 +302,7 @@ priv fn run_pages_with_handler(
 }
 
 priv fn replayable(request: Request) -> bool {
-    request.method != "POST" && request.method != "PATCH"
+    request.skip_navigation || (request.method != "POST" && request.method != "PATCH")
 }
 
 /// A critical stop can interrupt a write after the server has already applied it.
@@ -325,7 +326,8 @@ priv fn settle(
     before_pause: bool = false,
     is_sent: bool = true,
 ) {
-    if !before_pause && !(outcome is .Err(.RateLimited { .. })) {
+    // Without a page the host gave no answer.
+    if !before_pause && !request.skip_navigation && !(outcome is .Err(.RateLimited { .. })) {
         accept(mut pacer, request.url, outcome is .Ok(_))
     }
     let write: Option<str> = if extra_write is .Some(_) || replayable(request) { extra_write } else { .Some(request.method.clone()) }
@@ -333,7 +335,7 @@ priv fn settle(
     let retry_post = crawler.options.crawlee_compat && (at_once || outcome is .Err(.HandlerFailed(_)))
         && request.method != "PATCH" && write == .Some("POST")
     // Any other 429 reaching settlement either exhausted its own budget or cannot be replayed.
-    let retries = if (write is .None || retry_post) && (at_once || !(outcome is .Err(.RateLimited { .. }))) { crawler.options.max_request_retries } else { 0u64 }
+    let retries = if (write is .None || retry_post) && (at_once || !(outcome is .Err(.RateLimited { .. }))) { retry_limit(request, crawler.options.max_request_retries) } else { 0u64 }
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
         // A stop before the request went out, such as from the function of the session pool, leaves it waiting.
@@ -432,7 +434,7 @@ priv fn batch_worker(jobs: std.sync.Channel<BatchJob>, results: std.sync.Channel
 {
     while (try jobs.recv()) is .Ok(job) {
         let BatchJob { index, wire } = move job
-        let attempt = load_attempt(move wire, hop, Route {})
+        let attempt = fetch_attempt(move wire, hop, Route {})
         let sent = results.send(BatchResult { index, attempt })
         assert sent is .Ok(_)
     }
@@ -653,6 +655,10 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
         match try poolless_wire(batch[index], hop) {
             .Err(error) => attempts[index].loaded = .Some(.Err(error))
             .Ok(wire) => {
+                if batch[index].skip_navigation {
+                    attempts[index].loaded = .Some(.Ok(skipped_page(batch[index].url)))
+                    continue
+                }
                 let sent = jobs.send(BatchJob { index, wire })
                 assert sent is .Ok(_)
                 pending += 1
@@ -665,7 +671,7 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
     }
     attempts[0] = match try poolless_wire(batch[0], hop) {
         .Err(error) => Attempt { loaded: .Some(.Err(error)) }
-        .Ok(wire) => load_attempt(move wire, hop, Route {})
+        .Ok(wire) => load_attempt(batch[0], move wire, hop, Route {})
     }
     for _ in 0..pending {
         let assert .Ok(reply) = try results.recv()
@@ -686,7 +692,7 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
         return std.tasks.run_workers<Attempt>(batch.len()) { i =>
             match try poolless_wire(batch[i], hop) {
                 .Err(error) => Attempt { loaded: .Some(.Err(error)) }
-                .Ok(wire) => load_attempt(move wire, hop, Route {})
+                .Ok(wire) => load_attempt(batch[i], move wire, hop, Route {})
             }
         }
     }
@@ -707,7 +713,7 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
     std.tasks.run_workers<Attempt>(batch.len()) { i =>
         match wires[i] {
             .Err(error) => Attempt { loaded: .Some(.Err(error.clone())) }
-            .Ok(wire) => load_attempt(wire.clone(), hop, routes[i].clone())
+            .Ok(wire) => load_attempt(batch[i], wire.clone(), hop, routes[i].clone())
         }
     }
 }
@@ -719,7 +725,15 @@ priv fn poolless_wire(request: Request, hop: HopOptions) -> http.ClientRequest f
     wire
 }
 
-priv fn load_attempt(move wire: http.ClientRequest, hop: HopOptions, move route: Route) -> Attempt
+priv fn load_attempt(request: Request, move wire: http.ClientRequest, hop: HopOptions, move route: Route) -> Attempt
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if !request.skip_navigation { return fetch_attempt(move wire, hop, move route) }
+    let Route { session, proxy } = move route
+    Attempt { session, proxy, loaded: .Some(.Ok(skipped_page(request.url))) }
+}
+
+priv fn fetch_attempt(move wire: http.ClientRequest, hop: HopOptions, move route: Route) -> Attempt
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let Route { session, proxy } = move route
@@ -784,10 +798,15 @@ priv fn dispatch_page(
     }
 }
 
+/// The page of a request with `skip_navigation`.
+priv fn skipped_page(url: str) -> Page {
+    Page { url: without_fragment(url), status: 0, headers: http.ClientHeaders.new(), body: "", document: crawlee.html.parse("") }
+}
+
 /// Extracts the HTTP status code observed on a page fetch, including 429/5xx/401/403 errors.
 priv fn loaded_status_code(loaded: Result<Page, RouteError>) -> Option<u16> {
     match loaded {
-        .Ok(page) => .Some(page.status)
+        .Ok(page) => if page.status == 0 { .None } else { .Some(page.status) }
         .Err(error) => error_status_code(error)
     }
 }

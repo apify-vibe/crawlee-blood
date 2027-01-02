@@ -30,7 +30,10 @@ const crawler = new CheerioCrawler({
     ...(job.retryOnBlocked === undefined ? {} : { retryOnBlocked: job.retryOnBlocked }),
     ...(job.suggestEncoding === undefined ? {} : { suggestResponseEncoding: job.suggestEncoding }),
     ...(job.forceEncoding === undefined ? {} : { forceResponseEncoding: job.forceEncoding }),
-    async requestHandler({ request, response, $, enqueueLinks, pushData, sendRequest }) {
+    async requestHandler(context) {
+        const { request, enqueueLinks, pushData, sendRequest } = context;
+        // Reading these throws if there is no page.
+        const { response, $ } = request.skipNavigation ? {} : context;
         if (request.url.includes('/fail-first/') && request.retryCount === 0) throw new Error('first attempt');
         if (job.extra) {
             const url = `${request.url}-extra`;
@@ -41,8 +44,8 @@ const crawler = new CheerioCrawler({
         await pushData({
             event: 'page',
             url: request.url,
-            loadedUrl: request.loadedUrl,
-            status: response.status,
+            loadedUrl: request.skipNavigation ? request.url : request.loadedUrl,
+            status: response?.status ?? 0,
             title: firstText($, 'title'),
             end: firstText($, '#end'),
             retries: request.retryCount,

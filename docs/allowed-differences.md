@@ -14,7 +14,7 @@ Every other difference is a parity bug. It stands under [Differences to fix](#di
 
 ## Scenarios
 
-The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 171 scenarios, 151 do the
+The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 180 scenarios, 160 do the
 same as Crawlee for JavaScript, and 20 don't. [parity.md](parity.md) has what each crawler did, also where only
 Crawlee for Python differs.
 
@@ -75,6 +75,8 @@ the 429, handlers that block, and the three extras. BLOOD then does what JavaScr
 | How a run scales | `run()` always scales by itself, up to 200 requests | `run` sends one request at a time, `run_concurrent` a fixed number, and `run_autoscaled` scales | A BLOOD function names what it uses. `run` works in a program without threads, and only the other two need `std.tasks.Tasks` |
 | Where data goes | Storages are written to `./storage` unless `persistStorage` is off | Storages stay in memory. `run_with_checkpoints` and `Context.save` write them | Only functions that write files need `std.sys.Fs`, so a crawler without checkpoints can't touch the disk |
 | Parsing HTML | `htmlparser2`, which doesn't follow the HTML standard | Our own parser follows the standard, as browsers do. A `<tr>` in a `<table>` gets a `<tbody>`, and `select` leaves out the content of a `template`. `enqueue_links` follows links in templates, like JavaScript | A selector that works in a browser works here. [Crawlee for Rust][rs] differs in the same way under "Parsing HTML" |
+| The page of a request with `skipNavigation` | Reading `response`, `body` or `$` throws, and the request fails without a retry | `page` has status 0 and is empty | BLOOD has no getters that fail. [Crawlee for Rust][rs] differs in the same place under "`skipNavigation`" |
+| `alwaysEnqueue` in a handler | Works everywhere | `always_enqueue` needs `std.sys.Random`, which a handler stored in a `Router` doesn't have. It uses `Request.with_key` | A BLOOD function names what it uses, and a stored handler is one that uses nothing outside its context. The program knows which key is new |
 | The HTTP client | `impit`, which looks like a browser in TLS and HTTP/2 | BLOOD's own client. `crawlee_impit` adds impit | impit is Rust code outside BLOOD, and nobody should need it to build a crawler. [Crawlee for Rust][rs] has the same under "Default HTTP client" |
 | Handlers with I/O | Any stored router function can call `sendRequest` | Stored `Router` functions are pure; handlers that call `send_request` use `run_*_with_handler` or an `HttpHandler` / `BasicHandler` / `BrowserHandler` service layer | BLOOD functions name their services in `needs`, and stored `fn` values carry none. Inline handlers and service layers work across `HttpCrawler`, `BasicCrawler`, and `BrowserCrawler` in every run mode (sequential without `Tasks`, concurrent, autoscaled, and checkpoints) without loosening BLOOD's effect system |
 
@@ -98,5 +100,4 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 
 | Area | Crawlee for JavaScript | BLOOD today |
 |---|---|---|
-| Options of a request | `maxRetries`, `noRetry`, `skipNavigation`, `alwaysEnqueue`, `useExtendedUniqueKey` | None of them. `Request.with_key` can stand in for the last two |
 | Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `onSkippedRequest`, `keepAlive`, `statusMessageCallback` | None of them |

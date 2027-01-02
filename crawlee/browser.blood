@@ -222,7 +222,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
                 .Ok(Route { session: taken, proxy }) => {
                     session = taken
                     policies.proxy = proxy
-                    try checked_text(port, request.url, mut policies, mut session)
+                    if request.skip_navigation { .Ok(.Some("")) } else { try checked_text(port, request.url, mut policies, mut session) }
                 }
                 .Err(error) => .Err(error.clone())
             }
@@ -259,7 +259,8 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
                 continue
             }
         }
-        accept(mut pacer, request.url)
+        // Without a page the host gave no answer.
+        if !request.skip_navigation { accept(mut pacer, request.url) }
         prepare_children(mut context, request, crawler.options.max_depth)
         let extra_write: Option<str> = .None
         let outcome = match move page {
@@ -289,7 +290,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }
-        let retries = if extra_write is .None { crawler.options.max_request_retries } else { 0u64 }
+        let retries = if extra_write is .None { retry_limit(request, crawler.options.max_request_retries) } else { 0u64 }
         finish_attempt(
             mut context, mut stats, mut pacer.limits, retries,
             crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(), extra_write,

@@ -3106,6 +3106,175 @@
   "verdict": "compat",
   "why": "By default BLOOD drops custom headers on a change of origin. In compatibility mode it sends X-Test to b, as both Crawlees do. Custom headers can contain private data."
  },
+ "request with maxRetries: 3": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x4"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x4"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x4"
+  }
+ },
+ "request with maxRetries: 0": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  }
+ },
+ "request with noRetry: true": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  }
+ },
+ "request with noRetry: true and maxRetries: 3": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  }
+ },
+ "two payloads for one URL": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\")"
+  }
+ },
+ "two payloads and useExtendedUniqueKey": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), POST a (Content-Type: application/json, \"{}\")"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), POST a (Content-Type: application/json, \"{}\")"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\"",
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\"), POST a (Content-Type: application/json, \"{}\")"
+  }
+ },
+ "the same request twice and alwaysEnqueue": {
+  "blood": {
+   "result": [
+    "a 200 \"T\"",
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\"",
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\"",
+    "a 200 \"T\""
+   ],
+   "gets": "a x2"
+  }
+ },
+ "skipNavigation": {
+  "blood": {
+   "result": [
+    "a 0 null end=None"
+   ],
+   "gets": ""
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 0 null end=None"
+   ],
+   "gets": ""
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "BLOOD and JavaScript call the handler without fetching the page. Python has no such option and fetches it."
+ },
  "handler fails first": {
   "blood": {
    "result": [
@@ -3454,6 +3623,29 @@
   },
   "verdict": "compat",
   "why": "BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b."
+ },
+ "skipNavigation and robots.txt": {
+  "blood": {
+   "result": [
+    "no/but-this 0 null end=None"
+   ],
+   "gets": "/robots.txt"
+  },
+  "python": {
+   "result": [
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt no/but-this"
+  },
+  "js": {
+   "result": [
+    "no/but-this 0 null end=None"
+   ],
+   "gets": "/robots.txt"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "All three skip the URL that robots.txt forbids. BLOOD and JavaScript don't fetch the other one either. Python has no such option."
  },
  "robots.txt is missing": {
   "blood": {

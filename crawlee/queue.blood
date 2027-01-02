@@ -133,10 +133,7 @@ pub fn RequestQueue.mark_handled(mut queue: RequestQueue, request: Request) fail
 pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request, forefront: bool = false) fails { NotInProgress } {
     let entry = entry_in_progress(queue, request.unique_key)?
     let front = forefront || changed_seed(queue, queue.entries[entry].request, request)
-    let before = std.mem.replace(mut queue.entries[entry].request, request)
-    if before != queue.entries[entry].request && !queue.first_versions.contains_str(before.unique_key) {
-        queue.first_versions.insert(before.unique_key.clone(), before)
-    }
+    replace_request(mut queue, entry, move request)
     queue.entries[entry].state = .Pending
     if front {
         let seq = queue.next_forefront
@@ -146,6 +143,14 @@ pub fn RequestQueue.reclaim(mut queue: RequestQueue, move request: Request, fore
     } else {
         queue.entries[entry].forefront_seq = 0
         queue.pending.push_back(entry)
+    }
+}
+
+/// The queue goes on with this version of a request, and remembers how it was added.
+priv fn replace_request(mut queue: RequestQueue, entry: u64, move request: Request) {
+    let before = std.mem.replace(mut queue.entries[entry].request, request)
+    if before != queue.entries[entry].request && !queue.first_versions.contains_str(before.unique_key) {
+        queue.first_versions.insert(before.unique_key.clone(), before)
     }
 }
 

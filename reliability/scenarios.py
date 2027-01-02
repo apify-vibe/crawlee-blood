@@ -1,6 +1,7 @@
 """What the three crawlers are compared on. Each scenario has its own folder on one site."""
 import base64
 import gzip
+import json
 import zlib
 from dataclasses import dataclass, field, replace
 
@@ -19,6 +20,8 @@ class Ask:
     method: str = "GET"
     headers: dict = field(default_factory=dict)
     payload: str | bytes | None = None
+    # What else `Request` takes in Crawlee for JavaScript.
+    options: dict = field(default_factory=dict)
 
     def below(self, folder):
         return replace(self, path=folder + self.path)
@@ -29,7 +32,7 @@ class Ask:
             body = {"payloadBase64": base64.b64encode(self.payload).decode()}
         elif self.payload is not None:
             body = {"payload": self.payload}
-        return {"url": origin + self.path, "method": self.method, "headers": self.headers, **body}
+        return {"url": origin + self.path, "method": self.method, "headers": self.headers, **body, **self.options}
 
 
 def html(title="T", links=(), rest=""):
@@ -197,6 +200,16 @@ def main_site(port):
     send("custom header and a redirect to another host", marked, b=html("B"),
          a=moved(f"http://{OTHER_HOST}:{port}/s/custom-header-and-a-redirect-to-another-host/b"))
 
+    broken = Page(html(), 500)
+    for options in ({"maxRetries": 3}, {"maxRetries": 0}, {"noRetry": True}, {"noRetry": True, "maxRetries": 3}):
+        said = " and ".join(f"{name}: {json.dumps(value)}" for name, value in options.items())
+        send(f"request with {said}", Ask("a", options=options), a=broken)
+    forms = [Ask("a", "POST", json_type, payload) for payload in (question, "{}")]
+    send("two payloads for one URL", *forms)
+    send("two payloads and useExtendedUniqueKey", *(replace(form, options={"useExtendedUniqueKey": True}) for form in forms))
+    send("the same request twice and alwaysEnqueue", *[Ask("a", options={"alwaysEnqueue": True})] * 2)
+    send("skipNavigation", Ask("a", options={"skipNavigation": True}))
+
     add("handler fails first", {"fail-first/a": html()}, ("fail-first/a",))
     add("handler fails after saving", {"fail-last/a": html(links=["../b"]), "b": html("B")}, ("fail-last/a",))
     return found
@@ -247,6 +260,10 @@ def separate_runs(port):
         "robots.txt with gzip": (
             at_root({"/robots.txt": Page(gzip.compress(robots), headers={**plain, "Content-Encoding": "gzip"}), **checked}),
             ["/s/a", "/s/no/b"], {**one, "respectRobots": True}),
+        "skipNavigation and robots.txt": (
+            at_root({"/robots.txt": Page(robots, headers=plain), **checked}),
+            [Ask("/s/no/b", options={"skipNavigation": True}), Ask("/s/no/but-this", options={"skipNavigation": True})],
+            {**one, "respectRobots": True}),
         "robots.txt is missing": (at_root(checked), ["/s/a"], {**one, "respectRobots": True}),
         "robots.txt fails with 500": (at_root({"/robots.txt": Page(b"", 500), **checked}),
                                       ["/s/a"], {**one, "respectRobots": True}),

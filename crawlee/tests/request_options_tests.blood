@@ -1,0 +1,475 @@
+/// The options of a single request: its retries, its key, and a handler without a page.
+namespace crawlee
+
+priv const QUESTION: str = "{\"q\":\"café\"}"
+
+test "an extended key has the method and the payload, as in Crawlee for JavaScript" {
+    let request = Request.new("https://Example.org/a/?b=2&a=1#top")
+    request.use_extended_unique_key()
+    assert request.unique_key == "GET||https://example.org/a?a=1&b=2"
+    request.use_extended_unique_key(true)
+    assert request.unique_key == "GET||https://example.org/a?a=1&b=2#top"
+    // The hashes come from `Request.hashPayload` in Crawlee for JavaScript 4.0.2.
+    for (payload, hash) in [(QUESTION, "MxV4LQlw"), ("a=1", "wiqXXQo5"), ("", "")] {
+        let post = Request.new("https://example.org/a")
+        post.method = "post"
+        post.payload = .Some(payload.clone())
+        post.use_extended_unique_key()
+        assert post.unique_key == "POST|$hash|https://example.org/a"
+    }
+    // JavaScript takes text that is empty for no payload, but not bytes.
+    for (bytes, hash) in [(std.bytes.of_str(QUESTION), "MxV4LQlw"), (Vec<u8>.new(), "47DEQpj8")] {
+        let post = Request.new("https://example.org/a")
+        post.method = "POST"
+        post.payload_bytes = .Some(bytes.clone())
+        post.use_extended_unique_key()
+        assert post.unique_key == "POST|$hash|https://example.org/a"
+    }
+}
+
+test "a request that is always enqueued gets a random key of its own" {
+    provide { std.sys.Random.Live } {
+        let context = Context.new()
+        for _ in 0..3 {
+            let request = Request.new("https://example.org/a")
+            request.use_extended_unique_key()
+            request.always_enqueue()?
+            let parts = request.unique_key.split("|")
+            assert parts.len() == 4 && parts[0].len() == 17 && parts[3] == "https://example.org/a"
+            let id: [u8] = parts[0]
+            for byte in id { assert std.text.is_ascii_alnum(byte) }
+            assert context.add_requests([request.clone()]) == 1
+            assert context.add_requests([request]) == 0
+        }
+    }
+}
+
+priv fn save_visit(request: Request, mut context: HttpContext) -> Result<(), RouteError> {
+    let links = context.enqueue_links()
+    context.push_data(.Str("${context.page.status} ${context.page.body.len()} $links ${context.page.url == request.url}"))
+    if request.label == .Some("fails") { return .Err(.HandlerFailed { message: "on purpose" }) }
+    .Ok(())
+}
+
+priv struct AskedCrawl {
+    rows: Vec<str>
+    hits: Vec<str>
+    stats: CrawlStats
+    statistics: Statistics
+}
+
+/// The requests have only a path as their URL. With a `width` of 0 the crawler scales itself.
+priv fn crawl_asked(asked: [Request], options: HttpCrawlerOptions, width: u64, proxied: bool = false) -> AskedCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let own = options.clone()
+    own.client = ON_LOOPBACK
+    if proxied { own.proxies = .Some(own_proxy(site)?) }
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(save_visit)
+    router.add_handler("fails", save_visit)
+    let crawler = HttpCrawler.new(move router, own)
+    let context = Context.new()
+    for one in asked {
+        let request = one.clone()
+        request.url = "${if proxied { "http://shop.example" } else { site }}${one.url}"
+        let _ = context.add_requests([request])
+    }
+    scope {
+        let server = fork { serve_limits(listener)? }
+        let stats = if width == 0 {
+            let pool = AutoscaledPool.new(AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+            crawler.run_autoscaled(mut context, mut pool)
+        } else { crawler.run_concurrent(mut context, width) }
+        let stopped = try fetch("$site/stop", 5000, ON_LOOPBACK)
+        let hits = server.join()?
+        let _ = stopped?
+        AskedCrawl { rows: [item.as_str() ?? "" for item in context.dataset.get_data()], hits, stats, statistics: context.statistics.clone() }
+    }
+}
+
+priv fn asked(path: str, method: str = "GET") -> Request {
+    let request = Request.with_key(path, path)
+    request.method = method.clone()
+    request
+}
+
+@timeout(ms: 60000)
+test "the retries of a request count instead of the crawler's, in every way to run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let more = asked("/broken")
+        more.max_retries = .Some(2)
+        let none = asked("/broken")
+        none.max_retries = .Some(0)
+        let once = asked("/broken")
+        once.max_retries = .Some(2)
+        once.no_retry = true
+        // A POST isn't sent again, whatever its limit is.
+        let post = asked("/broken", "POST")
+        post.max_retries = .Some(2)
+        let cases = [(more, 3u64), (none, 1), (once, 1), (post.clone(), 1), (asked("/broken"), 2)]
+        for width in [1u64, 4, 0] {
+            for respect_robots_txt in [false, true] {
+                for (request, tries) in cases {
+                    let crawl = crawl_asked([request.clone()], HttpCrawlerOptions { max_request_retries: 1, respect_robots_txt }, width)?
+                    assert [hit.clone() for hit in crawl.hits if hit == "/broken"].len() == tries
+                    assert crawl.stats == CrawlStats { requests_failed: 1, retries: tries - 1 }
+                }
+            }
+        }
+        let compat = crawl_asked([post], HttpCrawlerOptions { max_request_retries: 0, crawlee_compat: true }, 1)?
+        assert compat.hits.len() == 3
+    }
+}
+
+priv fn fail_always(_request: Request, mut context: Context) -> Result<(), RouteError> {
+    context.push_data(.Null)
+    .Err(.HandlerFailed { message: "on purpose" })
+}
+
+priv fn note_try(_request: Request, _error: RouteError, mut context: Context) { context.push_data(.Str("failed")) }
+
+priv fn stop_retrying(mut request: Request, _error: RouteError, mut _context: Context) -> Result<(), RouteError> {
+    request.no_retry = request.retry_count == 1
+    .Ok(())
+}
+
+test "BasicCrawler counts the retries of a request, and on_retry can end them" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        for (max_retries, no_retry, has_hook, tries) in [(Option<u64>.None, false, false, 4u64), (.Some(1), false, false, 2), (.Some(5), false, false, 6), (.Some(5), true, false, 1), (.Some(5), false, true, 2)] {
+            let router = Router.new<Context>()
+            router.add_default_handler(fail_always)
+            let crawler = BasicCrawler.new(move router, CrawlerOptions { max_request_retries: 3 })
+            crawler.on_failed(note_try)
+            if has_hook { crawler.on_retry(stop_retrying) }
+            let context = Context.new()
+            let request = Request.new("https://example.org/")
+            request.max_retries = max_retries
+            request.no_retry = no_retry
+            let _ = context.add_requests([request])
+            assert crawler.run(mut context) == CrawlStats { requests_failed: 1, retries: tries - 1 }
+            // The rows of failed attempts are rolled back.
+            assert [item.encode() for item in context.dataset.get_data()] == ["\"failed\""]
+        }
+    }
+}
+
+priv fn cancel(mut request: Request, _error: RouteError, mut _context: Context) -> Result<(), RouteError> {
+    request.no_retry = true
+    request.label = .Some("cancelled")
+    request.unique_key = "other"
+    request.retry_count = 7
+    .Ok(())
+}
+
+priv fn note_request(request: Request, error: RouteError, mut context: Context) {
+    context.push_data(.Str("${request.no_retry} ${request.label ?? ""} ${request.unique_key} ${request.retry_count} $error"))
+}
+
+test "on_failed gets the request that on_retry gave up on, with its changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let router = Router.new<Context>()
+        router.add_default_handler(fail_always)
+        let crawler = BasicCrawler.new(move router)
+        crawler.on_retry(cancel)
+        crawler.on_failed(note_request)
+        let context = Context.new()
+        let request = Request.with_key("https://example.org/", "a")
+        let _ = context.add_requests([request])
+        assert crawler.run(mut context) == CrawlStats { requests_failed: 1 }
+        let rows = [item.as_str() ?? "" for item in context.dataset.get_data()]
+        // Only the key and the count are as before, and the error is the one of the handler.
+        assert rows.len() == 1 && rows[0].starts_with("true cancelled a 0 ") && rows[0].contains("on purpose")
+        // The queue keeps the changes too, as in Crawlee for JavaScript.
+        context.save("storage")?
+        let file = std.json.Value.parse(std.sys.Fs.read_text(KEY_A_FILE)?)?
+        assert file.get("no_retry")?.as_bool() == .Some(true) && !file.get("handled_at")?.is_null()
+        assert file.get("user_data")? == std.json.Value.parse(r#"{"label":"cancelled"}"#)?
+    }
+}
+
+@timeout(ms: 60000)
+test "skip_navigation calls the handler without a page, in every way to run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let skipped: Vec<Request> = []
+        for path in ["/a", "/broken", "/hidden"] {
+            let request = asked(path)
+            request.skip_navigation = true
+            skipped.push(request)
+        }
+        skipped.push(asked("/plain"))
+        for width in [1u64, 4, 0] {
+            for (respect_robots_txt, proxied) in [(false, false), (true, false), (false, true), (true, true)] {
+                for has_pool in [false, true] {
+                    let options = HttpCrawlerOptions { respect_robots_txt }
+                    if !has_pool { options.session_pool = .None }
+                    let crawl = crawl_asked(skipped, options, width, proxied)?
+                    assert [hit.clone() for hit in crawl.hits if hit != "/robots.txt"] == ["/plain"]
+                    let seen = if respect_robots_txt { 2u64 } else { 3 }
+                    assert crawl.rows == [if i < seen { "0 0 0 true" } else { "200 20 0 true" } for i in 0..seen + 1]
+                    assert crawl.stats == CrawlStats { requests_finished: seen + 1, requests_skipped: 3 - seen }
+                    // No server gave a status for the others.
+                    assert crawl.statistics.status_codes.len() == 1 && crawl.statistics.status_codes.get_cloned(200) == .Some(1)
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a skipped POST is tried again, because it never went out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let request = asked("/a", "POST")
+        request.skip_navigation = true
+        request.label = .Some("fails")
+        for width in [1u64, 4, 0] {
+            let crawl = crawl_asked([request.clone()], HttpCrawlerOptions { max_request_retries: 2 }, width)?
+            assert crawl.hits.is_empty() && crawl.stats == CrawlStats { requests_failed: 1, retries: 2 }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "the handler of a skipped page sends requests through the proxy of its attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = HttpCrawler.new(Router.new<HttpContext>(), HttpCrawlerOptions { client: ON_LOOPBACK, proxies: .Some(own_proxy(site)?) })
+        let context = Context.new()
+        let request = Request.new("http://shop.example/a")
+        request.skip_navigation = true
+        let _ = context.add_requests([request])
+        scope {
+            let server = fork { serve_limits(listener)? }
+            let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
+                let reply = (try visit.send_request(Request.new("http://shop.example/plain")))?
+                visit.push_data(.Str("${visit.page.status} ${visit.page.proxy is .None} ${reply.status} ${reply.proxy is .Some(_)}"))
+                .Ok(())
+            }
+            let stopped = try fetch("$site/stop", 5000, ON_LOOPBACK)
+            assert server.join()? == ["/plain"]
+            let _ = stopped?
+            assert stats == CrawlStats { requests_finished: 1 }
+            assert context.dataset.get_data()[0].as_str() == .Some("0 true 200 true")
+        }
+    }
+}
+
+test "a skipped page doesn't end the count of a host that answers 429" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for skip_navigation in [true, false] {
+            let crawler = HttpCrawler.new(Router.new<HttpContext>())
+            let context = Context.new()
+            let sent = Request.new("https://example.org/a")
+            sent.skip_navigation = skip_navigation
+            let _ = context.add_requests([sent])
+            let pacer = http_pacer(crawler.options)
+            pacer.limits = RunLimits { remaining: u64.MAX, max_depth: u64.MAX }
+            refuse(mut pacer, Request.new("https://example.org/b"), .Some(1000))
+            let assert .Some(request) = context.requests.fetch_next()
+            let attempt = begin_request_attempt(mut context, mut request, 0)
+            let stats = CrawlStats {}
+            settle(mut pacer, mut context, mut stats, crawler, request, attempt, .None, .Ok(()), 1)
+            assert pacer.hosts[0].refused_since is .Some(_) == skip_navigation
+        }
+    }
+}
+
+priv const KEY_A_FILE: str = "storage/request_queues/default/ca978112ca1bbdc.json"
+
+test "checkpoints keep the options of a request where Crawlee for JavaScript has them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let request = Request.with_key("https://example.org/", "a")
+        request.max_retries = .Some(0)
+        request.no_retry = true
+        request.skip_navigation = true
+        request.session_id = .Some("ann")
+        assert Request.decode(request.encode())? == request
+        let queue = RequestQueue.new()
+        assert queue.add(request.clone())
+        queue.save("storage")?
+        let file = std.json.Value.parse(std.sys.Fs.read_text(KEY_A_FILE)?)?
+        assert file.get("no_retry")?.as_bool() == .Some(true)
+        assert file.get("user_data")? == std.json.Value.parse(r#"{"__crawlee":{"sessionId":"ann","maxRetries":0,"skipNavigation":true}}"#)?
+        let loaded = RequestQueue.load("storage")?
+        assert loaded.fetch_next() == .Some(request)
+
+        // Crawlee for Python writes null for what isn't set. Older files of ours have none of it.
+        for data in ["{}", r#"{"__crawlee":{"maxRetries":null,"skipNavigation":null}}"#, r#"{"__crawlee":{"skipNavigation":false}}"#] {
+            std.sys.write_text(KEY_A_FILE, "{\"unique_key\":\"a\",\"url\":\"https://example.org/\",\"user_data\":$data}")?
+            let old = RequestQueue.load("storage")?
+            assert old.fetch_next() == .Some(Request.with_key("https://example.org/", "a"))
+        }
+        for (field, value) in [("maxRetries", "-1"), ("maxRetries", "\"2\""), ("skipNavigation", "1")] {
+            std.sys.write_text(KEY_A_FILE, "{\"unique_key\":\"a\",\"url\":\"https://example.org/\",\"user_data\":{\"__crawlee\":{\"$field\":$value}}}")?
+            let refused = try { let _ = RequestQueue.load("storage")?; "" } catch {
+                StorageError { path, reason } => "$path: $reason"
+                std.sys.IoError { .. } => "I/O error"
+            }
+            assert refused.starts_with("$KEY_A_FILE: user_data.__crawlee.$field")
+        }
+    }
+}
+
+/// A request without a page that may be tried five times more.
+priv fn patient(site: str) -> Request {
+    let request = Request.new("$site/a")
+    request.skip_navigation = true
+    request.max_retries = .Some(5)
+    request
+}
+
+priv fn posted(site: str) -> Request {
+    let post = Request.new("$site/plain")
+    post.method = "POST"
+    post.payload = .Some("{}")
+    post
+}
+
+/// The results of an `HttpCrawler` and a `BasicCrawler` whose handlers fail, and how many requests the site got.
+priv fn fail_after(sends: bool) -> (CrawlStats, CrawlStats, u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let web = HttpCrawler.new(Router.new<HttpContext>(), HttpCrawlerOptions { client: ON_LOOPBACK, max_request_retries: 0 })
+    let basic = BasicCrawler.new(Router.new<Context>(), CrawlerOptions { max_request_retries: 0 })
+    let first = Context.new()
+    let _ = first.add_requests([patient(site)])
+    let second = Context.new()
+    let _ = second.add_requests([patient(site)])
+    scope {
+        let server = fork { serve_limits(listener)? }
+        let fetched = web.run_sequential_with_handler(mut first) { _request, visit =>
+            if sends { let _ = (try visit.send_request(posted(site)))? }
+            .Err(.HandlerFailed { message: "on purpose" })
+        }
+        let handled = basic.run_with_handler(mut second) { _request, inner =>
+            if sends { let _ = (try inner.send_request(posted(site), SendRequestOptions { client: .Some(ON_LOOPBACK) }))? }
+            .Err(.HandlerFailed { message: "on purpose" })
+        }
+        let stopped = try fetch("$site/stop", 5000, ON_LOOPBACK)
+        let hits = server.join()?
+        let _ = stopped?
+        (fetched, handled, hits.len())
+    }
+}
+
+@timeout(ms: 30000)
+test "the retries of a request don't repeat an extra POST" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let once = CrawlStats { requests_failed: 1 }
+        assert fail_after(true)? == (once.clone(), once.clone(), 2)
+        let often = CrawlStats { requests_failed: 1, retries: 5 }
+        assert fail_after(false)? == (often.clone(), often.clone(), 0)
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 30000)
+test "the handler of a page that BrowserCrawler skips sends through the proxy, and a POST isn't repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let proxy = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.robots_client = ON_LOOPBACK
+        crawler.respect_robots_txt = true
+        crawler.proxies = .Some(own_proxy(proxy)?)
+        let context = Context.new()
+        let _ = context.add_requests([patient("http://shop.example")])
+        let seen: Vec<str> = []
+        scope {
+            let server = fork { serve_limits(listener)? }
+            let run: Option<BrowserRun> = try crawler.run_with_handler(mut context) { _request, text, inner =>
+                let reply = (try inner.send_request(posted("http://shop.example")))?
+                seen.push("${text.is_empty()} ${reply.status} ${reply.proxy == .Some(proxy.clone())}")
+                .Err(.HandlerFailed { message: "on purpose" })
+            }
+            let stopped = try fetch("$proxy/stop", 5000, ON_LOOPBACK)
+            assert server.join()? == ["/robots.txt", "/plain"]
+            let _ = stopped?
+            assert run is .Some(result) && result.stats == CrawlStats { requests_failed: 1 }
+            assert seen == ["true 200 true"]
+        }
+    }
+}
+
+/// A list as an older version saved it: one seed is in the queue, the other one still waits.
+priv fn save_old_list(data: str, max_retries: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError, std.json.Bad }
+{
+    let manager = RequestManagerTandem.new(RequestList.new([Request.with_key("https://example.org/", "a"), Request.with_key("https://example.org/", "b")])?)
+    assert manager.refill(1) == 1
+    manager.save("storage")?
+    std.sys.write_text(KEY_A_FILE, "{\"unique_key\":\"a\",\"url\":\"https://example.org/\",\"user_data\":$data}")?
+    let path = request_list_path("storage")
+    let saved = read_json<RequestListState>(path)?
+    saved.remaining[0].user_data = std.json.Value.parse(data)?
+    saved.remaining[0].max_retries = max_retries
+    write_json(path, saved)?
+}
+
+test "a request list of an older version loads with the options in its data" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let options = r#""maxRetries":0,"skipNavigation":true,"sessionId":"ann""#
+        let nulls = r#""maxRetries":null,"skipNavigation":null,"sessionId":null"#
+        for (data, is_set) in [("{\"__crawlee\":{$options}}", true), ("{\"__crawlee\":{$nulls}}", false)] {
+            save_old_list(data)?
+            let manager = RequestManagerTandem.load("storage")?
+            assert manager.refill(2) == 1
+            // It can be saved again.
+            manager.save("storage")?
+            for key in ["a", "b"] {
+                let wanted = Request.with_key("https://example.org/", key)
+                if is_set {
+                    wanted.max_retries = .Some(0)
+                    wanted.skip_navigation = true
+                    wanted.session_id = .Some("ann")
+                }
+                assert manager.context.requests.fetch_next() == .Some(wanted)
+            }
+        }
+        for (data, max_retries, reason) in [
+            (r#"{"__crawlee":{"maxRetries":1}}"#, Option<u64>.Some(2), "has a maxRetries, and the request has one too")
+            (r#"{"__crawlee":{"maxRetries":null}}"#, .Some(2), "")
+        ] {
+            save_old_list(data, max_retries)?
+            let refused = try { let _ = RequestManagerTandem.load("storage")?; "" } catch {
+                StorageError { reason, .. } => reason.clone()
+                std.sys.IoError { .. } => "I/O error"
+            }
+            assert refused.is_empty() == reason.is_empty() && refused.contains(reason)
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "BrowserCrawler counts the retries of a request and skips its page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let context = Context.new()
+        // The first visit only finds a port.
+        let first = visit_with(mut context, ["/first"], pool_with(1), false)?
+        let site = "http://127.0.0.1:${first.port}"
+        let failing = Request.new("$site/fail")
+        failing.max_retries = .Some(1)
+        let skipped = Request.new("$site/skipped")
+        skipped.skip_navigation = true
+        let hidden = Request.new("$site/private")
+        hidden.skip_navigation = true
+        let _ = context.add_requests([failing, skipped, hidden])
+        let visit = visit_with(mut context, [], pool_with(1), true, 3, "", first.port)?
+        assert visit.hits == ["/fail", "/fail"]
+        assert visit.stats == .Some(CrawlStats { requests_finished: 1, requests_failed: 1, requests_skipped: 1, retries: 1 })
+        assert visit.rows.contains("") && visit.rows.len() == 2
+    }
+}

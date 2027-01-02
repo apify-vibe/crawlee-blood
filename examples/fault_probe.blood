@@ -12,6 +12,11 @@ priv struct Ask {
     payload: Option<str> = .None
     /// Instead of `payload`, for a body that isn't text.
     payload_base64: Option<str> = .None
+    max_retries: Option<u64> = .None
+    no_retry: bool = false
+    use_extended_unique_key: bool = false
+    always_enqueue: bool = false
+    skip_navigation: bool = false
 }
 
 @derive(std.Json)
@@ -193,6 +198,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 let .Ok(bytes) = try std.enc.base64_decode_vec(text, .Standard) else { return 2 }
                 request.payload_bytes = .Some(bytes)
             }
+            request.max_retries = ask.max_retries
+            request.no_retry = ask.no_retry
+            request.skip_navigation = ask.skip_navigation
+            if ask.use_extended_unique_key { request.use_extended_unique_key() }
+            if ask.always_enqueue { request.always_enqueue()? }
             let _ = context.add_requests([request])
         }
         if job.handler_timeout_ms is .Some(limit) {

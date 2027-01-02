@@ -39,6 +39,7 @@ priv fn limit_site(path: str) -> std.bytes.Bytes needs { std.sys.Clock } {
         "/missing-big" => packed_answer("404 Not Found", "", big_page())
         "/moved-big" => packed_answer("302 Found", "Location: /plain\r\n", big_page())
         "/blocked" => packed_answer("403 Forbidden", "", std.text.repeat("x", 3000))
+        "/broken" => packed_answer("500 Broken", "", "")
         _ => packed_answer("200 OK", "", "<title>Plain</title>")
     }
 }
