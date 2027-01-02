@@ -6,7 +6,7 @@ priv fn worker(script: str) -> std.sys.Command {
 
 @timeout(ms: 10000)
 test "an isolated crawler interrupts a nonreturning handler and finishes the next seed" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let router = crawlee.Router.new<crawlee.Context>()
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 200, max_request_retries: 0 }
         let crawler = crawlee.BasicCrawler.new(move router, options)
@@ -59,7 +59,7 @@ test "HTTP retries a nonreturning handler after the next page and drops its writ
 
 @timeout(ms: 10000)
 test "an isolated worker can extend twice and commit a complete transaction" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 200, max_request_retries: 0 }
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
         let context = crawlee.Context.new()
@@ -73,7 +73,7 @@ test "an isolated worker can extend twice and commit a complete transaction" {
 
 @timeout(ms: 10000)
 test "isolated workers roll back on failure, malformed messages and blocked pipes" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 200, max_request_retries: 0 }
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
         for script in [

@@ -102,11 +102,9 @@ pub fn BasicCrawler.run_with_checkpoints(crawler: BasicCrawler, mut context: Con
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
-    let saver = open_saver(mut context, options)?
+    let saver = open_session_saver(mut context, crawler.session_pool, options)?
     if saver.migrated { return CrawlStats {} }
-    let stats = crawl_timed(mut context, crawler.options, crawler.on_failure, { current, until => save_if_due(mut saver, mut current, until) }) { request, inner =>
-        call_router(crawler, request, mut inner)
-    }
+    let stats = crawl_timed(crawler, mut context) { current, until => save_if_due(mut saver, mut current, until) }
     raise_failure(saver)?
     stats
 }
@@ -161,20 +159,10 @@ pub fn HttpCrawler.run_autoscaled_with_checkpoints(crawler: HttpCrawler, mut con
     stats
 }
 
-/// Writes the first checkpoint, so that a directory that can't be used fails before any request.
-priv fn open_saver(mut context: Context, options: CheckpointOptions) -> Saver
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, StorageError }
-{
-    let saver = Saver { options: options.clone(), interval_ns: to_ns(options.interval_ms) }
-    let _ = save_if_due(mut saver, mut context, 0, true)
-    raise_failure(saver)?
-    saver
-}
-
-/// Like `open_saver`, for a crawler that can have sessions. Whether its pool wants them on disk counts
-/// from this first checkpoint on. If that one fails, the context is as it was. `resume_sessions` comes
-/// after it. Without a pool the loaded sessions are passed on. Inside a handler nothing is saved or run.
+/// Writes the first checkpoint, so that a directory that can't be used fails before any request. Whether
+/// the crawler's pool wants its sessions on disk counts from this checkpoint on. If it fails, the context
+/// is as it was. `resume_sessions` comes after it. Without a pool the loaded sessions are passed on. Inside
+/// a handler nothing is saved or run.
 priv fn open_session_saver(mut context: Context, pool: Option<SessionPoolOptions>, options: CheckpointOptions) -> Saver
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }

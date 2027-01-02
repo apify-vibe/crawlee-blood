@@ -3,7 +3,7 @@ namespace crawlee
 /// Run a trusted executable for each attempt instead of calling the router.
 /// The parent owns the transaction and can reap a worker even in a tight loop.
 pub fn BasicCrawler.run_isolated(crawler: BasicCrawler, mut context: Context, command: std.sys.Command) -> CrawlStats
-    needs { std.sys.Process, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random }
 {
     crawler.run_timed_with(mut context) { request, inner =>
         supervise(command, request, "", mut inner)

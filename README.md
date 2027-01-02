@@ -435,8 +435,8 @@ Set `request_handler_timeout_ms` in `HttpCrawlerOptions` or, for `BasicCrawler`
 and `BrowserCrawler`, in `CrawlerOptions`. The default is 60,000 (60 seconds),
 as in Crawlee. Zero means no limit.
 
-Use `provide { std.sys.Clock.Live }` for real time. `BasicCrawler.run` now
-requires a clock, just like `run_timed`. Each attempt starts with a fresh limit.
+`BasicCrawler.run` needs a clock for it, and a random source for its sessions. Use
+`provide { std.sys.Clock.Live, std.sys.Random.Live }`. Each attempt starts with a fresh limit.
 Call `context.extend_handler_timeout(500)` to add half a second, or
 `visit.crawl.extend_handler_timeout(500)` in an HTTP handler. Extensions add
 up and never carry over to a retry. Zero stays unlimited.
@@ -541,15 +541,31 @@ request.session_id = .Some("ann")
 
 If the pool doesn't have that session, or it's blocked or used up, the attempt fails
 before the page is asked for. The robots.txt check comes first, so a forbidden page is
-skipped even then. Add sessions between crawls, not in a handler. No other session takes its place. Requests without a
-`session_id` can get your session too.
+skipped even then. No other session takes its place. Requests without a `session_id` can
+get your session too. Add sessions between crawls, not in a handler.
 
 A session from `Session.new` can have limits of its own: pass `SessionPoolOptions` as
 the second argument. `session.set_user_data` keeps a JSON value with it. In a handler
 read `context.session` and change the value with `context.set_session_user_data`.
 Checkpoints save both **as plain text** if the pool has `persist_enabled`.
 
-`BrowserCrawler` has the same pool:
+The callbacks of `on_retry` and `on_failed` have the session of the failed attempt in
+`context.current_session()`, before the error changes its score. They can mark or retire it
+with `context.mark_session_good()`, `context.mark_session_bad()` and `context.retire_session()`.
+
+`BasicCrawler` has the same pool, for handlers that fetch pages in their own way:
+
+```blood
+let crawler = crawlee.BasicCrawler.new(move router)
+crawler.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 20 })
+```
+
+This crawler sends nothing, so it can't see a cookie or a refusal. Read the session with
+`context.current_session()` and send its `cookie_header(url)`. Store the cookies of the
+answer with `context.set_session_cookie(url, header)`, and return `RouteError.Session` if
+the site blocked you.
+
+`BrowserCrawler` has it too:
 
 ```blood
 let crawler = crawlee.BrowserCrawler.new(handler)
@@ -567,8 +583,10 @@ empty cache and `localStorage`, even in the same session.
 - A 429 on the main document [pauses the host](#pace-http-requests-by-domain)
   with or without a pool. The handler skips that page. If the attempt used
   a session, the next attempt gets a different one.
-- The handler can't read its session. It returns `RouteError.Session` to retire it.
-  Any other error except `Skipped` and `Critical` adds 1 to the score.
+- The handler reads its session with `context.current_session()`, which has the cookies that
+  the page just set, and changes it with the same methods as in `HttpCrawler`.
+  `RouteError.Session` retires it. Any other error except `Skipped` and `Critical` adds 1 to
+  the score.
 - Cookies that change after the page's load event are lost, and so are partitioned ones.
   A session keeps up to 50 cookies per domain, fewer than Chromium.
 - A cookie whose path has a semicolon or more than 1,024 bytes stays in the session,
@@ -740,8 +758,8 @@ restart there are no cookies unless you [save the sessions too](#save-the-sessio
 session_pool: .Some(crawlee.SessionPoolOptions { persist_enabled: true })
 ```
 
-Checkpoints then hold the [session pool](#keep-cookies-and-change-sessions) of an
-`HttpCrawler` or `BrowserCrawler`. The next program goes on with the same session ids, error scores,
+Checkpoints then hold the [session pool](#keep-cookies-and-change-sessions) of the crawler.
+The next program goes on with the same session ids, error scores,
 uses, ages, cookies, and fingerprint hints. Saved hints take precedence over
 the new pool's defaults. If you cleared the hints with `set_session_fingerprint(.None)`
 or load an older checkpoint without them, the pool assigns a new fingerprint.

@@ -190,5 +190,5 @@ test "a second run handles only what is new" {
 
 /// Pure router tests and callbacks have no live clock.
 priv fn run_fixed(crawler: crawlee.BasicCrawler, mut context: crawlee.Context) -> crawlee.CrawlStats {
-    provide { std.sys.Clock.Fixed } { crawler.run(mut context) }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { crawler.run(mut context) }
 }

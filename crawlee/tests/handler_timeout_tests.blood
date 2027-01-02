@@ -20,7 +20,7 @@ priv fn check_undone(mut request: crawlee.Request, error: crawlee.RouteError, mu
 }
 
 test "a handler may take as long as the limit, and a late success is undone and retried" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 100, max_request_retries: 3 }
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
         crawler.on_retry(check_undone)
@@ -54,7 +54,7 @@ test "a handler may take as long as the limit, and a late success is undone and 
 }
 
 test "a handler that is always late uses up the retries and fails once" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 1000, max_request_retries: 2, max_requests: 1, max_depth: 1 }
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
         crawler.on_failed(note_failure)
@@ -84,7 +84,7 @@ test "a handler that is always late uses up the retries and fails once" {
 }
 
 test "an error that comes late keeps its meaning" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 1000, max_request_retries: 1 }
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
         crawler.on_failed(note_failure)
@@ -113,7 +113,7 @@ test "an error that comes late keeps its meaning" {
 
 test "the default limit is 60 seconds, and zero means no limit" {
     assert crawlee.HttpCrawlerOptions {}.request_handler_timeout_ms == 60_000
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         for (options, expected) in [
             (crawlee.CrawlerOptions { max_request_retries: 0 }, crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }),
             (crawlee.CrawlerOptions { max_request_retries: 0, request_handler_timeout_ms: 0 }, crawlee.CrawlStats { requests_finished: 2 }),
@@ -137,7 +137,7 @@ test "a limit of more than 34 years isn't cut short" {
     for (limit_ms, took_ms, is_late) in [
         (long + 1, long + 1, false), (long + 1, long + 2, true), (u64.MAX, long + 1, false), (long, long + 1, true)
     ] {
-        provide { std.sys.Clock.Test } {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
             let options = crawlee.CrawlerOptions { max_request_retries: 0, request_handler_timeout_ms: limit_ms }
             let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
             let context = crawlee.Context.new()
@@ -414,7 +414,7 @@ priv fn busy_failure(_request: crawlee.Request, _error: crawlee.RouteError, mut 
 
 @timeout(ms: 60000)
 test "the callbacks for retries and failures have no limit" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
         let router = crawlee.Router.new<crawlee.Context>()
         router.add_default_handler(always_fails)
         let options = crawlee.CrawlerOptions { max_request_retries: 1, request_handler_timeout_ms: 300 }

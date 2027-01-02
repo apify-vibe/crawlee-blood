@@ -195,6 +195,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
         if replayable(request) && outcome is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } && reserve_rate_limit_retry(mut pacer, request.unique_key) {
                 let retry_count = request.retry_count
+                end_attempt_session(mut context, outcome)
                 refuse(mut pacer, request.clone(), retry_after_ms)
                 complete_request_attempt(mut context, RequestOutcome {
                     request
@@ -442,8 +443,7 @@ priv fn dispatch_attempts(
                 .Some(.Err(.Session(message))) => .Err(.Session { message: message.clone() })
                 _ => .Err(.Critical { message: "interrupted" })
             }
-            let interrupted = return_session(mut context, move session)
-            keep_session(mut context, move interrupted, verdict)
+            end_session(mut context, move session, verdict)
             let status_code: Option<u16> = if reused_robots_error {
                 .None
             } else {
@@ -495,6 +495,7 @@ priv fn dispatch_attempts(
                         && reserve_rate_limit_retry(mut pacer, batch[i].unique_key)
                     refused.push((i, retry_after_ms, replay))
                     if replay {
+                        end_attempt_session(mut context, outcome)
                         complete_request_attempt(mut context, RequestOutcome {
                             request: batch[i].clone()
                             attempt: req_attempt
@@ -515,8 +516,7 @@ priv fn dispatch_attempts(
             }
             .None => {
                 // Only a redirect to a forbidden page gets here with a session.
-                let skipped = return_session(mut context, move session)
-                keep_session(mut context, move skipped, .Err(.Skipped { message: "robots.txt" }))
+                end_session(mut context, move session, .Err(.Skipped { message: "robots.txt" }))
                 let ended = std.sys.Clock.now()
                 finish(mut context, batch[i])
                 stats.requests_skipped += 1
@@ -647,6 +647,7 @@ priv struct Attempt {
     reused_robots_error: bool = false
 }
 
+/// One call of the handler. The session stays in `Context.attempt_session` for `finish_attempt`.
 priv fn dispatch_page(
     crawler: HttpCrawler,
     request: Request,
@@ -660,9 +661,8 @@ priv fn dispatch_page(
     let session = return_session(mut context, move used)
     match move loaded {
         .Err(error) => {
-            let outcome = Result<(), RouteError>.Err(error)
-            keep_session(mut context, move session, outcome)
-            (outcome, .None)
+            context.attempt_session = session
+            (Result<(), RouteError>.Err(error), .None)
         }
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
@@ -682,7 +682,7 @@ priv fn dispatch_page(
             if proxy_failed {
                 note_proxy(mut context, crawler.options, request.unique_key, through, .Err(.Session { message: "proxy failed" }))
             }
-            keep_session(mut context, move marked, outcome)
+            context.attempt_session = marked
             (outcome, write)
         }
     }

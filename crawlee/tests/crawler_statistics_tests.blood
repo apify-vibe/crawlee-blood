@@ -11,7 +11,7 @@ priv fn stats_router_handler(request: crawlee.Request, mut context: crawlee.Cont
 }
 
 test "BasicCrawler timed statistics track exact durations, retries, RPM, errors, and survive handler rollback" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let router = crawlee.Router.new<crawlee.Context>()
         let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
         let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions {
@@ -253,7 +253,7 @@ test "checkpoint persistence resumes cumulative statistics across restart while 
 }
 
 test "BasicCrawler.run_timed records router-dispatched crawl statistics and persists on end" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let router = crawlee.Router.new<crawlee.Context>()
         router.add_default_handler(stats_router_handler)
         let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
@@ -459,7 +459,7 @@ test "Context.checkpoint preflight fails before mutating store, statistics, or d
 }
 
 test "BasicCrawler statistics handle Session, Skipped, and Critical route errors" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let router = crawlee.Router.new<crawlee.Context>()
         let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_request_retries: 1 })
         let context = crawlee.Context.with_statistics(crawlee.StatisticsOptions { id: "route-errors" })

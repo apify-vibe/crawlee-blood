@@ -6,7 +6,7 @@ test "request list handoff releases reservations at the cap when the queue alrea
     assert job.context.add_requests([a]) == 1
     let router = Router.new<Context>()
     let crawler = BasicCrawler.new(move router, CrawlerOptions { max_requests: 1 })
-    let stats = job.run(.QueueFirst) { ctx => provide { std.sys.Clock.Fixed } { crawler.run(mut ctx) } }
+    let stats = job.run(.QueueFirst) { ctx => provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { crawler.run(mut ctx) } }
     assert stats.requests_failed == 1
     assert job.is_finished() && job.list.handled_count() == 1
     assert job.context.requests.seeds.len() == 0

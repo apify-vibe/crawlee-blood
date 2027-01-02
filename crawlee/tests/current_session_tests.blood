@@ -1,0 +1,313 @@
+/// The session of an attempt in `Context`: with a `BasicCrawler`, and in the callbacks of each crawler.
+namespace crawlee
+
+/// What a handler or a callback sees: a name for it, the session with its uses and score, its cookies and data.
+priv fn see(mut context: Context, place: str, request: Request) {
+    let parts = request.url.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let session = match context.current_session() {
+        .Some(current) => "${current.id()} ${current.usage_count()} ${current.error_score()} ${current.cookie_header(request.url) ?? "-"} ${current.user_data().encode()}"
+        .None => "none"
+    }
+    context.push_data(std.json.Value.Str("$place $name $session"))
+}
+
+priv fn rows_of(context: Context) -> Vec<str> { [item.as_str() ?? "" for item in context.dataset.items] }
+
+priv fn use_it(request: Request, mut context: Context) -> Result<(), RouteError> {
+    see(mut context, "handler", request)
+    let first = request.retry_count == 0
+    if request.url.ends_with("/login") {
+        assert context.set_session_cookie(request.url, "user=ann; Path=/")
+        let data = std.json.object()
+        data.push("plan", std.json.Value.Str("free"))
+        context.set_session_user_data(data.finish())
+        let .Some(current) = context.current_session() else { return .Err(.Permanent { message: "no session" }) }
+        assert current.cookie_header(request.url) == .Some("user=ann")
+        // The pool doesn't have it meanwhile, but it can be found by its id.
+        assert context.sessions.sessions.is_empty()
+    }
+    if request.url.ends_with("/fail") && first { return .Err(.HandlerFailed { message: "again" }) }
+    if request.url.ends_with("/blocked") && first { return .Err(.Session { message: "blocked" }) }
+    if request.url.ends_with("/good") { context.mark_session_good(); return .Err(.Permanent { message: "no" }) }
+    if request.url.ends_with("/bad") { context.mark_session_bad() }
+    if request.url.ends_with("/skip") { return .Err(.Skipped { message: "unwanted" }) }
+    if request.url.ends_with("/critical") { return .Err(.Critical { message: "stop" }) }
+    if request.url.ends_with("/retire") { context.retire_session() }
+    .Ok(())
+}
+
+priv fn basic_with(pool: Option<SessionPoolOptions>, max_request_retries: u64 = 3) -> BasicCrawler {
+    let router = Router.new<Context>()
+    router.add_default_handler(use_it)
+    let crawler = BasicCrawler.new(move router, CrawlerOptions { max_request_retries })
+    crawler.session_pool = pool
+    crawler
+}
+
+priv fn one_session() -> Option<SessionPoolOptions> { .Some(SessionPoolOptions { max_pool_size: 1 }) }
+
+priv fn add_ann(mut context: Context) needs { std.sys.Clock, std.sys.Random } fails { SessionError } { context.add_session(Session.new("ann")?)? }
+
+test "a basic handler uses the session of its attempt, and the outcome changes the score" {
+    provide { std.sys.Host } {
+        for inline in [false, true] {
+            let context = Context.new()
+            add_ann(mut context)?
+            let _ = context.add_requests([Request.new("http://a.test/$name") for name in ["login", "fail", "good", "bad", "skip", "end"]])
+            let crawler = basic_with(one_session())
+            let stats = if inline { crawler.run_timed_with(mut context) { request, inner => use_it(request, mut inner) } } else { crawler.run(mut context) }
+            assert stats == CrawlStats { requests_finished: 4, requests_failed: 1, requests_skipped: 1, retries: 1 }
+            let held = "user=ann {\"plan\":\"free\"}"
+            // Rows of failed handlers are gone, but not their use of the session.
+            assert rows_of(context) == ["handler login ann 1 0.0 - {}", "handler bad ann 4 0.5 $held", "handler end ann 6 1.5 $held", "handler fail ann 7 1.0 $held"]
+            let .Some(after) = context.session("ann") else { assert false; return }
+            assert after.error_score() == 0.5 && after.usage_count() == 7
+            assert context.current_session() is .None
+        }
+    }
+}
+
+test "a basic crawler replaces a session that is blocked, retired or used up" {
+    provide { std.sys.Host } {
+        for (name, retries) in [("blocked", 1u64), ("retire", 0)] {
+            let context = Context.new()
+            add_ann(mut context)?
+            let _ = context.add_requests([Request.new("http://a.test/$name"), Request.new("http://a.test/end")])
+            assert basic_with(one_session()).run(mut context) == CrawlStats { requests_finished: 2, retries }
+            assert context.session("ann") is .None && context.sessions.sessions.len() == 1
+            for row in rows_of(context) { assert row.contains(" ann ") == row.contains("retire") }
+        }
+        let context = Context.new()
+        let _ = context.add_requests([Request.new("http://a.test/$i") for i in 0..5])
+        let _ = basic_with(.Some(SessionPoolOptions { max_pool_size: 1, max_usage_count: 2 })).run(mut context)
+        let ids = [row.split(" ")[2].clone() for row in rows_of(context)]
+        assert ids[0] == ids[1] && ids[2] == ids[3] && ids[0] != ids[2] && ids[2] != ids[4]
+    }
+}
+
+test "a basic request gets the session that it names, or its handler doesn't run" {
+    provide { std.sys.Host } {
+        let named = Request.new("http://a.test/mine")
+        named.session_id = .Some("ann")
+        let missing = Request.new("http://a.test/missing")
+        missing.session_id = .Some("nobody")
+        for inline in [false, true] {
+            let context = Context.new()
+            add_ann(mut context)?
+            let _ = context.add_requests([missing.clone(), named.clone()])
+            let crawler = basic_with(.Some(SessionPoolOptions {}), 1)
+            let stats = if inline { crawler.run_timed_with(mut context) { request, inner => use_it(request, mut inner) } } else { crawler.run(mut context) }
+            assert stats == CrawlStats { requests_finished: 1, requests_failed: 1, retries: 1 }
+            assert rows_of(context) == ["handler mine ann 1 0.0 - {}"]
+            // Without a pool there is none, and no point in trying again.
+            let poolless = Context.new()
+            let _ = poolless.add_requests([named.clone(), Request.new("http://a.test/plain")])
+            assert basic_with(.None).run(mut poolless) == CrawlStats { requests_finished: 1, requests_failed: 1 }
+            assert rows_of(poolless) == ["handler plain none"]
+        }
+    }
+}
+
+test "a critical error leaves the score of a basic session alone" {
+    provide { std.sys.Host } {
+        let context = Context.new()
+        add_ann(mut context)?
+        let _ = context.add_requests([Request.new("http://a.test/critical")])
+        assert basic_with(one_session()).run(mut context).critical_error == .Some("stop")
+        let .Some(after) = context.session("ann") else { assert false; return }
+        assert after.error_score() == 0.0 && after.usage_count() == 1
+    }
+}
+
+test "the sessions of a basic crawler survive a restart if the pool keeps them" {
+    provide { std.sys.Host } {
+        for persist_enabled in [true, false] {
+            let (owner, nonce) = std.sys.Fs.temp_seed("basic-sessions")
+            let dir = "/tmp/crawlee-basic-$owner-$nonce"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let options = CheckpointOptions { storage_dir: dir.clone(), interval_ms: 0 }
+            let crawler = basic_with(.Some(SessionPoolOptions { max_pool_size: 1, persist_enabled }))
+            let context = Context.new()
+            add_ann(mut context)?
+            let _ = context.add_requests([Request.new("http://a.test/login")])
+            let _ = crawler.run_with_checkpoints(mut context, options)?
+            let loaded = Context.load(dir)?
+            assert loaded.sessions.saved.len() == (if persist_enabled { 1u64 } else { 0u64 })
+            let _ = loaded.add_requests([Request.new("http://a.test/end")])
+            let _ = crawler.run_with_checkpoints(mut loaded, options)?
+            let rows = rows_of(loaded)
+            assert rows.len() == 2
+            assert (rows[1] == "handler end ann 2 0.0 user=ann {\"plan\":\"free\"}") == persist_enabled
+        }
+    }
+}
+
+priv fn fail_it(request: Request, mut context: Context) -> Result<(), RouteError> {
+    // A later request shows what became of the session.
+    if request.url.ends_with("/end") { see(mut context, "handler", request); return .Ok(()) }
+    if request.url.ends_with("/lost") { return .Err(.Session { message: "blocked" }) }
+    .Err(.HandlerFailed { message: "no" })
+}
+
+priv fn fail_page(request: Request, mut context: HttpContext) -> Result<(), RouteError> {
+    // While the handler runs, the session is in the `HttpContext`.
+    assert context.session is .Some(_) && context.crawl.current_session() is .None
+    if request.url.ends_with("/end") {
+        let .Some(session) = context.session else { return .Err(.Permanent { message: "no session" }) }
+        context.crawl.push_data(std.json.Value.Str("handler end ${session.id()} ${session.usage_count()} ${session.error_score()}"))
+        return .Ok(())
+    }
+    if request.url.ends_with("/lost") { return .Err(.Session { message: "blocked" }) }
+    .Err(.HandlerFailed { message: "no" })
+}
+
+priv fn see_retry(mut request: Request, _error: RouteError, mut context: Context) -> Result<(), RouteError> {
+    see(mut context, "retry", request)
+    if request.url.ends_with("/forgive") { context.mark_session_good() }
+    if request.url.ends_with("/drop") { context.retire_session() }
+    if request.url.ends_with("/refuse") { return .Err(.Session { message: "blocked" }) }
+    if request.url.ends_with("/stop") { return .Err(.Critical { message: "stop" }) }
+    .Ok(())
+}
+
+priv fn see_failure(request: Request, _error: RouteError, mut context: Context) {
+    see(mut context, "failed", request)
+}
+
+/// What a request named like this does to the score of its session in two attempts, with a success after them.
+/// A score below zero stands for a session that is gone.
+priv fn judged_by() -> Vec<(str, f64)> { [("plain", 1.5), ("forgive", 0.5), ("drop", -1.0), ("refuse", -1.0), ("lost", -1.0)] }
+
+priv fn check_ann(context: Context, score: f64) needs { std.sys.Clock } {
+    match context.session("ann") {
+        .Some(after) => { assert after.usage_count() == 3 && after.error_score() == score }
+        .None => { assert score < 0.0 }
+    }
+}
+
+test "the callbacks of a basic crawler see the session before it is judged, and can judge it" {
+    provide { std.sys.Host } {
+        // After one attempt and one retry: the uses, and the score or that the session is gone.
+        for (name, score) in judged_by() {
+            let context = Context.new()
+            add_ann(mut context)?
+            let _ = context.add_requests([Request.new("http://a.test/$name")])
+            let router = Router.new<Context>()
+            router.add_default_handler(fail_it)
+            let crawler = BasicCrawler.new(move router, CrawlerOptions { max_request_retries: 1 })
+            crawler.session_pool = one_session()
+            crawler.on_retry(see_retry)
+            crawler.on_failed(see_failure)
+            assert crawler.run(mut context).requests_failed == 1
+            // Only now, because the retry comes after the requests that wait already.
+            let _ = context.add_requests([Request.new("http://a.test/end")])
+            assert crawler.run(mut context).requests_finished == 1
+            let rows = rows_of(context)
+            // A callback that returns an error takes back its row.
+            if name != "refuse" { assert rows[0] == "retry $name ann 1 0.0 - {}" }
+            check_ann(context, score)
+        }
+        let context = Context.new()
+        add_ann(mut context)?
+        let _ = context.add_requests([Request.new("http://a.test/stop")])
+        let router = Router.new<Context>()
+        router.add_default_handler(fail_it)
+        let crawler = BasicCrawler.new(move router)
+        crawler.session_pool = one_session()
+        crawler.on_retry(see_retry)
+        assert crawler.run(mut context).critical_error == .Some("stop")
+        let .Some(after) = context.session("ann") else { assert false; return }
+        assert after.error_score() == 0.0
+    }
+}
+
+/// Crawls one page of `page_for` at a time with the session "ann". Zero stands for autoscaling.
+priv fn crawl_page(mut context: Context, path: str, concurrency: u64, robots: bool) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, SessionError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    add_ann(mut context)?
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(fail_page)
+    let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        client: ON_LOOPBACK, timeout_ms: 2000, max_request_retries: 1, respect_robots_txt: robots, session_pool: one_session()
+    })
+    crawler.on_retry(see_retry)
+    crawler.on_failed(see_failure)
+    scope {
+        let server = fork { answer_all(listener, site)? }
+        let pool = AutoscaledPool.new(AutoscaleOptions { max_concurrency: 4 })
+        let stats = CrawlStats {}
+        // One after the other, because attempts at the same time share the session.
+        for next in [path.clone(), "/end"] {
+            let _ = context.add_requests([Request.new("$site$next")])
+            let run = if concurrency == 0 { crawler.run_autoscaled(mut context, mut pool) } else { crawler.run_concurrent(mut context, concurrency) }
+            stats.requests_finished += run.requests_finished
+            stats.requests_failed += run.requests_failed
+            stats.retries += run.retries
+        }
+        let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+        let _ = server.join()?
+        let _ = stop?
+        stats
+    }
+}
+
+@timeout(ms: 60000)
+test "the callbacks of an HTTP crawler see the session before it is judged, and can judge it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for (concurrency, robots) in [(1u64, false), (1, true), (4, false), (0, false), (0, true)] {
+            for (name, score) in judged_by() {
+                let context = Context.new()
+                let stats = crawl_page(mut context, "/$name", concurrency, robots)?
+                assert stats.requests_finished == 1 && stats.requests_failed == 1
+                let rows = rows_of(context)
+                if name != "refuse" { assert rows[0] == "retry $name ann 1 0.0 - {}" }
+                check_ann(context, score)
+                assert context.current_session() is .None
+            }
+            // Status 403 retires the session, but only after the callback, which has the cookie of the answer.
+            let refused = Context.new()
+            let _ = crawl_page(mut refused, "/refused/403", concurrency, robots)?
+            let rows = rows_of(refused)
+            assert rows[0] == "retry 403 ann 1 0.0 mark=1 {}"
+            check_ann(refused, -1.0)
+            // No callback runs for a pause, and the session is retired all the same.
+            let limited = Context.new()
+            let _ = crawl_page(mut limited, "/limited", concurrency, robots)?
+            for row in rows_of(limited) { assert !row.contains(" ann ") }
+            check_ann(limited, -1.0)
+            assert limited.current_session() is .None
+        }
+    }
+}
+
+priv fn use_in_browser(request: Request, _text: str, mut context: Context) -> Result<(), RouteError> {
+    use_it(request, mut context)
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser handler reads and changes the session of its page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [false, true] {
+            let context = Context.new()
+            add_ann(mut context)?
+            let visit = visit_by(use_in_browser, 60_000, mut context, ["/js", "/own", "/retire", "/after"], one_session(), robots, 0, "", 0)?
+            assert visit.stats == .Some(CrawlStats { requests_finished: 4 })
+            // The cookies that this page set are there already.
+            assert visit.rows[0..3].to_vec() == ["handler js ann 1 0.0 js=1 {}", "handler own ann 2 0.0 js=1; mark=1 {}", "handler retire ann 3 0.0 js=1; mark=1 {}"]
+            assert visit.rows[3].ends_with(" 1 0.0 - {}") && !visit.rows[3].contains(" ann ")
+            // What the handler stores reaches the next page.
+            let login = Context.new()
+            let after = visit_by(use_in_browser, 60_000, mut login, ["/fail/login", "/show"], one_session(), robots, 0, "", 0)?
+            assert after.hits == ["/fail/login", "/show user=ann"]
+            assert after.rows[1].ends_with("user=ann {\"plan\":\"free\"}")
+        }
+    }
+}

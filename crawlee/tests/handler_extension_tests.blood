@@ -1,7 +1,7 @@
 namespace crawlee.tests
 
 test "handler extensions add up for one attempt and reset before retry" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 100, max_request_retries: 1 }
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
         crawler.on_failed(note_failure)
@@ -28,7 +28,7 @@ test "handler extensions add up for one attempt and reset before retry" {
 }
 
 test "handler extensions saturate and leave unlimited handlers unlimited" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         for limit in [0u64, 1, u64.MAX] {
             let options = crawlee.CrawlerOptions { request_handler_timeout_ms: limit, max_request_retries: 0 }
             let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), options)
@@ -59,7 +59,7 @@ test "BasicCrawler.run measures real time and only honors an extension for its o
     let options = crawlee.CrawlerOptions { request_handler_timeout_ms: 100, max_request_retries: 0 }
     let crawler = crawlee.BasicCrawler.new(move router, options)
     let context = crawlee.Context.new()
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
         context.store.set("rounds", std.json.Value.from_u64(rounds_for(500)))
         let _ = context.add_requests([keyed("extended"), keyed("busy")])
         assert crawler.run(mut context) == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
@@ -88,7 +88,7 @@ test "an HTTP handler extension applies to just one page of a batch" {
 }
 
 test "inline handlers can check the current deadline" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
         let crawler = crawlee.BasicCrawler.new(crawlee.Router.new<crawlee.Context>(), crawlee.CrawlerOptions {
             request_handler_timeout_ms: 20, max_request_retries: 0
         })

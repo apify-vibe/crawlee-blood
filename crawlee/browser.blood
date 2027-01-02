@@ -170,9 +170,10 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
             }
         }
         if policies.proxy_failed { note_proxy(mut context, config, key, policies.proxy, .Err(.Session { message: "proxy failed" })) }
+        context.attempt_session = return_session(mut context, move session)
         if page is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } {
-                end_session(mut context, move session, .Err(err.clone()))
+                end_attempt_session(mut context, .Err(err.clone()))
                 let ended = std.sys.Clock.now()
                 let retry_count = request.retry_count
                 refuse(mut pacer, request.clone(), retry_after_ms)
@@ -203,7 +204,6 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
             }
             .Err(error) => Result<(), RouteError>.Err(error)
         }
-        end_session(mut context, move session, outcome)
         finish_attempt(
             mut context, mut stats, mut pacer.limits, crawler.options.max_request_retries,
             crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(),

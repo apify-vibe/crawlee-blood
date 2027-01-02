@@ -51,11 +51,6 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
     }
 }
 
-priv fn end_session(mut context: Context, move used: Option<SessionUse>, outcome: Result<(), RouteError>) needs { std.sys.Clock } {
-    let session = return_session(mut context, move used)
-    keep_session(mut context, move session, outcome)
-}
-
 priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, cookies: [SavedCookie], mut changed: Vec<SavedCookie>) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { CdpError }

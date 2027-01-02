@@ -15,6 +15,9 @@ pub struct Context {
     /// Stays empty unless a crawler has a `session_pool`. Later runs go on with it, and a
     /// failed handler's rollback leaves it alone.
     priv sessions: SessionPool = SessionPool {}
+    /// Out of the pool from before the handler until after the callbacks. `HttpContext.session` has it
+    /// while a handler of an `HttpCrawler` runs.
+    priv attempt_session: Option<Session> = .None
     /// The turns of an `HttpCrawler`'s proxies. Checkpoints leave it out.
     priv proxies: ProxyRotation = ProxyRotation.new()
     pub dataset: Dataset
@@ -74,6 +77,9 @@ pub struct BasicCrawler {
     priv router: Router<Context>
     priv options: CrawlerOptions
     priv on_failure: FailureHandlers = FailureHandlers {}
+    /// Gives each attempt a session, see `Context.current_session`. The crawler itself sends nothing, so
+    /// the handler passes on the cookies and says with `RouteError.Session` that a site blocked it.
+    pub session_pool: Option<SessionPoolOptions> = .None
 }
 
 pub fn Context.new() -> Context {
@@ -139,7 +145,7 @@ pub fn BasicCrawler.on_retry(mut crawler: BasicCrawler, handler: fn(mut Request,
 
 /// Crawls queued requests and measures each handler with the caller's clock.
 pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlStats
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Random }
 {
     crawler.run_timed(mut context)
 }
@@ -147,11 +153,9 @@ pub fn BasicCrawler.run(crawler: BasicCrawler, mut context: Context) -> CrawlSta
 /// Crawls queued requests using `std.sys.Clock` for request durations, the time limit of handlers,
 /// periodic logs, and checkpoints.
 pub fn BasicCrawler.run_timed(crawler: BasicCrawler, mut context: Context) -> CrawlStats
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Random }
 {
-    crawl_timed(mut context, crawler.options, crawler.on_failure, { _, _ => true }) { request, inner =>
-        call_router(crawler, request, mut inner)
-    }
+    crawl_timed(crawler, mut context) { _, _ => true }
 }
 
 priv fn call_router(crawler: BasicCrawler, request: Request, mut context: Context) -> Result<(), RouteError>
@@ -169,22 +173,26 @@ pub fn BasicCrawler.run_timed_with(
     mut context: Context,
     handle: (Request, mut Context) -> Result<(), RouteError>,
 ) -> CrawlStats
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Random }
 {
     // A handler may enqueue children, but must return before this same queue can be drained.
     if context.store.recording { return CrawlStats {} }
     let stats = CrawlStats {}
     let limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
+    resume_sessions(mut context, crawler.session_pool, .None)
     begin_crawl(mut context, std.sys.Clock.now())
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, crawler.options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
-        let returned = handle(request, mut context)
-        let outcome = end_handler(
-            mut context, call, move returned, std.sys.Clock.now(),
-        )
+        let outcome = match begin_session(mut context, crawler.session_pool, request) {
+            .Ok(_) => {
+                let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
+                let returned = handle(request, mut context)
+                end_handler(mut context, call, move returned, std.sys.Clock.now())
+            }
+            .Err(error) => Result<(), RouteError>.Err(error.clone())
+        }
         finish_attempt(
             mut context, mut stats, mut limits, crawler.options.max_request_retries, crawler.on_failure,
             request, attempt, .None, outcome, std.sys.Clock.now(),
@@ -196,29 +204,27 @@ pub fn BasicCrawler.run_timed_with(
     stats
 }
 
-/// The sequential loop. `handle` is one attempt at one request, which calls the handler between
-/// `begin_handler` and `end_handler`. `save` is `save_if_due`.
-priv fn crawl_timed(
-    mut context: Context,
-    options: CrawlerOptions,
-    on_failure: FailureHandlers,
-    save: (mut Context, u64) -> bool,
-    handle: (Request, mut Context) -> Result<(), RouteError>,
-) -> CrawlStats
-    needs { std.sys.Clock }
+/// The sequential loop. `save` is `save_if_due`.
+priv fn crawl_timed(crawler: BasicCrawler, mut context: Context, save: (mut Context, u64) -> bool) -> CrawlStats
+    needs { std.sys.Clock, std.sys.Random }
 {
     // A handler may enqueue children, but must return before this same queue can be drained.
     if context.store.recording { return CrawlStats {} }
     let stats = CrawlStats {}
+    let options = crawler.options
     let limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
+    resume_sessions(mut context, crawler.session_pool, .None)
     begin_crawl(mut context, std.sys.Clock.now())
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, options.max_depth)
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
-        let outcome = handle(request, mut context)
+        let outcome = match begin_session(mut context, crawler.session_pool, request) {
+            .Ok(_) => call_router(crawler, request, mut context)
+            .Err(error) => Result<(), RouteError>.Err(error.clone())
+        }
         finish_attempt(
-            mut context, mut stats, mut limits, options.max_request_retries, on_failure,
+            mut context, mut stats, mut limits, options.max_request_retries, crawler.on_failure,
             request, attempt, .None, outcome, std.sys.Clock.now(),
         )
         if stats.critical_error is .Some(_) { break }
@@ -230,7 +236,8 @@ priv fn crawl_timed(
     stats
 }
 
-/// The sequential and concurrent crawlers share the same retry and failure policy.
+/// The sequential and concurrent crawlers share the same retry and failure policy. The callbacks still have
+/// the session of the attempt. What they return can retire it too, and then it goes back to the pool.
 priv fn finish_attempt(
     mut context: Context,
     mut stats: CrawlStats,
@@ -244,6 +251,7 @@ priv fn finish_attempt(
     ended_at_ns: u64,
     started_write: Option<str> = .None,
 ) {
+    let verdict = outcome.clone()
     match outcome {
         .Ok(_) => {
             finish(mut context, request)
@@ -262,6 +270,7 @@ priv fn finish_attempt(
             } else {
                 Result<Request, RouteError>.Err(error.clone())
             }
+            if retry is .Err(last) && (last is .Session(_) || last is .Critical(_)) { verdict = .Err(last.clone()) }
             // A critical stop can come from the handler or from on_retry. Neither may requeue a started write.
             if started_write is .Some(method) && retry is .Err(.Critical(message)) {
                 stats.critical_error = .Some(message.clone())
@@ -332,6 +341,7 @@ priv fn finish_attempt(
             }
         }
     }
+    end_attempt_session(mut context, verdict)
 }
 
 /// The request for the next attempt, or the error if the retry handler wants none.
