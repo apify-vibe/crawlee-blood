@@ -24,7 +24,12 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Op
         _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
     }
     accept_compressed(mut request)
-    let response = send_with_redirects(move request, config.client, config.max_redirects, proxy) catch {
+    // Its 407 page isn't the site's, and would count as a site without rules.
+    let through: Option<Proxy> = match proxy {
+        .Some(used) => .Some(Proxy { passes_407: false, ..used.clone() })
+        .None => .None
+    }
+    let response = send_with_redirects(move request, config.client, config.max_redirects, through) catch {
         error => fail hop_failure(error, "$origin/robots.txt lookup failed: $error", proxy)
     }
     if response.status == 429 {

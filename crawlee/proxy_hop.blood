@@ -100,11 +100,16 @@ priv fn open_through(request: http.ClientRequest, config: http.ClientFetchConfig
     }
     let head = answer?
     // Outside a tunnel we can't distinguish these from a proxy refusal.
-    if forward && proxy is .Some(through) && (head.status == 407 || head.status == 502 || head.status == 504) {
+    if forward && proxy is .Some(through) && is_hop_refusal(through, head.status) {
         fail proxy_refusal(request, through, head.status)
     }
     let headers = parse_headers(head.lines) catch { _ => fail bad_reply(request, proxy) }
     ProxyReply { stream, status: head.status, headers, framing: head.framing, decoder: http.ChunkedDecoder.new(), rx, total_at }
+}
+
+/// Outside a tunnel, whether the proxy and not the page answered with this status.
+priv fn is_hop_refusal(proxy: Proxy, status: u16) -> bool {
+    (status == 407 && !proxy.passes_407) || status == 502 || status == 504
 }
 
 priv fn ask(

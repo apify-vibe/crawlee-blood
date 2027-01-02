@@ -3602,7 +3602,14 @@
    ],
    "gets": "a (refused by the proxy)"
   },
-  "verdict": "choice",
-  "why": "BLOOD takes a 407 as a proxy that refuses, and retries. Python failed after one request to the refusing proxy. This crawl has only one proxy, so it doesn't show whether a retry would use another. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page."
+  "bloodCompat": {
+   "result": [
+    "a 407 \"Proxy login needed\" end=None"
+   ],
+   "gets": "a (refused by the proxy)"
+  },
+  "verdict": "compat",
+  "matches": "js",
+  "why": "By default BLOOD takes a 407 as a proxy that refuses and tries again, with another proxy if there is one. Python fails the request after one try. JavaScript gives the error page of the proxy to the handler, which saves it as if it were the page. With `crawlee_compat` BLOOD does the same as JavaScript."
  }
 }

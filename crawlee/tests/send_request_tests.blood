@@ -2,7 +2,7 @@ namespace crawlee.tests
 
 /// A loopback proxy records the full requests. LiteralLookup can't resolve
 /// shop.example, so a direct connection would fail even if it went unnoticed.
-priv fn serve_extras(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn serve_extras(listener: std.os.Fd, refuses_rules_of_other: bool = false) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let hits: Vec<str> = []
     loop {
         let peer = std.sys.Net.accept(listener)?
@@ -10,7 +10,12 @@ priv fn serve_extras(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fail
         let request = read_request(peer)?
         if request.starts_with("STOP") { return hits }
         let path = path_of(request)
+        let is_refused = refuses_rules_of_other && request.starts_with("GET http://other.example/robots.txt ")
         hits.push(request)
+        if is_refused {
+            std.sys.Net.send(peer, http_reply("407 Proxy Authentication Required", "text/plain", ""))?
+            continue
+        }
         let response = match path {
             "/robots.txt" => http_reply("200 OK", "text/plain", "User-agent: *\nDisallow: /hidden")
             "/start" => "HTTP/1.1 200 OK\r\nSet-Cookie: id=page; Path=/\r\nContent-Length: 0\r\n\r\n"
@@ -250,6 +255,51 @@ test "send_request rolls back a POST redirected to a GET that fails" {
             assert get.starts_with("GET /broken ")
             assert stats == crawlee.CrawlStats { requests_failed: 1 }
             assert recorded(context).is_empty()
+        }
+    }
+}
+
+/// Crawls a page whose proxy refuses the robots.txt of other.example with status 407. Returns what the proxy was asked
+/// for, and whether the handler got to that host.
+priv fn hits_without_rules(start: str, crawlee_compat: bool) -> (Vec<str>, bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let crawler = crawlee.HttpCrawler.new(crawlee.Router.new<crawlee.HttpContext>(), crawlee.HttpCrawlerOptions {
+        crawlee_compat, max_request_retries: 0, respect_robots_txt: true
+        client: http.ClientFetchConfig { allow_http: true }, timeout_ms: 2000, proxies: .Some(local_proxies(["http://127.0.0.1:$port"])?)
+    })
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages([start.clone()]))
+    scope {
+        let server = fork { serve_extras(listener, true)? }
+        // /away leads to the other host.
+        let _ = crawler.run_with_handler(mut context, 1) { _request, visit =>
+            let followed = try visit.send_request(crawlee.Request.new("http://shop.example/away"))
+            visit.push_data(std.json.Value.Bool(followed is .Ok(_)))
+            .Ok(())
+        }
+        stop_proxy(port)
+        let hits = server.join()?
+        let arrived = false
+        for item in context.dataset.get_data() { if item.as_bool() == .Some(true) { arrived = true } }
+        (hits, arrived)
+    }
+}
+
+@timeout(ms: 20000)
+test "a proxy that refuses the lookup of robots.txt never stands for a site without rules" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for crawlee_compat in [false, true] {
+            // A handler's request gets there over a redirect, the other one comes from the queue.
+            for start in ["http://shop.example/start", "http://other.example/data"] {
+                let (hits, arrived) = hits_without_rules(start, crawlee_compat)?
+                assert !arrived && hits[hits.len() - 1].starts_with("GET http://other.example/robots.txt ")
+                for hit in hits { assert !hit.starts_with("GET http://other.example/data ") }
+            }
         }
     }
 }

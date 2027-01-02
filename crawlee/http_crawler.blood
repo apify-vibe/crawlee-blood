@@ -37,7 +37,8 @@ pub struct HttpCrawlerOptions {
     /// Match Crawlee's POST retries, synchronous deadlines and queued redirects.
     /// May repeat writes, forward custom headers across origins and follow
     /// redirects to paths that robots.txt disallows.
-    /// Also misreads the compressed pages that both Crawlees misread.
+    /// Also misreads the compressed pages that both Crawlees misread, and gives the handler the 407 page
+    /// of a proxy that refuses, like Crawlee for JavaScript.
     pub crawlee_compat: bool = false
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3

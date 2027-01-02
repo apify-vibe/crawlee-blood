@@ -27,17 +27,9 @@ This file is generated from [parity.json](../reliability/parity.json). `scripts/
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
 It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
 
-## Different on purpose
-
-BLOOD differs from at least one Crawlee, and there is a reason for it. 1 scenario.
-
-| Scenario | BLOOD | Python | JavaScript | Why |
-|---|---|---|---|---|
-| proxy refuses with 407 | `a failed`<br>GET `a (refused by the proxy), a (refused by the proxy)` | `a failed`<br>GET `a (refused by the proxy)` | `a 407 "Proxy login needed" end=None`<br>GET `a (refused by the proxy)` | BLOOD takes a 407 as a proxy that refuses, and retries. Python failed after one request to the refusing proxy. This crawl has only one proxy, so it doesn't show whether a retry would use another. JavaScript gives the proxy's error page to the handler, which saves it as if it were the page. |
-
 ## Safe by default, Crawlee compat mode matches
 
-BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 10 scenarios.
+BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 11 scenarios.
 
 | Scenario | Compat matches | BLOOD (default) | BLOOD (compat) | Python | JavaScript | Why |
 |---|---|---|---|---|---|---|
@@ -51,6 +43,7 @@ BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 
 | robots.txt | Both | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b. |
 | robots.txt with gzip | Both | `a 200 "A"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | `a 200 "A"`<br>`hop -> no/b 200 "B"`<br>`no/but-this 200 "C"`<br>GET `/robots.txt a no/but-this hop no/b` | BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b. |
 | extra POST before the handler fails | Both | `fail-last/a failed`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `extra fail-last/a-extra 200`<br>`fail-last/a 200 "A"`<br>Requests `fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | The handler sends a POST and then fails once. By default BLOOD doesn't retry the page after that, because the POST would go out twice. In compatibility mode it retries the page and sends the POST again, as both Crawlees do. |
+| proxy refuses with 407 | JavaScript | `a failed`<br>GET `a (refused by the proxy), a (refused by the proxy)` | `a 407 "Proxy login needed" end=None`<br>GET `a (refused by the proxy)` | `a failed`<br>GET `a (refused by the proxy)` | `a 407 "Proxy login needed" end=None`<br>GET `a (refused by the proxy)` | By default BLOOD takes a 407 as a proxy that refuses and tries again, with another proxy if there is one. Python fails the request after one try. JavaScript gives the error page of the proxy to the handler, which saves it as if it were the page. With `crawlee_compat` BLOOD does the same as JavaScript. |
 
 ## The two Crawlees disagree
 

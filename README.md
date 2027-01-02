@@ -171,7 +171,8 @@ compressed.
 
 `HttpCrawlerOptions.crawlee_compat` defaults to `false`. Setting it to `true`
 enables all the changes below together. In these [loopback scenarios](docs/parity.md#safe-by-default-crawlee-compat-mode-matches),
-the results then match both Crawlee for JavaScript and Crawlee for Python.
+the results then match both Crawlee for JavaScript and Crawlee for Python, except for the last
+one in the table, where those two differ.
 
 | Scenario | Default | With `crawlee_compat` |
 |---|---|---|
@@ -181,6 +182,7 @@ the results then match both Crawlee for JavaScript and Crawlee for Python.
 | A synchronous handler succeeds after its deadline | Roll back the attempt and retry if possible | Accept the result |
 | A page redirects to a path disallowed by `robots.txt` | Check the target and skip it | Check only the queued URL and follow the redirect |
 | The same redirect with a gzip-compressed `robots.txt` | Unpack the rules and skip the target | Unpack the rules but check only the queued URL |
+| A proxy answers a plain HTTP page with 407 | Count it as a refusal and retry, with another proxy if there is one | Give the proxy's error page to the handler, like Crawlee for JavaScript. Crawlee for Python fails the request |
 
 The [compressed pages table](#compressed-pages) covers the other four cases.
 
@@ -636,6 +638,8 @@ session can get another proxy than its lookup.
   drops before Crawlee establishes TLS with the destination.
 - **For plain HTTP pages through HTTP or HTTPS proxies, status 407, 502 or 504 counts as a proxy refusal**,
   even if the site itself sent the 502 or 504. The crawler can't tell them apart.
+  With `crawlee_compat` the handler gets a page with status 407 instead, like in Crawlee for JavaScript.
+  It's the error page of the proxy, so check `context.page.status` before you save anything.
   SOCKS5 reply codes 3 through 6 also count as proxy failures, even when the
   proxy can't reach the destination.
 - **If the connection breaks later**, the request is retried as without a proxy. The

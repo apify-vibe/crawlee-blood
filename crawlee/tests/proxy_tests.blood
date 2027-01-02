@@ -198,10 +198,11 @@ priv fn local_proxies(urls: [str]) -> crawlee.ProxyConfiguration fails { crawlee
 }
 
 /// Retries once, and allows no private addresses for pages.
-priv fn proxy_crawler(proxies: crawlee.ProxyConfiguration, robots: bool = false) -> crawlee.HttpCrawler {
+priv fn proxy_crawler(proxies: crawlee.ProxyConfiguration, robots: bool = false, crawlee_compat: bool = false) -> crawlee.HttpCrawler {
     let router = crawlee.Router.new<crawlee.HttpContext>()
     router.add_default_handler(save_title_and_proxy)
     let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        crawlee_compat
         proxies: .Some(proxies.clone()), timeout_ms: 2000, max_request_retries: 1, respect_robots_txt: robots,
         client: http.ClientFetchConfig { allow_http: true }
     })
@@ -219,7 +220,7 @@ priv struct ProxyCrawl {
 
 /// Crawls through one proxy with `login` in its URL.
 priv fn crawl_through(
-    mode: ProxyMode, requests: [crawlee.Request], concurrency: u64 = 1, login: str = "user:secret", robots: bool = false,
+    mode: ProxyMode, requests: [crawlee.Request], concurrency: u64 = 1, login: str = "user:secret", robots: bool = false, crawlee_compat: bool = false,
 ) -> ProxyCrawl
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, crawlee.InvalidProxy }
@@ -227,7 +228,7 @@ priv fn crawl_through(
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let crawler = proxy_crawler(local_proxies(["http://$login@127.0.0.1:$port"])?, robots)
+    let crawler = proxy_crawler(local_proxies(["http://$login@127.0.0.1:$port"])?, robots, crawlee_compat)
     let context = crawlee.Context.new()
     let _ = context.add_requests(requests.to_vec())
     scope {
@@ -480,6 +481,23 @@ test "a request is tried again after any failure of its proxy" {
         // An incomplete page isn't handed on as a whole one.
         let (short, short_stats, _) = failure_through(.Answer("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"), "http://shop.example/")?
         assert short == 2 && short_stats == again
+    }
+}
+
+@timeout(ms: 30000)
+test "with crawlee_compat a handler gets the 407 page of a proxy, but no other refusal" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let failed = crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+        let login = http_reply("407 Proxy Authentication Required", "text/html", "<title>Login</title>")
+        for concurrency in [1u64, 2] {
+            let page = crawl_through(.Answer(login.clone()), pages(["http://shop.example/"]), concurrency, "user:secret", false, true)?
+            assert page.stats == crawlee.CrawlStats { requests_finished: 1 } && page.requests.len() == 1
+            assert crawl_through(.Answer(login.clone()), pages(["http://shop.example/"]), concurrency)?.stats == failed
+            // A tunnel has no page to hand on, and a 502 is retried in any case.
+            assert crawl_through(.Answer(login.clone()), pages(["https://shop.example/"]), concurrency, "user:secret", false, true)?.stats == failed
+            let gateway = http_reply("502 Bad Gateway", "text/html", "")
+            assert crawl_through(.Answer(gateway), pages(["http://shop.example/"]), concurrency, "user:secret", false, true)?.stats == failed
+        }
     }
 }
 

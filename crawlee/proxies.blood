@@ -15,6 +15,8 @@ pub struct Proxy {
     priv url: str
     /// See `ProxyConfiguration.allow_private_ips`.
     priv allow_private_ips: bool = false
+    /// With `crawlee_compat` a page with status 407 from the proxy goes to the handler.
+    priv passes_407: bool = false
 }
 
 impl Show for Proxy {
@@ -141,11 +143,11 @@ priv fn take_route(mut context: Context, options: HttpCrawlerOptions, unique_key
 priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: Option<SessionUse>, unique_key: str) -> Option<Proxy> {
     let .Some(config) = options.proxies else { return .None }
     if session is .Some(used) && used.session.proxy_number is .Some(number) {
-        return .Some(proxy_at(config, .Some(used.session.id()), number))
+        return .Some(Proxy { passes_407: options.crawlee_compat, ..proxy_at(config, .Some(used.session.id()), number) })
     }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
     let number = next_number(mut context.proxies, config, .None, failed)
-    .Some(proxy_at(config, .None, number))
+    .Some(Proxy { passes_407: options.crawlee_compat, ..proxy_at(config, .None, number) })
 }
 
 /// The proxy for the robots.txt lookup before the first hop, when the attempt has no session yet: the
