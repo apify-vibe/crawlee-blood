@@ -1,0 +1,154 @@
+namespace crawlee.tests
+
+priv fn serve_compat_writes(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    loop {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_request(peer)?
+        if request.starts_with("STOP ") { return hits }
+        let response = if hits.is_empty() && request.starts_with("POST /once ") {
+            http_reply("500 Internal Server Error", "text/plain", "try again")
+        } else {
+            http_reply("200 OK", "text/plain", "done")
+        }
+        hits.push(request)
+        std.sys.Net.send(peer, response)?
+    }
+}
+
+priv fn write_crawler(compat: bool, max_request_retries: u64) -> crawlee.HttpCrawler {
+    let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, max_request_retries }
+    if compat { options.crawlee_compat = true }
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_url_and_status)
+    crawlee.HttpCrawler.new(move router, options)
+}
+
+@timeout(ms: 20000)
+test "a queued POST retries a 500 only with Crawlee compatibility and a retry left" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for (compat, budget) in [(false, 1u64), (true, 0), (true, 1)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let context = crawlee.Context.new()
+            let request = crawlee.Request.new("http://127.0.0.1:$port/once")
+            request.method = "POST"
+            request.headers.insert("Content-Type", "application/json")
+            request.payload = .Some(r#"{"q":"café"}"#)
+            let _ = context.add_requests([move request])
+            scope {
+                let server = fork { serve_compat_writes(listener)? }
+                let stats = write_crawler(compat, budget).run(mut context)
+                stop_proxy(port)
+                let hits = server.join()?
+                for hit in hits {
+                    assert hit.starts_with("POST /once ")
+                    assert std.text.ascii_lower_str(hit).split("\r\n").contains("content-type: application/json")
+                    assert hit.ends_with(r#"{"q":"café"}"#)
+                }
+                if compat && budget > 0 {
+                    assert hits.len() == 2
+                    assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+                    assert recorded(context) == ["200"]
+                } else {
+                    assert hits.len() == 1
+                    assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                    assert recorded(context).is_empty()
+                }
+            }
+        }
+    }
+}
+
+priv fn stop_compat_retry() -> crawlee.HttpCrawler {
+    let crawler = write_crawler(true, 1)
+    crawler.on_retry(stop_retry)
+    crawler.on_failed(report_interruption)
+    crawler
+}
+
+@timeout(ms: 20000)
+test "Crawlee compatibility never requeues a POST when the retry hook stops the crawl" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for extra in [false, true] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let site = "http://127.0.0.1:$port"
+            let context = crawlee.Context.new()
+            let request = crawlee.Request.new("$site/once")
+            if !extra { request.method = "POST" }
+            let _ = context.add_requests([move request])
+            let crawler = stop_compat_retry()
+            scope {
+                let server = fork { serve_compat_writes(listener)? }
+                let stopped = if extra {
+                    crawler.run_with_handler(mut context, 2) { _request, visit =>
+                        let post = crawlee.Request.new("$site/extra")
+                        post.method = "POST"
+                        let reply = try visit.send_request(post)
+                        let _ = reply?
+                        .Err(.HandlerFailed { message: "failed after the write" })
+                    }
+                } else { crawler.run(mut context) }
+                let resumed = crawler.run(mut context)
+                stop_proxy(port)
+                let hits = server.join()?
+                assert stopped == crawlee.CrawlStats { requests_failed: 1, critical_error: .Some("stop now") }
+                assert resumed == crawlee.CrawlStats {} && context.requests.is_finished()
+                assert hits.len() == (if extra { 2u64 } else { 1u64 })
+                assert recorded(context) == (if extra { ["GET"] } else { ["POST"] })
+                assert context.statistics.error_tracker.total() == 2
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "Crawlee compatibility retries the parent after an extra POST and rolls back only the failed attempt" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for (compat, budget) in [(false, 1u64), (true, 0), (true, 1)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let site = "http://127.0.0.1:$port"
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new("$site/parent")])
+            let crawler = write_crawler(compat, budget)
+            scope {
+                let server = fork { serve_compat_writes(listener)? }
+                let stats = crawler.run_with_handler(mut context, 2) { request, visit =>
+                    let write = crawlee.Request.new("$site/extra")
+                    write.method = "POST"
+                    write.payload = .Some("order")
+                    let reply = try visit.send_request(write)
+                    let page = reply?
+                    visit.push_data(std.json.Value.Str("${request.retry_count} ${page.status}"))
+                    if request.retry_count == 0 {
+                        visit.crawl.store.set("draft", std.json.Value.Str("uncommitted"))
+                        return .Err(.HandlerFailed { message: "failed after the write" })
+                    }
+                    .Ok(())
+                }
+                stop_proxy(port)
+                let hits = server.join()?
+                assert context.store.get("draft") is .None
+                if compat && budget > 0 {
+                    assert hits.len() == 4
+                    assert stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+                    assert recorded(context) == ["1 200"]
+                } else {
+                    assert hits.len() == 2
+                    assert stats == crawlee.CrawlStats { requests_failed: 1 }
+                    assert recorded(context).is_empty()
+                }
+                for i in 0..(hits.len() / 2) {
+                    assert hits[2 * i].starts_with("GET /parent ")
+                    assert hits[2 * i + 1].starts_with("POST /extra ") && hits[2 * i + 1].ends_with("order")
+                }
+            }
+        }
+    }
+}

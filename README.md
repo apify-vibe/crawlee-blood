@@ -150,9 +150,17 @@ distinct keys. Queue files store headers, text payloads and base64-encoded
 binary payloads (in `payload_base64`, omitted for non-binary requests) without
 encryption. Keep credentials out of them.
 
-The HTTP crawler never retries POST or PATCH. A redirect to a different
+By default, the HTTP crawler skips retries for POST and PATCH. A redirect to a different
 origin drops caller headers and fails if it would forward a nonempty body.
 With robots enabled the crawler sets its own user agent.
+
+Set `HttpCrawlerOptions.crawlee_compat` to `true` to match Crawlee's POST
+retries and synchronous handler deadlines. **A retry can repeat a write.**
+For example, if the server responds with 500 after creating an order, the
+crawler can send the POST again. If a handler sends a POST and then returns
+`HandlerFailed`, the crawler can retry the parent and send that POST again too.
+`max_request_retries` bounds these retries. PATCH and interrupted writes
+keep their usual safeguards.
 
 For binary data use [`crawlee.download(request, options, max_bytes)`](crawlee/download.blood)
 with a callback that accepts a byte slice and returns `true` to continue.
@@ -220,7 +228,7 @@ fail, as do 5xx responses to writes that redirect to GET.
 Extra calls run immediately, outside queue limits, pacing, and statistics.
 They have no separate retries. Returning the error from the handler applies
 the parent request's retry rules, including a pause on the parent's host for
-`RateLimited`. Once you send a POST or PATCH, the crawler won't retry the
+`RateLimited`. By default, once you send a POST or PATCH, the crawler won't retry the
 parent. Rolling back handler writes can't undo HTTP calls or cookie changes.
 
 ### Choose browser headers for an HTTP request
@@ -384,7 +392,8 @@ All three crawlers accept these `RouteError` variants from a request handler.
   before resubmitting them.
 
 You can also return `Skipped` or `Critical` from `on_retry`. Both bypass
-`on_failed`. Other errors from `on_retry` end the request and go to `on_failed`.
+`on_failed` except when `Critical` interrupts a started HTTP write, as above.
+Other errors from `on_retry` end the request and go to `on_failed`.
 If you match every variant, add the three new cases. `CrawlStats` and
 `BrowserRun` now own the error message, so they no longer implement `Copy`.
 
@@ -438,8 +447,10 @@ stderr. Keep the command's own timeout at zero so extensions can take effect.
 **In-process callbacks must return.** BLOOD 0.0.29 waits for cancelled tasks
 to finish. A synchronous infinite loop in a router or inline callback still
 blocks the crawl. Inline handlers with a clock can poll
-`context.handler_timed_out()`. A late success rolls back and counts as a
-timeout. `HttpCrawler` skips retries for POST and PATCH.
+`context.handler_timed_out()`. By default a late success rolls back and counts
+as a timeout. With `crawlee_compat`, the HTTP crawler accepts a synchronous
+handler's late success. Explicit errors still roll back, and the isolated
+handler process still has a deadline.
 
 - The limit includes extra requests made inside the handler. Fetching, parsing
   and rendering the initial page and waiting for the rest of a batch don't count.
@@ -539,7 +550,7 @@ session can get another proxy than its lookup.
   proxy can't reach the destination.
 - **If the connection breaks later**, the request is retried as without a proxy. The
   session keeps its proxy, and its error score goes up by 1.
-- Crawlee never retries POST or PATCH. An invalid proxy URL, a bad destination
+- By default, Crawlee skips retries for POST and PATCH. An invalid proxy URL, a bad destination
   certificate, or an `Expect` or `Proxy-Authorization` header fails the request at once.
 - If every proxy in a full session pool has failed for this request or belongs
   to another tier, Crawlee replaces the session with the highest error score.

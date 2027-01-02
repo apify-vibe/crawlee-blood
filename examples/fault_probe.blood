@@ -37,6 +37,8 @@ priv struct Job {
     proxies: Vec<str> = []
     /// Start at `concurrency` and let the load decide, instead of keeping it.
     autoscaled: bool = false
+    /// Enable Crawlee compatibility mode for compat parity checks.
+    compat: bool = false
     /// 0 repeats until a run does nothing.
     runs: u64 = 0
 }
@@ -201,6 +203,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             request_handler_timeout_ms: job.handler_timeout_ms ?? 60_000
             respect_robots_txt: job.respect_robots
             same_domain_delay_ms: job.delay_ms
+            crawlee_compat: job.compat
             // The loopback shop can ask for an hour. Bound both the wait and
             // the number of rate-limit retries across all probe scenarios.
             throttling: crawlee.ThrottlingOptions {

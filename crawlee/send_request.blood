@@ -26,8 +26,8 @@ priv struct Sender {
 
 /// Sends an explicit request through the page's proxy and session, without
 /// queuing, pacing, or retrying it. Check the returned status for a 5xx on GET.
-/// Use from `run_with_handler`. A POST or PATCH also prevents automatic replay
-/// of the parent request if the handler fails.
+/// Use from `run_with_handler`. By default a POST or PATCH prevents automatic
+/// replay of the parent request if the handler fails.
 pub fn HttpContext.send_request(mut context: HttpContext, request: Request) -> Page
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
@@ -64,7 +64,7 @@ priv fn send_extra(move wire: http.ClientRequest, mut sender: Sender, mut used: 
                 fail RouteError.Skipped { message: "robots.txt" }
             }
         }
-        if wire.method == .Post { sender.write = .Some("POST") }
+        if wire.method == .Post && sender.write is .None { sender.write = .Some("POST") }
         if wire.method == .Patch { sender.write = .Some("PATCH") }
         match move page_hop(wire, sender.hop, sender.proxy, hops, mut used, return_server_errors)? {
             .Page(page) => return page

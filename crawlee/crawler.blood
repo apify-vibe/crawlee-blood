@@ -242,6 +242,7 @@ priv fn finish_attempt(
     status_code: Option<u16>,
     outcome: Result<(), RouteError>,
     ended_at_ns: u64,
+    started_write: Option<str> = .None,
 ) {
     match outcome {
         .Ok(_) => {
@@ -260,6 +261,12 @@ priv fn finish_attempt(
                 prepare_retry(mut context, on_failure, request, error)
             } else {
                 Result<Request, RouteError>.Err(error.clone())
+            }
+            // A critical stop can come from the handler or from on_retry. Neither may requeue a started write.
+            if started_write is .Some(method) && retry is .Err(.Critical(message)) {
+                stats.critical_error = .Some(message.clone())
+                context.statistics.error_tracker.add_route_error(.Critical { message: message.clone() })
+                retry = .Err(interrupted_write(method))
             }
             match retry {
                 .Ok(next) => {

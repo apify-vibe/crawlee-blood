@@ -86,19 +86,20 @@ priv fn remaining_handler_ns(window: HandlerWindow, now: u64) -> u64 {
     limit - std.num.min(limit, elapsed)
 }
 
-/// Keep explicit errors such as stop and skip. A late success rolls back as a failure.
+/// Keep explicit errors such as stop and skip. By default a late success rolls back as a failure.
 priv fn end_handler(
     mut context: Context,
     call: Checkpoint,
     move outcome: Result<(), RouteError>,
     now_ns: u64,
+    allow_late_success: bool = false,
 ) -> Result<(), RouteError> {
     let assert .Some(window) = std.mem.replace(mut context.handler_window, .None)
     let limit_ms = window.limit_ms
     let took_ns = now_ns - std.num.min(now_ns, window.start_ns)
     // Rounded up, so that a part of a millisecond counts, and the message never shows a time within the limit.
     let took_ms = took_ns / 1_000_000 + (if took_ns % 1_000_000 > 0 { 1u64 } else { 0u64 })
-    if outcome is .Ok(_) && limit_ms > 0 && took_ms > limit_ms {
+    if !allow_late_success && outcome is .Ok(_) && limit_ms > 0 && took_ms > limit_ms {
         outcome = .Err(.HandlerFailed { message: "Request handler timed out: it took $took_ms ms, the limit is $limit_ms ms" })
     }
     end_writes(mut context, call, outcome)

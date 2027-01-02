@@ -34,6 +34,9 @@ pub struct HttpContext {
 }
 
 pub struct HttpCrawlerOptions {
+    /// Match Crawlee's POST retries and accept late synchronous successes.
+    /// Retrying can repeat a write that the server already applied.
+    pub crawlee_compat: bool = false
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
     /// Distinct queued requests per run, including failed and skipped requests.
@@ -75,6 +78,7 @@ pub struct HttpCrawlerOptions {
 /// proxies can hold a function.
 @derive(Copy)
 priv struct HopOptions {
+    crawlee_compat: bool = false
     use_fingerprint_headers: bool
     timeout_ms: u64
     max_redirects: u32
@@ -87,6 +91,7 @@ priv struct HopOptions {
 
 priv fn hop_options(options: HttpCrawlerOptions) -> HopOptions {
     HopOptions {
+        crawlee_compat: options.crawlee_compat,
         use_fingerprint_headers: options.use_fingerprint_headers,
         timeout_ms: options.timeout_ms,
         max_redirects: options.max_redirects,
@@ -135,8 +140,8 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
 /// Crawls within the configured limits. Timeouts, lost connections, answers that aren't valid HTTP,
 /// server errors (5xx), failures of a proxy and a status that means blocked (401 or 403) are retried.
 /// Errors that stay, such as an invalid URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
-/// see `RouteError.RateLimited`. POST and PATCH are never retried, even when
-/// rate limited. Handlers see every other status, 404 too.
+/// see `RouteError.RateLimited`. By default POST and PATCH aren't retried. Compatibility mode
+/// allows POST retries on HandlerFailed. Handlers see every other status, 404 too.
 pub fn HttpCrawler.run(crawler: HttpCrawler, mut context: Context) -> CrawlStats
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -219,8 +224,8 @@ priv fn replayable(request: Request) -> bool {
 
 /// A critical stop can interrupt a write after the server has already applied it.
 /// Report that uncertainty once, without offering the request for automatic replay.
-priv fn interrupted_write(method: str) -> Result<(), RouteError> {
-    .Err(.Permanent { message: "Interrupted $method may have reached the server. Check before resubmitting." })
+priv fn interrupted_write(method: str) -> RouteError {
+    .Permanent { message: "Interrupted $method may have reached the server. Check before resubmitting." }
 }
 
 /// Finishes an attempt that wasn't put back at the front of the host queue.
@@ -240,22 +245,14 @@ priv fn settle(
     if !before_pause && !(outcome is .Err(.RateLimited { .. })) {
         accept(mut pacer, request.url, outcome is .Ok(_))
     }
-    let can_retry = replayable(request) && extra_write is .None
-    if !can_retry && outcome is .Err(.Critical(message)) {
-        stats.critical_error = .Some(message.clone())
-        context.statistics.error_tracker.add_route_error(.Critical { message: message.clone() })
-        finish_attempt(
-            mut context, mut stats, mut pacer.limits, 0, crawler.on_failure,
-            request, attempt, status_code, interrupted_write(extra_write ?? request.method.clone()), ended_at_ns,
-        )
-        return
-    }
-    // A redirect or a failed handler can follow a successful write.
+    let write: Option<str> = if extra_write is .Some(_) || replayable(request) { extra_write } else { .Some(request.method.clone()) }
+    let retry_post = crawler.options.crawlee_compat && outcome is .Err(.HandlerFailed(_))
+        && request.method != "PATCH" && write == .Some("POST")
     // A 429 reaching settlement either exhausted its own budget or cannot be replayed.
-    let retries = if can_retry && !(outcome is .Err(.RateLimited { .. })) { crawler.options.max_request_retries } else { 0u64 }
+    let retries = if (write is .None || retry_post) && !(outcome is .Err(.RateLimited { .. })) { crawler.options.max_request_retries } else { 0u64 }
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
-        request, attempt, status_code, outcome, ended_at_ns,
+        request, attempt, status_code, outcome, ended_at_ns, write,
     )
 }
 
@@ -454,7 +451,7 @@ priv fn dispatch_attempts(
                 prepare_children(mut context, batch[i], config.max_depth)
                 finish_attempt(
                     mut context, mut stats, mut pacer.limits, 0, crawler.on_failure,
-                    batch[i], req_attempt, status_code, interrupted_write(batch[i].method), ended,
+                    batch[i], req_attempt, status_code, .Err(interrupted_write(batch[i].method)), ended,
                 )
             } else {
                 defer_interrupted(mut pacer.limits, mut context, batch[i])
@@ -641,7 +638,7 @@ priv fn dispatch_page(
             let HttpContext { crawl, session: marked, sender, .. } = move visit
             context = crawl
             let outcome = end_handler(
-                mut context, call, move returned, std.sys.Clock.now(),
+                mut context, call, move returned, std.sys.Clock.now(), crawler.options.crawlee_compat,
             )
             let Sender { proxy: through, policies: cache, write, proxy_failed, .. } = move sender
             policies = cache

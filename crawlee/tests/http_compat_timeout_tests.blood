@@ -1,0 +1,38 @@
+namespace crawlee.tests
+
+priv fn late_http_result(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(std.json.Value.Str("saved"))
+    context.crawl.store.set("last", std.json.Value.Str(request.url.clone()))
+    if request.url.ends_with("/page/2") { return .Err(.Permanent { message: "explicit failure" }) }
+    .Ok(())
+}
+
+@timeout(ms: 10000)
+test "HTTP compatibility commits late synchronous successes and still rolls back explicit errors" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, SteppingClock(1_000_001), std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for crawlee_compat in [false, true] {
+            let router = crawlee.Router.new<crawlee.HttpContext>()
+            router.add_default_handler(late_http_result)
+            let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+                client: LOCAL, request_handler_timeout_ms: 1, max_request_retries: 1, crawlee_compat
+            })
+            crawler.on_failed(note_failure)
+            let crawl = crawl_site(crawler, ["/page/1", "/page/2"])?
+            let rows = recorded(crawl.context)
+            assert rows.len() == 2
+            if crawlee_compat {
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+                assert crawl.hits == ["/page/1", "/page/2"]
+                assert rows[0] == "saved" && rows[1].ends_with("/page/2 failed: explicit failure")
+                let assert .Some(last) = crawl.context.store.get("last")
+                assert (last.as_str() ?? "").ends_with("/page/1")
+            } else {
+                assert crawl.stats == crawlee.CrawlStats { requests_failed: 2, retries: 1 }
+                assert crawl.hits == ["/page/1", "/page/2", "/page/1"]
+                assert rows[0].ends_with("/page/2 failed: explicit failure")
+                assert rows[1].ends_with("/page/1 failed: ${timed_out(2, 1)}")
+                assert crawl.context.store.get("last") is .None
+            }
+        }
+    }
+}

@@ -2905,8 +2905,14 @@
    ],
    "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\") x2"
   },
-  "verdict": "choice",
-  "why": "BLOOD never retries a POST, because the server may have acted on it before it failed. Both Crawlees send it again like a GET."
+  "bloodCompat": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "POST a (Content-Type: application/json, \"{\\\"q\\\":\\\"café\\\"}\") x2"
+  },
+  "verdict": "compat",
+  "why": "By default BLOOD never retries a POST, because the server may have acted on it before it failed. In compatibility mode it retries a 500 on POST like both Crawlees."
  },
  "POST through a redirect 303": {
   "blood": {
@@ -3177,8 +3183,15 @@
    ],
    "gets": "busy-first/a b"
   },
-  "verdict": "choice",
-  "why": "The handler may take 1 second and blocks for 2.5 without an `await`. Both Crawlees notice the limit only when the handler gives control back, and by then it has succeeded. BLOOD checks the time when the handler returns, so the attempt fails and is retried."
+  "bloodCompat": {
+   "result": [
+    "b 200 \"B\"",
+    "busy-first/a 200 \"T\""
+   ],
+   "gets": "busy-first/a b"
+  },
+  "verdict": "compat",
+  "why": "The handler may take 1 second and blocks for 2.5 without an `await`. By default BLOOD rejects the overdue attempt and retries. In compatibility mode it commits the finished result as both Crawlees do."
  },
  "429 once": {
   "blood": {
@@ -3494,8 +3507,15 @@
    ],
    "gets": "fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
   },
-  "verdict": "choice",
-  "why": "The handler sends a POST and then fails once. BLOOD doesn't retry the page after that, because the POST would go out twice. Both Crawlees retry it and send the POST again."
+  "bloodCompat": {
+   "result": [
+    "extra fail-last/a-extra 200",
+    "fail-last/a 200 \"A\""
+   ],
+   "gets": "fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80), fail-last/a, POST fail-last/a-extra (Content-Type: application/octet-stream, bytes 00 ff 41 80)"
+  },
+  "verdict": "compat",
+  "why": "The handler sends a POST and then fails once. By default BLOOD doesn't retry the page after that, because the POST would go out twice. In compatibility mode it retries the page and sends the POST again, as both Crawlees do."
  },
  "page through a proxy": {
   "blood": {
