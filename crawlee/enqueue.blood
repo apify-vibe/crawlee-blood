@@ -47,8 +47,9 @@ pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = 
 /// redirects). An invalid CSS selector or pattern compilation failure returns `0`. Respects
 /// `max_depth` and handler transaction rollback, including when `options.forefront` is `true`.
 pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: EnqueueLinksOptions) -> u64 {
-    if context.crawl.child_depth is .None { return 0 }
-    if options.limit == .Some(0) { return 0 }
+    let reports = context.crawl.reports_skips
+    let is_too_deep = context.crawl.child_depth is .None
+    if !reports && (is_too_deep || options.limit == .Some(0)) { return 0 }
     let .Some(root) = resolve_base_url(context.page.document, context.page.url, options.base_url) else { return 0 }
     let elements = context.page.document.select_with_templates(options.selector) ?? []
     if elements.is_empty() { return 0 }
@@ -58,25 +59,37 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
     let accepted: Vec<Request> = []
     let batch_seen: Set<str> = Set.new()
     for element in elements {
-        if options.limit is .Some(max_new) && accepted.len() >= max_new { break }
+        let is_full = options.limit is .Some(max_new) && accepted.len() >= max_new
+        if is_full && !reports { break }
         let .Some(raw_href) = context.page.document.attribute(element, "href") else { continue }
         let trimmed = raw_href.trim()
         if trimmed.is_empty() { continue }
         let .Ok(resolved_url) = try std.url.resolve(root, trimmed) else { continue }
         let resolved = resolved_url.href()
-        if !url_matches_strategy(resolved, context.request_url, options.strategy) { continue }
-        if !link_allowed(resolved, include, exclude) { continue }
+        // Other schemes are no requests, so nobody hears about them either.
+        if resolved_url.scheme != "http" && resolved_url.scheme != "https" { continue }
+        if is_too_deep {
+            note_skip(mut context.crawl, labeled_request(resolved, options), .Depth)
+            continue
+        }
+        if !url_matches_strategy(resolved, context.request_url, options.strategy) || !link_allowed(resolved, include, exclude) {
+            if reports { note_skip(mut context.crawl, labeled_request(resolved, options), .Filters) }
+            continue
+        }
 
         let candidate = build_candidate(resolved, options)
         match move candidate {
-            .None => continue
+            .None => {
+                if reports { note_skip(mut context.crawl, labeled_request(resolved, options), .Transform) }
+                continue
+            }
             .Some(request) => {
                 if context.crawl.requests.entry_by_key.contains_str(request.unique_key) { continue }
                 if context.crawl.requests.handoff is .Some(_) && context.crawl.requests.seeds.contains_str(request.unique_key) {
                     continue
                 }
                 if !batch_seen.insert(request.unique_key.clone()) { continue }
-                accepted.push(move request)
+                if is_full { note_skip(mut context.crawl, move request, .Limit) } else { accepted.push(move request) }
             }
         }
     }
@@ -88,10 +101,15 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
     }
 }
 
-priv fn build_candidate(resolved: str, options: EnqueueLinksOptions) -> Option<Request> {
+priv fn labeled_request(resolved: str, options: EnqueueLinksOptions) -> Request {
     let request = Request.new(resolved)
     if options.label is .Some(label) { request.label = .Some(label.clone()) }
     if options.user_data is .Some(data) { request.user_data = data.clone() }
+    request
+}
+
+priv fn build_candidate(resolved: str, options: EnqueueLinksOptions) -> Option<Request> {
+    let request = labeled_request(resolved, options)
     if options.transform is .Some(transform) {
         return transform(request).clone()
     }

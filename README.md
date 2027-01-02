@@ -594,6 +594,28 @@ Other errors from `on_retry` end the request and go to `on_failed`.
 If you match every variant, add the three new cases. `CrawlStats` and
 `BrowserRun` now own the error message, so they no longer implement `Copy`.
 
+### Hear about skipped requests
+
+Set `on_skipped` to learn which requests a crawler leaves out, like `onSkippedRequest` in Crawlee for JavaScript:
+
+```blood
+fn note_skipped(request: crawlee.Request, reason: crawlee.SkipReason, mut context: crawlee.Context) {
+    context.push_data(.Str("${request.url}: $reason"))
+}
+
+crawler.on_skipped(note_skipped)
+```
+
+- `RobotsTxt`: robots.txt forbids the page, or one that it redirects to.
+- `Filters`, `Transform` and `Limit`: `enqueue_links_with` left the link out because of its strategy or patterns,
+  its `transform` or its `limit`.
+- `Limit`: `max_requests` ended the run first. The request stays in the queue for another run.
+- `Depth`: the request would be deeper than `max_depth`.
+- `Manual`: a handler or `on_retry` returned `RouteError.Skipped`. The reason has its message.
+
+The crawler calls it after the handler ends, also after one that fails. The retry then reports the same links again.
+What the callback adds to the queue isn't reported.
+
 ### Choose which answers are errors
 
 By default `HttpCrawler` and `BrowserCrawler` try a page again after status 500 and above, and after 401 and 403,

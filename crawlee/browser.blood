@@ -190,7 +190,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
     let pacer = new_pacer(0, crawler.max_rate_limit_ms, ThrottlingOptions { group_by_registrable_domain: false })
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}
-    begin_crawl(mut context, std.sys.Clock.now())
+    begin_crawl(mut context, std.sys.Clock.now(), crawler.on_failure)
     while next_request(mut pacer, mut context, save) is .Some(request) {
         let attempt = begin_request_attempt(mut context, mut request, std.sys.Clock.now())
         let session: Option<SessionUse> = .None
@@ -263,6 +263,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         if !request.skip_navigation { accept(mut pacer, request.url) }
         prepare_children(mut context, request, crawler.options.max_depth)
         let extra_write: Option<str> = .None
+        let refusal: Option<SkipReason> = if page is .Ok(.None) { .Some(.RobotsTxt) } else { .None }
         let outcome = match move page {
             .Ok(.None) => Result<(), RouteError>.Err(.Skipped { message: "Disallowed by robots.txt" })
             .Ok(.Some(text)) => {
@@ -293,13 +294,13 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         let retries = if extra_write is .None { retry_limit(request, crawler.options.max_request_retries) } else { 0u64 }
         finish_attempt(
             mut context, mut stats, mut pacer.limits, retries,
-            crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(), extra_write,
+            crawler.on_failure, request, attempt, .None, outcome, std.sys.Clock.now(), extra_write, false, refusal,
         )
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }
     }
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
-    end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
+    end_crawl(mut context, std.sys.Clock.now(), crawler.on_failure, stats.requests_postponed)
     let _ = save(mut context, u64.MAX)
     stats
 }

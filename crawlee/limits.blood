@@ -85,6 +85,7 @@ priv fn restore_pending(mut limits: RunLimits, mut context: Context) {
     for index in forefront { context.requests.pending.push_back(index) }
     for index in regular { context.requests.pending.push_back(index) }
     limits.deferred = []
+    note_left_over(limits, mut context)
     context.child_depth = .Some(0)
     context.queued_retries = 0
 }

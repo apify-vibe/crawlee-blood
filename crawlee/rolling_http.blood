@@ -176,7 +176,7 @@ priv fn run_window(
     let draining = false
     let refill = true
     let active: u64 = 0
-    begin_crawl(mut context, std.sys.Clock.now())
+    begin_crawl(mut context, std.sys.Clock.now(), crawler.on_failure)
     loop {
         let dispatch = window.ready.contains(window.retired)
         if dispatch {
@@ -275,7 +275,7 @@ priv fn run_window(
     }
     stats.requests_over_domain_limit = pacer.over_limit
     stats.requests_postponed = return_to_queue(mut pacer, mut context)
-    end_crawl(mut context, std.sys.Clock.now(), stats.requests_postponed)
+    end_crawl(mut context, std.sys.Clock.now(), crawler.on_failure, stats.requests_postponed)
     let _ = save(mut context, u64.MAX, false)
     stats
 }

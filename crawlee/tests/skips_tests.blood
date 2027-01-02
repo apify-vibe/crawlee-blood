@@ -1,0 +1,215 @@
+/// What `on_skipped` hears about, by the reasons of `onSkippedRequest` in Crawlee for JavaScript 4.0.2.
+namespace crawlee.tests
+
+priv fn note_skipped(request: crawlee.Request, reason: crawlee.SkipReason, mut context: crawlee.Context) {
+    let label = if request.label is .Some(name) { " $name" } else { "" }
+    context.push_data(.Str("$reason ${request.url}$label"))
+}
+
+/// Crawls a site, and returns the rows with its address left out.
+priv fn crawl_skipping(crawler: crawlee.HttpCrawler, paths: [str], mode: Mode, mut context: crawlee.Context, policy: str = "") -> (crawlee.CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let _ = context.add_requests([crawlee.Request.new("$site$path") for path in paths])
+    let rules: [u8] = http_reply("200 OK", "text/plain", policy)
+    scope {
+        let server = fork { if policy.is_empty() { serve_site(listener)? } else { serve_robots_site(listener, rules)? } }
+        let stats = match mode {
+            .Sequential => crawler.run(mut context)
+            .Batches => crawler.run_concurrent(mut context, 4)
+            .Autoscaled => {
+                let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 4 })
+                crawler.run_autoscaled(mut context, mut pool)
+            }
+        }
+        let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let _ = server.join()?
+        let _ = stopped?
+        (stats, [row.replace(site, "") for row in recorded(context)])
+    }
+}
+
+priv fn skipping_crawler(handler: fn(crawlee.Request, mut crawlee.HttpContext) -> Result<(), crawlee.RouteError>, options: crawlee.HttpCrawlerOptions) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(handler)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, ..options.clone() })
+    crawler.on_skipped(note_skipped)
+    crawler
+}
+
+priv fn follow_but_three(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { exclude: ["**/page/3*"], label: .Some("L") })
+    .Ok(())
+}
+
+@timeout(ms: 30000)
+test "filtered links and links below the depth limit are reported in every way to run" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            let context = crawlee.Context.new()
+            let crawler = skipping_crawler(follow_but_three, crawlee.HttpCrawlerOptions { max_depth: 1 })
+            let (stats, rows) = crawl_skipping(crawler, ["/page/1"], mode, mut context)?
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+            // Page 1 links to 2, 3, itself and another host, page 2 to 3, 6, itself and the other host. Depth comes first.
+            // Nobody hears about the mail address.
+            assert rows == [
+                "SkipReason.Filters /page/3#part L", "SkipReason.Filters http://example.com/page/1 L"
+                "SkipReason.Depth /page/3 L", "SkipReason.Depth /page/6#part L", "SkipReason.Depth /page/2 L", "SkipReason.Depth http://example.com/page/1 L"
+            ]
+        }
+    }
+}
+
+priv fn drop_three(request: crawlee.Request) -> Option<crawlee.Request> {
+    if request.url.contains("/page/3") { .None } else { .Some(request.clone()) }
+}
+
+priv fn follow_one(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/page/4") {
+        // Links 5, 2, itself and another host.
+        let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { limit: .Some(1) })
+        return .Ok(())
+    }
+    if request.url.ends_with("/page/1") {
+        let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { transform: .Some(drop_three), include: ["**/127.0.0.1*/**"] })
+        if request.retry_count == 0 { return .Err(.HandlerFailed { message: "first attempt" }) }
+        return .Ok(())
+    }
+    .Err(.Skipped { message: "not today" })
+}
+
+@timeout(ms: 20000)
+test "limits, transform and skips of a handler are reported, and again after a retry" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let limited = crawlee.Context.new()
+        let (stats, rows) = crawl_skipping(skipping_crawler(follow_one, crawlee.HttpCrawlerOptions {}), ["/page/4"], .Sequential, mut limited)?
+        assert stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+        assert rows == [
+            "SkipReason.Limit /page/2#part", "SkipReason.Filters http://example.com/page/1", "SkipReason.Manual { message: not today } /page/5"
+        ]
+        let failing = crawlee.Context.new()
+        let (retried, twice) = crawl_skipping(skipping_crawler(follow_one, crawlee.HttpCrawlerOptions {}), ["/page/1"], .Sequential, mut failing)?
+        assert retried == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1, retries: 1 }
+        assert twice == [
+            "SkipReason.Transform /page/3#part", "SkipReason.Filters http://example.com/page/1"
+            "SkipReason.Transform /page/3#part", "SkipReason.Filters http://example.com/page/1", "SkipReason.Manual { message: not today } /page/2"
+        ]
+    }
+}
+
+@timeout(ms: 20000)
+test "what a run leaves in the queue because of max_requests is reported" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            let context = crawlee.Context.new()
+            let crawler = skipping_crawler(save_url_and_status, crawlee.HttpCrawlerOptions { max_requests: 1 })
+            let (stats, rows) = crawl_skipping(crawler, ["/data", "/page/1", "/page/2"], mode, mut context)?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert rows == ["200", "SkipReason.Limit /page/1", "SkipReason.Limit /page/2"]
+        }
+        // A page that waits for its host was not skipped.
+        let waiting = crawlee.Context.new()
+        let crawler = skipping_crawler(save_url_and_status, crawlee.HttpCrawlerOptions { max_rate_limit_ms: 0 })
+        let (stats, rows) = crawl_skipping(crawler, ["/closed", "/data"], .Sequential, mut waiting)?
+        assert stats.requests_postponed > 0 && rows.is_empty()
+    }
+}
+
+@timeout(ms: 20000)
+test "pages that robots.txt forbids are reported, also behind a redirect" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            let context = crawlee.Context.new()
+            let crawler = skipping_crawler(save_url_and_status, crawlee.HttpCrawlerOptions { respect_robots_txt: true })
+            let (stats, rows) = crawl_skipping(crawler, ["/page/7", "/old", "/data"], mode, mut context, "User-agent: *\nDisallow: /page/7\n")?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 2 }
+            rows.sort()
+            assert rows == ["200", "SkipReason.RobotsTxt /old", "SkipReason.RobotsTxt /page/7"]
+        }
+    }
+}
+
+/// Each skipped page adds another one, which is a level deeper.
+priv fn note_and_add_data(request: crawlee.Request, reason: crawlee.SkipReason, mut context: crawlee.Context) {
+    note_skipped(request, reason, mut context)
+    let site = request.url.replace("/page/7", "")
+    context.push_data(.Str("added ${context.add_requests([crawlee.Request.new("$site/data")])}"))
+}
+
+@timeout(ms: 20000)
+test "what the callback adds for a page that robots.txt forbids is one level deeper than that page" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for (max_depth, added) in [(0u64, 0u64), (1, 1)] {
+            // The page before it must not count, with its own depth.
+            for order in ["/page/7", "/page/1 /page/7", "/page/7 /page/1"] {
+                let paths = order.split(" ")
+                for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+                    let context = crawlee.Context.new()
+                    let crawler = skipping_crawler(save_url_and_status, crawlee.HttpCrawlerOptions { respect_robots_txt: true, max_depth })
+                    crawler.on_skipped(note_and_add_data)
+                    let (stats, rows) = crawl_skipping(crawler, paths, mode, mut context, "User-agent: *\nDisallow: /page/7\n")?
+                    assert stats == crawlee.CrawlStats { requests_finished: paths.len() - 1 + added, requests_skipped: 1 }
+                    assert rows.contains("SkipReason.RobotsTxt /page/7") && rows.contains("added $added")
+                }
+            }
+        }
+    }
+}
+
+priv fn add_one_deeper(request: crawlee.Request, mut context: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/skip") { return .Err(.Skipped { message: "unwanted" }) }
+    let _ = context.add_requests([crawlee.Request.new("${request.url}/1")])
+    let _ = context.add_requests_forefront([crawlee.Request.new("${request.url}/2")])
+    .Ok(())
+}
+
+/// Adds what it hears about once more. The crawler must not answer that with another call.
+priv fn note_and_add_again(request: crawlee.Request, reason: crawlee.SkipReason, mut context: crawlee.Context) {
+    note_skipped(request, reason, mut context)
+    let _ = context.add_requests([crawlee.Request.new("${request.url}/again")])
+}
+
+test "a BasicCrawler reports skips too, and nothing that the callback adds itself" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let router = crawlee.Router.new<crawlee.Context>()
+        router.add_default_handler(add_one_deeper)
+        let crawler = crawlee.BasicCrawler.new(move router, crawlee.CrawlerOptions { max_depth: 0 })
+        crawler.on_skipped(note_and_add_again)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://a.test/x"), crawlee.Request.new("http://a.test/skip")])
+        let stats = crawler.run(mut context)
+        assert stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+        assert recorded(context) == [
+            "SkipReason.Depth http://a.test/x/1", "SkipReason.Depth http://a.test/x/2", "SkipReason.Manual { message: unwanted } http://a.test/skip"
+        ]
+        // A handler can use any words, also those of the crawler.
+        let wordy = crawlee.Router.new<crawlee.Context>()
+        wordy.add_default_handler({ _request, _context => .Err(.Skipped { message: "Disallowed by robots.txt" }) })
+        let imitator = crawlee.BasicCrawler.new(move wordy)
+        imitator.on_skipped(note_skipped)
+        let imitated = crawlee.Context.new()
+        let _ = imitated.add_requests([crawlee.Request.new("http://a.test/1")])
+        assert imitator.run(mut imitated).requests_skipped == 1
+        assert recorded(imitated) == ["SkipReason.Manual { message: Disallowed by robots.txt } http://a.test/1"]
+        // What a limit leaves over stays in the queue for the next run.
+        let calm = crawlee.Router.new<crawlee.Context>()
+        calm.add_default_handler({ _request, _context => .Ok(()) })
+        let short = crawlee.BasicCrawler.new(move calm, crawlee.CrawlerOptions { max_requests: 1 })
+        short.on_skipped(note_skipped)
+        let queue = crawlee.Context.new()
+        let _ = queue.add_requests([crawlee.Request.new("http://a.test/1"), crawlee.Request.new("http://a.test/2")])
+        assert short.run(mut queue).requests_finished == 1 && recorded(queue) == ["SkipReason.Limit http://a.test/2"]
+        assert short.run(mut queue).requests_finished == 1 && recorded(queue).len() == 1
+        // Without the callback nothing is collected.
+        let silent = crawlee.Context.new()
+        let _ = silent.add_requests([crawlee.Request.new("http://a.test/x")])
+        let other = crawlee.Router.new<crawlee.Context>()
+        other.add_default_handler(add_one_deeper)
+        assert crawlee.BasicCrawler.new(move other, crawlee.CrawlerOptions { max_depth: 0 }).run(mut silent).requests_finished == 1
+        assert recorded(silent).is_empty()
+    }
+}

@@ -25,6 +25,9 @@ pub struct Context {
     priv in_http_handler: bool = false
     /// The turns of an `HttpCrawler`'s proxies. Checkpoints leave it out.
     priv proxies: ProxyRotation = ProxyRotation.new()
+    /// Whether the crawler that runs has an `on_skipped`, and what that hasn't heard about yet.
+    priv reports_skips: bool = false
+    priv skips: Vec<Skip> = []
     pub dataset: Dataset
     pub store: KeyValueStore
     pub statistics: Statistics
@@ -61,10 +64,10 @@ pub struct CrawlStats {
 }
 
 /// What runs when an attempt fails: before the next one, or after the last one.
-@derive(Copy)
 priv struct FailureHandlers {
     retry: Option<RetryHandler> = .None
     failed: Option<FailedHandler> = .None
+    skipped: Option<SkippedHandler> = .None
 }
 
 @derive(Copy)
@@ -99,7 +102,10 @@ pub fn Context.new() -> Context {
 
 /// Queues requests at the end and returns how many were new. Known keys are skipped, handled ones too.
 pub fn Context.add_requests(mut context: Context, move requests: Vec<Request>) -> u64 {
-    let .Some(depth) = context.child_depth else { return 0 }
+    let .Some(depth) = context.child_depth else {
+        for request in move requests { note_skip(mut context, request, .Depth) }
+        return 0
+    }
     let added: u64 = 0
     for request in move requests {
         if add_at_depth(mut context.requests, move request, depth, false) { added += 1 }
@@ -111,7 +117,10 @@ pub fn Context.add_requests(mut context: Context, move requests: Vec<Request>) -
 /// order within the batch while later calls precede earlier ones. Known keys are skipped, and
 /// duplicate keys within the batch keep the first occurrence.
 pub fn Context.add_requests_forefront(mut context: Context, move requests: Vec<Request>) -> u64 {
-    let .Some(depth) = context.child_depth else { return 0 }
+    let .Some(depth) = context.child_depth else {
+        for request in move requests { note_skip(mut context, request, .Depth) }
+        return 0
+    }
     let unique: Vec<Request> = []
     let batch_seen: Set<str> = Set.new()
     for request in move requests {
@@ -199,7 +208,7 @@ priv fn crawl_timed(
     let stats = CrawlStats {}
     let limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     if resume_with(mut context, crawler.session_pool, .None, no_provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
-    begin_crawl(mut context, std.sys.Clock.now())
+    begin_crawl(mut context, std.sys.Clock.now(), crawler.on_failure)
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
         prepare_children(mut context, request, crawler.options.max_depth)
@@ -228,7 +237,7 @@ priv fn crawl_timed(
         if !save(mut context, 0) { break }
     }
     restore_pending(mut limits, mut context)
-    end_crawl(mut context, std.sys.Clock.now())
+    end_crawl(mut context, std.sys.Clock.now(), crawler.on_failure)
     let _ = save(mut context, u64.MAX)
     stats
 }
@@ -236,6 +245,7 @@ priv fn crawl_timed(
 /// The sequential and concurrent crawlers share the same retry and failure policy. The callbacks still have
 /// the session of the attempt. What they return can retire it too, and then it goes back to the pool.
 /// With `retry_first` the retry goes to the front of the queue. `max_request_retries` comes from `retry_limit`.
+/// With a `refusal` the crawler itself skips the request.
 priv fn finish_attempt(
     mut context: Context,
     mut stats: CrawlStats,
@@ -249,6 +259,7 @@ priv fn finish_attempt(
     ended_at_ns: u64,
     started_write: Option<str> = .None,
     retry_first: bool = false,
+    refusal: Option<SkipReason> = .None,
 ) {
     let verdict = outcome.clone()
     match outcome {
@@ -313,6 +324,7 @@ priv fn finish_attempt(
                         skipped: true
                         retry_count: request.retry_count
                         error: .Some(.Skipped { message: message.clone() })
+                        refusal: refusal.clone()
                     })
                 }
                 .Err(.Critical(message)) => {
@@ -351,6 +363,7 @@ priv fn finish_attempt(
         }
     }
     end_attempt_session(mut context, verdict)
+    report_skips(mut context, on_failure)
 }
 
 /// The request for the next attempt, or the error if the retry handler wants none.

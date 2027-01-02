@@ -1,0 +1,78 @@
+/// Tells the program which requests a crawler leaves out, like `onSkippedRequest` of Crawlee for JavaScript.
+namespace crawlee
+
+/// Why a request isn't crawled.
+@derive(Eq, Show)
+pub enum SkipReason {
+    /// The file of its site, or of one that it redirects to, forbids it.
+    RobotsTxt
+    /// `max_requests` ended the run before it, or `EnqueueLinksOptions.limit` was reached. In the first case it stays
+    /// in the queue for another run.
+    Limit
+    /// The strategy or the filters of `enqueue_links_with` don't let it through.
+    Filters
+    /// `EnqueueLinksOptions.transform` returned nothing.
+    Transform
+    /// It would be deeper than `max_depth`.
+    Depth
+    /// A handler or `on_retry` returned `RouteError.Skipped`.
+    Manual { message: str }
+}
+
+@derive(Copy)
+priv struct SkippedHandler {
+    run: fn(Request, SkipReason, mut Context) -> ()
+}
+
+priv struct Skip {
+    request: Request
+    reason: SkipReason
+}
+
+priv fn note_skip(mut context: Context, move request: Request, reason: SkipReason) {
+    if context.reports_skips { context.skips.push(Skip { request, reason: reason.clone() }) }
+}
+
+/// Runs the callback for what was collected. Its own writes stay, as in `on_failed`, also if the handler that left
+/// the requests out has failed. It doesn't hear about requests that it adds itself.
+priv fn report_skips(mut context: Context, callbacks: FailureHandlers) {
+    let .Some(handler) = callbacks.skipped else { return }
+    if context.skips.is_empty() { return }
+    let run = handler.run
+    context.reports_skips = false
+    let skips = std.mem.replace(mut context.skips, [])
+    for Skip { request, reason } in move skips {
+        let start = begin_writes(mut context)
+        run(request, reason, mut context)
+        end_writes(mut context, start, .Ok(()))
+    }
+    context.reports_skips = true
+}
+
+/// What a run leaves in the queue because of its limits, and not because it waits for a host or was interrupted.
+priv fn note_left_over(limits: RunLimits, mut context: Context) {
+    if !context.reports_skips { return }
+    for i in 0..context.requests.pending.len() {
+        let .Some(index) = context.requests.pending.get(i) else { break }
+        let entry = context.requests.entries[index].clone()
+        if entry.postponed || limits.admitted.contains_str(entry.request.unique_key) { continue }
+        if entry.depth > limits.max_depth { note_skip(mut context, entry.request, .Depth) }
+        else if limits.remaining == 0 { note_skip(mut context, entry.request, .Limit) }
+    }
+}
+
+/// Sets what runs for each request that the crawler leaves out, with the reason. Links that a handler leaves out are
+/// reported when it ends, also if it fails, and then again after the retry.
+pub fn BasicCrawler.on_skipped(mut crawler: BasicCrawler, handler: fn(Request, SkipReason, mut Context) -> ()) {
+    crawler.on_failure.skipped = .Some(SkippedHandler { run: handler })
+}
+
+/// See `BasicCrawler.on_skipped`.
+pub fn HttpCrawler.on_skipped(mut crawler: HttpCrawler, handler: fn(Request, SkipReason, mut Context) -> ()) {
+    crawler.on_failure.skipped = .Some(SkippedHandler { run: handler })
+}
+
+/// See `BasicCrawler.on_skipped`.
+pub fn BrowserCrawler.on_skipped(mut crawler: BrowserCrawler, handler: fn(Request, SkipReason, mut Context) -> ()) {
+    crawler.on_failure.skipped = .Some(SkippedHandler { run: handler })
+}

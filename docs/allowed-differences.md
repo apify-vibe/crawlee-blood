@@ -100,4 +100,4 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 
 | Area | Crawlee for JavaScript | BLOOD today |
 |---|---|---|
-| Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `onSkippedRequest`, `keepAlive`, `statusMessageCallback` | None of them |
+| Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `keepAlive`, `statusMessageCallback` | None of them |

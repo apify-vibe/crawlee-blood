@@ -18,6 +18,8 @@ pub struct RequestOutcome {
     pub will_retry: bool = false
     pub retry_count: u64 = 0
     pub error: Option<RouteError> = .None
+    /// Why the crawler itself skipped the request. Without it a handler or `on_retry` did.
+    priv refusal: Option<SkipReason> = .None
 }
 
 priv fn checkpoint_statistics(mut context: Context, now_ns: u64) {
@@ -33,12 +35,15 @@ priv fn maybe_checkpoint_statistics(mut context: Context, now_ns: u64) -> bool {
     written
 }
 
-priv fn begin_crawl(mut context: Context, now_ns: u64) {
+priv fn begin_crawl(mut context: Context, now_ns: u64, callbacks: FailureHandlers) {
+    context.reports_skips = callbacks.skipped is .Some(_)
     context.statistics.start(now_ns)
     context.sessions.is_in_use = true
 }
 
-priv fn end_crawl(mut context: Context, now_ns: u64, postponed: u64 = 0) {
+priv fn end_crawl(mut context: Context, now_ns: u64, callbacks: FailureHandlers, postponed: u64 = 0) {
+    report_skips(mut context, callbacks)
+    context.reports_skips = false
     context.sessions.is_in_use = false
     if postponed > 0 { context.statistics.record_postponed(postponed) }
     context.statistics.finish(now_ns)
@@ -116,6 +121,11 @@ priv fn complete_request_attempt(mut context: Context, outcome: RequestOutcome) 
     }
     if outcome.skipped {
         context.statistics.record_request_skipped(outcome.attempt.unique_key, outcome.retry_count)
+        let reason: SkipReason = match outcome.refusal {
+            .Some(refusal) => refusal.clone()
+            .None => .Manual { message: if outcome.error is .Some(.Skipped(message)) { message.clone() } else { "" } }
+        }
+        note_skip(mut context, outcome.request.clone(), reason)
     } else if outcome.interrupted {
         context.statistics.discard_request_record(outcome.attempt.unique_key)
         if outcome.error is .Some(err) {

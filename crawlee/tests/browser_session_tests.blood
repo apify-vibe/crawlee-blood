@@ -131,6 +131,8 @@ priv fn save_reason(_request: Request, error: RouteError, mut context: Context) 
     context.push_data(std.json.Value.Str("$error"))
 }
 
+priv fn keep_skip(request: Request, reason: SkipReason, mut context: Context) { context.store.set("skipped ${request.unique_key}", .Str("$reason")) }
+
 priv struct SessionVisit {
     port: u16
     /// `None` if the run failed.
@@ -174,6 +176,7 @@ priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError
     crawler.blocked_status_codes = rules.blocked.clone()
     crawler.retry_on_blocked = rules.retry_on_blocked
     crawler.on_failed(save_reason)
+    crawler.on_skipped(keep_skip)
     let rows_before = context.dataset.items.len()
     scope {
         let server = fork { answer_all(first, other)? }
@@ -472,6 +475,10 @@ test "a page that robots.txt forbids takes no browser session, and lookups send 
         let visit = visit_with(mut context, ["/private/1", "/js", "/private/2", "/private/3", "/show", "/to-private", "/end"], pool_with(1, 2), true)?
         assert visit.hits == ["/js", "/show js=1", "/to-private", "/end out=1"]
         assert visit.stats == .Some(CrawlStats { requests_finished: 3, requests_skipped: 4 })
+        for path in ["/private/1", "/private/2", "/private/3", "/to-private"] {
+            assert context.store.get("skipped http://127.0.0.1:${visit.port}$path") == .Some(.Str("SkipReason.RobotsTxt"))
+        }
+        for path in ["/js", "/show", "/end"] { assert context.store.get("skipped http://127.0.0.1:${visit.port}$path") is .None }
         assert visit.lookups == ["/robots.txt"]
         let again = Context.new()
         let _ = visit_with(mut again, ["/js"], pool_with(1), true)?
