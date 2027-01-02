@@ -1,0 +1,205 @@
+namespace crawlee
+
+@derive(Copy)
+priv struct LinkRegexGroup {
+    capture: u64 = 0
+    start: u64 = 0
+    uncertain: bool = false
+    reverse_from: u64 = 0
+}
+
+/// Only references to captures set on every path can use PCRE's backreferences.
+/// A branch or a skipped group discards the captures made since it opened.
+priv struct LinkCaptures {
+    ready: Vec<bool> = [false]
+    active: Vec<u64> = []
+    names: Map<str, u64> = Map.new()
+}
+
+priv fn LinkCaptures.forget(mut state: LinkCaptures, start: u64) {
+    while state.active.len() > start {
+        let .Ok(id) = try state.active.pop() else { break }
+        state.ready[id] = false
+    }
+}
+
+priv fn LinkCaptures.reference_end(state: LinkCaptures, pattern: str, at: u64, group: LinkRegexGroup) -> Option<u64> {
+    let bytes: [u8] = pattern
+    let end = at + 1
+    let id: u64 = 0
+    if bytes[at] == 'k' {
+        if end == bytes.len() || bytes[end] != '<' { return .None }
+        end = std.bytes.find_byte(bytes, end, bytes.len(), '>')
+        if end == bytes.len() { return .None }
+        id = state.names.get_cloned_str(pattern[at + 2..end]) ?? 0
+        end += 1
+    } else {
+        while end < bytes.len() && std.text.is_ascii_digit(bytes[end]) { end += 1 }
+        let number: Option<u64> = try std.num.parse_u64(pattern[at..end])
+        id = number ?? 0
+    }
+    // JS evaluates lookbehind backwards. Only rely on captures from outside it.
+    if group.reverse_from != 0 && id >= group.reverse_from { return .None }
+    if id >= state.ready.len() || !state.ready[id] { return .None }
+    .Some(end)
+}
+
+/// A literal opening brace is legal without JS's u flag. PCRE additionally
+/// recognizes {,n}, so pass only JS quantifiers through unescaped.
+priv fn link_repeat_end(bytes: [u8], at: u64) -> u64 {
+    if at == bytes.len() { return at }
+    let b = bytes[at]
+    if b == '+' || b == '*' || b == '?' { return at + 1 }
+    if b != '{' { return at }
+    let i = at + 1
+    while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+    if i == at + 1 { return at }
+    if i < bytes.len() && bytes[i] == ',' {
+        i += 1
+        while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+    }
+    if i < bytes.len() && bytes[i] == '}' { i + 1 } else { at }
+}
+
+/// As in crawlee-rs, take the RegExp source without delimiters, with optional
+/// leading flags such as (?i). The resolved URL is ASCII (including percent
+/// escapes). Byte mode keeps word boundaries, digits and case folding ASCII.
+priv fn link_compile_regex(pattern: str) -> Option<regex.PcreMatcher> {
+    let bytes: [u8] = pattern
+    let opts = regex.PcreOptions { need_captures: false }
+    let i: u64 = 0
+    if pattern.starts_with("(?") && bytes.len() > 2 && link_regex_flag(bytes[2]) {
+        i = 2
+        while i < bytes.len() && link_regex_flag(bytes[i]) {
+            if bytes[i] == 'i' { opts.case_insensitive = true }
+            if bytes[i] == 'm' { opts.multi_line = true }
+            if bytes[i] == 's' { opts.dot_all = true }
+            i += 1
+        }
+        if i == bytes.len() || bytes[i] != ')' { return .None }
+        i += 1
+    }
+
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 5)
+    out.push_bytes("(?-u)")
+    let in_class = false
+    let groups: Vec<LinkRegexGroup> = [LinkRegexGroup {}]
+    let captures = LinkCaptures {}
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == '\\' {
+            if i == bytes.len() { return .None }
+            let escape = bytes[i]
+            i += 1
+            // PCRE reads \v as any vertical whitespace and \b as a boundary.
+            if escape == 'v' { out.push_bytes("\\x0b"); continue }
+            if in_class && escape == 'b' { out.push_bytes("\\x08"); continue }
+            if !link_regex_escape(escape, in_class) { return .None }
+            if (escape == 'u' || escape == 'x') && i < bytes.len() && bytes[i] == '{' { return .None }
+            let start = i - 2
+            if !in_class && (escape == 'k' || (escape >= '1' && escape <= '9')) {
+                let .Some(end) = captures.reference_end(pattern, i - 1, groups[groups.len() - 1]) else { return .None }
+                i = end
+            }
+            out.push_bytes(bytes[start..i])
+            continue
+        }
+        if in_class {
+            if b == ']' { in_class = false }
+            // A second '[' is literal, even in a POSIX-looking class.
+            if b == '[' { out.push_byte('\\') }
+        } else if b == '[' {
+            // In JS ']' always closes the class, even in the first position.
+            if i < bytes.len() && bytes[i] == ']' {
+                out.push_bytes("[^\\s\\S]")
+                i += 1
+                continue
+            }
+            if i + 1 < bytes.len() && bytes[i] == '^' && bytes[i + 1] == ']' {
+                out.push_bytes("[\\s\\S]")
+                i += 2
+                continue
+            }
+            in_class = true
+        } else if b == '(' {
+            let capture = true
+            let group = LinkRegexGroup {
+                start: captures.active.len()
+                reverse_from: groups[groups.len() - 1].reverse_from
+            }
+            if i + 1 < bytes.len() && bytes[i] == '?' {
+                let kind = bytes[i + 1]
+                if kind != ':' && kind != '<' && kind != '=' && kind != '!' { return .None }
+                capture = kind == '<' && i + 2 < bytes.len() && bytes[i + 2] != '=' && bytes[i + 2] != '!'
+                if capture {
+                    let end = std.bytes.find_byte(bytes, i + 2, bytes.len(), '>')
+                    if end == bytes.len() { return .None }
+                    captures.names.insert(pattern[i + 2..end].clone(), captures.ready.len())
+                } else if kind == '<' {
+                    if i + 2 == bytes.len() { return .None }
+                    if group.reverse_from == 0 { group.reverse_from = captures.ready.len() }
+                    group.uncertain = bytes[i + 2] == '!'
+                } else { group.uncertain = kind == '!' }
+            }
+            if capture {
+                group.capture = captures.ready.len()
+                captures.ready.push(false)
+            }
+            groups.push(group)
+        } else if b == '|' {
+            let top = groups.len() - 1
+            captures.forget(groups[top].start)
+            groups[top].uncertain = true
+        } else if b == ')' {
+            if groups.len() == 1 { return .None }
+            let .Ok(group) = try groups.pop() else { return .None }
+            let end = link_repeat_end(bytes, i)
+            let skip = end > i && (bytes[i] == '*' || bytes[i] == '?' || (bytes[i] == '{' && bytes[i + 1] == '0'))
+            if group.uncertain || skip { captures.forget(group.start) }
+            // In JS a backreference to a skipped capture matches the empty
+            // string. Keep the capture set on the empty path of (group)?.
+            let optional = group.capture != 0 && skip && bytes[i] == '?' && (end == bytes.len() || bytes[end] != '?')
+            if group.capture != 0 && (!skip || optional) {
+                captures.ready[group.capture] = true
+                captures.active.push(group.capture)
+            }
+            if optional {
+                if link_repeat_end(bytes, end) != end { return .None }
+                out.push_bytes("|)")
+                i = end
+                continue
+            }
+        } else if b == '.' && !opts.dot_all {
+            out.push_bytes("[^\\n\\r]")
+            continue
+        } else {
+            let end = link_repeat_end(bytes, i - 1)
+            if end >= i {
+                // One lazy suffix is allowed. Possessive and stacked repeats are not.
+                if end < bytes.len() && bytes[end] == '?' { end += 1 }
+                if link_repeat_end(bytes, end) != end { return .None }
+                out.push_bytes(bytes[i - 1..end])
+                i = end
+                continue
+            }
+            if b == '{' { out.push_byte('\\') }
+        }
+        out.push_byte(b)
+    }
+    let .Ok(matcher) = try regex.compile_pcre_with(out.into_str_lossy(), opts) else { return .None }
+    .Some(move matcher)
+}
+
+priv fn link_regex_flag(b: u8) -> bool {
+    b == 'i' || b == 'm' || b == 's'
+}
+
+/// Refuse PCRE-only escapes like \A or \K instead of giving a JS source
+/// a different meaning. Escaped punctuation, including \/, stays literal.
+priv fn link_regex_escape(b: u8, in_class: bool) -> bool {
+    if !std.text.is_ascii_alpha(b) { return true }
+    if b == 'b' || b == 'B' || b == 'k' { return !in_class }
+    b == 'd' || b == 'D' || b == 's' || b == 'S' || b == 'w' || b == 'W'
+        || b == 'n' || b == 'r' || b == 't' || b == 'f' || b == 'x' || b == 'u' || b == 'c'
+}

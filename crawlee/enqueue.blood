@@ -8,10 +8,14 @@ pub struct EnqueueLinksOptions {
     /// CSS selector for candidate elements whose `href` attribute is read, also inside of a `template`. Invalid
     /// selectors return 0.
     pub selector: str = "a[href]"
-    /// Glob patterns (`*` wildcard) that a resolved URL must match (at least one when non-empty).
+    /// Case-insensitive minimatch globs. A URL must match at least one inclusion of either type, if supplied.
     pub include: Vec<str> = []
-    /// Glob patterns (`*` wildcard) that drop a resolved URL when matched (takes precedence over `include`).
+    /// Globs that drop matching URLs, even when an inclusion matches.
     pub exclude: Vec<str> = []
+    /// Regular expression sources, without delimiters. Use a leading `(?i)` for case-insensitive search.
+    pub include_regex: Vec<str> = []
+    /// Regular expressions that drop matching URLs, with the same precedence as `exclude`.
+    pub exclude_regex: Vec<str> = []
     /// Maximum number of newly queued requests added by this call.
     pub limit: Option<u64> = .None
     /// Label assigned to each candidate request before `transform`.
@@ -40,14 +44,16 @@ pub fn HttpContext.enqueue_links(mut context: HttpContext, label: Option<str> = 
 /// Relative `href` values resolve against `options.base_url`, or `context.page.url` (respecting the
 /// first `<base href>` element) when omitted. Missing, empty, unparseable, and non-HTTP(S) links are
 /// ignored. `options.strategy` compares each resolved URL against `context.request_url` (before
-/// redirects). An invalid CSS selector returns `0`. Respects `max_depth` and handler transaction
-/// rollback, including when `options.forefront` is `true`.
+/// redirects). An invalid CSS selector or pattern compilation failure returns `0`. Respects
+/// `max_depth` and handler transaction rollback, including when `options.forefront` is `true`.
 pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: EnqueueLinksOptions) -> u64 {
     if context.crawl.child_depth is .None { return 0 }
     if options.limit == .Some(0) { return 0 }
     let .Some(root) = resolve_base_url(context.page.document, context.page.url, options.base_url) else { return 0 }
     let elements = context.page.document.select_with_templates(options.selector) ?? []
     if elements.is_empty() { return 0 }
+    let .Some(include) = link_patterns(options.include, options.include_regex) else { return 0 }
+    let .Some(exclude) = link_patterns(options.exclude, options.exclude_regex) else { return 0 }
 
     let accepted: Vec<Request> = []
     let batch_seen: Set<str> = Set.new()
@@ -59,7 +65,7 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
         let .Ok(resolved_url) = try std.url.resolve(root, trimmed) else { continue }
         let resolved = resolved_url.href()
         if !url_matches_strategy(resolved, context.request_url, options.strategy) { continue }
-        if !url_matches_filters(resolved, options.include, options.exclude) { continue }
+        if !link_allowed(resolved, include, exclude) { continue }
 
         let candidate = build_candidate(resolved, options)
         match move candidate {

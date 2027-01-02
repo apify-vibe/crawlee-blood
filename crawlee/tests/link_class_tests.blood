@@ -1,0 +1,36 @@
+namespace crawlee
+
+priv fn link_class_has(pattern: str, byte: u8) -> bool {
+    let .Some(set) = link_class(pattern, 0) else { return false }
+    set.end == pattern.len() && set.members[byte.to_u64()]
+}
+
+test "link class parses escapes, ranges and malformed brackets like minimatch" {
+    assert link_class("a[bc]d", 1) is .Some(set) && set.end == 5
+    assert link_class("[a", 0) is .None
+    assert link_class("[]", 0) is .None
+    assert link_class_has("[a-c]", 'B')
+    assert !link_class_has("[!a-c]", 'A')
+    assert link_class_has("[^0-9]", 'x')
+    assert link_class_has("[]-]", ']')
+    assert link_class_has("[]-]", '-')
+    assert link_class_has(r"[\^a]", '^')
+    assert link_class_has(r"[\]]", ']')
+    assert !link_class_has("[z-a]", 'a')
+    assert link_class_has("[!z-a]", 'x')
+    assert link_class_has("[z-aF]", 'f')
+    assert !link_class_has("[a-[:alpha:]]", 'b')
+}
+
+test "link class matches POSIX names with case folding" {
+    assert link_class_has("[[:digit:]a]", '2')
+    assert link_class_has("[[:digit:]a]", 'A')
+    assert !link_class_has("[![:upper:]]", 'c')
+    assert link_class_has("[[:xdigit:]]", 'F')
+    assert !link_class_has("[[:xdigit:]]", 'g')
+    assert link_class_has("[[:word:]]", '_')
+    assert link_class_has("[[:punct:]]", '+')
+    assert link_class_has("[[:print:]]", ' ')
+    assert !link_class_has("[[:graph:]]", ' ')
+    assert !link_class_has("[![:graph:]x]", 'x')
+}

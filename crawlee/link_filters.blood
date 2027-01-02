@@ -1,0 +1,49 @@
+namespace crawlee
+
+/// Compile once per enqueue call or sitemap loader.
+priv struct LinkPatterns {
+    globs: Vec<LinkGlob> = []
+    expressions: Vec<regex.PcreMatcher> = []
+}
+
+priv fn link_patterns(globs: Vec<str>, expressions: Vec<str>) -> Option<LinkPatterns> {
+    let patterns = LinkPatterns {}
+    for raw in globs {
+        let pattern = raw.trim().clone()
+        if pattern.is_empty() { continue }
+        let .Some(glob) = link_glob(pattern) else { return .None }
+        patterns.globs.push(move glob)
+    }
+    for source in expressions {
+        let .Some(compiled) = link_compile_regex(source) else { return .None }
+        patterns.expressions.push(move compiled)
+    }
+    .Some(move patterns)
+}
+
+priv fn link_allowed(url: str, include: LinkPatterns, exclude: LinkPatterns) -> bool {
+    let parts: Vec<str> = []
+    if !include.globs.is_empty() || !exclude.globs.is_empty() { parts = link_split(url) }
+    if link_matches(exclude, url, parts, true) { return false }
+    if include.globs.is_empty() && include.expressions.is_empty() { return true }
+    link_matches(include, url, parts, false)
+}
+
+priv fn link_matches(patterns: LinkPatterns, url: str, parts: Vec<str>, excluding: bool) -> bool {
+    for glob in patterns.globs {
+        let budget = LinkBudget {}
+        let hit = false
+        for row in glob.rows {
+            hit = link_row_matches(mut budget, row, parts)
+            if budget.left == 0 { return excluding }
+            if hit { break }
+        }
+        if hit != glob.negate { return true }
+    }
+    for expression in patterns.expressions {
+        // A matcher that runs out of steps must never let a URL past an exclusion.
+        let .Ok(hit) = try expression.try_is_match(url) else { return excluding }
+        if hit { return true }
+    }
+    false
+}

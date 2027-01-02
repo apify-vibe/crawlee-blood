@@ -1,0 +1,238 @@
+/// Expand minimatch alternatives before splitting the glob at slashes.
+/// Refuse an oversized product as a whole. A truncated exclude list can leak URLs.
+namespace crawlee
+
+priv const LINK_BRACE_LIMIT: u64 = 100_000
+
+priv struct BraceExpansion {
+    compact: bool
+    drop_empty: bool = false
+    closing: Map<u64, u64> = Map.new()
+    remaining: u64 = 8_388_608
+}
+
+priv fn link_expand_braces(pattern: str) -> Option<Vec<str>> {
+    if pattern.contains("\u{1}") || pattern.contains("\u{2}") { return .None }
+    if !pattern.contains("{") || !pattern.contains("}") { return .Some([pattern.clone()]) }
+    let .Some(globs) = brace_expand_pass(pattern, true) else { return .None }
+    for glob in globs {
+        if glob.contains("\u{1}") && brace_needs_expansion(glob) {
+            return brace_expand_pass(pattern, false)
+        }
+    }
+    .Some(move globs)
+}
+
+// In a repeated group each repetition must choose the *same* number.
+// In a negated group, negating the whole range changes the set of matches.
+priv fn brace_needs_expansion(glob: str) -> bool {
+    let bytes: [u8] = glob
+    let stack: Vec<bool> = []
+    let after_class = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == '/' { stack.clear(); after_class = false; continue }
+        if b == '[' { after_class = true }
+        if b == '\\' { i += 1; continue }
+        if b == 1 && (after_class || stack.contains(true)) { return true }
+        if b == ')' && !stack.is_empty() { let assert .Ok(_) = try stack.pop() }
+        if (b == '@' || b == '?' || b == '*' || b == '+' || b == '!') && i < bytes.len() && bytes[i] == '(' {
+            stack.push(b != '@' && b != '?')
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn brace_expand_pass(pattern: str, compact: bool) -> Option<Vec<str>> {
+    // Pair from the inside out. Unmatched braces remain literal.
+    let state = BraceExpansion { compact }
+    let opens: Vec<u64> = []
+    let bytes: [u8] = pattern
+    let literal_group: Option<u64> = .None
+    let comma_after = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        if escaped { escaped = false; continue }
+        if bytes[i] == '\\' { escaped = true; continue }
+        if bytes[i] == '{' { opens.push(i) }
+        if bytes[i] == ',' && opens.is_empty() { comma_after = true }
+        if bytes[i] != '}' { continue }
+        if (try opens.pop()) is .Ok(start) {
+            state.closing.insert(start, i)
+            // Bash treats the first close in "{a},b}" as literal text.
+            if opens.is_empty() {
+                let body = pattern[start + 1..i].clone()
+                literal_group = .None
+                if !body.contains(",") && !body.contains("..") && (start == 0 || bytes[start - 1] != '$') {
+                    literal_group = .Some(start)
+                }
+                comma_after = false
+            }
+        } else if comma_after && literal_group is .Some(open) {
+            state.closing.insert(open, i)
+            literal_group = .None
+        }
+    }
+    let .Some(values) = brace_parts(mut state, pattern, 0, pattern.len(), 0) else { return .None }
+    .Some([value.clone() for value in values if !state.drop_empty || !value.is_empty()])
+}
+
+// Each comma finishes one alternative. Each nested group multiplies all
+// prefixes in the current alternative by the group's choices.
+priv fn brace_parts(mut state: BraceExpansion, pattern: str, start: u64, end: u64, depth: u64) -> Option<Vec<str>> {
+    if depth > 64 { return .None }
+    let bytes: [u8] = pattern
+    let out: Vec<str> = []
+    let prefixes: Vec<str> = [""]
+    let literal = start
+    let i = start
+    let comma = false
+    let dots = false
+    while i <= end {
+        if i == end || (depth > 0 && bytes[i] == ',') {
+            for prefix in prefixes {
+                if out.len() >= LINK_BRACE_LIMIT { return .None }
+                let value = "$prefix${pattern[literal..i]}"
+                if value.len() > state.remaining { return .None }
+                state.remaining -= value.len()
+                out.push(move value)
+            }
+            if i == end { break }
+            if depth == 1 && start == 1 { state.drop_empty = true }
+            comma = true
+            prefixes = [""]
+            i += 1
+            literal = i
+            continue
+        }
+        if bytes[i] == '\\' && i + 1 < end {
+            let next = bytes[i + 1]
+            if next == '{' || next == '}' || next == ',' || next == '.' {
+                let size = (i - literal + 1) * prefixes.len()
+                if size > state.remaining { return .None }
+                state.remaining -= size
+                for j in 0..prefixes.len() {
+                    prefixes[j].push(pattern[literal..i])
+                    prefixes[j].push(pattern[i + 1..i + 2])
+                }
+                literal = i + 2
+            }
+            i += 2
+            continue
+        }
+        if bytes[i] == '.' && i + 2 < end && bytes[i + 1] == '.' { dots = true }
+        if bytes[i] != '{' { i += 1; continue }
+        let .Some(close) = state.closing.remove(i) else { i += 1; continue }
+        if i > start && bytes[i - 1] == '$' { i = close + 1; continue }
+        let .Some(parts) = brace_parts(mut state, pattern, i + 1, close, depth + 1) else { return .None }
+        if prefixes.len() * parts.len() > LINK_BRACE_LIMIT { return .None }
+        let product: Vec<str> = []
+        for prefix in prefixes {
+            for part in parts {
+                let size = std.num.max(1, prefix.len() + (i - literal) + part.len())
+                if size > state.remaining { return .None }
+                state.remaining -= size
+                product.push("$prefix${pattern[literal..i]}$part")
+            }
+        }
+        prefixes = move product
+        i = close + 1
+        literal = i
+    }
+    if depth == 0 || comma { return .Some(move out) }
+    let .Some(range) = brace_range(pattern[start..end], state.compact) else { return .None }
+    if !range.is_empty() { return .Some(move range) }
+    // An invalid top-level range such as {{1..2}..3} stays literal.
+    if dots && !pattern[start..end].contains(",") { return .Some([pattern[start - 1..end + 1].clone()]) }
+    // A group with neither a list nor a range keeps its own braces.
+    .Some(["{$value}" for value in out])
+}
+
+priv fn brace_integer(text: str) -> Option<i64> {
+    let sign: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if sign == text.len() { return .None }
+    let raw: [u8] = text
+    for i in sign..raw.len() { if raw[i] < '0' || raw[i] > '9' { return .None } }
+    let parsed: Option<u64> = try std.num.parse_u64_radix(text[sign..], 10)
+    let .Some(n) = parsed else { return .None }
+    // Keep increments and differences within i64 even for extreme endpoints.
+    if n > 9_007_199_254_740_991 { return .None }
+    .Some(if text.starts_with("-") { -n.to_i64() } else { n.to_i64() })
+}
+
+priv fn brace_padded(text: str) -> bool {
+    (text.starts_with("0") && text.len() > 1) || (text.starts_with("-0") && text.len() > 2)
+}
+
+priv fn brace_range(body: str, compact: bool) -> Option<Vec<str>> {
+    let fields = body.split("..")
+    if fields.len() != 2 && fields.len() != 3 { return .Some([]) }
+    let a: [u8] = fields[0]
+    let b: [u8] = fields[1]
+    let alpha = a.len() == 1 && b.len() == 1 && std.text.is_ascii_alpha(a[0]) && std.text.is_ascii_alpha(b[0])
+    let .Some(n) = if alpha { Option<i64>.Some(a[0].to_i64()) } else { brace_integer(fields[0]) } else { return .Some([]) }
+    let .Some(last) = if alpha { Option<i64>.Some(b[0].to_i64()) } else { brace_integer(fields[1]) } else { return .Some([]) }
+    let step: i64 = 1
+    if fields.len() == 3 {
+        let .Some(delta) = brace_integer(fields[2]) else { return .Some([]) }
+        if delta != 0 { step = if delta < 0 { -delta } else { delta } }
+    }
+    let distance = if n > last { n - last } else { last - n }
+    if compact && fields.len() == 2 && !alpha && distance >= 99 && !body.contains("+") {
+        return .Some(["\u{1}$body\u{2}"])
+    }
+    if distance / step >= LINK_BRACE_LIMIT.to_i64() { return .None }
+    let pad = brace_padded(fields[0]) || brace_padded(fields[1])
+    let width = std.num.max(a.len(), b.len())
+    if pad && (distance / step + 1).to_u64() * width > 8_388_608 { return .None }
+    if n > last { step = -step }
+    let out: Vec<str> = []
+    while (step > 0 && n <= last) || (step < 0 && n >= last) {
+        let item = ""
+        if alpha {
+            if n != 92 { std.text.push_scalar(mut item, n.to_u32()) }
+        } else {
+            let digits: u64 = if n < 0 { 1 } else { 0 }
+            if n < 0 { item.push("-") }
+            let number = "$n"
+            if pad && number.len() < width {
+                for _ in number.len()..width { item.push("0") }
+            }
+            item.push(number[digits..])
+        }
+        out.push(move item)
+        n += step
+    }
+    .Some(move out)
+}
+
+// Return every possible end, since the following token may start with a digit.
+priv fn link_range_ends(body: str, segment: str, start: u64) -> Vec<u64> {
+    let fields = body.split("..")
+    if fields.len() != 2 || start >= segment.len() { return [] }
+    let .Some(a) = brace_integer(fields[0]) else { return [] }
+    let .Some(b) = brace_integer(fields[1]) else { return [] }
+    let pad = brace_padded(fields[0]) || brace_padded(fields[1])
+    let width = std.num.max(fields[0].len(), fields[1].len())
+    let bytes: [u8] = segment
+    let negative = bytes[start] == '-'
+    let first = if negative { start + 1 } else { start }
+    let value: i64 = 0
+    let ends: Vec<u64> = []
+    for i in first..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' { break }
+        if !pad && i > first && bytes[first] == '0' { break }
+        value = value * 10 + (bytes[i] - '0').to_i64()
+        if value > 9_007_199_254_740_991 { break }
+        if pad && i + 1 - start < width { continue }
+        let n = if negative { -value } else { value }
+        if !(negative && value == 0) && ((a <= n && n <= b) || (b <= n && n <= a)) {
+            ends.push(i + 1)
+        }
+        if pad { break }
+    }
+    ends
+}

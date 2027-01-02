@@ -13,6 +13,9 @@ pub struct SitemapLoaderOptions {
     pub discover_from_urls: Vec<str> = []
     pub include: Vec<str> = []
     pub exclude: Vec<str> = []
+    /// Regular expression sources for page URLs, as in EnqueueLinksOptions.
+    pub include_regex: Vec<str> = []
+    pub exclude_regex: Vec<str> = []
     pub max_buffer_size: u64 = 200
     pub max_failed_runs: u64 = DEFAULT_MAX_FAILED_RUNS
     pub enqueue_strategy: EnqueueStrategy = .SameHostname
@@ -45,8 +48,8 @@ priv struct SitemapEntries {
 /// (`max_buffer_size`), in-memory deduplication of emitted URLs and visited sitemaps, and
 /// restartable progress stored in a `KeyValueStore`.
 pub struct SitemapRequestLoader {
-    priv include: Vec<str>
-    priv exclude: Vec<str>
+    priv include: Option<LinkPatterns>
+    priv exclude: Option<LinkPatterns>
     priv max_buffer_size: u64
     priv max_failed_runs: u64
     priv enqueue_strategy: EnqueueStrategy
@@ -108,8 +111,8 @@ pub fn SitemapRequestLoader.new(options: SitemapLoaderOptions) -> SitemapRequest
     let max_buffer = if options.max_buffer_size == 0 { 1u64 } else { options.max_buffer_size }
     let max_failed = if options.max_failed_runs == 0 { 1u64 } else { options.max_failed_runs }
     SitemapRequestLoader {
-        include: [pattern.clone() for pattern in options.include]
-        exclude: [pattern.clone() for pattern in options.exclude]
+        include: link_patterns(options.include, options.include_regex)
+        exclude: link_patterns(options.exclude, options.exclude_regex)
         max_buffer_size: max_buffer
         max_failed_runs: max_failed
         enqueue_strategy: options.enqueue_strategy
@@ -666,7 +669,9 @@ pub fn SitemapRequestLoader.fill_buffer(mut loader: SitemapRequestLoader)
                 while active.cursor < active.pages.len() && loader.url_queue.len() < loader.max_buffer_size {
                     let loc = active.pages[active.cursor].clone()
                     active.cursor += 1
-                    if !url_matches_filters(loc, loader.include, loader.exclude) { continue }
+                    let .Some(include) = loader.include else { continue }
+                    let .Some(exclude) = loader.exclude else { continue }
+                    if !link_allowed(loc, include, exclude) { continue }
                     if loader.emitted_urls.contains_str(loc) { continue }
                     let _ = loader.emitted_urls.insert(loc.clone())
                     loader.emitted_order.push(loc.clone())

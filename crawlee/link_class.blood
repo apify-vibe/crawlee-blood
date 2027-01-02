@@ -1,0 +1,95 @@
+namespace crawlee
+
+priv struct LinkClass {
+    members: Vec<bool>
+    end: u64
+}
+
+// Serialized URLs are ASCII. Case folding applies to POSIX classes too.
+priv fn link_posix(name: str, b: u8) -> Option<bool> {
+    .Some(match name {
+        "[:alnum:]" => std.text.is_ascii_alnum(b)
+        "[:alpha:]" | "[:upper:]" | "[:lower:]" => std.text.is_ascii_alpha(b)
+        "[:ascii:]" => true
+        "[:blank:]" => b == 9 || b == 32
+        "[:cntrl:]" => b < 32 || b == 127
+        "[:digit:]" => std.text.is_ascii_digit(b)
+        "[:graph:]" => b > 32 && b < 127
+        "[:print:]" => b >= 32 && b < 127
+        "[:punct:]" => b > 32 && b < 127 && !std.text.is_ascii_alnum(b)
+        "[:space:]" => (b >= 9 && b <= 13) || b == 32
+        "[:word:]" => std.text.is_ascii_alnum(b) || b == '_'
+        "[:xdigit:]" => std.text.is_ascii_hexdigit(b)
+        _ => return .None
+    })
+}
+
+priv fn link_class(pattern: str, start: u64) -> Option<LinkClass> {
+    let bytes: [u8] = pattern
+    let i = start + 1
+    let negate = i < bytes.len() && (bytes[i] == '!' || bytes[i] == '^')
+    if negate { i += 1 }
+    let first = i
+    let members = Vec.filled<bool>(128, false)
+    let regular = false
+    // Minimatch combines graph and print as the complement of a separate set.
+    let printable: u8 = 0
+    let pending: Option<u8> = .None
+    let invalid = false
+    while i < bytes.len() {
+        if i > first && bytes[i] == ']' {
+            for j in 65..91 {
+                let folded = members[j] || members[j + 32]
+                members[j] = folded
+                members[j + 32] = folded
+            }
+            for j in 0..128 {
+                let hit = (regular || printable == 0) && members[j] != negate
+                let visible = printable != 0 && ((j >= printable.to_u64() && j < 127) != negate)
+                members[j] = !invalid && (hit || visible)
+            }
+            return .Some(LinkClass { members, end: i + 1 })
+        }
+        if pattern[i..].starts_with("[:") {
+            let end = std.bytes.find_byte(bytes, i, std.num.min(bytes.len(), i + 10), ']')
+            if end < bytes.len() && bytes[end] == ']' {
+                let name = pattern[i..end + 1]
+                if link_posix(name, 0) is .Some(_) {
+                    if pending is .Some(_) { invalid = true }
+                    if name == "[:graph:]" { printable = 33 }
+                    else if name == "[:print:]" { printable = std.num.max(printable, 32) }
+                    else {
+                        regular = true
+                        for j in 0..128 {
+                            if link_posix(name, j.to_u8()) == .Some(true) { members[j] = true }
+                        }
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if bytes[i] == '\\' {
+            i += 1
+            if i == bytes.len() { return .None }
+        }
+        let b = bytes[i]
+        i += 1
+        while i < bytes.len() && bytes[i] >= 128 && bytes[i] < 192 { i += 1 }
+        if pending is .Some(lo) {
+            // A reversed range contributes no characters to the class.
+            if lo <= b {
+                regular = true
+                for j in lo.to_u64()..std.num.min(b.to_u64() + 1, 128) { members[j] = true }
+            }
+            pending = .None
+        } else if i + 1 < bytes.len() && bytes[i] == '-' && bytes[i + 1] != ']' {
+            pending = .Some(b)
+            i += 1
+        } else {
+            regular = true
+            if b < 128 { members[b.to_u64()] = true }
+        }
+    }
+    .None
+}

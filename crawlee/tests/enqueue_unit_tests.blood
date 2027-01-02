@@ -176,7 +176,7 @@ test "enqueue_links_with applies include and exclude glob filters with exclude p
     let inc_exc = el_ctx(url, url, html)
     assert inc_exc.enqueue_links_with(EnqueueLinksOptions {
         include: ["https://shop.example/products/*", "https://shop.example/blog/*"]
-        exclude: ["*/reviews", "*/coffee"]
+        exclude: ["**/reviews", "**/coffee"]
     }) == 2
     assert el_unit_drain_urls(inc_exc.crawl) == [
         "https://shop.example/products/tea",
@@ -185,7 +185,7 @@ test "enqueue_links_with applies include and exclude glob filters with exclude p
 
     let only_exc = el_ctx(url, url, html)
     assert only_exc.enqueue_links_with(EnqueueLinksOptions {
-        exclude: ["*/admin/*", "*/reviews"]
+        exclude: ["**/admin/*", "**/reviews"]
     }) == 3
     assert el_unit_drain_urls(only_exc.crawl) == [
         "https://shop.example/products/tea",
@@ -195,8 +195,41 @@ test "enqueue_links_with applies include and exclude glob filters with exclude p
 
     let none_match = el_ctx(url, url, html)
     assert none_match.enqueue_links_with(EnqueueLinksOptions {
-        include: ["*/does-not-exist/*"]
+        include: ["**/does-not-exist/*"]
     }) == 0
+}
+
+test "enqueue_links_with combines globs and expressions after URL resolution within strategy" {
+    let url = "https://shop.example/store/"
+    let html = r#"
+        <a href="Tea">shallow glob</a>
+        <a href="deals/coffee">deep regexp</a>
+        <a href="deals/tea">too deep</a>
+        <a href="deals/COFFEE">case sensitive</a>
+        <a href="skip">exclude regexp beats glob</a>
+        <a href="old/coffee">exclude glob beats regexp</a>
+        <a href="https://other.example/store/tea">wrong host</a>
+        <a href=".private">hidden</a>
+    "#
+    let context = el_ctx(url, url, html)
+    assert context.enqueue_links_with(EnqueueLinksOptions {
+        include: ["  **/STORE/*  "]
+        include_regex: ["/coffee$"]
+        exclude: ["**/old/**"]
+        exclude_regex: ["(?i)/SKIP$"]
+    }) == 2
+    assert el_unit_drain_urls(context.crawl) == [
+        "https://shop.example/store/Tea",
+        "https://shop.example/store/deals/coffee",
+    ]
+}
+
+test "enqueue_links_with ignores blank globs and refuses malformed filters before queueing" {
+    let url = "https://example.test/"
+    let context = el_ctx(url, url, r#"<a href="/abc">abc</a>"#)
+    assert context.enqueue_links_with(EnqueueLinksOptions { exclude_regex: ["("] }) == 0
+    assert context.enqueue_links_with(EnqueueLinksOptions { include: ["**"], include_regex: ["["] }) == 0
+    assert context.enqueue_links_with(EnqueueLinksOptions { include: ["", "  "] }) == 1
 }
 
 // --- Limit with duplicates and already-known keys ---

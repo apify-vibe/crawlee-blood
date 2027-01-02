@@ -126,8 +126,10 @@ with `EnqueueLinksOptions`:
 let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
     strategy: .SameDomain
     selector: "nav a[href]"
-    include: ["https://shop.example/products/*"]
-    exclude: ["*/reviews"]
+    include: ["https://shop.example/products/**"]
+    include_regex: [r#"(?i)/sale/\d+$"#]
+    exclude: ["**/reviews"]
+    exclude_regex: [r#"[?&]preview=1(&|$)"#]
     limit: .Some(20)
     label: .Some("PRODUCT")
     user_data: .Some(std.json.Value.parse(r#"{"source":"nav"}"#)?)
@@ -144,8 +146,23 @@ let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
   (respecting the first `<base href>` element). `strategy` always compares
   against `context.request_url` (before redirects). An invalid CSS `selector`
   returns `0`.
-- `include` and `exclude` match whole resolved URLs with `*` globs; `exclude`
-  wins when both match. `transform` (`fn(Request) -> Option<Request>`) runs
+- A link must pass `strategy` and match at least one inclusion if you gave
+  any. Either kind of exclusion wins over both kinds of inclusion.
+- `include` and `exclude` match whole resolved URLs with case-insensitive
+  minimatch globs. Use `*` or `?` within a segment and `**` to cross slashes.
+  For example, change an old `*/reviews` filter to `**/reviews`. Wildcards
+  skip leading dots. You can use classes like `[a-z]`, braces like `{red,blue}`
+  or `{1..5}`, extglobs like `@(tea|coffee)`, and a leading `!` to negate a
+  glob. The crawler trims globs and ignores blank ones.
+- `include_regex` and `exclude_regex` search the resolved URL with regular
+  expressions. Give the source without delimiters. Use `^` and `$` to anchor
+  the match and a leading `(?i)` to ignore case. BLOOD's bounded PCRE engine
+  supports lookaround and backreferences. Its lookbehind and backtracking
+  limits apply. BLOOD rejects unknown letter escapes such as `\a`, some
+  lookbehinds such as `(?<=a+)b`, and references to missing or potentially
+  unset groups. A pattern that fails to compile makes the call return `0`.
+  If a matcher exhausts its work budget, the crawler skips that URL.
+- `transform` (`fn(Request) -> Option<Request>`) runs
   after `label` and `user_data` are applied and can modify or drop (`.None`)
   each candidate before deduplication. A transform that rewrites `request.url`
   owns updating `unique_key` and any host or filter checks for the new URL.
@@ -1398,8 +1415,10 @@ for err in loader.errors() {
   (reopening a previously pruned sitemap if a shallower path discovers it
   later) without repeating visited sitemaps (including cycles), deduplicates
   page URLs across sitemaps, buffers up to `max_buffer_size` pages at a time,
-  filters with `EnqueueStrategy` and `*` glob `include`/`exclude` patterns,
+  filters page URLs with `EnqueueStrategy` and the same `include`, `exclude`,
+  `include_regex`, and `exclude_regex` options as `enqueue_links_with`,
   and feeds `HttpCrawler` via `fetch_next`/`mark_handled` or `enqueue_into`.
+  If a pattern fails to compile, the loader skips all discovered page URLs.
 - Permanent failures (HTTP 404/410/non-retryable 4xx, non-retryable transport
   errors, malformed XML, corrupt/over-limit gzip, unsupported content-type,
   all-filtered-out sitemaps) keep any partial `items_read`, record structured

@@ -1,0 +1,66 @@
+namespace crawlee
+
+test "link regex searches URLs and honors case, escapes and anchors" {
+    let url = "https://shop.example/TEA?id=23"
+    let .Some(sensitive) = link_compile_regex("/tea") else { fail std.NotFound {} }
+    assert !sensitive.is_match(url)
+    let .Some(insensitive) = link_compile_regex(r#"(?i)\/tea\?id=\d{2}$"#) else { fail std.NotFound {} }
+    assert insensitive.is_match(url)
+    assert !insensitive.is_match("https://shop.example/TEA?id=231")
+    let .Some(absolute) = link_compile_regex(r#"^https://shop\.example/\u0054\x45A\b"#) else { fail std.NotFound {} }
+    assert absolute.is_match(url)
+    assert !absolute.is_match("https://shop.example/TEAS")
+}
+
+test "link regex accepts lookaround and repeated captures" {
+    let .Some(pair) = link_compile_regex(r#"(?<=/)(\w+)/\1(?!/)"#) else { fail std.NotFound {} }
+    assert pair.is_match("https://shop.example/foo/foo")
+    assert !pair.is_match("https://shop.example/foo/bar")
+    assert !pair.is_match("https://shop.example/foo/foo/sale")
+    let .Some(named) = link_compile_regex(r#"(?i)/(?<word>[a-z]+)/\k<word>$"#) else { fail std.NotFound {} }
+    assert named.is_match("https://shop.example/Tea/TEA")
+    let .Some(optional) = link_compile_regex(r#"^/(tea|coffee)?-\1$"#) else { fail std.NotFound {} }
+    assert optional.is_match("/-")
+    assert optional.is_match("/tea-tea")
+    assert !optional.is_match("/coffee-tea")
+}
+
+test "link regex handles JS empty classes and flags" {
+    let .Some(none) = link_compile_regex("[]") else { fail std.NotFound {} }
+    assert !none.is_match("https://example.test/]")
+    let .Some(any) = link_compile_regex("a[^]b") else { fail std.NotFound {} }
+    assert any.is_match("a/b")
+    let .Some(dot) = link_compile_regex("a.b") else { fail std.NotFound {} }
+    assert !dot.is_match("a\rb")
+    let .Some(flags) = link_compile_regex("(?ims)^a.b") else { fail std.NotFound {} }
+    assert flags.is_match("a\nA\nB")
+}
+
+test "link regex rejects broken sources and unsupported groups" {
+    for bad in ["(", "[", "\\", "(?x)ab", "(?>abc)", "\\K", "\\1", "a++", "(a)?*", "a{2}+", "a*?+", "\\u{61}"] {
+        assert link_compile_regex(bad) is .None
+    }
+}
+
+test "link regex treats incomplete brace repeats as literal JS text" {
+    let .Some(literal) = link_compile_regex("^a{,2}$") else { fail std.NotFound {} }
+    assert literal.is_match("a{,2}")
+    assert !literal.is_match("aa")
+    let .Some(repeats) = link_compile_regex("^a{2}b{1,}c{0,2}?$") else { fail std.NotFound {} }
+    assert repeats.is_match("aabbcc")
+    assert !repeats.is_match("aabccc")
+}
+
+test "link regex refuses references to potentially unset groups" {
+    for bad in [
+        r#"(a)*\1"#, r#"(b)|a\1"#, r#"\k<n>(?<n>a)"#, r#"(?=(a))*\1"#,
+        r#"(?:(a)|b)\1"#, r#"(?!(a))\1"#, r#"((a))?\2"#, r#"(a){0,2}\1"#,
+    ] {
+        assert link_compile_regex(bad) is .None
+    }
+    let .Some(bound) = link_compile_regex(r#"^(?=(a))(?:a|b)\1$"#) else { fail std.NotFound {} }
+    assert bound.is_match("aa")
+    let .Some(named) = link_compile_regex(r#"^(?<n>a)?-\k<n>$"#) else { fail std.NotFound {} }
+    assert named.is_match("-")
+    assert named.is_match("a-a")
+}

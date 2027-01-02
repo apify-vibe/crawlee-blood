@@ -1,0 +1,278 @@
+/// Link globs follow minimatch's nocase mode. Split the URL into path
+/// portions first so neither a class nor a negated extglob can swallow '/'.
+namespace crawlee
+
+priv struct LinkGlob {
+    negate: bool = false
+    rows: Vec<Vec<LinkSegment>> = []
+}
+
+priv struct LinkSegment {
+    raw: str
+    tokens: Vec<LinkToken> = []
+}
+
+priv enum LinkToken {
+    Literal(u8)
+    Star
+    Any
+    Class(Vec<bool>)
+    Range(str)
+    Group { kind: u8, boundaries: Vec<u64> }
+}
+
+priv fn link_split(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '/')
+        parts.push(text[at..end].clone())
+        if end == bytes.len() { return parts }
+        at = end + 1
+        while at < bytes.len() && bytes[at] == '/' { at += 1 }
+    }
+    parts.push("")
+    parts
+}
+
+priv fn link_glob(pattern: str) -> Option<LinkGlob> {
+    if pattern.starts_with("#") { return .Some(LinkGlob {}) }
+    let bytes: [u8] = pattern
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == '!' { start += 1 }
+    let glob = LinkGlob { negate: start % 2 == 1 }
+    let .Some(expanded) = link_expand_braces(pattern[start..].clone()) else { return .None }
+    for alternative in expanded {
+        let row: Vec<LinkSegment> = []
+        for part in link_split(alternative) {
+            let raw = match part {
+                "\\." => "."
+                "\\.\\." | ".\\." | "\\.." => ".."
+                _ => part.clone()
+            }
+            if !row.is_empty() {
+                let prev = row[row.len() - 1].raw
+                if raw == "**" && prev == "**" { continue }
+                if raw == ".." && !prev.is_empty() && prev != ".." && prev != "." && prev != "**" {
+                    let assert .Ok(_) = try row.pop()
+                    continue
+                }
+            }
+            let .Some(tokens) = link_tokens(raw) else { return .None }
+            row.push(LinkSegment { raw: move raw, tokens: move tokens })
+        }
+        glob.rows.push(move row)
+    }
+    .Some(move glob)
+}
+
+/// An open extglob and its bars stay literal until a ')' closes it. Each
+/// boundary is a token index, so nested alternatives need no reparsing.
+priv struct LinkOpen {
+    kind: u8
+    boundaries: Vec<u64>
+}
+
+priv fn link_tokens(part: str) -> Option<Vec<LinkToken>> {
+    let tokens: Vec<LinkToken> = []
+    let stack: Vec<LinkOpen> = []
+    let bytes: [u8] = part
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == '\\' && i < bytes.len() {
+            tokens.push(.Literal(bytes[i]))
+            i += 1
+            continue
+        }
+        if b == 1 {
+            let end = std.bytes.find_byte(bytes, i, bytes.len(), 2)
+            if end == bytes.len() { return .None }
+            tokens.push(.Range(part[i..end].clone()))
+            i = end + 1
+            continue
+        }
+        if b == '[' && link_class(part, i - 1) is .Some(cls) {
+            tokens.push(.Class(cls.members.clone()))
+            i = cls.end
+            continue
+        }
+        if (b == '@' || b == '?' || b == '+' || b == '*' || b == '!') && i < bytes.len() && bytes[i] == '('
+            && !(part.len() == 3 && part.ends_with("()") && b != '!') {
+            if stack.len() >= 64 { return .None }
+            stack.push(LinkOpen { kind: b, boundaries: [tokens.len() + 1] })
+            tokens.push(.Literal(b))
+            tokens.push(.Literal('('))
+            i += 1
+            continue
+        }
+        if b == '|' && !stack.is_empty() {
+            let last = stack.len() - 1
+            stack[last].boundaries.push(tokens.len())
+        }
+        if b == ')' && (try stack.pop()) is .Ok(group) {
+            let at = group.boundaries[0] - 1
+            group.boundaries.push(tokens.len())
+            tokens[at] = .Group { kind: group.kind, boundaries: move group.boundaries }
+        }
+        if b == '*' { tokens.push(.Star) }
+        else if b == '?' { tokens.push(.Any) }
+        else { tokens.push(.Literal(b)) }
+    }
+    .Some(move tokens)
+}
+
+/// Charge nested alternatives and each run of offsets, including the
+/// complement of a negated group. A hostile URL can make these sets large.
+@derive(Copy)
+priv struct LinkBudget {
+    left: u64 = 2_000_000
+}
+
+priv fn LinkBudget.spend(mut budget: LinkBudget, amount: u64) -> bool {
+    if amount >= budget.left { budget.left = 0; return false }
+    budget.left -= amount
+    true
+}
+
+/// A ** can absorb zero or more consecutive non-dot portions. On a
+/// mismatch only the most recent ** needs to be extended.
+priv fn link_row_matches(mut budget: LinkBudget, row: Vec<LinkSegment>, parts: Vec<str>) -> bool {
+    let file: u64 = 0
+    let pattern: u64 = 0
+    let resume: u64 = 0
+    let retry: u64 = 0
+    while file < parts.len() {
+        if !budget.spend(1) { return false }
+        if pattern == row.len() && file + 1 == parts.len() && parts[file].is_empty() { return true }
+        if pattern < row.len() && row[pattern].raw == "**" {
+            pattern += 1
+            resume = pattern
+            retry = file
+            continue
+        }
+        if pattern < row.len() && link_segment_matches(mut budget, row[pattern], parts[file]) {
+            pattern += 1
+            file += 1
+            continue
+        }
+        if resume == 0 || parts[retry].starts_with(".") { return false }
+        retry += 1
+        file = retry
+        pattern = resume
+    }
+    pattern == row.len()
+}
+
+priv fn link_segment_matches(mut budget: LinkBudget, segment: LinkSegment, text: str) -> bool {
+    if text.is_empty() || text == "." || text == ".." { return segment.raw == text }
+    let ends = link_sequence(mut budget, segment.tokens, 0, segment.tokens.len(), text, [0])
+    ends.contains(text.len())
+}
+
+priv fn link_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b + 32 }
+    b
+}
+
+/// Carry the reachable offsets through each token. A star takes the
+/// union of all suffixes, so the earliest eligible start is enough.
+priv fn link_sequence(mut budget: LinkBudget, tokens: Vec<LinkToken>, start: u64, end: u64, text: str, move offsets: Vec<u64>) -> Vec<u64> {
+    let bytes: [u8] = text
+    let dot = text.starts_with(".")
+    let at = start
+    while at < end && !offsets.is_empty() {
+        if !budget.spend(offsets.len()) { return [] }
+        let next: Vec<u64> = []
+        match tokens[at] {
+            .Group { kind, boundaries } => {
+                next = link_group(mut budget, tokens, kind, boundaries, text, offsets)
+                at = boundaries[boundaries.len() - 1]
+            }
+            .Star => {
+                let first = bytes.len() + 1
+                for pos in offsets {
+                    if pos < first && !(dot && pos == 0) { first = pos }
+                }
+                if !budget.spend(bytes.len() + 1 - first) { return [] }
+                for pos in first..bytes.len() + 1 { next.push(pos) }
+            }
+            .Range(body) => {
+                let seen: Set<u64> = Set.new()
+                for pos in offsets {
+                    for stop in link_range_ends(body, text, pos) {
+                        if seen.insert(stop) { next.push(stop) }
+                    }
+                }
+            }
+            .Literal(b) => {
+                for pos in offsets {
+                    if pos < bytes.len() && link_fold(bytes[pos]) == link_fold(b) { next.push(pos + 1) }
+                }
+            }
+            .Any => {
+                for pos in offsets {
+                    if pos < bytes.len() && !(pos == 0 && dot) { next.push(pos + 1) }
+                }
+            }
+            .Class(members) => {
+                for pos in offsets {
+                    if pos >= bytes.len() || (pos == 0 && dot) { continue }
+                    let b = bytes[pos].to_u64()
+                    if b < members.len() && members[b] { next.push(pos + 1) }
+                }
+            }
+        }
+        offsets = move next
+        at += 1
+    }
+    offsets
+}
+
+/// Negate the set of possible endpoints for each start separately.
+/// Repetitions visit each newly reachable position once, even when
+/// an alternative matches the empty string.
+priv fn link_group(mut budget: LinkBudget, tokens: Vec<LinkToken>, kind: u8, bounds: Vec<u64>, text: str, offsets: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    if kind == '!' {
+        for pos in offsets {
+            let forbidden: Set<u64> = Set.new()
+            for i in 1..bounds.len() {
+                if !budget.spend(1) { return [] }
+                for stop in link_sequence(mut budget, tokens, bounds[i - 1] + 1, bounds[i], text, [pos]) {
+                    let _ = forbidden.insert(stop)
+                }
+            }
+            let last = if pos == 0 && text.starts_with(".") { 0 } else { text.len() }
+            if !budget.spend(last + 1 - pos) { return [] }
+            for stop in pos..last + 1 {
+                if !forbidden.contains(stop) && seen.insert(stop) { out.push(stop) }
+            }
+        }
+        return out
+    }
+    if kind == '?' || kind == '*' {
+        for pos in offsets {
+            let _ = seen.insert(pos)
+            out.push(pos)
+        }
+    }
+    let pending = offsets.clone()
+    while !pending.is_empty() {
+        let more: Vec<u64> = []
+        for i in 1..bounds.len() {
+            if !budget.spend(1) { return [] }
+            for stop in link_sequence(mut budget, tokens, bounds[i - 1] + 1, bounds[i], text, pending.clone()) {
+                if seen.insert(stop) {
+                    out.push(stop)
+                    if kind == '*' || kind == '+' { more.push(stop) }
+                }
+            }
+        }
+        pending = move more
+    }
+    out
+}

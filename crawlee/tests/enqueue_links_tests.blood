@@ -357,18 +357,18 @@ priv fn el_fail_then_succeed_forefront(request: crawlee.Request, mut context: cr
         if request.retry_count == 0 {
             // Enqueue /front-child at front and /reg-child at back, then fail so BOTH roll back!
             assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
-                include: ["*/front-child"]
+                include: ["**/front-child"]
                 forefront: true
             }) == 1
             assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
-                include: ["*/reg-child"]
+                include_regex: ["/reg-child$"]
                 forefront: false
             }) == 1
             return .Err(.HandlerFailed { message: "transient" })
         }
         // On retry, only enqueue /front-child (forefront); /reg-child must NOT have leaked!
         assert context.enqueue_links_with(crawlee.EnqueueLinksOptions {
-            include: ["*/front-child"]
+            include: ["**/front-child"]
             forefront: true
         }) == 1
     }

@@ -1,0 +1,46 @@
+namespace crawlee
+
+// Expected results from minimatch 11.0.33 with nocase, as used in Crawlee JS 4.0.2.
+priv fn link_glob_check(pattern: str, yes: Vec<str>, no: Vec<str>) fails { std.NotFound } {
+    let .Some(filter) = link_patterns([pattern.clone()], []) else { fail std.NotFound {} }
+    for url in yes { assert link_allowed(url, filter, LinkPatterns {}) }
+    for url in no { assert !link_allowed(url, filter, LinkPatterns {}) }
+}
+
+test "link globs match whole URLs, ignore case and respect slash boundaries" {
+    link_glob_check("https://H/a/*", ["https://h/A/b", "https://h/a//b/"],
+        ["https://h/a/", "https://h/a/b/c", "http://h/a/b", "https://h/a/.b"])?
+    link_glob_check("**/a/**/b", ["https://h/a/b", "https://h/a/c/d/B"],
+        ["https://h/a/.hidden/b", "https://h/a/b?c"])?
+    link_glob_check("**/a/**", ["https://h/a/", "https://h/a/b"], ["https://h/a", "https://h/a/.x"])?
+    link_glob_check("https://h/a/../b", ["https://h/b"], ["https://h/a/b"])?
+    link_glob_check("*/b", [], ["https://h/b"])?
+    link_glob_check("**/.well-known/*", ["https://h/.well-known/x"], ["https://h/.well-known/.x"])?
+}
+
+test "link globs combine negation, escapes, classes, ranges and braces" {
+    link_glob_check("!**/{draft,archive}/**", ["https://h/a"], ["https://h/draft/b", "https://h/ARCHIVE/c"])?
+    link_glob_check("!!**/a", ["https://h/a"], ["https://h/b"])?
+    link_glob_check("#**", [], ["https://h/a"])?
+    link_glob_check(r"**/a\?id=[[:digit:]][!a-c]?", ["https://h/a?id=2dd"],
+        ["https://h/a?id=4Bx", "https://h/axid=2dd"])?
+    link_glob_check("**/a{1..1000000}/b{0001..9999}", ["https://h/a999999/b0002"],
+        ["https://h/a02/b0002", "https://h/a999999/b2"])?
+}
+
+test "link globs match nested extglobs and negate each possible substring" {
+    link_glob_check("**/+(a|@(b|c))?(.js)", ["https://h/abc.js", "https://h/BB"], ["https://h/abcd"])?
+    link_glob_check("**/!(a)b*", ["https://h/abb", "https://h/b"], ["https://h/ab"])?
+    link_glob_check("**/!(*.js)", ["https://h/a.css"], ["https://h/a.js", "https://h/.hidden"])?
+    link_glob_check("**/*(a|b).x", ["https://h/.x", "https://h/ab.x"], ["https://h/c.x"])?
+    link_glob_check("**/[.]x", [], ["https://h/.x"])?
+    link_glob_check("**/@(.x|a)", ["https://h/.x"], ["https://h/.a"])?
+}
+
+test "link globs bound nested expansion and work on a single URL" {
+    assert link_glob("@(".repeat(65)) is .None
+    let assert .Some(glob) = link_glob("**/!(b)")
+    let budget = LinkBudget { left: 3 }
+    assert !link_row_matches(mut budget, glob.rows[0], link_split("https://h/a"))
+    assert budget.left == 0
+}

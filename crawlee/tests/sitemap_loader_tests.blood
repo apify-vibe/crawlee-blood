@@ -562,13 +562,15 @@ test "sitemap loader filters URLs and supports abort and teardown" {
         defer std.sys.Net.close_quiet(move listener)
         let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
 
-        // 1. Include and exclude glob filtering across nested sitemaps.
+        // 1. The same glob and expression filters as enqueue_links_with, across nested sitemaps.
         scope {
             let server = fork { loader_serve_filtered(listener, site)? }
             let loader = crawlee.SitemapRequestLoader.new(crawlee.SitemapLoaderOptions {
                 sitemap_urls: ["$site/index.xml"]
-                include: ["**/blog/**"]
-                exclude: ["**/draft-*"]
+                include: ["**/BLOG/@(post|draft)-[1-3]", "**/docs/*"]
+                include_regex: ["/blog/post-[45]$"]
+                exclude: ["**/DRAFT-?"]
+                exclude_regex: ["/docs/"]
                 max_buffer_size: 2
                 sitemap: crawlee.SitemapOptions { retries: 1, timeout_ms: 2000, client: LOCAL }
             })
