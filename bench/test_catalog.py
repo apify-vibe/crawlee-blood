@@ -139,16 +139,24 @@ class CatalogTests(unittest.TestCase):
         name = next(iter(catalog.CLIENTS))
         url = catalog.AMAZON + "/dp/0123456789"
         row = dict(url=url, loaded=url, title="Example", heading="Item", status=200)
-        with patch("catalog.subprocess.run") as run:
-            run.return_value.returncode = 0
-            run.return_value.stdout = (json.dumps(row) + '\n{"blocked":true}\n').encode()
+        with patch("catalog.metered") as run:
+            run.return_value = (json.dumps(row) + '\n{"blocked":true}\n').encode(), None, 1, 0.125, 3.5
             self.assertEqual(catalog.measure(name, catalog.AMAZON, ["/dp/0123456789"], 1, 5000),
                              dict(client=name, successes=1, blocked=True))
             row.update(url="http://site/a", loaded="http://site/a")
-            run.return_value.stdout = (json.dumps(row) + "\n" + json.dumps(row) + "\ninvalid\n").encode()
+            run.return_value = (json.dumps(row) + "\n" + json.dumps(row) + "\ninvalid\n").encode(), None, 1, 0.125, 3.5
             bad = catalog.measure(name, "http://site", ["/a", "/b"], 4, 0)
             self.assertEqual(bad["successes"], 1)
             self.assertEqual(len(bad["errors"]), 3)
+            self.assertEqual((bad["cpu_s"], bad["peak_rss_mib"]), (0.125, 3.5))
+
+    def test_incomplete_process_has_no_client_metrics(self):
+        for script, reason in [("raise SystemExit(7)", "exit 7"), ("import time; time.sleep(30)", "timeout")]:
+            _, failure, wall, cpu, rss = catalog.metered([sys.executable, "-c", script], timeout=1)
+            self.assertEqual(failure, reason)
+            self.assertGreater(wall, 0)
+            self.assertIsNone(cpu)
+            self.assertIsNone(rss)
 
     def test_clients_headers_pacing_and_fields(self):
         paths = [f"/{n}" for n in range(6)]
@@ -157,6 +165,8 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(name=name), recording(wait=0.1) as (origin, calls):
                 result = catalog.measure(name, origin, paths, 4, 50, expected)
                 self.assertEqual(result["errors"], [], result)
+                self.assertGreater(result["cpu_s"], 0)
+                self.assertGreater(result["peak_rss_mib"], 0)
                 self.assertEqual(Counter(c[0] for c in calls), Counter(paths))
                 self.assertTrue(all(c[2:] == (catalog.AGENT, None) for c in calls), calls)
                 self.assertTrue(all(b[1] - a[1] >= 0.035 for a, b in zip(calls, calls[1:])), calls)

@@ -132,6 +132,19 @@ class ThreadedFixtureTests(unittest.TestCase):
         self.assertLessEqual(len(threads), SERVER_WORKERS)
         self.assertFalse(any(thread.is_alive() for thread in threads))
 
+    def test_first_page_clock_resets_between_clients(self):
+        shop = Site(5)
+        with serve(shop) as origin:
+            for path in ("/p/0", "/p/1"):
+                with urlopen(origin + path, timeout=5) as response:
+                    response.read()
+                if path == "/p/0":
+                    first = shop.first_page_ns
+                    self.assertGreater(first, 0)
+                self.assertEqual(shop.first_page_ns, first)
+        shop.reset()
+        self.assertIsNone(shop.first_page_ns)
+
     def test_same_pages_and_expected_rows_at_both_limits(self):
         serial = Site(31)
         shop = Site(31, concurrency=4)

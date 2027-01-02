@@ -9,6 +9,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ SIZES = {0: (1, 10, 100, 1000, 10000), DELAY_MS: (1000,)}
 GATED_SIZES = (1000, 10000)
 # The exit status of a valid comparison that BLOOD fails.
 SLOWER = 3
-METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib")
+METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib", "total_mib", "first_page_ms")
 
 
 def fixture_sha256(pages):
@@ -42,9 +43,31 @@ def fixture_sha256(pages):
     return digest.hexdigest()
 
 
-def size_mib(path):
-    return sum(f.stat().st_size for f in Path(path).rglob("*")
-               if f.is_file() and not f.is_symlink() and f.suffix != ".pyc") / 2**20
+def size_mib(path, exclude=None):
+    root = Path(path)
+    if root.is_file():
+        return root.stat().st_size / 2**20
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+    return sum(f.stat().st_size for f in root.rglob("*")
+               if exclude not in f.parents and not f.is_symlink() and f.is_file() and f.suffix != ".pyc") / 2**20
+
+
+def client_sizes():
+    """Package or native binary alone, then the whole client including its runtime."""
+    js = size_mib("/bench/js/node_modules")
+    py = size_mib("/venv/lib/python3.13/site-packages")
+    blood = size_mib("/tmp/blood/client")
+    rust = size_mib("/bench/rust/crawl")
+    libpython = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("LDLIBRARY")
+    stdlib = size_mib(sysconfig.get_path("stdlib"), exclude=Path(sysconfig.get_path("purelib")))
+    return {
+        "CheerioCrawler": (js, js + size_mib("/usr/local/bin/node") + size_mib("/bench/js/crawl.mjs")),
+        "BeautifulSoupCrawler": (py, py + size_mib("/venv/bin/python") + size_mib(libpython)
+                                  + stdlib + size_mib("/bench/python/crawl.py")),
+        "BLOOD HttpCrawler": (blood, blood),
+        "Rust HtmlCrawler": (rust, rust),
+    }
 
 
 def invoke(*args):
@@ -85,9 +108,9 @@ def measure(command, output):
             if status:
                 raise RuntimeError(f"{command[0]} exited {status}")
         ended_utc = datetime.now(timezone.utc).isoformat()
-        wall, cpu, rss = metrics.read_text().split()
+        wall, cpu, rss, start_ns = metrics.read_text().split()
         return dict(started_utc=started_utc, ended_utc=ended_utc,
-                    wall_s=float(wall), cpu_s=float(cpu), peak_rss_mib=int(rss) / 1024)
+                    start_ns=int(start_ns), wall_s=float(wall), cpu_s=float(cpu), peak_rss_mib=int(rss) / 1024)
 
 
 def check_meter():
@@ -105,7 +128,7 @@ def check_meter():
     raise RuntimeError("meter ignored a failed client")
 
 
-def run_client(command, origin, site, install):
+def run_client(command, origin, site, sizes):
     site.reset()
     with tempfile.TemporaryFile(mode="w+t") as output:
         # The parent runs the shop and waits for the meter. Child CPU is separate.
@@ -114,7 +137,12 @@ def run_client(command, origin, site, install):
         sample["harness_cpu_s"] = time.process_time() - started
         output.seek(0)
         site.validate(origin, output)
-    return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=install,
+    # Both clocks are Linux CLOCK_MONOTONIC. Some clients buffer all output until exit.
+    start_ns = sample.pop("start_ns")
+    if site.first_page_ns is None or not 0 < site.first_page_ns - start_ns <= sample["wall_s"] * 1e9:
+        raise ValueError("first page missing or outside the measured crawl")
+    return dict(pages_per_s=len(site.pages) / sample["wall_s"], install_mib=sizes[0], total_mib=sizes[1],
+                first_page_ms=(site.first_page_ns - start_ns) / 1e6,
                 peak_requests=site.peak, **sample)
 
 
@@ -146,12 +174,7 @@ def benchmark(revision, concurrency, smoke, delayed=False):
         sizes, repeats = [31], 1
     check_meter()
     machine = metadata()
-    installs = {
-        "CheerioCrawler": size_mib("/bench/js/node_modules"),
-        "BeautifulSoupCrawler": size_mib("/venv/lib/python3.13/site-packages"),
-        "BLOOD HttpCrawler": machine["blood_binary_bytes"] / 2**20,
-        "Rust HtmlCrawler": machine["rust_binary_bytes"] / 2**20,
-    }
+    installs = client_sizes()
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
                   machine=machine, seed=SEED, concurrency=concurrency,
                   fixture="daypack-v2", threaded=True, server_workers=SERVER_WORKERS,
@@ -211,11 +234,14 @@ def markdown(report):
             if "fixture_sha256" in rows[0]:
                 print(f"  Fixture SHA-256 `{rows[0]['fixture_sha256']}`")
         print()
-    print("| Pages | Client | Pages/s | Wall s | Peak RSS MiB | CPU s | Install MiB |")
-    print("|---:|:---|---:|---:|---:|---:|---:|")
+    print("| Pages | Client | Pages/s | Wall s | Peak RSS MiB | CPU s | Install MiB | Total MiB | First page ms |")
+    print("|---:|:---|---:|---:|---:|---:|---:|---:|---:|")
     for row in report["results"]:
         cells = []
         for key in METRICS:
+            if key not in row["summary"]:  # Reports saved before total size and first page timing.
+                cells.append("n/a")
+                continue
             s = row["summary"][key]
             digits = 5 if row["pages"] < 1000 and key in ("wall_s", "cpu_s") else 2
             cells.append(f"{s['median']:.{digits}f} ({s['min']:.{digits}f}–{s['max']:.{digits}f})")
@@ -286,11 +312,39 @@ def compare(revision, reports):
     return rows
 
 
+def slower_workloads(rows):
+    return [f"{row['pages']:,} pages{' with the delay' if row['delay'] else ''}" for row in rows
+            if row["pages"] in GATED_SIZES and row["client"] == "BLOOD HttpCrawler"
+            and row["wall"][1] > row["wall"][0]]
+
+
+def final_summary(revision, reports, image_bytes):
+    """Only export complete comparisons. Recalculate each median from the five samples."""
+    rows = compare(revision, reports)
+    if image_bytes <= 0:
+        raise ValueError("expected a positive runner image size")
+    results = []
+    for report in reports:
+        for row in report["results"]:
+            runs = row["runs"]
+            if any(not all(math.isfinite(run[k]) and run[k] > 0 for k in METRICS)
+                   or run["first_page_ms"] > 1000 * run["wall_s"] or run["total_mib"] < run["install_mib"]
+                   for run in runs):
+                raise ValueError("invalid client metrics")
+            medians = {k: v["median"] for k, v in summarize(runs).items()}
+            results.append(dict(client=row["client"], pages=row["pages"], concurrency=report["concurrency"],
+                                response_delay_ms=report["response_delay_ms"], fixture_sha256=row["fixture_sha256"],
+                                **medians))
+    # BLOOD builds a different binary at each limit. Its sizes are already in the rows.
+    machine = reports[0]["machine"].copy()
+    del machine["blood_binary_bytes"]
+    return dict(revision=revision, fixture=reports[0]["fixture"], repetitions=REPEATS, machine=machine,
+                runner_image_bytes=image_bytes, blood_timing_passed=not slower_workloads(rows), medians=results)
+
+
 def compare_markdown(revision, rows):
     """Report all sizes. Only the two large sizes can fail the BLOOD timing check."""
-    slower = [f"{row['pages']:,} pages{' with the delay' if row['delay'] else ''}" for row in rows
-              if row["pages"] in GATED_SIZES and row["client"] == "BLOOD HttpCrawler"
-              and row["wall"][1] > row["wall"][0]]
+    slower = slower_workloads(rows)
     print(f"# One and four requests at `{revision}`\n")
     if slower:
         print(f"**FAILED. Four requests took BLOOD longer than one** on {', '.join(slower)}.\n")
@@ -312,6 +366,9 @@ def compare_markdown(revision, rows):
 if __name__ == "__main__":
     if sys.argv[1] == "--compare":
         sys.exit(compare_markdown(sys.argv[2], compare(sys.argv[2], read_reports(sys.stdin.read()))))
+    elif sys.argv[1] == "--summary":
+        print(json.dumps(final_summary(sys.argv[2], read_reports(sys.stdin.read()), int(sys.argv[3])),
+                         indent=2, allow_nan=False))
     elif sys.argv[1] == "--markdown":
         markdown(json.load(sys.stdin))
     elif "--example" in sys.argv:

@@ -13,7 +13,10 @@ distinct products. For the hosted store we also check every row against the sour
 the manifest and field digests, errors and missing counts. Compare speeds only when `correct` is true.
 
 Wall time includes starting a process, fetching, parsing, pacing and exiting. Throughput divides successful
-pages by wall time. The shared policy check and list preparation happen before timing. Each size runs once.
+pages by wall time. The same meter as the local benchmark records each client's user and system CPU time
+in seconds (`cpu_s`) and peak resident memory in MiB (`peak_rss_mib`). Both exclude the runner and store,
+and both are null if the process times out or exits unsuccessfully. Amazon reports availability only.
+The shared policy check and list preparation happen before timing. Each size runs once.
 Service load, cache warming and client startup can change the order. The clients use their own HTTP stacks.
 BLOOD uses up to four workers with a fresh context per page so it can stop issuing work on a block.
 The [local comparison](README.md) decides whether four requests beat one.

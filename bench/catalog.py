@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -132,16 +133,30 @@ def digest(values):
     return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def metered(command, timeout):
+    """Use the local benchmark's wait4 meter so the harness and store don't count toward client RSS."""
+    with tempfile.TemporaryDirectory() as work:
+        metrics = Path(work) / "metrics"
+        start = time.monotonic()
+        with subprocess.Popen([HERE.parent / "meter", metrics, *command], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=True) as child:
+            try:
+                raw, _ = child.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # The meter and the client share this process group. Stop both before moving on.
+                os.killpg(child.pid, signal.SIGKILL)
+                raw, _ = child.communicate()
+                return raw, "timeout", time.monotonic() - start, None, None
+            if child.returncode:
+                return raw, f"exit {child.returncode}", time.monotonic() - start, None, None
+        wall, cpu, rss = metrics.read_text().split()[:3]
+        return raw, None, float(wall), float(cpu), int(rss) / 1024
+
+
 def measure(name, origin, paths, limit, delay, expected=None):
     """Measure a fresh process, including its startup and all pacing. Never copy page contents into the report."""
-    start = time.monotonic()
-    try:
-        done = subprocess.run([*CLIENTS[name], origin, str(limit), str(delay), *paths],
-                              capture_output=True, timeout=60 + len(paths) * (10 + delay / 1000))
-        raw, reason = done.stdout, f"exit {done.returncode}" if done.returncode else None
-    except subprocess.TimeoutExpired as late:
-        raw, reason = late.stdout, "timeout"
-    wall = time.monotonic() - start
+    command = [*CLIENTS[name], origin, str(limit), str(delay), *paths]
+    raw, reason, wall, cpu, rss = metered(command, 60 + len(paths) * (10 + delay / 1000))
     pending = {origin + path for path in paths}
     extracted = {}
     blocked = False
@@ -176,7 +191,7 @@ def measure(name, origin, paths, limit, delay, expected=None):
     if len(set(extracted.values())) != len(extracted):
         errors.append("repeated product text")
     return dict(client=name, successes=len(extracted), blocked=blocked, errors=errors,
-                wall_s=round(wall, 6), pages_per_s=round(len(extracted) / wall, 3),
+                wall_s=round(wall, 6), cpu_s=cpu, peak_rss_mib=rss, pages_per_s=round(len(extracted) / wall, 3),
                 fields_sha256=digest(extracted))
 
 

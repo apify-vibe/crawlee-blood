@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from random import Random
 from threading import Barrier, BrokenBarrierError, Lock, Thread
-from time import sleep
+from time import monotonic_ns, sleep
 
 SEED = 1729
 FIRST_CHILDREN = {"/p/1", "/p/2", "/p/3", "/p/4"}
@@ -115,6 +115,7 @@ class Site:
         """Start a new client run against the same immutable pages."""
         with self._lock:
             self.hits = Counter()
+            self.first_page_ns = None
             self.peak = self._active = 0
             # A one-page crawl has no child requests to synchronize, even at limit four.
             overlap = self.concurrency == 4 and len(self.pages) > 1
@@ -184,6 +185,9 @@ def serve(site):
                 self.send_error(404)
                 return
             self.end_headers()
+            # Stamp before sending the body. A one-page client can exit before write() returns.
+            if self.path == "/p/0":
+                site.first_page_ns = monotonic_ns()
             self.wfile.write(body)
 
         def log_message(self, *args):

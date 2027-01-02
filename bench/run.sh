@@ -109,6 +109,9 @@ if [[ $mode == full ]]; then
     exit 0
 fi
 
+# All four clients share one runner. The BLOOD executable arrives separately for each limit.
+image_bytes=$("$engine" image inspect --format '{{.Size}}' "$image")
+[[ $image_bytes =~ ^[1-9][0-9]*$ ]] || { echo "Invalid runner image size" >&2; exit 1; }
 for delayed in "" --delayed; do
     for concurrency in 1 4; do record "-c$concurrency${delayed#-}"; done
 done
@@ -117,20 +120,26 @@ status=0
 comparison=$(printf '%s\n' "${measured[@]}" | "${run[@]}" -i "$image" --compare "$revision") || status=$?
 # 3 stands for a valid comparison that BLOOD fails. Anything else means that there is none.
 if [[ $status != 0 && $status != 3 ]]; then exit "$status"; fi
+summary=${verdict%.md}.json
+exported=$(printf '%s\n' "${measured[@]}" | "${run[@]}" -i "$image" --summary "$revision" "$image_bytes")
+require_clean ':!bench/results'
 for i in "${!reports[@]}"; do
     if ! printf '%s\n' "${measured[i]}" | cmp -s - "${reports[i]}"; then
         echo "${reports[i]} isn't what was measured, so there is no verdict." >&2
         exit 1
     fi
 done
+printf '%s\n' "$exported" > "$summary.partial"
 {
     printf '%s\n\nFrom' "$comparison"
     for report in "${reports[@]}"; do printf ' [%s](%s)' "${report##*/}" "${report##*/}"; done
     echo
+    printf '\n[Machine-readable medians](%s). Shared runner image size in bytes is %s.\n' "${summary##*/}" "$image_bytes"
 } > "$verdict.partial"
+mv "$summary.partial" "$summary"
 mv "$verdict.partial" "$verdict"
 cat "$verdict"
-echo "Saved $verdict" >&2
+echo "Saved $verdict and $summary" >&2
 if [[ $status != 0 ]]; then
     echo "FAILED: four requests took BLOOD longer than one." >&2
     exit 1

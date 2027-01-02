@@ -53,7 +53,8 @@ sources |
         cp bench/blood/catalog.blood bench/blood/catalog_policy.blood examples/
         blood build --release --offline examples.catalog_probe.main -o /tmp/catalog >&2
         blood build --release --offline examples.catalog_policy.main -o /tmp/policy >&2
-        tar -cf - "$@" -C /tmp catalog policy
+        clang -O2 -Wall -Wextra -Werror bench/blood/meter.c -o /tmp/meter
+        tar -cf - "$@" -C /tmp catalog policy meter
     ' build "${files[@]}" > "$work/bundle.tar"
 
 execute() {

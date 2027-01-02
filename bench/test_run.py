@@ -12,7 +12,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from fixture import Site, serve
-from measure import CLIENTS, REPEATS, SIZES, SLOWER, compare, compare_markdown, markdown, read_reports, summarize
+from measure import (CLIENTS, REPEATS, SIZES, SLOWER, compare, compare_markdown, final_summary,
+                     markdown, read_reports, size_mib, summarize)
 
 REVISION = "a" * 40
 BLOOD = "BLOOD HttpCrawler"
@@ -28,7 +29,8 @@ def report(delay, concurrency, blood_wall=1.0, revision=REVISION):
                      rustc="rustc 1.90.0", rust_binary_bytes=2**20),
         results=[
             dict(client=client, pages=pages, fixture_sha256=f"digest {pages}",
-                 runs=[dict(wall_s=blood_wall if client == BLOOD else 1.0, cpu_s=0.5)] * REPEATS)
+                 runs=[dict(wall_s=blood_wall if client == BLOOD else 1.0, cpu_s=0.5, pages_per_s=pages,
+                            peak_rss_mib=10, install_mib=1, total_mib=2, first_page_ms=10)] * REPEATS)
             for pages in SIZES[delay] for client in CLIENTS
         ])
 
@@ -82,6 +84,30 @@ class RustClientTests(unittest.TestCase):
 
 
 class CompareTests(unittest.TestCase):
+    def test_runtime_size_excludes_global_packages_bytecode_and_duplicate_links(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            packages = root / "site-packages"
+            packages.mkdir()
+            (packages / "package.py").write_bytes(b"global")
+            (root / "module.py").write_bytes(b"abcd")
+            (root / "module.pyc").write_bytes(b"compiled")
+            link = root / "link"
+            link.symlink_to(root / "module.py")
+            self.assertEqual(size_mib(root, exclude=packages), 4 / 2**20)
+            self.assertEqual(size_mib(link), 4 / 2**20)
+
+    def test_summary_recomputes_medians_and_rejects_bad_samples(self):
+        made = reports()
+        row = made[0]["results"][0]
+        row["summary"] = {"first_page_ms": {"median": 99}}
+        row["runs"][0] = dict(row["runs"][0], first_page_ms=800)
+        out = final_summary(REVISION, made, 1234)
+        self.assertEqual(out["medians"][0]["first_page_ms"], 10)
+        for key, value in (("first_page_ms", 1001), ("total_mib", 0.1), ("peak_rss_mib", float("nan"))):
+            with self.assertRaises(ValueError):
+                final_summary(REVISION, timed(reports(), key, value), 1234)
+
     def test_limit_four_report_expects_one_request_for_a_single_page_only(self):
         made = report(0, 4)
         made["threaded"] = True
@@ -211,8 +237,10 @@ state = Path(os.environ["STATE"])
 args = sys.argv[1:]
 if args[0] == "build":
     print("image")
-elif "--compare" in args:
-    compare = args[args.index("--compare"):]
+elif args[:2] == ["image", "inspect"]:
+    print(123456789)
+elif "--compare" in args or "--summary" in args:
+    compare = args[args.index("--compare" if "--compare" in args else "--summary"):]
     sys.exit(subprocess.run([sys.executable, "/bench/measure.py", *compare]).returncode)
 elif "--markdown" in args:
     sys.stdin.read()
@@ -267,6 +295,15 @@ class FinalRunTests(unittest.TestCase):
         self.assertEqual(len(final), 1)
         self.assertIn(f"at `{REVISION}`", final[0])
         self.assertIn("Passed.", final[0])
+        summary, = [json.loads(text) for name, text in saved.items() if name.endswith(".final.json")]
+        self.assertEqual(summary["revision"], REVISION)
+        self.assertTrue(summary["blood_timing_passed"])
+        self.assertEqual(summary["runner_image_bytes"], 123456789)
+        self.assertEqual(len(summary["medians"]), 48)
+        self.assertEqual({(r["pages"], r["response_delay_ms"], r["concurrency"], r["client"])
+                          for r in summary["medians"]},
+                         {(p, d, c, name) for d, sizes in SIZES.items() for p in sizes
+                          for c in (1, 4) for name in CLIENTS})
         for client in CLIENTS:
             self.assertEqual(final[0].count(f"| {client} |"), 6)
         self.assertFalse([name for name in saved if name.endswith(".partial")])
@@ -277,7 +314,8 @@ class FinalRunTests(unittest.TestCase):
         self.assertIn("FAILED: four requests took BLOOD longer than one.", done.stderr)
         self.assertEqual(len(calls), 4)
         self.assertEqual(len([text for name, text in saved.items() if name.endswith(".final.md") and "FAILED" in text]), 1)
-        self.assertTrue([name for name in saved if name.endswith(".json")])
+        summary, = [json.loads(text) for name, text in saved.items() if name.endswith(".final.json")]
+        self.assertFalse(summary["blood_timing_passed"])
 
     def test_a_changed_checkout_measures_nothing(self):
         done, calls, saved = self.final(reports(), changes=" M crawlee/crawler.blood\n")
@@ -295,7 +333,7 @@ class FinalRunTests(unittest.TestCase):
             done, calls, saved = self.final(reports(1.01), FAKE_AT=at)
             self.assertEqual((done.returncode, len(calls)), (1, 4))
             self.assertIn("-c4.json isn't what was measured", done.stderr)
-            self.assertFalse([name for name in saved if ".final.md" in name])
+            self.assertFalse([name for name in saved if ".final." in name])
 
     def test_a_comparison_that_is_not_possible_is_no_verdict(self):
         mixed = reports()

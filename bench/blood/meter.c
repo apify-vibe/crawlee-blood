@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     FILE *result = fopen(argv[1], "w");
     if (!result) return error("metrics");
     double wall = end.tv_sec - start.tv_sec + (end.tv_nsec - start.tv_nsec) / 1e9;
-    fprintf(result, "%.9f %.6f %ld\n", wall, seconds(usage.ru_utime) + seconds(usage.ru_stime),
-            usage.ru_maxrss);
+    fprintf(result, "%.9f %.6f %ld %lld\n", wall, seconds(usage.ru_utime) + seconds(usage.ru_stime),
+            usage.ru_maxrss, start.tv_sec * 1000000000LL + start.tv_nsec);
     return fclose(result) ? error("write metrics") : 0;
 }

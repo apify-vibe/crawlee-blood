@@ -15,6 +15,11 @@ before that, so a failed comparison can be looked at. If one of them changes
 before the comparison, there is no verdict. It refuses to start if anything in the checkout isn't
 committed, earlier results included. If the commit or a file changes while it measures, it stops.
 
+The matching `.final.json` contains the commit, machine and runtime versions, `blood_timing_passed`
+and 48 rows in `medians`. Select a row by `client`, `pages`, `concurrency` and `response_delay_ms`.
+Each row gives the fixture digest and the medians of five verified samples. The four raw reports
+keep every sample. The separate [catalog runs](CATALOG.md) have their own results and timing rules.
+
 Each part also runs by itself, without the comparison. Both request limits
 use the same threaded server and the same product pages.
 
@@ -259,6 +264,10 @@ and ranges.
 
 - Wall time includes startup, crawling, extraction, output and shutdown.
   Throughput divides the number of verified pages by that time.
+- `first_page_ms` runs from the same start as wall time until the shop starts sending the body
+  of `/p/0`, after any configured delay. The meter and the shop use the same monotonic clock.
+  This measures startup through the first response. It excludes parsing and extraction.
+  Clients buffer output differently, so the first line printed would measure different work.
 - Linux `wait4` reports the client's user plus system CPU time and peak RSS.
   The C program forks each client so the Python fixture's memory before
   exec does not inflate the peak. The harness tests this with a 32 MiB
@@ -276,7 +285,13 @@ and ranges.
 - Install size sums regular files in `node_modules` or the virtual environment's
   `site-packages`, excluding symlinks, bytecode, Node.js and Python themselves.
   For BLOOD and Rust it counts the release executable, including any linked runtime
-  code. All sizes exclude the compiler, system libraries and container images.
-  Sizes use binary MiB and stay constant across runs.
+  code. `total_mib` adds the client script and runtime for JavaScript and Python. It counts
+  the Node executable, or the Python executable, libpython and the standard library without
+  global site packages. Both measures exclude compilers, system libraries and container layers.
+  Sizes use binary MiB. BLOOD builds a separate executable at each request limit.
+- `runner_image_bytes` in the final JSON comes from the container engine's image inspect
+  `Size` field. All four clients share this runner image. It includes the fixture, JavaScript,
+  Python and Rust. The launcher streams the BLOOD executable and the meter into temporary
+  storage at run time. Use `total_mib` for client comparisons.
 - The report records architecture, kernel, CPU quota and memory limit as
   seen by the container. Host background load and filesystem caches can vary.
