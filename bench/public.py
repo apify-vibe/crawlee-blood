@@ -1,11 +1,11 @@
-"""Crawl a few pages of a real site with BLOOD, Crawlee JS and Crawlee for Python, one after the other.
+"""Crawl a few pages of a real site with BLOOD and Crawlee for JS, Python and Rust, one after the other.
 
 public.py --live REVISION    the only mode that leaves the container
 public.py --loopback ORIGIN DELAY_MS PAGES    the same on a local site, for the tests
 public.py --markdown         a report on stdin as Markdown
 
 One lookup of robots.txt decides for all clients. Then each client gets every page once, one at a time, without
-retries. None of them follows redirects, so at most 1 + 3 * PAGES requests go out. The JSON report goes to stdout. The exit status is 1 if any page is missing.
+retries. None of them follows redirects, so at most 1 + 4 * PAGES requests go out. The JSON report goes to stdout. The exit status is 1 if any page is missing.
 """
 import json
 import subprocess
@@ -26,6 +26,7 @@ CLIENTS = {
     "CheerioCrawler": ["node", HERE / "js/public.mjs"],
     "BeautifulSoupCrawler": ["/venv/bin/python", HERE / "python/public_crawl.py"],
     "BLOOD HttpCrawler": [PROBE, "crawl"],
+    "Rust HtmlCrawler": ["/bench/rust/public"],
 }
 
 
@@ -79,7 +80,8 @@ def crawl(name, origin, delay_ms, pages):
 def versions():
     package = json.loads(Path("/bench/js/node_modules/@crawlee/cheerio/package.json").read_text())
     [wheel] = Path("/venv/lib").glob("python3.*/site-packages/crawlee-*.dist-info")
-    return dict(crawlee_js=package["version"], crawlee_python=wheel.name.removeprefix("crawlee-").removesuffix(".dist-info"))
+    return dict(crawlee_js=package["version"], crawlee_python=wheel.name.removeprefix("crawlee-").removesuffix(".dist-info"),
+                crawlee_rs=Path("/bench/rust/revision").read_text().strip())
 
 
 def compare(origin, revision, delay_ms, pause_ms, pages):
@@ -120,7 +122,8 @@ def markdown(report):
         for error in row["errors"]:
             print(f"\n- {row['client']}: {json.dumps(error)}", end="")
     print(f"\n\nStarted {report['started_utc']}. robots.txt answered with status {robots['status']}. "
-          f"Crawlee JS {report['versions']['crawlee_js']}, Crawlee for Python {report['versions']['crawlee_python']}.")
+          f"Crawlee JS {report['versions']['crawlee_js']}, Crawlee for Python {report['versions']['crawlee_python']}, "
+          f"Crawlee Rust at `{report['versions']['crawlee_rs'][:12]}`.")
 
 
 def main(arguments):

@@ -1,4 +1,4 @@
-"""bench/public.py and its three clients on a local site, in the container of the live run but without a network."""
+"""bench/public.py and its four clients on a local site, in the container of the live run but without a network."""
 import contextlib
 import gzip
 import http.server
@@ -55,7 +55,7 @@ def site(robots=(200, ALLOW), robots_headers=(("Content-Type", "text/plain"),), 
     with tempfile.TemporaryDirectory() as folder, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         if tls:
             subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
-                            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE",
                             "-keyout", f"{folder}/key", "-out", f"{folder}/cert"], check=True, capture_output=True)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(f"{folder}/cert", f"{folder}/key")
@@ -164,10 +164,10 @@ class CompareTests(unittest.TestCase):
     def test_each_client_gets_each_page_once_and_politely(self):
         with site() as (origin, log):
             status, report = self.compare(origin)
-        self.assertEqual((status, [row["errors"] for row in report["results"]]), (0, [[], [], []]))
+        self.assertEqual((status, [row["errors"] for row in report["results"]]), (0, [[]] * len(public.CLIENTS)))
         self.assertEqual([row["client"] for row in report["results"]], list(public.CLIENTS))
-        self.assertEqual([(row["pages_ok"], row["pages"]) for row in report["results"]], [(3, 3)] * 3)
-        self.assertEqual([entry["path"] for entry in log], ["/robots.txt", *public.paths(3) * 3])
+        self.assertEqual([(row["pages_ok"], row["pages"]) for row in report["results"]], [(3, 3)] * len(public.CLIENTS))
+        self.assertEqual([entry["path"] for entry in log], ["/robots.txt", *public.paths(3) * len(public.CLIENTS)])
         for before, after in zip(log, log[1:]):
             # One at a time. On a busy machine a request can arrive late, and the next one then seems to come early.
             self.assertGreaterEqual(after["at"], before["end"])
@@ -180,6 +180,7 @@ class CompareTests(unittest.TestCase):
             self.assertGreaterEqual(row["wall_s"], 2 * DELAY_MS / 1000)
             self.assertTrue(0 <= row["pages_ms"] < row["wall_s"] * 1000 - DELAY_MS, row)
         self.assertRegex(report["versions"]["crawlee_js"] + " " + report["versions"]["crawlee_python"], r"^\d+\.\d+\.\d+ \d+\.\d+\.\d+$")
+        self.assertRegex(report["versions"]["crawlee_rs"], "^[0-9a-f]{40}$")
 
     def test_failed_pages_are_counted_and_not_tried_again(self):
         bad = {2: (500, b"trouble"), 4: (None, b""), 5: (200, b"<title>no products</title>"), 6: (302, b"", ("Location", "/catalogue/page-1.html"))}
@@ -189,7 +190,7 @@ class CompareTests(unittest.TestCase):
         for row in report["results"]:
             self.assertEqual((row["pages_ok"], len(row["errors"])), (4, 4), row)
         # The redirect leads to a page that each client gets anyway, so a count would show a second visit.
-        self.assertEqual([entry["path"] for entry in log], ["/robots.txt", *public.paths(8) * 3])
+        self.assertEqual([entry["path"] for entry in log], ["/robots.txt", *public.paths(8) * len(public.CLIENTS)])
 
     def test_no_client_follows_a_redirect(self):
         """Not to another site, not to a page that robots.txt forbids, and not even to an allowed page."""
@@ -199,7 +200,7 @@ class CompareTests(unittest.TestCase):
             with site(robots=(200, b"User-agent: *\nDisallow: /secret\n"), pages=pages) as (origin, log):
                 status, report = self.compare(origin, pages=6)
         self.assertEqual((status, other_log), (1, []))
-        self.assertEqual([entry["path"] for entry in log], ["/robots.txt", *public.paths(6) * 3])
+        self.assertEqual([entry["path"] for entry in log], ["/robots.txt", *public.paths(6) * len(public.CLIENTS)])
         for row in report["results"]:
             self.assertEqual((row["pages_ok"], [error["url"] for error in row["errors"]]), (3, [origin + path for path in public.paths(3)]), row)
 
@@ -241,6 +242,9 @@ class CompareTests(unittest.TestCase):
                 row = public.crawl(name, origin, 0, 1)
                 self.assertEqual((row["pages_ok"], len(row["errors"])), (0, 1), row)
                 self.assertRegex(row["errors"][0]["error"], "(?i)cert|issuer|trust|self")
+                if name == "Rust HtmlCrawler":
+                    # It reads the roots of the container. Without any it would fail too, but not because of the issuer.
+                    self.assertIn("UnknownIssuer", row["errors"][0]["error"])
         self.assertEqual(log, [])
 
     def test_the_live_mode_reports_a_lookup_that_failed(self):
@@ -251,19 +255,19 @@ class CompareTests(unittest.TestCase):
         self.assertIn("private address 198.18.0.7", report["robots"]["reason"])
         text = subprocess.run([sys.executable, public.__file__, "--markdown"], input=done.stdout, capture_output=True, text=True, check=True).stdout
         self.assertIn(report["robots"]["reason"], text)
-        self.assertEqual(text.count("| not run |"), 3)
+        self.assertEqual(text.count("| not run |"), len(public.CLIENTS))
 
     def test_the_live_run_is_small(self):
         self.assertEqual(public.SITE, "https://books.toscrape.com")
-        self.assertLessEqual(1 + public.PAGES * len(public.CLIENTS), 37)
+        self.assertLessEqual(1 + public.PAGES * len(public.CLIENTS), 49)
         self.assertGreaterEqual(public.DELAY_MS, 2000)
 
     def test_the_report_says_what_it_is_worth(self):
         report = dict(revision="a" * 40, site=public.SITE, started_utc="2027-01-02T00:00:00+00:00", pages=2, delay_ms=2000,
-                      versions=dict(crawlee_js="4.0.2", crawlee_python="1.11.9"), robots=dict(status=404, allowed=True, reason=""), not_run=[],
+                      versions=dict(crawlee_js="4.0.2", crawlee_python="1.11.9", crawlee_rs="c" * 40), robots=dict(status=404, allowed=True, reason=""), not_run=[],
                       results=[dict(client="BLOOD HttpCrawler", wall_s=3.5, pages_ok=1, pages=2, pages_ms=812, errors=[dict(url="u", error="e")])])
         text = subprocess.run([sys.executable, public.__file__, "--markdown"], input=json.dumps(report), capture_output=True, text=True, check=True).stdout
-        for part in ("the times are noisy", "| BLOOD HttpCrawler | 1 of 2 | 3.50 | 0.81 |", '{"url": "u", "error": "e"}', "2 s between two starts"):
+        for part in ("the times are noisy", "| BLOOD HttpCrawler | 1 of 2 | 3.50 | 0.81 |", '{"url": "u", "error": "e"}', "2 s between two starts", "Rust at `cccccccccccc`"):
             self.assertIn(part, text)
 
     def test_only_the_site_and_loopback(self):
@@ -302,7 +306,7 @@ class LauncherTests(unittest.TestCase):
 
     def launch(self, *arguments, changes="", report=None, live_status=0, test_status=0, test_says="passed\n"):
         report = report if report is not None else json.dumps(dict(
-            revision=self.head, site=public.SITE, started_utc="now", pages=1, delay_ms=2000, versions=dict(crawlee_js="4", crawlee_python="1"),
+            revision=self.head, site=public.SITE, started_utc="now", pages=1, delay_ms=2000, versions=dict(crawlee_js="4", crawlee_python="1", crawlee_rs="c" * 40),
             robots=dict(status=404, allowed=True, reason=""), not_run=[], results=[]))
         with tempfile.TemporaryDirectory() as work:
             root, tools = Path(work, "checkout"), Path(work, "tools")

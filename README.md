@@ -1460,12 +1460,26 @@ for Python and JavaScript.
 
 ## Public website check
 
-The [January 2, 2027 probe](bench/results/2027-01-02T084912Z-a55250ede002.public.jsonl)
-at `a55250e` failed. [The probe](https://github.com/apify-vibe/crawlee-blood/blob/a55250ede002cae0fa84ad3104412debe28bb7cf/bench/public.sh)
-tried `/robots.txt` on Books to Scrape and Quotes to Scrape, with both hostnames
-pinned to a public IP on the runner. Neither request produced an HTTP status.
-The crawler skipped both homepages. The two 1 ms timings measure failed
-attempts and give no evidence of public crawling speed.
+On January 2, 2027, Crawlee JS, Crawlee for Python and BLOOD at `7619347` each
+crawled the same 12 pages of Books to Scrape, one page at a time and one client
+after the other. **All three got every page with all 20 products.**
+
+| Client, in this order | Pages | Wall time (s) | Of that on pages (s) |
+|:---|---:|---:|---:|
+| CheerioCrawler 4.0.2 | 12 of 12 | 24.45 | 11.31 |
+| BeautifulSoupCrawler 1.11.9 | 12 of 12 | 22.88 | 5.40 |
+| BLOOD HttpCrawler | 12 of 12 | 22.72 | 10.47 |
+
+**This is one run on a real site, so the times are noisy.** At least 22 seconds
+of each wall time come from the two seconds between two starts. BLOOD spent
+almost twice as long on pages as Crawlee for Python in this run. That can come
+from the client, the network or the site, and one run can't tell which.
+See the [report](bench/results/2027-01-02T105947Z-761934700189.public.md) and
+[how the crawl works](bench/README.md#small-crawl-of-a-real-site). It includes
+Crawlee Rust now, which has no public run yet.
+
+An [earlier check](bench/results/2027-01-02T084912Z-a55250ede002.public.jsonl)
+at `a55250e` failed before it got a page.
 
 ## Local crawl benchmarks
 

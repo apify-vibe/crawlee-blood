@@ -42,7 +42,7 @@ has no external network. The launcher saves the raw JSON and Markdown under
 `bench/results/<UTC timestamp>-<commit>`. A full comparison records 120 samples.
 
 The [Rust build](rust/Containerfile) adds the [fourth client](rust/src/main.rs)
-to the local benchmark image. It pins [crawlee-rs at 21ee2b5](https://github.com/apify/crawlee-rs/tree/21ee2b517e9b00686a91cf2354a425dfad188a91)
+to the local benchmark image, and [the one](rust/src/bin/public.rs) of the small crawl below. It pins [crawlee-rs at 21ee2b5](https://github.com/apify/crawlee-rs/tree/21ee2b517e9b00686a91cf2354a425dfad188a91)
 in Cargo.toml, fetches the locked dependencies, then runs `cargo build --release --frozen`
 offline. The reports include the resolved commit, compiler and executable size.
 The HTTP example alone skips this build.
@@ -54,10 +54,10 @@ bench/public.sh --test
 bench/public.sh --live FULL_COMMIT_SHA
 ```
 
-The live run crawls the same 12 pages of `books.toscrape.com` with Crawlee JS, Crawlee for Python and BLOOD, one client
-after the other. Rust isn't part of it. The run looks robots.txt up once before that and stops if a page isn't allowed.
+The live run crawls the same 12 pages of `books.toscrape.com` with Crawlee JS, Crawlee for Python, BLOOD and Crawlee
+Rust, one client after the other. The run looks robots.txt up once before that and stops if a page isn't allowed.
 Each client gets one page at a time, with two seconds between two starts, without retries or redirects. That makes at
-most 37 requests. If a client gets less than half of the pages, the next ones don't start.
+most 49 requests. If a client gets less than half of the pages, the next ones don't start.
 
 The report has the wall time, the part of it that went into pages and how many pages came with all their products.
 **One run on a real site is noisy.** It shows that the clients work there, and not which one is faster.

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Crawls 12 pages of books.toscrape.com with BLOOD, Crawlee JS and Crawlee for Python, see bench/public.py.
+# Crawls 12 pages of books.toscrape.com with BLOOD and Crawlee for JS, Python and Rust, see bench/public.py.
 #
 #   bench/public.sh --test                             offline only, in the same container as the live run
 #   bench/public.sh --live FULL_COMMIT_SHA [ADDRESS]   one authorized run from that clean revision
 #
 # ADDRESS is a public IPv4 address of the site, for a machine whose DNS gives out private ones.
-# The live run saves its report in bench/results. It makes at most 37 requests, all to that one site.
+# The live run saves its report in bench/results. It makes at most 49 requests, all to that one site.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
@@ -33,6 +33,7 @@ fi
 engine="${CONTAINER_ENGINE:-podman}"
 toolchain=$("$engine" build -q -f Containerfile -t localhost/crawlee-blood-toolchain .)
 image=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
+image=$("$engine" build -q --build-arg "BENCH=$image" -f bench/rust/Containerfile bench/rust)
 run=("$engine" run --rm --init --read-only --cap-drop ALL --security-opt no-new-privileges
     --memory 3g --memory-swap 3g --pids-limit 256 --cpus 3 --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g -i)
 # Podman would hand the proxy settings of this machine to the container.
