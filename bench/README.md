@@ -47,6 +47,24 @@ in Cargo.toml, fetches the locked dependencies, then runs `cargo build --release
 offline. The reports include the resolved commit, compiler and executable size.
 The HTTP example alone skips this build.
 
+## Small crawl of a real site
+
+```sh
+bench/public.sh --test
+bench/public.sh --live FULL_COMMIT_SHA
+```
+
+The live run crawls the same 12 pages of `books.toscrape.com` with Crawlee JS, Crawlee for Python and BLOOD, one client
+after the other. Rust isn't part of it. The run looks robots.txt up once before that and stops if a page isn't allowed.
+Each client gets one page at a time, with two seconds between two starts, without retries or redirects. That makes at
+most 37 requests. If a client gets less than half of the pages, the next ones don't start.
+
+The report has the wall time, the part of it that went into pages and how many pages came with all their products.
+**One run on a real site is noisy.** It shows that the clients work there, and not which one is faster.
+
+The tests run in the same container without a network. They are part of `scripts/test.sh`. If the DNS of the machine
+gives the site a private address, as some VPNs do, BLOOD refuses it. Then add a public address as the last argument.
+
 ## Same shop with reusable server threads at cea983c
 
 The [shop server](fixture.py) reuses up to 16 threads for each page count.

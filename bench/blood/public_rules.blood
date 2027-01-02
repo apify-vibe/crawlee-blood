@@ -4,34 +4,49 @@
 /// any 4xx, but 401, 403 and 429 can also mean that the site doesn't want the crawler.
 namespace crawlee
 
+pub struct PublicRobots {
+    pub status: Option<u16> = .None
+    pub allowed: bool = false
+    /// Why the site is skipped. Empty if it isn't.
+    pub reason: str = ""
+}
+
+priv fn skipped(reason: str, status: Option<u16> = .None) -> PublicRobots {
+    PublicRobots { status, reason: reason.clone() }
+}
+
 /// Use HttpCrawler's single-hop transport before any page charset conversion.
-pub fn public_probe_robots(url: str, client: http.ClientFetchConfig) -> (Option<u16>, Option<u64>, bool)
+pub fn public_probe_robots(origin: str, paths: [str], delay_ms: u64, client: http.ClientFetchConfig) -> PublicRobots
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    let .Ok(request) = try identified_get(url, 10_000) else { return (.None, .None, false) }
+    let .Ok(request) = try identified_get("$origin/robots.txt", 10_000) else { return skipped("invalid request") }
     accept_compressed(mut request)
-    let .Ok(response) = move try send_hop(request, client) else { return (.None, .None, false) }
+    let sent = try send_hop(request, client)
+    if sent is .Err(error) { return skipped("$error") }
+    let .Ok(response) = move sent else { return skipped("no answer") }
     let status = Option.Some(response.status)
-    if response.status == 404 || response.status == 410 { return (status, .None, true) }
-    if response.status != 200 { return (status, .None, false) }
+    if response.status == 404 || response.status == 410 { return PublicRobots { status, allowed: true } }
+    if response.status != 200 { return skipped("status ${response.status}", status) }
     // decoded skips empty bodies. An empty wire body cannot contain a gzip stream.
-    if response.body.is_empty() && response.headers.contains("Content-Encoding") {
-        return (status, .None, false)
-    }
-    let .Ok(policy) = move try decoded(move response, 524_288) else { return (status, .None, false) }
-    let size = Option.Some(policy.body.len())
+    if response.body.is_empty() && response.headers.contains("Content-Encoding") { return skipped("empty compressed body", status) }
+    let unpacked = try decoded(move response, 524_288)
+    if unpacked is .Err(error) { return skipped("$error", status) }
+    let .Ok(policy) = move unpacked else { return skipped("no body", status) }
     let types = policy.headers.entries().to_vec().filter { h => std.text.ascii_lower_str(h.name) == "content-type" }
-    if types.len() != 1 { return (status, size, false) }
-    let kind = std.text.ascii_lower_str(policy.headers.get("content-type") ?? "")
-    let parts = kind.split(";")
-    if parts[0].trim() != "text/plain" || parts.len() > 2 { return (status, size, false) }
+    if types.len() != 1 { return skipped("not exactly one content type", status) }
+    let parts = std.text.ascii_lower_str(policy.headers.get("content-type") ?? "").split(";")
+    if parts[0].trim() != "text/plain" || parts.len() > 2 { return skipped("not plain text", status) }
     if parts.len() == 2 {
         let param = parts[1].trim()
-        if param != "charset=utf-8" && param != "charset=\"utf-8\"" { return (status, size, false) }
+        if param != "charset=utf-8" && param != "charset=\"utf-8\"" { return skipped("not declared as UTF-8", status) }
     }
-    let .Ok(text) = try std.text.from_utf8_slice(policy.body.view_of()) else { return (status, size, false) }
-    if text.contains("\u{0}") || text.contains("\u{fffd}") { return (status, size, false) }
+    let .Ok(text) = try std.text.from_utf8_slice(policy.body.view_of()) else { return skipped("not UTF-8", status) }
+    if text.contains("\u{0}") || text.contains("\u{fffd}") { return skipped("not UTF-8", status) }
     let rules = parse_robots(text, ROBOTS_AGENT, true)
     // Skip rather than shorten a requested delay.
-    (status, size, rules.crawl_delay_ms <= 5000 && robots_allowed(rules, "/"))
+    if rules.crawl_delay_ms > delay_ms { return skipped("asks for a longer delay", status) }
+    for path in paths {
+        if !robots_allowed(rules, path) { return skipped("disallows $path", status) }
+    }
+    PublicRobots { status, allowed: true }
 }

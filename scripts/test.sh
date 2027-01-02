@@ -6,6 +6,7 @@
 #   scripts/test-actors.sh           separate standalone Actor builds and tests (builds need network)
 #   scripts/test.sh reliability      soak crawls with injected faults, see reliability/README.md
 #   scripts/test.sh platform         offline tests of scripts/platform-browser-pages.sh
+#   scripts/test.sh public           offline tests of bench/public.sh, in the container of its live run
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page
 #   scripts/test.sh impit [COMMAND]  build native/impit (needs network) and test crawlee_impit offline
@@ -48,6 +49,7 @@ fi
 
 # Different worktrees can build different dependency pins under the same tag.
 # Keep using this build's immutable image ID for every step in the suite.
+if [[ ${1:-} == public ]]; then exec bench/public.sh --test; fi
 image=$("$engine" build -q -t localhost/crawlee-blood-toolchain -f Containerfile .)
 
 run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
@@ -122,5 +124,7 @@ fi
 if [[ $# == 0 ]]; then
     echo "== HTTP example and four-client smoke test"
     bench/run.sh --smoke
+    echo "== Small public crawl on a local site"
+    bench/public.sh --test
     echo "OK: full suite"
 fi

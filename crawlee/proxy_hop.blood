@@ -488,15 +488,19 @@ priv fn dial_peer(request: http.ClientRequest, proxy: Option<Proxy>, endpoint: P
 {
     let peer = if proxy is .Some(through) { "proxy $through" } else { endpoint.host.clone() }
     let targets = peer_targets(request, endpoint, allow_private, peer, true)?
+    // Why the last address didn't work, such as a refused connection.
+    let reason = ""
     for i in 0..targets.len() {
         let now = std.sys.Clock.now()
         if now >= deadline { break }
         let share = (deadline - now) / (targets.len() - i)
         let timeout = std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
-        if (try std.sys.Net.connect(targets[i], .Some(timeout))) is .Ok(fd) { return fd }
+        let dialed = try std.sys.Net.connect(targets[i], .Some(timeout))
+        if dialed is .Err(error) { reason = ": $error" }
+        if move dialed is .Ok(fd) { return fd }
     }
     if std.tasks.scope_cancelled() { fail hop_error(request, .Cancelled) }
-    fail hop_error(request, .Connect { detail: "can't connect to $peer" })
+    fail hop_error(request, .Connect { detail: "can't connect to $peer$reason" })
 }
 
 /// Only a forward proxy gets an absolute URL and the proxy login.
