@@ -78,6 +78,30 @@ class ProductLinks(HTMLParser):
 
 
 class ThreadedFixtureTests(unittest.TestCase):
+    def test_one_page_at_limit_four_requires_one_get_and_one_correct_row(self):
+        shop = Site(1, concurrency=4)
+        name, price = shop.products["/p/0"]
+        rows = [f"{ORIGIN}/p/0\t{name}\t{price}"]
+        for _ in range(2):
+            shop.reset()
+            with shop.request("/p/0"):
+                pass
+            self.assertEqual(shop.peak, 1)
+            shop.validate(ORIGIN, rows)
+            with self.assertRaisesRegex(ValueError, "missing rows"):
+                shop.validate(ORIGIN, [])
+            shop.peak = 2
+            with self.assertRaisesRegex(ValueError, "peak 2"):
+                shop.validate(ORIGIN, rows)
+            shop.hits["/p/0"] += 1
+            with self.assertRaisesRegex(ValueError, "exactly one GET"):
+                shop.validate(ORIGIN, rows)
+
+    def test_four_requests_need_four_children_except_on_a_single_page(self):
+        for size in (0, 2, 3, 4):
+            with self.assertRaises(ValueError):
+                Site(size, concurrency=4)
+
     def test_only_delayed_product_requests_wait_before_returning_the_body(self):
         baseline = Site(1)
         shop = Site(1, response_delay_ms=2)

@@ -2,7 +2,7 @@
 # Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4], bench/run.sh --final or bench/run.sh --example
 #
 # --final makes all four full measurements and compares them. It saves the results and then fails if four
-# requests take BLOOD longer than one.
+# requests take BLOOD longer than one at 1,000 or 10,000 pages, including the delayed 1,000.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {

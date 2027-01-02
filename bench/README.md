@@ -28,7 +28,9 @@ bench/run.sh --delayed --concurrency 4
 The smoke tests check the validator and the comparison, and run each client on 31 pages. The
 default limit is one. At that limit the smoke test also runs the five-product
 HTTP example. By default, each full command measures five runs per client
-at 1,000 and 10,000 pages for 40 samples. Keep other work off the VM while timing.
+at 1, 10, 100, 1,000 and 10,000 pages for 100 samples. Startup can dominate
+the three small sizes. They must pass the same correctness checks, but
+their timings cannot fail the comparison. Keep other work off the VM while timing.
 
 With `--delayed`, the shop waits 2 ms before sending the headers of each
 product page. Requests can wait in parallel. Each full command runs only
@@ -39,7 +41,7 @@ wait in `response_delay_ms`. The operating system can wake a worker later.
 The runner uses Podman by default. Set `CONTAINER_ENGINE=docker` to use Docker.
 The build downloads the images and dependencies. The measurement container
 has no external network. The launcher saves the raw JSON and Markdown under
-`bench/results/<UTC timestamp>-<commit>`. A full comparison records 120 samples.
+`bench/results/<UTC timestamp>-<commit>`. A full comparison records 240 samples.
 
 The [Rust build](rust/Containerfile) adds the [fourth client](rust/src/main.rs)
 to the local benchmark image, and [the one](rust/src/bin/public.rs) of the small crawl below. It pins [crawlee-rs at 21ee2b5](https://github.com/apify/crawlee-rs/tree/21ee2b517e9b00686a91cf2354a425dfad188a91)
@@ -184,7 +186,7 @@ per second at 10,000 pages. Use the ranges when comparing wall times.
 ## Workload
 
 The fixture generates the HTML once per size with seed 1729. A four-way tree
-links 1,000 or 10,000 products on loopback. Each crawler starts at the root,
+links up to 10,000 products on loopback. Each crawler starts at the root,
 follows the same-host links, extracts the first `h1` and `span.price`, and
 writes URL, name and price as a tab-separated row. Each run must produce
 every expected row and make exactly one GET per page. The harness stops on
@@ -238,8 +240,9 @@ each prefixed with its byte length as an eight-byte big-endian integer.
 The JSON also records HTML byte counts and the peak number of simultaneous
 GETs, from handler entry until the server prepares the response headers.
 
-For each concurrent crawl, the server holds back the first four related
-products until all four requests arrive. A five-second timeout or a peak
+At a limit of four, the single-page crawl still has only one GET and must
+peak at one. For larger crawls at that limit, the server holds back the
+first four related products until all four requests arrive. A five-second timeout or a peak
 other than four invalidates the run. This wait counts toward wall time.
 The check proves overlap once per crawl. Clients can run below the cap
 elsewhere, especially at the start and end of the tree.

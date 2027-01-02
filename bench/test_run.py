@@ -12,7 +12,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from fixture import Site, serve
-from measure import CLIENTS, REPEATS, SIZES, SLOWER, compare, compare_markdown, read_reports
+from measure import CLIENTS, REPEATS, SIZES, SLOWER, compare, compare_markdown, markdown, read_reports, summarize
 
 REVISION = "a" * 40
 BLOOD = "BLOOD HttpCrawler"
@@ -82,6 +82,26 @@ class RustClientTests(unittest.TestCase):
 
 
 class CompareTests(unittest.TestCase):
+    def test_limit_four_report_expects_one_request_for_a_single_page_only(self):
+        made = report(0, 4)
+        made["threaded"] = True
+        for row in made["results"]:
+            row["html_bytes"] = dict(min=100, max=200)
+            for run in row["runs"]:
+                run.update(peak_requests=1 if row["pages"] == 1 else 4, pages_per_s=1,
+                           peak_rss_mib=1, install_mib=1, cpu_s=0.00012)
+            row["summary"] = summarize(row["runs"])
+        with redirect_stdout(io.StringIO()) as printed:
+            markdown(made)
+        self.assertIn("1 page, 100–200 bytes each. Every run peaked at one request", printed.getvalue())
+        self.assertIn("0.00012", printed.getvalue())
+        for pages, wrong_peak in ((1, 4), (10, 1)):
+            broken = copy.deepcopy(made)
+            row = next(r for r in broken["results"] if r["pages"] == pages)
+            row["runs"][0]["peak_requests"] = wrong_peak
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "unexpected request peaks"):
+                markdown(broken)
+
     def test_includes_rust_in_every_workload_without_changing_the_blood_gate(self):
         made = reports()
         for report_at_four in made[1::2]:
@@ -110,10 +130,26 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertIn("Passed.", text)
 
-    def test_fails_on_any_slower_workload_of_blood_only(self):
-        for index, name in ((0, "1,000 pages."), (1, "10,000 pages."), (2, "1,000 pages with the delay.")):
+    def test_reports_small_sizes_for_every_client_without_gating_them(self):
+        self.assertEqual(SIZES, {0: (1, 10, 100, 1000, 10000), 2: (1000,)})
+        rows = compare(REVISION, reports())
+        small = [row for row in rows if row["pages"] < 1000]
+        self.assertEqual(len(small), 3 * 4)
+        for row in small:
+            row["wall"] = [1.0, 2.0]
+        status, text = verdict(rows)
+        self.assertEqual(status, 0)
+        self.assertIn("Smaller sizes are for reference only", text)
+        for row in small:
+            self.assertIn(f"| {row['pages']} | 0 | {row['client']} |", text)
+        self.assertEqual(text.count("+100.0%"), len(small))
+
+    def test_fails_only_on_slower_large_blood_workloads(self):
+        for pages, delay in ((1000, 0), (10000, 0), (1000, 2)):
             rows = compare(REVISION, reports())
-            rows[index * len(CLIENTS) + list(CLIENTS).index(BLOOD)]["wall"] = [1.0, 1.001]
+            row, = [r for r in rows if (r["client"], r["pages"], r["delay"]) == (BLOOD, pages, delay)]
+            row["wall"] = [1.0, 1.001]
+            name = f"{pages:,} pages{' with the delay' if delay else ''}."
             status, text = verdict(rows)
             self.assertEqual(status, SLOWER)
             self.assertIn(f"longer than one** on {name}", text)
@@ -231,7 +267,8 @@ class FinalRunTests(unittest.TestCase):
         self.assertEqual(len(final), 1)
         self.assertIn(f"at `{REVISION}`", final[0])
         self.assertIn("Passed.", final[0])
-        self.assertEqual(final[0].count(f"| {RUST} |"), 3)
+        for client in CLIENTS:
+            self.assertEqual(final[0].count(f"| {client} |"), 6)
         self.assertFalse([name for name in saved if name.endswith(".partial")])
 
     def test_a_slower_blood_fails_loudly_and_keeps_the_results(self):

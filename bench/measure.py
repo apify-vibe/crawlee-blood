@@ -25,7 +25,8 @@ CLIENTS = {
 # What a full report and `compare` both expect.
 REPEATS = 5
 DELAY_MS = 2
-SIZES = {0: (1000, 10000), DELAY_MS: (1000,)}
+SIZES = {0: (1, 10, 100, 1000, 10000), DELAY_MS: (1000,)}
+GATED_SIZES = (1000, 10000)
 # The exit status of a valid comparison that BLOOD fails.
 SLOWER = 3
 METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib")
@@ -165,11 +166,12 @@ def benchmark(revision, concurrency, smoke, delayed=False):
             for i in range(repeats):
                 order = list(CLIENTS)
                 for name in order[i % len(order):] + order[:i % len(order)]:
-                    print(f"{size} pages, run {i + 1}/{repeats}, {name}", file=sys.stderr)
+                    print(f"{size} page{'s' if size != 1 else ''}, run {i + 1}/{repeats}, {name}", file=sys.stderr)
                     result = run_client(CLIENTS[name], origin, site, installs[name])
                     samples[name].append(result)
-                    print(f"verified {size} rows, {result['pages_per_s']:.2f} pages/s, "
-                          f"peak {result['peak_requests']} requests", file=sys.stderr)
+                    print(f"verified {size} row{'s' if size != 1 else ''}, {result['pages_per_s']:.2f} pages/s, "
+                          f"peak {result['peak_requests']} request{'s' if result['peak_requests'] != 1 else ''}",
+                          file=sys.stderr)
         for name, runs in samples.items():
             report["results"].append(dict(client=name, pages=size, html_bytes=html_bytes,
                                           fixture_sha256=digest, runs=runs, summary=summarize(runs)))
@@ -191,19 +193,21 @@ def markdown(report):
             print(f"Fixture `{report['fixture']}` uses nested HTML, scripts, comments, "
                   "character references, and malformed tags.\n")
         if report["concurrency"] == 4:
-            print("Threaded loopback shop. The server waited for all four requests for the first "
-                  "group of related products before replying.\n")
+            print("Threaded loopback shop. On multi-page crawls the server waited for all four "
+                  "requests for the first group of related products before replying.\n")
         else:
             print("Threaded loopback shop. Each client requested one page at a time.\n")
         for size in sorted({row["pages"] for row in report["results"]}):
             rows = [row for row in report["results"] if row["pages"] == size]
             lengths = rows[0]["html_bytes"]
             peaks = {run["peak_requests"] for row in rows for run in row["runs"]}
-            if peaks != {report["concurrency"]}:
+            expected_peak = min(size, report["concurrency"])
+            if peaks != {expected_peak}:
                 raise ValueError(f"unexpected request peaks: {peaks}")
-            peak = ("Every run peaked at one request in flight." if report["concurrency"] == 1
+            peak = ("Every run peaked at one request in flight." if expected_peak == 1
                     else f"Every run reached {report['concurrency']} simultaneous requests.")
-            print(f"- {size:,} pages, {lengths['min']:,}–{lengths['max']:,} bytes each. {peak}")
+            unit = "page" if size == 1 else "pages"
+            print(f"- {size:,} {unit}, {lengths['min']:,}–{lengths['max']:,} bytes each. {peak}")
             if "fixture_sha256" in rows[0]:
                 print(f"  Fixture SHA-256 `{rows[0]['fixture_sha256']}`")
         print()
@@ -213,7 +217,8 @@ def markdown(report):
         cells = []
         for key in METRICS:
             s = row["summary"][key]
-            cells.append(f"{s['median']:.2f} ({s['min']:.2f}–{s['max']:.2f})")
+            digits = 5 if row["pages"] < 1000 and key in ("wall_s", "cpu_s") else 2
+            cells.append(f"{s['median']:.{digits}f} ({s['min']:.{digits}f}–{s['max']:.{digits}f})")
         print("|", row["pages"], "|", row["client"], "|", " | ".join(cells), "|")
     print("\nMachine and runtimes\n")
     for key, value in report["machine"].items():
@@ -282,21 +287,25 @@ def compare(revision, reports):
 
 
 def compare_markdown(revision, rows):
-    """Print the comparison. Returns the exit status, which is `SLOWER` if four requests take BLOOD longer."""
+    """Report all sizes. Only the two large sizes can fail the BLOOD timing check."""
     slower = [f"{row['pages']:,} pages{' with the delay' if row['delay'] else ''}" for row in rows
-              if row["client"] == "BLOOD HttpCrawler" and row["wall"][1] > row["wall"][0]]
+              if row["pages"] in GATED_SIZES and row["client"] == "BLOOD HttpCrawler"
+              and row["wall"][1] > row["wall"][0]]
     print(f"# One and four requests at `{revision}`\n")
     if slower:
         print(f"**FAILED. Four requests took BLOOD longer than one** on {', '.join(slower)}.\n")
     else:
-        print("Passed. Four requests took BLOOD no longer than one on any workload.\n")
+        print("Passed. Four requests took BLOOD no longer than one on the checked workloads.\n")
+    print("The BLOOD timing check covers 1,000 and 10,000 pages, including the delayed "
+          "1,000-page crawl. Smaller sizes are for reference only.\n")
     print(f"Medians of {REPEATS} verified runs, in seconds. CPU time covers the client only.\n")
     print("| Pages | Delay (ms) | Client | Wall at one | Wall at four | Change | CPU at one | CPU at four |")
     print("|---:|---:|:---|---:|---:|---:|---:|---:|")
     for row in rows:
         (one, four), cpu = row["wall"], row["cpu"]
-        print(f"| {row['pages']} | {row['delay']} | {row['client']} | {one:.3f} | {four:.3f} "
-              f"| {(four / one - 1) * 100:+.1f}% | {cpu[0]:.3f} | {cpu[1]:.3f} |")
+        digits = 5 if row["pages"] < 1000 else 3
+        print(f"| {row['pages']} | {row['delay']} | {row['client']} | {one:.{digits}f} | {four:.{digits}f} "
+              f"| {(four / one - 1) * 100:+.1f}% | {cpu[0]:.{digits}f} | {cpu[1]:.{digits}f} |")
     return SLOWER if slower else 0
 
 

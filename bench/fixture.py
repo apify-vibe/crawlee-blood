@@ -93,15 +93,14 @@ def product_page(i, model, price, children):
 
 class Site:
     def __init__(self, size, concurrency=1, response_delay_ms=0):
-        if concurrency not in (1, 4) or (concurrency == 4 and size < 5):
-            raise ValueError("use concurrency 1, or 4 with at least five pages")
+        if size < 1 or concurrency not in (1, 4) or (concurrency == 4 and 1 < size < 5):
+            raise ValueError("use a positive page count and concurrency 1, or 4 with one or at least five pages")
         rng = Random(SEED)
         self.pages = {}
         self.products = {}
         self.concurrency = concurrency
         self.response_delay_ms = response_delay_ms
         self._lock = Lock()
-        self.reset()
         for i in range(size):
             path = f"/p/{i}"
             model = ("Alpine", "City", "Café", "Coastal")[i % 4] + " Daypack"
@@ -110,13 +109,16 @@ class Site:
             self.products[path] = (name, price)
             children = range(4 * i + 1, min(4 * i + 5, size))
             self.pages[path] = product_page(i, model, price, children).encode("utf-8")
+        self.reset()
 
     def reset(self):
         """Start a new client run against the same immutable pages."""
         with self._lock:
             self.hits = Counter()
             self.peak = self._active = 0
-            self._gate = Barrier(4, timeout=OVERLAP_TIMEOUT_S) if self.concurrency == 4 else None
+            # A one-page crawl has no child requests to synchronize, even at limit four.
+            overlap = self.concurrency == 4 and len(self.pages) > 1
+            self._gate = Barrier(4, timeout=OVERLAP_TIMEOUT_S) if overlap else None
 
     @contextmanager
     def request(self, path):
@@ -155,7 +157,7 @@ class Site:
         with self._lock:
             if self.hits != Counter(self.pages.keys()):
                 raise ValueError("expected exactly one GET per page")
-            if self.concurrency == 1 and self.peak != 1:
+            if self._gate is None and self.peak != 1:
                 raise ValueError(f"expected one active GET, peak {self.peak}")
             if self._gate and (self._gate.broken or self.peak != self.concurrency):
                 raise ValueError(f"expected four overlapping GETs, peak {self.peak}, timeout {self._gate.broken}")
