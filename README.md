@@ -14,7 +14,7 @@ a running Podman or Docker engine. The first build downloads the toolchain,
 Chromium, and dependencies. The tests and examples run offline in containers.
 
 The command runs BLOOD checks, lint, tests, both examples, and a 31-page
-[benchmark smoke test](bench/README.md) with BLOOD, JavaScript, and Python.
+[benchmark smoke test](bench/README.md) with BLOOD, JavaScript, Python, and Rust.
 The [queue test](scripts/python_queue.py) uses crawlee-python 1.11.9 in the
 benchmark image to write a fresh queue for BLOOD to load. The public HTTPS
 test stays off.
@@ -1472,7 +1472,40 @@ attempts and give no evidence of public crawling speed.
 [`bench/measure.py`](bench/measure.py) times each client against the same local shop.
 These figures describe the commits listed below. They don't measure public websites or hosted Actor runs.
 
-### Final comparison on January 2, 2027
+### Four clients on January 2, 2027
+
+**BLOOD failed the [concurrency check](bench/results/2027-01-02T103455Z-35e134a19e34.final.md) at `35e134a`.**
+On 1,000 pages without a delay, four requests in flight took 23.5% longer
+than one. The other three clients all finished sooner at four. BLOOD's
+median client CPU time rose from 0.057 to 0.103 seconds.
+
+Each pair shows median wall time in seconds at one request and then four,
+with five fresh processes per setting. The Rust client used
+[crawlee-rs at `21ee2b5`](https://github.com/apify/crawlee-rs/tree/21ee2b517e9b00686a91cf2354a425dfad188a91).
+
+| Pages | Added delay per page | BLOOD | Crawlee Rust | Crawlee JS 4.0.2 | Crawlee Python 1.11.9 |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | None | 0.289 to 0.357 | 0.734 to 0.398 | 5.794 to 3.408 | 5.886 to 4.201 |
+| 10,000 | None | 1.524 to 1.485 | 4.435 to 1.487 | 14.719 to 9.685 | 34.013 to 23.263 |
+| 1,000 | 2 ms | 2.438 to 0.691 | 2.710 to 0.720 | 4.821 to 2.939 | 4.640 to 3.013 |
+
+On 10,000 pages, Rust cut its median wall time by 66.5% and BLOOD by
+2.6%. At four requests their medians were only 2 ms apart. BLOOD used
+less client CPU time than Rust at that limit (0.842 vs. 2.438 seconds),
+but 47% more than it used at one request. With the 2 ms delay, BLOOD's
+wall time fell 71.6% and Rust's fell 73.5%.
+
+**Other jobs shared the VM during the run.** BLOOD's single-request times
+on 10,000 pages ranged from 1.47 to 8.72 seconds. Its ranges at one and
+four overlapped on both sizes without a delay. The changing load limits
+what we can attribute to concurrency. All 120 runs returned the expected
+rows with one GET per page. See the [samples and machine load](bench/results/2027-01-02T102038Z-35e134a19e34.load.md)
+and [workload and parser differences](bench/README.md#workload).
+
+<details>
+<summary>Earlier measurements and changes to the benchmark</summary>
+
+### Three clients on January 2, 2027
 
 At [`a55250e`](bench/results/2027-01-02T085854Z-a55250ede002.final.md),
 **BLOOD finished sooner with four requests in flight on all three workloads.**
@@ -1499,9 +1532,6 @@ All 90 runs returned the expected rows with one GET per page. The clients
 and the loopback shop shared four CPUs and 4 GiB. See the [samples and
 machine load](bench/results/2027-01-02T084803Z-a55250ede002.load.md)
 and [workload and parser differences](bench/README.md#workload).
-
-<details>
-<summary>Earlier measurements and changes to the benchmark</summary>
 
 ### Concurrency precheck on January 2, 2027
 
