@@ -1,0 +1,229 @@
+"""Run bench/run.sh with a pretend container engine and Git, so that no test needs a measurement."""
+import copy
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from measure import CLIENTS, REPEATS, SIZES, SLOWER, compare, compare_markdown, read_reports
+
+REVISION = "a" * 40
+BLOOD = "BLOOD HttpCrawler"
+
+
+def report(delay, concurrency, blood_wall=1.0, revision=REVISION):
+    """A full report in which every client takes one second, except BLOOD."""
+    return dict(
+        revision=revision, seed=1, fixture="test", server_workers=16, concurrency=concurrency,
+        response_delay_ms=delay, repetitions=REPEATS, machine=dict(cpus=4, blood_binary_bytes=concurrency),
+        results=[
+            dict(client=client, pages=pages, fixture_sha256=f"digest {pages}",
+                 runs=[dict(wall_s=blood_wall if client == BLOOD else 1.0, cpu_s=0.5)] * REPEATS)
+            for pages in SIZES[delay] for client in CLIENTS
+        ])
+
+
+def reports(at_four=0.9):
+    return [report(delay, concurrency, at_four if concurrency == 4 else 1.0)
+            for delay in SIZES for concurrency in (1, 4)]
+
+
+BAD_TIMES = (float("nan"), float("inf"), 0, -1.0)
+
+
+def twice(made):
+    """The rows of BLOOD at one request once more, in the report at four."""
+    made[1]["results"] += [row for row in made[0]["results"] if row["client"] == BLOOD]
+    return made
+
+
+def timed(made, key, value):
+    """One sample of BLOOD at four requests with another time."""
+    row = next(row for row in made[1]["results"] if row["client"] == BLOOD)
+    row["runs"] = [{**row["runs"][0], key: value}, *row["runs"][1:]]
+    return made
+
+
+def verdict(rows):
+    with redirect_stdout(io.StringIO()) as printed:
+        status = compare_markdown(REVISION, rows)
+    return status, printed.getvalue()
+
+
+class CompareTests(unittest.TestCase):
+    def test_passes_if_four_requests_take_no_longer(self):
+        for at_four in (0.9, 1.0):
+            status, text = verdict(compare(REVISION, reports(at_four)))
+            self.assertEqual(status, 0)
+            self.assertIn("Passed.", text)
+
+    def test_fails_on_any_slower_workload_of_blood_only(self):
+        for index, name in ((0, "1,000 pages."), (1, "10,000 pages."), (2, "1,000 pages with the delay.")):
+            rows = compare(REVISION, reports())
+            rows[index * len(CLIENTS) + list(CLIENTS).index(BLOOD)]["wall"] = [1.0, 1.001]
+            status, text = verdict(rows)
+            self.assertEqual(status, SLOWER)
+            self.assertIn(f"longer than one** on {name}", text)
+        others = compare(REVISION, reports())
+        for row in others:
+            if row["client"] != BLOOD:
+                row["wall"] = [1.0, 2.0]
+        self.assertEqual(verdict(others)[0], 0)
+
+    def test_takes_the_median_of_the_samples(self):
+        late = reports(1.1)
+        for made in late:
+            for row in made["results"]:
+                # A wrong summary in the file doesn't help.
+                row["summary"] = dict(wall_s=dict(median=0.1))
+        self.assertEqual(verdict(compare(REVISION, late))[0], SLOWER)
+        outlier = reports()
+        outlier[1]["results"][0]["runs"] = [dict(wall_s=wall, cpu_s=0.5) for wall in (0.9, 9, 0.9, 9, 0.9)]
+        self.assertEqual(compare(REVISION, outlier)[0]["wall"], [1.0, 0.9])
+
+    def test_refuses_reports_that_do_not_belong_together(self):
+        def change(path, value):
+            made = copy.deepcopy(reports())
+            part = made[3]
+            for key in path[:-1]:
+                part = part[key]
+            part[path[-1]] = value
+            return made
+
+        for broken in (
+            [], reports()[:3], reports() + reports()[:1], reports()[:3] + reports()[:1],
+            change(["revision"], "b" * 40), change(["fixture"], "other"), change(["machine", "cpus"], 8),
+            change(["results"], []), change(["results", 0, "runs"], [dict(wall_s=1.0, cpu_s=0.5)]),
+            change(["results", 0, "fixture_sha256"], "other"),
+            [report(delay, concurrency, revision="b" * 40) for delay in SIZES for concurrency in (1, 4)],
+            twice(reports()), *(timed(reports(), key, value) for key in ("wall_s", "cpu_s") for value in BAD_TIMES),
+        ):
+            with self.assertRaises(ValueError):
+                compare(REVISION, broken)
+
+    def test_reads_documents_one_after_the_other(self):
+        text = "\n".join(json.dumps(made, indent=2) for made in reports())
+        self.assertEqual(read_reports(text + "\n"), reports())
+        self.assertEqual(read_reports(" \n"), [])
+
+
+GIT = """#!/bin/sh
+case "$1" in
+    rev-parse) cat "$STATE/head" ;;
+    status) cat "$STATE/changes" ;;
+esac
+"""
+# Builds name an image. A measurement prints the next report. Everything else is the real script.
+ENGINE = f"""#!{sys.executable}
+import os, subprocess, sys
+from pathlib import Path
+state = Path(os.environ["STATE"])
+args = sys.argv[1:]
+if args[0] == "build":
+    print("image")
+elif "--compare" in args:
+    compare = args[args.index("--compare"):]
+    sys.exit(subprocess.run([sys.executable, "/bench/measure.py", *compare]).returncode)
+elif "--markdown" in args:
+    sys.stdin.read()
+    print("# Report")
+elif "benchmark" in args:
+    sys.stdin.read()
+    with open(state / "calls", "a") as calls:
+        print(*args[args.index("benchmark") + 1:], file=calls)
+    count = len((state / "calls").read_text().splitlines())
+    if os.environ.get("CHANGE_AT") == str(count):
+        (state / os.environ["CHANGE"]).write_text("changed\\n")
+    if os.environ.get("FAKE_AT") == str(count):
+        # The checkout is the working directory. BLOOD looks faster at four requests in the saved report.
+        saved, = Path("bench/results").glob("*-c4.json")
+        saved.write_text(saved.read_text().replace("1.01", "0.91"))
+    print((state / f"report{{count}}").read_text())
+"""
+
+
+class FinalRunTests(unittest.TestCase):
+    def final(self, made, changes="", **env):
+        """Runs bench/run.sh --final. Returns the process, the calls and the saved files by name."""
+        with tempfile.TemporaryDirectory() as work:
+            root, state, tools = (Path(work) / name for name in ("checkout", "state", "tools"))
+            for folder in (root / "bench", state, tools):
+                folder.mkdir(parents=True)
+            shutil.copy("/bench/run.sh", root / "bench")
+            for name, text in (("git", GIT), ("engine", ENGINE)):
+                (tools / name).write_text(text)
+                (tools / name).chmod(0o755)
+            (state / "head").write_text(REVISION + "\n")
+            (state / "changes").write_text(changes)
+            (state / "calls").touch()
+            for number, one in enumerate(made, 1):
+                (state / f"report{number}").write_text(json.dumps(one))
+            done = subprocess.run(
+                ["bash", root / "bench/run.sh", "--final"], capture_output=True, text=True, timeout=60,
+                env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "STATE": str(state),
+                     "CONTAINER_ENGINE": str(tools / "engine"), **env})
+            results = root / "bench/results"
+            saved = {path.name: path.read_text() for path in results.iterdir()} if results.exists() else {}
+            return done, (state / "calls").read_text().splitlines(), saved
+
+    def test_measures_all_four_and_saves_the_verdict_with_the_commit(self):
+        done, calls, saved = self.final(reports())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, [f"{REVISION} 1", f"{REVISION} 4", f"{REVISION} 1 --delayed", f"{REVISION} 4 --delayed"])
+        self.assertTrue(all(REVISION[:12] in name for name in saved))
+        for setting in ("c1", "c4", "c1-delayed", "c4-delayed"):
+            self.assertEqual(len([name for name in saved if name.endswith(f"-{setting}.json")]), 1)
+        final = [text for name, text in saved.items() if name.endswith(".final.md")]
+        self.assertEqual(len(final), 1)
+        self.assertIn(f"at `{REVISION}`", final[0])
+        self.assertIn("Passed.", final[0])
+        self.assertFalse([name for name in saved if name.endswith(".partial")])
+
+    def test_a_slower_blood_fails_loudly_and_keeps_the_results(self):
+        done, calls, saved = self.final(reports(1.01))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("FAILED: four requests took BLOOD longer than one.", done.stderr)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len([text for name, text in saved.items() if name.endswith(".final.md") and "FAILED" in text]), 1)
+        self.assertTrue([name for name in saved if name.endswith(".json")])
+
+    def test_a_changed_checkout_measures_nothing(self):
+        done, calls, saved = self.final(reports(), changes=" M crawlee/crawler.blood\n")
+        self.assertEqual((done.returncode, calls, saved), (1, [], {}))
+        self.assertIn(f"isn't exactly {REVISION}", done.stderr)
+
+    def test_a_change_during_a_measurement_ends_the_run(self):
+        for change in ("changes", "head"):
+            done, calls, saved = self.final(reports(), CHANGE=change, CHANGE_AT="2")
+            self.assertEqual((done.returncode, len(calls)), (1, 2))
+            self.assertFalse([name for name in saved if name.endswith(".final.md")])
+
+    def test_a_saved_report_that_changes_is_no_verdict(self):
+        for at in ("3", "4"):
+            done, calls, saved = self.final(reports(1.01), FAKE_AT=at)
+            self.assertEqual((done.returncode, len(calls)), (1, 4))
+            self.assertIn("-c4.json isn't what was measured", done.stderr)
+            self.assertFalse([name for name in saved if ".final.md" in name])
+
+    def test_a_comparison_that_is_not_possible_is_no_verdict(self):
+        mixed = reports()
+        mixed[2] = report(2, 1, revision="b" * 40)
+        other = [report(delay, concurrency, revision="b" * 40) for delay in SIZES for concurrency in (1, 4)]
+        for made, reason in (
+            (mixed, "only reports of"), (other, "only reports of"), (twice(reports(1.01)), "exactly one row"),
+            *((timed(reports(1.01), "wall_s", value), "positive, finite") for value in BAD_TIMES),
+        ):
+            done, _, saved = self.final(made)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn(reason, done.stderr)
+            self.assertFalse([name for name in saved if ".final.md" in name])
+
+
+if __name__ == "__main__":
+    unittest.main()

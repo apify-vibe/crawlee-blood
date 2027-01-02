@@ -8,3 +8,5 @@
 !fixture.py
 !measure.py
 !test_fixture.py
+!test_run.py
+!run.sh

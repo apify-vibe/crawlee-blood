@@ -1,6 +1,19 @@
 # Local crawl benchmark
 
-From a clean checkout, run these commands separately. Both request limits
+For the final comparison, run this from a clean checkout:
+
+```sh
+bench/run.sh --final
+```
+
+It makes the four full measurements below one after the other and then compares them in
+`bench/results/<UTC timestamp>-<commit>.final.md`. **It fails if four requests take BLOOD longer
+than one**, by the median of five runs, on 1,000 or 10,000 pages or with the delay. The results are saved
+before that, so a failed comparison can be looked at. If one of them changes
+before the comparison, there is no verdict. It refuses to start if anything in the checkout isn't
+committed, earlier results included. If the commit or a file changes while it measures, it stops.
+
+Each part also runs by itself, without the comparison. Both request limits
 use the same threaded server and the same product pages.
 
 ```sh
@@ -12,7 +25,7 @@ bench/run.sh --delayed --concurrency 1
 bench/run.sh --delayed --concurrency 4
 ```
 
-The smoke tests check the validator and run each client on 31 pages. The
+The smoke tests check the validator and the comparison, and run each client on 31 pages. The
 default limit is one. At that limit the smoke test also runs the five-product
 HTTP example. By default, each full command measures five runs per client
 at 1,000 and 10,000 pages for 30 samples. Keep other work off the VM while timing.

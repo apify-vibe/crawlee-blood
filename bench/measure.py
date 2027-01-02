@@ -1,6 +1,7 @@
 """Run one client at a time in a fresh process and verify all output."""
 import hashlib
 import json
+import math
 import os
 import platform
 import signal
@@ -19,6 +20,12 @@ CLIENTS = {
     "BeautifulSoupCrawler": ["/venv/bin/python", "/bench/python/crawl.py"],
     "BLOOD HttpCrawler": ["/tmp/blood/client"],
 }
+# What a full report and `compare` both expect.
+REPEATS = 5
+DELAY_MS = 2
+SIZES = {0: (1000, 10000), DELAY_MS: (1000,)}
+# The exit status of a valid comparison that BLOOD fails.
+SLOWER = 3
 METRICS = ("pages_per_s", "wall_s", "peak_rss_mib", "cpu_s", "install_mib")
 
 
@@ -127,10 +134,10 @@ def summarize(runs):
 
 
 def benchmark(revision, concurrency, smoke, delayed=False):
-    sizes, repeats = ([1000], 5) if delayed else ([1000, 10000], 5)
+    response_delay_ms = DELAY_MS if delayed else 0
+    sizes, repeats = SIZES[response_delay_ms], REPEATS
     if smoke:
         sizes, repeats = [31], 1
-    response_delay_ms = 2 if delayed else 0
     check_meter()
     machine = metadata()
     installs = {
@@ -207,8 +214,86 @@ def markdown(report):
         print(f"- {key.replace('_', ' ')} `{value}`")
 
 
+def read_reports(text):
+    """The JSON documents in a text, one after the other."""
+    reports, at = [], 0
+    while text := text[at:].lstrip():
+        report, at = json.JSONDecoder().raw_decode(text)
+        reports.append(report)
+    return reports
+
+
+def compare(revision, reports):
+    """Median times at one and at four requests, for each workload and client.
+
+    Takes the four reports of `bench/run.sh --final` and refuses any that don't belong together
+    or aren't from the given commit.
+    """
+    found = {(report["response_delay_ms"], report["concurrency"]): report for report in reports}
+    expected = {(delay, concurrency) for delay in SIZES for concurrency in (1, 4)}
+    if len(reports) != len(expected) or set(found) != expected:
+        raise ValueError("expected one report at one and one at four requests, both with and without the delay")
+    if any(report["revision"] != revision for report in reports):
+        raise ValueError(f"expected only reports of {revision}")
+    for key in ("seed", "fixture", "server_workers"):
+        if len({report[key] for report in reports}) != 1:
+            raise ValueError(f"the reports differ in {key}")
+    # Only BLOOD's program isn't the same at both limits.
+    machines = [{**report["machine"], "blood_binary_bytes": None} for report in reports]
+    if any(machine != machines[0] for machine in machines):
+        raise ValueError("the reports come from different machines or versions")
+    rows = []
+    for delay, sizes in SIZES.items():
+        workload = {(pages, client) for pages in sizes for client in CLIENTS}
+        cells = []
+        for concurrency in (1, 4):
+            results = found[delay, concurrency]["results"]
+            cell = {(row["pages"], row["client"]): row for row in results}
+            # The count finds a second row for the same workload, which would replace the first.
+            if len(results) != len(workload) or set(cell) != workload:
+                raise ValueError("expected exactly one row per page count and client")
+            cells.append(cell)
+        for pages in sizes:
+            for client in CLIENTS:
+                pair = [cell[pages, client] for cell in cells]
+                if any(len(row["runs"]) != REPEATS for row in pair):
+                    raise ValueError(f"expected {REPEATS} runs per client and workload")
+                # No comparison with NaN is true, so a loss would pass.
+                if any(not (math.isfinite(run[key]) and run[key] > 0)
+                       for row in pair for run in row["runs"] for key in ("wall_s", "cpu_s")):
+                    raise ValueError("expected only positive, finite times")
+                if pair[0]["fixture_sha256"] != pair[1]["fixture_sha256"]:
+                    raise ValueError("the pages differ between the two limits")
+                # From the samples, not from the summary in the file.
+                wall, cpu = ([statistics.median(run[key] for run in row["runs"]) for row in pair]
+                             for key in ("wall_s", "cpu_s"))
+                rows.append(dict(pages=pages, delay=delay, client=client, wall=wall, cpu=cpu))
+    return rows
+
+
+def compare_markdown(revision, rows):
+    """Print the comparison. Returns the exit status, which is `SLOWER` if four requests take BLOOD longer."""
+    slower = [f"{row['pages']:,} pages{' with the delay' if row['delay'] else ''}" for row in rows
+              if row["client"] == "BLOOD HttpCrawler" and row["wall"][1] > row["wall"][0]]
+    print(f"# One and four requests at `{revision}`\n")
+    if slower:
+        print(f"**FAILED. Four requests took BLOOD longer than one** on {', '.join(slower)}.\n")
+    else:
+        print("Passed. Four requests took BLOOD no longer than one on any workload.\n")
+    print(f"Medians of {REPEATS} verified runs, in seconds. CPU time covers the client only.\n")
+    print("| Pages | Delay (ms) | Client | Wall at one | Wall at four | Change | CPU at one | CPU at four |")
+    print("|---:|---:|:---|---:|---:|---:|---:|---:|")
+    for row in rows:
+        (one, four), cpu = row["wall"], row["cpu"]
+        print(f"| {row['pages']} | {row['delay']} | {row['client']} | {one:.3f} | {four:.3f} "
+              f"| {(four / one - 1) * 100:+.1f}% | {cpu[0]:.3f} | {cpu[1]:.3f} |")
+    return SLOWER if slower else 0
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "--markdown":
+    if sys.argv[1] == "--compare":
+        sys.exit(compare_markdown(sys.argv[2], compare(sys.argv[2], read_reports(sys.stdin.read()))))
+    elif sys.argv[1] == "--markdown":
         markdown(json.load(sys.stdin))
     elif "--example" in sys.argv:
         http_example()

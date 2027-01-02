@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4] or bench/run.sh --example
+# Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4], bench/run.sh --final or bench/run.sh --example
+#
+# --final makes all four full measurements and compares them. It saves the results and then fails if four
+# requests take BLOOD longer than one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
-    echo "Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4] or bench/run.sh --example" >&2
+    echo "Usage: bench/run.sh [--smoke] [--delayed] [--concurrency 1|4], bench/run.sh --final or bench/run.sh --example" >&2
     exit 2
 }
 mode=full
@@ -11,8 +14,8 @@ concurrency=
 delayed=
 while (( $# )); do
     case "$1" in
-        --example) [[ $# == 1 && $mode == full && -z $concurrency && -z $delayed ]] || usage
-            mode=example ;;
+        --example|--final) [[ $# == 1 && $mode == full && -z $concurrency && -z $delayed ]] || usage
+            mode=${1#--} ;;
         --smoke) [[ $mode == full ]] || usage
             mode=smoke ;;
         --delayed) [[ -z $delayed ]] || usage
@@ -26,9 +29,21 @@ while (( $# )); do
 done
 concurrency=${concurrency:-1}
 revision=$(git rev-parse HEAD)
-if [[ $mode == full ]] && [[ -n $(git status --porcelain -- . ':!bench/results') ]]; then
-    echo "Commit changes before recording measurements, or use --smoke." >&2
-    exit 1
+# The containers read the checkout while they build, so this runs again after each measurement.
+require_clean() {
+    local head changes
+    head=$(git rev-parse HEAD)
+    changes=$(git status --porcelain --untracked-files=all -- . "$@")
+    if [[ $head != "$revision" || -n $changes ]]; then
+        echo "The checkout isn't exactly $revision. Commit changes before recording measurements, or use --smoke." >&2
+        exit 1
+    fi
+}
+if [[ $mode == final ]]; then
+    # Results of an earlier run would look like part of this one.
+    require_clean
+elif [[ $mode == full ]]; then
+    require_clean ':!bench/results'
 fi
 
 engine="${CONTAINER_ENGINE:-podman}"
@@ -61,16 +76,59 @@ if [[ $mode == example ]]; then
     exit 0
 elif [[ $mode == smoke ]]; then
     "${run[@]}" --entrypoint python "$image" /bench/test_fixture.py
+    "${run[@]}" --entrypoint python "$image" /bench/test_run.py
     measure --smoke
     exit 0
 fi
 
 mkdir -p bench/results
-base="bench/results/$(date -u +%Y-%m-%dT%H%M%SZ)-${revision:0:12}"
 set -C
-measure > "$base.json.partial"
-"${run[@]}" -i "$image" --markdown < "$base.json.partial" > "$base.md.partial"
-mv "$base.json.partial" "$base.json"
-mv "$base.md.partial" "$base.md"
-cat "$base.md"
-echo "Saved $base.json and $base.md" >&2
+reports=()
+measured=()
+# One full measurement with the current $concurrency and $delayed. $1 goes at the end of the file names.
+# The report also stays in memory, because anything could change the file before the comparison.
+record() {
+    local base report
+    base="bench/results/$(date -u +%Y-%m-%dT%H%M%SZ)-${revision:0:12}$1"
+    report=$(measure)
+    require_clean ':!bench/results'
+    printf '%s\n' "$report" > "$base.json.partial"
+    printf '%s\n' "$report" | "${run[@]}" -i "$image" --markdown > "$base.md.partial"
+    mv "$base.json.partial" "$base.json"
+    mv "$base.md.partial" "$base.md"
+    reports+=("$base.json")
+    measured+=("$report")
+    cat "$base.md"
+    echo "Saved $base.json and $base.md" >&2
+}
+if [[ $mode == full ]]; then
+    record ""
+    exit 0
+fi
+
+for delayed in "" --delayed; do
+    for concurrency in 1 4; do record "-c$concurrency${delayed#-}"; done
+done
+verdict="bench/results/$(date -u +%Y-%m-%dT%H%M%SZ)-${revision:0:12}.final.md"
+status=0
+comparison=$(printf '%s\n' "${measured[@]}" | "${run[@]}" -i "$image" --compare "$revision") || status=$?
+# 3 stands for a valid comparison that BLOOD fails. Anything else means that there is none.
+if [[ $status != 0 && $status != 3 ]]; then exit "$status"; fi
+for i in "${!reports[@]}"; do
+    if ! printf '%s\n' "${measured[i]}" | cmp -s - "${reports[i]}"; then
+        echo "${reports[i]} isn't what was measured, so there is no verdict." >&2
+        exit 1
+    fi
+done
+{
+    printf '%s\n\nFrom' "$comparison"
+    for report in "${reports[@]}"; do printf ' [%s](%s)' "${report##*/}" "${report##*/}"; done
+    echo
+} > "$verdict.partial"
+mv "$verdict.partial" "$verdict"
+cat "$verdict"
+echo "Saved $verdict" >&2
+if [[ $status != 0 ]]; then
+    echo "FAILED: four requests took BLOOD longer than one." >&2
+    exit 1
+fi
