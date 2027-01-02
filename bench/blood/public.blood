@@ -64,7 +64,7 @@ priv fn probe(origins: [str], client: http.ClientFetchConfig) -> u8
     let first = true
     let passed = true
     for origin in origins {
-        // Explicit seeds let us pace robots too and fail closed on every non-200.
+        // Explicit seeds let us pace robots too and skip a site on every status but 200, 404 and 410.
         for robots in [true, false] {
             if !first { std.time.sleep(std.time.seconds(5)) }
             first = false

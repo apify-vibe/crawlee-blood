@@ -87,7 +87,7 @@ class PublicCheck(unittest.TestCase):
         self.assertNotIn("Fixture title", run.stdout)
 
     def test_skip_on_robot_errors_or_disallow(self):
-        for policy in [dict(robots=(code, b"")) for code in (None, 302, 404, 429, 503)] + [
+        for policy in [dict(robots=(code, b"")) for code in (None, 302, 400, 401, 403, 429, 500, 503)] + [
             dict(robots=(200, b""), robots_encoding="gzip"),
             dict(robots=(200, b"User-agent: CrawleeBlood\nDisallow: /\n")),
             dict(robots=(200, b"User-agent: *\nCrawl-delay: 6\n")),
@@ -107,6 +107,23 @@ class PublicCheck(unittest.TestCase):
                 self.assertEqual(run.returncode, 1, (run.stdout, run.stderr))
                 self.assertEqual([entry[2] for entry in log], ["/robots.txt"])
                 self.assertIn(json.loads(run.stdout)["result"], ("skip", "error"))
+
+    def test_missing_robots_means_no_rules(self):
+        # The body of an error page holds no rules, even if it looks like them.
+        for policy in [dict(robots=(404, b"")), dict(robots=(410, b"")),
+                       dict(robots=(404, b"<h1>Not Found</h1>"), robots_type="text/html"),
+                       dict(robots=(404, b"User-agent: *\nDisallow: /\n"))]:
+            with self.subTest(policy=policy):
+                log = []
+                with site(log, **policy) as port:
+                    run = invoke(port)
+                self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                self.assertEqual([entry[2] for entry in log], ["/robots.txt", "/"])
+                self.assertGreaterEqual(log[1][0] - log[0][0], 5)
+                rules, page = (json.loads(line) for line in run.stdout.splitlines())
+                self.assertEqual((rules["status"], rules["result"]), (policy["robots"][0], "allowed"))
+                self.assertIsNone(rules["decoded_bytes"])
+                self.assertEqual((page["status"], page["result"]), (200, "ok"))
 
     def test_closed_page_is_not_replayed(self):
         log = []
