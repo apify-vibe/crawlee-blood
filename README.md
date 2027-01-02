@@ -1151,6 +1151,34 @@ for Python and JavaScript.
 
 ## Local crawl benchmarks
 
+### Concurrency precheck on January 2, 2027
+
+At `ac498fa`, BLOOD finished the local crawl sooner with four requests
+in flight than with one. **On 10,000 pages, wall time fell 4.8% and
+client CPU time rose 47%.** With a 2 ms delay per response, BLOOD
+processed 3.51 times as many pages per second at four.
+
+Each cell shows the median of five verified runs. Times are in seconds.
+
+| Pages | Delay | Wall at one | Wall at four | CPU at one | CPU at four |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | None | 0.150 | 0.141 | 0.056 | 0.082 |
+| 10,000 | None | 1.439 | 1.370 | 0.543 | 0.800 |
+| 1,000 | 2 ms | 2.872 | 0.819 | 0.253 | 0.207 |
+
+The wall time ranges overlapped on 1,000 pages without a delay. On
+10,000 pages, the slowest run at four finished before the fastest at one.
+See the [samples, ranges and machine load for all three clients](bench/results/2027-01-02T010640Z-ac498fadf9f2.load.md).
+
+Four requests took longer on both default sizes in the
+[first precheck](bench/results/2027-01-01T234934Z-2599343f1288.load.md)
+and [after we started reusing workers](bench/results/2027-01-02T002223Z-868a0e247573.load.md).
+The crawler now collects early replies while launching a batch and
+still runs handlers in queue order after the batch. Other changes landed
+between runs, so these measurements cannot isolate the effect of scheduling.
+
+### Earlier comparison at `cea983c`
+
 BLOOD finished the local crawl fastest at both request limits, but
 **four requests slowed it down on 10,000 pages**. Its median wall time
 rose from 1.40 seconds with one request to 1.54 seconds with four.
@@ -1163,8 +1191,7 @@ wall times, BLOOD was 6.7 times as fast at one request and 4.5 times
 as fast at four. BLOOD also used more client CPU time (0.53 to 0.83
 seconds) and more peak memory (13.15 to 15.17 MiB) at four.
 
-On 1,000 pages, BLOOD's wall time ranges overlap. For this loopback
-shop, use one request at a time with BLOOD.
+On 1,000 pages, BLOOD's wall time ranges overlapped.
 
 All 60 runs at `cea983c` returned the expected URL, name, and price with
 one GET per page. Both limits used identical HTML for each size. Each cell

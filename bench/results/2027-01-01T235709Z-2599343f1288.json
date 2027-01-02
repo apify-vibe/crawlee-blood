@@ -1,0 +1,308 @@
+{
+  "revision": "2599343f12886d0e1aa4ae84c3f9808877099a8a",
+  "started_utc": "2027-01-01T23:57:23.488495+00:00",
+  "machine": {
+    "platform": "Linux-7.1.10-200.fc44.aarch64-aarch64-with-glibc2.41",
+    "arch": "aarch64",
+    "logical_cpus": 6,
+    "cpu_max": "400000 100000",
+    "memory_max": "4294967296",
+    "node": "v22.24.0",
+    "python": "3.13.18",
+    "blood": "blood 0.0.29 (#3a183ba2, store vintage #0a10e4f8)",
+    "blood_binary_bytes": 3148032,
+    "crawlee_js": "4.0.2",
+    "crawlee_python": "1.11.9"
+  },
+  "seed": 1729,
+  "concurrency": 4,
+  "fixture": "daypack-v2",
+  "threaded": true,
+  "server_workers": 16,
+  "response_delay_ms": 2,
+  "repetitions": 5,
+  "results": [
+    {
+      "client": "CheerioCrawler",
+      "pages": 1000,
+      "html_bytes": {
+        "min": 6267,
+        "max": 6615,
+        "total": 6362868
+      },
+      "fixture_sha256": "7d8e7ab0c37dd13509d9315ced635854627e0d6f02dd3c1a42947b24345e3703",
+      "runs": [
+        {
+          "pages_per_s": 442.2627651722681,
+          "install_mib": 48.774285316467285,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:23.504428+00:00",
+          "ended_utc": "2027-01-01T23:57:25.823710+00:00",
+          "wall_s": 2.261099235,
+          "cpu_s": 1.657608,
+          "peak_rss_mib": 259.375,
+          "harness_cpu_s": 0.144792473
+        },
+        {
+          "pages_per_s": 445.34408422692195,
+          "install_mib": 48.774285316467285,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:31.807048+00:00",
+          "ended_utc": "2027-01-01T23:57:34.055152+00:00",
+          "wall_s": 2.245454774,
+          "cpu_s": 1.60435,
+          "peak_rss_mib": 260.109375,
+          "harness_cpu_s": 0.12643489299999988
+        },
+        {
+          "pages_per_s": 455.8266724730172,
+          "install_mib": 48.774285316467285,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:34.980880+00:00",
+          "ended_utc": "2027-01-01T23:57:37.217190+00:00",
+          "wall_s": 2.193816335,
+          "cpu_s": 1.52978,
+          "peak_rss_mib": 251.7578125,
+          "harness_cpu_s": 0.12287655799999997
+        },
+        {
+          "pages_per_s": 450.74764461570396,
+          "install_mib": 48.774285316467285,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:39.146191+00:00",
+          "ended_utc": "2027-01-01T23:57:41.380302+00:00",
+          "wall_s": 2.218536274,
+          "cpu_s": 1.589658,
+          "peak_rss_mib": 256.37109375,
+          "harness_cpu_s": 0.134994367
+        },
+        {
+          "pages_per_s": 448.29585052976415,
+          "install_mib": 48.774285316467285,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:47.408123+00:00",
+          "ended_utc": "2027-01-01T23:57:49.672279+00:00",
+          "wall_s": 2.230669766,
+          "cpu_s": 1.574512,
+          "peak_rss_mib": 255.1171875,
+          "harness_cpu_s": 0.12612950099999987
+        }
+      ],
+      "summary": {
+        "pages_per_s": {
+          "median": 448.29585052976415,
+          "min": 442.2627651722681,
+          "max": 455.8266724730172
+        },
+        "wall_s": {
+          "median": 2.230669766,
+          "min": 2.193816335,
+          "max": 2.261099235
+        },
+        "peak_rss_mib": {
+          "median": 256.37109375,
+          "min": 251.7578125,
+          "max": 260.109375
+        },
+        "cpu_s": {
+          "median": 1.589658,
+          "min": 1.52978,
+          "max": 1.657608
+        },
+        "install_mib": {
+          "median": 48.774285316467285,
+          "min": 48.774285316467285,
+          "max": 48.774285316467285
+        }
+      }
+    },
+    {
+      "client": "BeautifulSoupCrawler",
+      "pages": 1000,
+      "html_bytes": {
+        "min": 6267,
+        "max": 6615,
+        "total": 6362868
+      },
+      "fixture_sha256": "7d8e7ab0c37dd13509d9315ced635854627e0d6f02dd3c1a42947b24345e3703",
+      "runs": [
+        {
+          "pages_per_s": 520.7677041258872,
+          "install_mib": 36.9005765914917,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:25.824427+00:00",
+          "ended_utc": "2027-01-01T23:57:27.758410+00:00",
+          "wall_s": 1.920241966,
+          "cpu_s": 1.964209,
+          "peak_rss_mib": 70.4765625,
+          "harness_cpu_s": 0.12907707900000004
+        },
+        {
+          "pages_per_s": 417.98340355766607,
+          "install_mib": 36.9005765914917,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:28.578398+00:00",
+          "ended_utc": "2027-01-01T23:57:30.984382+00:00",
+          "wall_s": 2.392439488,
+          "cpu_s": 1.932528,
+          "peak_rss_mib": 70.1015625,
+          "harness_cpu_s": 0.11804685999999998
+        },
+        {
+          "pages_per_s": 522.4037363748702,
+          "install_mib": 36.9005765914917,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:37.217817+00:00",
+          "ended_utc": "2027-01-01T23:57:39.145569+00:00",
+          "wall_s": 1.914228269,
+          "cpu_s": 1.97103,
+          "peak_rss_mib": 70.1015625,
+          "harness_cpu_s": 0.12905165500000004
+        },
+        {
+          "pages_per_s": 536.2743286788443,
+          "install_mib": 36.9005765914917,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:41.381538+00:00",
+          "ended_utc": "2027-01-01T23:57:43.263274+00:00",
+          "wall_s": 1.864717266,
+          "cpu_s": 1.904642,
+          "peak_rss_mib": 70.59375,
+          "harness_cpu_s": 0.12272257000000009
+        },
+        {
+          "pages_per_s": 414.28186381986905,
+          "install_mib": 36.9005765914917,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:44.083413+00:00",
+          "ended_utc": "2027-01-01T23:57:46.531568+00:00",
+          "wall_s": 2.413815538,
+          "cpu_s": 1.960328,
+          "peak_rss_mib": 70.1015625,
+          "harness_cpu_s": 0.1212699340000003
+        }
+      ],
+      "summary": {
+        "pages_per_s": {
+          "median": 520.7677041258872,
+          "min": 414.28186381986905,
+          "max": 536.2743286788443
+        },
+        "wall_s": {
+          "median": 1.920241966,
+          "min": 1.864717266,
+          "max": 2.413815538
+        },
+        "peak_rss_mib": {
+          "median": 70.1015625,
+          "min": 70.1015625,
+          "max": 70.59375
+        },
+        "cpu_s": {
+          "median": 1.960328,
+          "min": 1.904642,
+          "max": 1.97103
+        },
+        "install_mib": {
+          "median": 36.9005765914917,
+          "min": 36.9005765914917,
+          "max": 36.9005765914917
+        }
+      }
+    },
+    {
+      "client": "BLOOD HttpCrawler",
+      "pages": 1000,
+      "html_bytes": {
+        "min": 6267,
+        "max": 6615,
+        "total": 6362868
+      },
+      "fixture_sha256": "7d8e7ab0c37dd13509d9315ced635854627e0d6f02dd3c1a42947b24345e3703",
+      "runs": [
+        {
+          "pages_per_s": 1259.206131580352,
+          "install_mib": 3.002197265625,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:27.759030+00:00",
+          "ended_utc": "2027-01-01T23:57:28.576573+00:00",
+          "wall_s": 0.794151152,
+          "cpu_s": 0.185502,
+          "peak_rss_mib": 5.54296875,
+          "harness_cpu_s": 0.25752359
+        },
+        {
+          "pages_per_s": 1257.466025336527,
+          "install_mib": 3.002197265625,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:30.985023+00:00",
+          "ended_utc": "2027-01-01T23:57:31.804283+00:00",
+          "wall_s": 0.795250114,
+          "cpu_s": 0.190478,
+          "peak_rss_mib": 5.41796875,
+          "harness_cpu_s": 0.2567914389999999
+        },
+        {
+          "pages_per_s": 1127.2866791875526,
+          "install_mib": 3.002197265625,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:34.056213+00:00",
+          "ended_utc": "2027-01-01T23:57:34.978613+00:00",
+          "wall_s": 0.887085795,
+          "cpu_s": 0.268836,
+          "peak_rss_mib": 5.40625,
+          "harness_cpu_s": 0.34845663300000007
+        },
+        {
+          "pages_per_s": 1258.9593812895487,
+          "install_mib": 3.002197265625,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:43.263906+00:00",
+          "ended_utc": "2027-01-01T23:57:44.081564+00:00",
+          "wall_s": 0.794306802,
+          "cpu_s": 0.191331,
+          "peak_rss_mib": 5.3984375,
+          "harness_cpu_s": 0.25341528999999996
+        },
+        {
+          "pages_per_s": 1211.0652967666038,
+          "install_mib": 3.002197265625,
+          "peak_requests": 4,
+          "started_utc": "2027-01-01T23:57:46.532326+00:00",
+          "ended_utc": "2027-01-01T23:57:47.404977+00:00",
+          "wall_s": 0.825719309,
+          "cpu_s": 0.222308,
+          "peak_rss_mib": 5.5390625,
+          "harness_cpu_s": 0.2896125500000002
+        }
+      ],
+      "summary": {
+        "pages_per_s": {
+          "median": 1257.466025336527,
+          "min": 1127.2866791875526,
+          "max": 1259.206131580352
+        },
+        "wall_s": {
+          "median": 0.795250114,
+          "min": 0.794151152,
+          "max": 0.887085795
+        },
+        "peak_rss_mib": {
+          "median": 5.41796875,
+          "min": 5.3984375,
+          "max": 5.54296875
+        },
+        "cpu_s": {
+          "median": 0.191331,
+          "min": 0.185502,
+          "max": 0.268836
+        },
+        "install_mib": {
+          "median": 3.002197265625,
+          "min": 3.002197265625,
+          "max": 3.002197265625
+        }
+      }
+    }
+  ]
+}
