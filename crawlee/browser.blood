@@ -263,9 +263,11 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         if !request.skip_navigation { accept(mut pacer, request.url) }
         prepare_children(mut context, request, crawler.options.max_depth)
         let extra_write: Option<str> = .None
-        let refusal: Option<SkipReason> = if page is .Ok(.None) { .Some(.RobotsTxt) } else { .None }
+        let refusal: Option<SkipReason> = if page is .Ok(.None) { .Some(.RobotsTxt) }
+            else if page is .Ok(_) && leaves_strategy(request, policies.loaded_url) { .Some(.Redirect) } else { .None }
         let outcome = match move page {
             .Ok(.None) => Result<(), RouteError>.Err(.Skipped { message: "Disallowed by robots.txt" })
+            .Ok(.Some(_)) if refusal is .Some(_) => Result<(), RouteError>.Err(.Skipped { message: REDIRECT_REFUSAL })
             .Ok(.Some(text)) => {
                 let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
                 context.attempt_request = .Some(request.clone())

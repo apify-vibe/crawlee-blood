@@ -264,6 +264,7 @@ priv fn run_pages_with_handler(
             .Err(error) => .Err(error.clone())
         }
         let status_code = loaded_status_code(loaded)
+        let refusal = refuse_redirect(request, mut loaded)
         prepare_children(mut context, request, crawler.options.max_depth)
         let (outcome, write) = dispatch_page(crawler, request, mut context, move loaded, move session, move through, mut policies, handler)
         let ended = std.sys.Clock.now()
@@ -290,7 +291,7 @@ priv fn run_pages_with_handler(
             let host = host_index(mut pacer, request.url)
             pause_after_limit(mut pacer, host, retry_after_ms)
         }
-        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, write, false, is_sent)
+        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, write, false, is_sent, refusal)
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }
     }
@@ -325,6 +326,7 @@ priv fn settle(
     extra_write: Option<str> = .None,
     before_pause: bool = false,
     is_sent: bool = true,
+    refusal: Option<SkipReason> = .None,
 ) {
     // Without a page the host gave no answer.
     if !before_pause && !request.skip_navigation && !(outcome is .Err(.RateLimited { .. })) {
@@ -339,7 +341,7 @@ priv fn settle(
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
         // A stop before the request went out, such as from the function of the session pool, leaves it waiting.
-        request, attempt, status_code, outcome, ended_at_ns, if is_sent { write } else { extra_write }, at_once,
+        request, attempt, status_code, outcome, ended_at_ns, if is_sent { write } else { extra_write }, at_once, refusal,
     )
 }
 
@@ -566,7 +568,8 @@ priv fn dispatch_attempts(
         let before_pause = predates_pause(mut pacer, batch[i].url)
         note_start(mut pacer, batch[i].url, started ?? req_attempt.started_at_ns)
         match move loaded {
-            .Some(page) => {
+            .Some(fetched) => {
+                let page = move fetched
                 if measure {
                     activity.requests += 1
                     if page is .Err(.HandlerFailed(_)) || page is .Err(.RateLimited { .. }) {
@@ -574,6 +577,7 @@ priv fn dispatch_attempts(
                     }
                 }
                 let status_code: Option<u16> = if reused_robots_error { .None } else { loaded_status_code(page) }
+                let refusal = refuse_redirect(batch[i], mut page)
                 prepare_children(mut context, batch[i], config.max_depth)
                 let (outcome, write) = dispatch_page(
                     crawler, batch[i], mut context, move page, move session, move proxy, mut policies, handler,
@@ -603,7 +607,7 @@ priv fn dispatch_attempts(
                 }
                 settle(
                     mut pacer, mut context, mut stats, crawler,
-                    batch[i], req_attempt, status_code, outcome, ended, write, before_pause, started is .Some(_),
+                    batch[i], req_attempt, status_code, outcome, ended, write, before_pause, started is .Some(_), refusal,
                 )
             }
             .None => {

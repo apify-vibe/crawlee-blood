@@ -1,7 +1,7 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 131 of 180 scenarios all three did the same.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 132 of 181 scenarios all three did the same.
 The other 49 are below.
 
 The runner sets one retry per request and a 2-second navigation timeout. Scenarios that share a crawl use

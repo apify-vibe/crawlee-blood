@@ -6,6 +6,8 @@ namespace crawlee
 pub enum SkipReason {
     /// The file of its site, or of one that it redirects to, forbids it.
     RobotsTxt
+    /// It redirects to a URL that its `Request.enqueue_strategy` doesn't allow.
+    Redirect
     /// `max_requests` ended the run before it, or `EnqueueLinksOptions.limit` was reached. In the first case it stays
     /// in the queue for another run.
     Limit
@@ -17,6 +19,23 @@ pub enum SkipReason {
     Depth
     /// A handler or `on_retry` returned `RouteError.Skipped`.
     Manual { message: str }
+}
+
+priv const REDIRECT_REFUSAL: str = "Redirected to a URL that its enqueue strategy doesn't allow"
+
+/// Whether the page redirected to a URL that the strategy of its link doesn't allow. An empty `loaded_url` is unknown,
+/// and with `skip_navigation` there is none.
+priv fn leaves_strategy(request: Request, loaded_url: str) -> bool {
+    let .Some(strategy) = request.enqueue_strategy else { return false }
+    !request.skip_navigation && !loaded_url.is_empty() && loaded_url != request.url && !url_matches_strategy(loaded_url, request.url, strategy)
+}
+
+/// Gives a page that left its strategy an error instead, so that no handler sees it.
+priv fn refuse_redirect(request: Request, mut loaded: Result<Page, RouteError>) -> Option<SkipReason> {
+    let is_outside = loaded is .Ok(page) && leaves_strategy(request, page.url)
+    if !is_outside { return .None }
+    loaded = .Err(.Skipped { message: REDIRECT_REFUSAL })
+    .Some(.Redirect)
 }
 
 @derive(Copy)

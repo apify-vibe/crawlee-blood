@@ -12,6 +12,8 @@ priv struct BrowserPolicies {
     command: i64 = 10
     /// A later navigation must not hide a refusal. A 429 also pauses the queued host.
     status: Option<u64> = .None
+    /// Where the last document came from.
+    loaded_url: str = ""
     retry_after_ms: Option<u64> = .None
     /// What shows that the site blocked the page, with `retry_on_blocked`.
     signs: str = ""

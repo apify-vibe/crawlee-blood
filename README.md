@@ -16,7 +16,7 @@ test stays off.
 
 The suite also runs the [reliability tests](reliability/README.md): soak crawls
 against a server that times out, resets connections and cuts pages off, and a
-[comparison with both Crawlees](docs/parity.md) on 169 scenarios. It fails for a difference from Crawlee for
+[comparison with both Crawlees](docs/parity.md) on 181 scenarios. It fails for a difference from Crawlee for
 JavaScript that [allowed-differences.md](docs/allowed-differences.md) doesn't list, and for a listed one that is gone.
 See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where the defaults differ.
 `scripts/test.sh reliability` runs only these.
@@ -141,6 +141,10 @@ let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
   (respecting the first `<base href>` element). `strategy` always compares
   against `context.request_url` (before redirects). An invalid CSS `selector`
   returns `0`.
+- The new request keeps the strategy in `Request.enqueue_strategy`. If its page redirects to a URL that the strategy
+  doesn't allow, compared with the link, the crawler skips it without calling the handler, like both Crawlees.
+  Requests from a `SitemapRequestLoader` keep its `enqueue_strategy` in the same way. Requests that you create have
+  none until you set it, so they can redirect anywhere.
 - A link must pass `strategy` and match at least one inclusion if you gave
   any. Either kind of exclusion wins over both kinds of inclusion.
 - `include` and `exclude` match whole resolved URLs with case-insensitive
@@ -607,6 +611,7 @@ crawler.on_skipped(note_skipped)
 ```
 
 - `RobotsTxt`: robots.txt forbids the page, or one that it redirects to.
+- `Redirect`: the page redirects to a URL that the strategy of its link doesn't allow.
 - `Filters`, `Transform` and `Limit`: `enqueue_links_with` left the link out because of its strategy or patterns,
   its `transform` or its `limit`.
 - `Limit`: `max_requests` ended the run first. The request stays in the queue for another run.
@@ -1230,8 +1235,9 @@ transferred key is missing from the queue.
 
 Use a JSON object for `user_data`. Set labels through `Request.label` and
 leave `user_data.__crawlee.crawlDepth` to the queue. The names `sessionId`,
-`maxRetries` and `skipNavigation` in `user_data.__crawlee` are reserved too:
-set `session_id`, `max_retries` and `skip_navigation` on the request instead.
+`maxRetries`, `skipNavigation` and `enqueueStrategy` in `user_data.__crawlee`
+are reserved too: set `session_id`, `max_retries`, `skip_navigation` and
+`enqueue_strategy` on the request instead.
 Lists and queues that an older version saved with these names still load, and
 the values move to the fields. An invalid seed raises
 `StorageError` before the list accepts the chunk or advances its cursor.

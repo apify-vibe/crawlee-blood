@@ -70,6 +70,10 @@ def main_site(port):
     add("redirect without a location", {"a": Page(html(), 302)})
     add("redirect to another host", {"a": moved(f"http://{OTHER_HOST}:{port}/s/redirect-to-another-host/b"),
                                      "b": html("B", ["c"]), "c": html("C")})
+    # The start page isn't bound to its host, but the link that it follows is.
+    add("a link that redirects to another host", {
+        "a": html("A", ["hop", "near"]), "hop": moved(f"http://{OTHER_HOST}:{port}/s/a-link-that-redirects-to-another-host/b"),
+        "near": moved("c"), "b": html("B"), "c": html("C")})
     add("relative links after a redirect", {"a": moved("deep/b"), "deep/b": html("B", ["c"]), "deep/c": html("C")})
 
     for fault in ("stall", "stall_body", *CUTS, "garbage", "500", "403"):

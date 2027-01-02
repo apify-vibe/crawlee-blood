@@ -103,6 +103,7 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
 
 priv fn labeled_request(resolved: str, options: EnqueueLinksOptions) -> Request {
     let request = Request.new(resolved)
+    request.enqueue_strategy = .Some(options.strategy)
     if options.label is .Some(label) { request.label = .Some(label.clone()) }
     if options.user_data is .Some(data) { request.user_data = data.clone() }
     request

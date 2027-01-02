@@ -9,6 +9,7 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
     fails { RouteError }
 {
     policies.status = .None
+    policies.loaded_url = ""
     policies.retry_after_ms = .None
     policies.signs = ""
     policies.was_challenged = false

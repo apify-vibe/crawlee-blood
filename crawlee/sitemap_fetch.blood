@@ -8,7 +8,8 @@ priv const MAX_TRANSIENT_BACKOFF_NS: u64 = 30_000_000_000
 priv const DEFAULT_MAX_RETRY_WAIT_MS: u64 = 60_000
 
 /// Which URLs discovered in a sitemap are kept relative to the sitemap's own URL.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
 pub enum EnqueueStrategy {
     SameOrigin
     SameHostname

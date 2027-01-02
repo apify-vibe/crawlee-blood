@@ -93,6 +93,7 @@ priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut po
             if cdp_field(params, "type").as_str() == .Some("Document") && cdp_field(params, "frameId").as_str() == .Some(policies.frame.clone()) {
                 let response = cdp_field(params, "response")
                 let status = cdp_field(response, "status").as_u64()
+                policies.loaded_url = cdp_field(response, "url").as_str() ?? ""
                 let was_refused = policies.was_refused_by_proxy || (policies.status is .Some(previous) && is_refusal(policies.rules, previous))
                 if status == .Some(429) {
                     policies.status = status

@@ -557,6 +557,29 @@
    "gets": "a, b"
   }
  },
+ "a link that redirects to another host": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "near -> c 200 \"C\""
+   ],
+   "gets": "a, b, c, hop, near"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "near -> c 200 \"C\""
+   ],
+   "gets": "a, b, c, hop, near"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "near -> c 200 \"C\""
+   ],
+   "gets": "a, b, c, hop, near"
+  }
+ },
  "relative links after a redirect": {
   "blood": {
    "result": [

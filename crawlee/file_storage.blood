@@ -29,6 +29,7 @@ priv const CRAWL_DEPTH: str = "crawlDepth"
 priv const SESSION_ID: str = "sessionId"
 priv const MAX_RETRIES: str = "maxRetries"
 priv const SKIP_NAVIGATION: str = "skipNavigation"
+priv const ENQUEUE_STRATEGY: str = "enqueueStrategy"
 
 /// What the metadata files of all storages share. A key-value store has nothing else.
 @derive(std.Json)
@@ -609,7 +610,14 @@ priv fn stored_request(request: Request, depth: u64, move handled_at: Option<str
     put_own(mut stored, SESSION_ID, if request.session_id is .Some(id) { .Some(std.json.Value.Str(id.clone())) } else { .None }, path)?
     put_own(mut stored, MAX_RETRIES, if request.max_retries is .Some(count) { .Some(std.json.Value.from_u64(count)) } else { .None }, path)?
     put_own(mut stored, SKIP_NAVIGATION, if request.skip_navigation { .Some(std.json.Value.Bool(true)) } else { .None }, path)?
+    put_own(mut stored, ENQUEUE_STRATEGY, strategy_value(request.enqueue_strategy), path)?
     stored
+}
+
+/// The name that both Crawlees give the strategy.
+priv fn strategy_value(strategy: Option<EnqueueStrategy>) -> Option<std.json.Value> {
+    let .Some(chosen) = strategy else { return .None }
+    try std.json.Value.parse(std.json.encode(chosen))
 }
 
 /// The file keeps the label in `user_data.label`. A request that has its own text there, or both,
@@ -754,6 +762,11 @@ priv fn take_options(mut request: Request, path: str) fails { StorageError } {
         }
         request.skip_navigation = wanted
     }
+    let has_strategy = request.enqueue_strategy is .Some(_)
+    if take_option(mut request, ENQUEUE_STRATEGY, has_strategy, path)? is .Some(value) {
+        request.enqueue_strategy = try std.json.decode<EnqueueStrategy>(value.encode())
+        if request.enqueue_strategy is .None { fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA.$ENQUEUE_STRATEGY isn't a strategy" } }
+    }
 }
 
 /// If the field of the request is set too, nobody knows which of the two counts.
@@ -762,7 +775,7 @@ priv fn take_option(mut request: Request, name: str, is_set: bool, path: str) ->
     // Crawlee for Python writes null if there is none.
     if found is .Some(value) && value.is_null() { return .None }
     if found is .Some(_) && is_set {
-        fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${request.unique_key} has a $name, and the request has one too" }
+        fail StorageError { path: path.clone(), reason: "user_data.$CRAWLEE_DATA of ${request.unique_key} has a value for $name, and the request has one too" }
     }
     found
 }

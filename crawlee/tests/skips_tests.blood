@@ -6,6 +6,19 @@ priv fn note_skipped(request: crawlee.Request, reason: crawlee.SkipReason, mut c
     context.push_data(.Str("$reason ${request.url}$label"))
 }
 
+priv fn run_in(mode: Mode, crawler: crawlee.HttpCrawler, mut context: crawlee.Context) -> crawlee.CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+{
+    match mode {
+        .Sequential => crawler.run(mut context)
+        .Batches => crawler.run_concurrent(mut context, 4)
+        .Autoscaled => {
+            let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 4 })
+            crawler.run_autoscaled(mut context, mut pool)
+        }
+    }
+}
+
 /// Crawls a site, and returns the rows with its address left out.
 priv fn crawl_skipping(crawler: crawlee.HttpCrawler, paths: [str], mode: Mode, mut context: crawlee.Context, policy: str = "") -> (crawlee.CrawlStats, Vec<str>)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
@@ -18,14 +31,7 @@ priv fn crawl_skipping(crawler: crawlee.HttpCrawler, paths: [str], mode: Mode, m
     let rules: [u8] = http_reply("200 OK", "text/plain", policy)
     scope {
         let server = fork { if policy.is_empty() { serve_site(listener)? } else { serve_robots_site(listener, rules)? } }
-        let stats = match mode {
-            .Sequential => crawler.run(mut context)
-            .Batches => crawler.run_concurrent(mut context, 4)
-            .Autoscaled => {
-                let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2, max_concurrency: 4 })
-                crawler.run_autoscaled(mut context, mut pool)
-            }
-        }
+        let stats = run_in(mode, crawler, mut context)
         let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
         let _ = server.join()?
         let _ = stopped?
@@ -211,5 +217,70 @@ test "a BasicCrawler reports skips too, and nothing that the callback adds itsel
         other.add_default_handler(add_one_deeper)
         assert crawlee.BasicCrawler.new(move other, crawlee.CrawlerOptions { max_depth: 0 }).run(mut silent).requests_finished == 1
         assert recorded(silent).is_empty()
+    }
+}
+
+/// `/start` links to a page that redirects to another host, and to one that redirects on the same host.
+priv fn serve_leaving_site(listener: std.os.Fd, other: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let is_stopped = false
+    while !is_stopped {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        is_stopped = path == "/stop"
+        std.sys.Net.send(peer, match path {
+            "/start" => http_reply("200 OK", "text/html", "<a href='/leave'>out</a> <a href='/old'>in</a>")
+            "/leave" => "HTTP/1.1 302 Found\r\nLocation: $other/page/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ => site_response(path, [])
+        })?
+    }
+}
+
+/// Follows the links of a start page with its label to any host, and of others only within the host.
+priv fn follow_start(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/start") {
+        let strategy: crawlee.EnqueueStrategy = if request.label is .Some(_) { .All } else { .SameHostname }
+        let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions { strategy })
+    } else { context.crawl.push_data(.Str("${request.url} -> ${context.page.url}")) }
+    .Ok(())
+}
+
+@timeout(ms: 30000)
+test "a followed link that redirects out of its strategy is skipped, and a start URL is not" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        // Listens on 127.0.0.1 and 127.0.0.2, which are two hosts.
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), port: 0 }, std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (site, other) = ("http://127.0.0.1:$port", "http://127.0.0.2:$port")
+        scope {
+            let server = fork { serve_leaving_site(listener, other)? }
+            let bound = crawlee.CrawlStats { requests_finished: 2, requests_skipped: 1 }
+            let free = crawlee.CrawlStats { requests_finished: 3 }
+            let (left, stayed) = ("$site/leave -> $other/page/1", "$site/old -> $site/page/7")
+            let skipped = "SkipReason.Redirect $site/leave"
+            for (label, path, expected, rows) in [
+                (Option<str>.None, "/start", bound, "$skipped, $stayed"), (.Some("any"), "/start", free, "$left, $stayed")
+                (.None, "/leave", crawlee.CrawlStats { requests_finished: 1 }, left.clone())
+            ] {
+                for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+                    let context = crawlee.Context.new()
+                    let start = crawlee.Request.new("$site$path")
+                    start.label = label.clone()
+                    let _ = context.add_requests([start])
+                    let crawler = skipping_crawler(follow_start, crawlee.HttpCrawlerOptions {})
+                    let stats = run_in(mode, crawler, mut context)
+                    let found = recorded(context)
+                    found.sort()
+                    assert stats == expected && std.text.join(found, ", ") == rows
+                }
+            }
+            let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+            server.join()?
+            let _ = stopped?
+        }
     }
 }

@@ -33,6 +33,10 @@ pub struct Request {
     /// requests of its own. An `HttpCrawler` passes a page with status 0 and nothing in it, a `BrowserCrawler` an
     /// empty text. A `BasicCrawler` fetches nothing anyway.
     pub skip_navigation: bool = false,
+    /// Skip the page without calling the handler if it redirects to a URL that this doesn't allow, compared with `url`.
+    /// `enqueue_links_with` and `SitemapRequestLoader` set it to their own strategy.
+    @std.Json(omit_empty)
+    pub enqueue_strategy: Option<EnqueueStrategy> = .None,
 }
 
 priv fn empty_user_data() -> std.json.Value {

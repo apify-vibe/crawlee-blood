@@ -14,7 +14,7 @@ Every other difference is a parity bug. It stands under [Differences to fix](#di
 
 ## Scenarios
 
-The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 180 scenarios, 160 do the
+The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 181 scenarios, 161 do the
 same as Crawlee for JavaScript, and 20 don't. [parity.md](parity.md) has what each crawler did, also where only
 Crawlee for Python differs.
 

@@ -404,7 +404,7 @@ test "the handler of a page that BrowserCrawler skips sends through the proxy, a
 }
 
 /// A list as an older version saved it: one seed is in the queue, the other one still waits.
-priv fn save_old_list(data: str, max_retries: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+priv fn save_old_list(data: str, max_retries: Option<u64> = .None, strategy: Option<EnqueueStrategy> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError, std.json.Bad }
 {
     let manager = RequestManagerTandem.new(RequestList.new([Request.with_key("https://example.org/", "a"), Request.with_key("https://example.org/", "b")])?)
@@ -415,34 +415,41 @@ priv fn save_old_list(data: str, max_retries: Option<u64> = .None) needs { std.s
     let saved = read_json<RequestListState>(path)?
     saved.remaining[0].user_data = std.json.Value.parse(data)?
     saved.remaining[0].max_retries = max_retries
+    saved.remaining[0].enqueue_strategy = strategy
     write_json(path, saved)?
 }
 
 test "a request list of an older version loads with the options in its data" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let options = r#""maxRetries":0,"skipNavigation":true,"sessionId":"ann""#
-        let nulls = r#""maxRetries":null,"skipNavigation":null,"sessionId":null"#
+        let options = r#""maxRetries":0,"skipNavigation":true,"sessionId":"ann","enqueueStrategy":"same-domain""#
+        let nulls = r#""maxRetries":null,"skipNavigation":null,"sessionId":null,"enqueueStrategy":null"#
         for (data, is_set) in [("{\"__crawlee\":{$options}}", true), ("{\"__crawlee\":{$nulls}}", false)] {
             save_old_list(data)?
+            // It can be saved and opened again, with one seed still waiting and with both in the queue.
+            RequestManagerTandem.load("storage")?.save("storage")?
+            let waiting = RequestManagerTandem.load("storage")?
+            assert waiting.refill(2) == 1
+            waiting.save("storage")?
             let manager = RequestManagerTandem.load("storage")?
-            assert manager.refill(2) == 1
-            // It can be saved again.
-            manager.save("storage")?
             for key in ["a", "b"] {
                 let wanted = Request.with_key("https://example.org/", key)
                 if is_set {
                     wanted.max_retries = .Some(0)
                     wanted.skip_navigation = true
                     wanted.session_id = .Some("ann")
+                    wanted.enqueue_strategy = .Some(.SameDomain)
                 }
                 assert manager.context.requests.fetch_next() == .Some(wanted)
             }
         }
-        for (data, max_retries, reason) in [
-            (r#"{"__crawlee":{"maxRetries":1}}"#, Option<u64>.Some(2), "has a maxRetries, and the request has one too")
-            (r#"{"__crawlee":{"maxRetries":null}}"#, .Some(2), "")
+        for (data, max_retries, strategy, reason) in [
+            (r#"{"__crawlee":{"maxRetries":1}}"#, Option<u64>.Some(2), Option<EnqueueStrategy>.None, "has a value for maxRetries, and the request has one too")
+            (r#"{"__crawlee":{"maxRetries":null}}"#, .Some(2), .None, "")
+            (r#"{"__crawlee":{"enqueueStrategy":"all"}}"#, .None, .Some(.SameOrigin), "has a value for enqueueStrategy, and the request has one too")
+            (r#"{"__crawlee":{"enqueueStrategy":null}}"#, .None, .Some(.SameOrigin), "")
+            (r#"{"__crawlee":{"enqueueStrategy":"nearby"}}"#, .None, .None, "isn't a strategy")
         ] {
-            save_old_list(data, max_retries)?
+            save_old_list(data, max_retries, strategy)?
             let refused = try { let _ = RequestManagerTandem.load("storage")?; "" } catch {
                 StorageError { reason, .. } => reason.clone()
                 std.sys.IoError { .. } => "I/O error"

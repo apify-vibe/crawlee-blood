@@ -60,6 +60,7 @@ priv fn page_for(path: str, seen: u64, away: str) -> str {
         "/asset" => page([], "<script src='/part/x'></script>")
         "/kinds" => page(["deep=1; Path=/deep", "long=1; Path=/; Max-Age=3600", "strict=1; Path=/; SameSite=Strict; HttpOnly"])
         "/to-private" => answer("302 Found", ["out=1; Path=/"], "", "/private")
+        "/leave" => answer("302 Found", [], "", "$away/left")
         "/waits" => page(["waits=1; Path=/"], "<img src='/never'>")
         // The same cookie for the host, then for all of its domain instead, and back.
         "/own" => page(["mark=1; Path=/"])
@@ -484,6 +485,32 @@ test "a page that robots.txt forbids takes no browser session, and lookups send 
         let _ = visit_with(mut again, ["/js"], pool_with(1), true)?
         let second = visit_with(mut again, ["/show"], pool_with(1), true)?
         assert second.hits == ["/show js=1"] && second.lookups == ["/robots.txt"]
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser page that redirects out of the strategy of its request is skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let context = Context.new()
+        let free = visit_with(mut context, ["/leave"], pool_with(1), false)?
+        assert free.stats == .Some(CrawlStats { requests_finished: 1 }) && free.other_hits == ["/left"]
+        let site = "http://127.0.0.1:${free.port}"
+        let bound = Request.with_key("$site/leave", "bound")
+        bound.enqueue_strategy = .Some(.SameHostname)
+        let inside = Request.with_key("$site/login", "inside")
+        inside.enqueue_strategy = .Some(.SameHostname)
+        // No page means no redirect, whatever the page before it did.
+        let unloaded = Request.with_key("$site/js", "unloaded")
+        unloaded.enqueue_strategy = .Some(.SameHostname)
+        unloaded.skip_navigation = true
+        let _ = context.add_requests([bound, unloaded, inside])
+        let visit = visit_with(mut context, [], pool_with(1), false, 3, "", free.port)?
+        assert visit.stats == .Some(CrawlStats { requests_finished: 2, requests_skipped: 1 })
+        assert visit.other_hits == ["/left"] && visit.rows.len() == 2
+        assert context.store.get("skipped bound") == .Some(.Str("SkipReason.Redirect")) && context.store.get("skipped inside") is .None
+        // The site didn't refuse the session.
+        assert context.sessions.sessions.len() == 1 && context.sessions.sessions[0].error_score() == 0.0
     }
 }
 

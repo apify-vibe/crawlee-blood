@@ -761,6 +761,7 @@ pub fn SitemapRequestLoader.fetch_next(mut loader: SitemapRequestLoader) -> Opti
         .None => {
             let fresh = Request.new(url)
             fresh.label = loader.label.clone()
+            fresh.enqueue_strategy = .Some(loader.enqueue_strategy)
             fresh
         }
     }

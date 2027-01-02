@@ -110,6 +110,28 @@ test "the session of a request is saved where Crawlee keeps it" {
         assert plain.session_id is .None && plain == crawlee.Request.new("http://a.test/2")
         assert crawlee.Request.decode(named.encode())? == named && named.encode().contains("\"sessionId\":\"ann\"")
         assert !plain.encode().contains("session")
+        // The strategy of a followed link is next to it, under the names of Crawlee.
+        let linked = crawlee.Request.new("http://a.test/3")
+        linked.session_id = .Some("ann")
+        let strategies = [crawlee.EnqueueStrategy.SameHostname, crawlee.EnqueueStrategy.SameDomain, crawlee.EnqueueStrategy.SameOrigin, crawlee.EnqueueStrategy.All]
+        for i in 0..strategies.len() {
+            let strategy = strategies[i]
+            let name = ["same-hostname", "same-domain", "same-origin", "all"][i].clone()
+            linked.enqueue_strategy = .Some(strategy)
+            let links = crawlee.Context.new()
+            let _ = links.add_requests([linked.clone()])
+            links.save("$dir/$name")?
+            let found = crawlee.RequestQueue.load("$dir/$name")?
+            assert found.fetch_next() == .Some(linked.clone())
+            let folder = "$dir/$name/request_queues/default"
+            let files = [entry.name.clone() for entry in std.sys.Fs.list(folder)? if entry.name != "__metadata__.json"]
+            assert files.len() == 1
+            let text = std.sys.Fs.read_text("$folder/${files[0]}")?
+            assert text.contains("\"enqueueStrategy\": \"$name\"")
+            std.sys.write_text("$folder/${files[0]}", text.replace("\"$name\"", "\"nearby\""))?
+            let unknown: Option<crawlee.RequestQueue> = try crawlee.RequestQueue.load("$dir/$name")
+            assert unknown is .None
+        }
         // An empty object would be gone after loading, so it's refused instead of changed.
         let emptied = std.json.object()
         emptied.push("__crawlee", empty_object())
