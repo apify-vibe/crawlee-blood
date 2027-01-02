@@ -332,7 +332,7 @@ priv fn packets_past_proxy(has_proxies: bool) -> u64
         let server = fork { run_gate(listener, .Serve)? }
         let policies = BrowserPolicies { proxy: .Some(through("http://127.0.0.1:$at")) }
         let unused: Vec<SavedCookie> = []
-        let text = try render_in_context(port, "http://shop.example/rtc/$asked", mut policies, [], mut unused)
+        let text = try render_in_context(port, "http://shop.example/rtc/$asked", mut policies, [], mut unused, no_page_hook)
         let stop = try stop_gate(at)
         let _ = server.join()?
         stop?
@@ -371,7 +371,7 @@ test "an https page comes to the browser through a tunnel, and the login stays o
             let server = fork { run_gate(listener, .Tunnel)? }
             let policies = BrowserPolicies { proxy: .Some(through("http://ann:p%40ss@127.0.0.1:$at")) }
             let cookies: Vec<SavedCookie> = []
-            let text = try render_in_context(port, "https://shop.example/show", mut policies, [], mut cookies)
+            let text = try render_in_context(port, "https://shop.example/show", mut policies, [], mut cookies, no_page_hook)
             let stop = try stop_gate(at)
             let hits = server.join()?
             stop?

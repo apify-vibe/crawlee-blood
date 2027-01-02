@@ -1,0 +1,244 @@
+/// The open page that the hooks of a `BrowserCrawler` work with, and the ways to run a crawl with them. They are
+/// `preNavigationHooks` and `postNavigationHooks` of Crawlee for JavaScript.
+namespace crawlee
+
+/// What a hook needs to talk to Chromium: `std.sys.Net`, `Poll`, `Clock`, `Random`, `Dns` and `TlsRoots`.
+pub struct BrowserPage {
+    /// What the page sees as `document.referrer` and the site as `Referer`.
+    pub referrer: Option<str> = .None
+    /// What ends the navigation.
+    pub wait_until: PageEvent = .Load
+    priv socket: http.WsConn
+    priv policies: BrowserPolicies
+    priv deadline: u64
+    priv next_id: i64 = 1000
+    /// What to take out again, because without sessions and proxies the next page has the same tab.
+    priv init_scripts: Vec<str> = []
+    priv is_skipped: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageEvent {
+    /// Everything that the page loads at the start is there.
+    Load
+    /// The document is there and parsed, maybe without its images and frames.
+    DomContentLoaded
+    /// Nothing was on its way for half a second.
+    NetworkIdle
+}
+
+/// How Chromium names it in `Page.lifecycleEvent`.
+priv fn event_name(event: PageEvent) -> str {
+    match event {
+        .Load => "load"
+        .DomContentLoaded => "DOMContentLoaded"
+        .NetworkIdle => "networkIdle"
+    }
+}
+
+/// Hooks around each navigation, for `BrowserCrawler.run_with_hooks`. Both get the open page, the request and the crawl.
+/// Before the navigation the page is blank. After it `after_navigation` also gets pages whose status is an error, and
+/// the crawler judges the status when it returns. An error fails the attempt, and what the hooks wrote is undone.
+/// A hook can change the request, except its URL and its key. `skip_navigation` skips what comes after the hook, and the
+/// handler gets an empty text.
+pub shareable service BrowserHooks {
+    fn before_navigation(mut page: BrowserPage, mut request: Request, mut context: Context) -> Result<(), RouteError>
+    fn after_navigation(mut page: BrowserPage, mut request: Request, mut context: Context) -> Result<(), RouteError>
+}
+
+/// The status of the last document, or `None` before the navigation.
+pub fn BrowserPage.status(page: BrowserPage) -> Option<u16> {
+    let .Some(status) = page.policies.status else { return .None }
+    .Some(status.to_u16())
+}
+
+/// Where the last document came from, after redirects. Empty before the navigation.
+pub fn BrowserPage.url(page: BrowserPage) -> str { page.policies.loaded_url.clone() }
+
+/// Gives this navigation more time. The hooks and the page share ten seconds.
+pub fn BrowserPage.extend_timeout(mut page: BrowserPage, extra_ms: u64) {
+    page.deadline = sat_add(page.deadline, if extra_ms > u64.MAX / 1_000_000 { u64.MAX } else { extra_ms * 1_000_000 })
+}
+
+/// Sends a command of the Chrome DevTools Protocol to the tab, and returns its result. `params` is a JSON object.
+pub fn BrowserPage.send(mut page: BrowserPage, method: str, params: str = "{}") -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    page.next_id += 1
+    provide { http.LiteralLookup, tls.Unaudited } {
+        cdp_call(mut page.socket, page.deadline, page.next_id, method, params, mut page.policies) catch {
+            error => fail RouteError.HandlerFailed { message: error.message.clone() }
+        }
+    }
+}
+
+/// Runs JavaScript in the page and returns its value as JSON. Waits for a promise.
+pub fn BrowserPage.evaluate(mut page: BrowserPage, script: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    let params = std.json.object()
+    params.push("expression", .Str(script.clone()))
+    params.push("returnByValue", .Bool(true))
+    params.push("awaitPromise", .Bool(true))
+    let reply = page.send("Runtime.evaluate", params.finish().encode())?
+    let thrown = cdp_field(reply, "exceptionDetails")
+    if !thrown.is_null() {
+        let text = cdp_field(cdp_field(thrown, "exception"), "description").as_str() ?? cdp_field(thrown, "text").as_str() ?? "unknown error"
+        fail RouteError.HandlerFailed { message: "The script in the page threw an exception: $text" }
+    }
+    cdp_field(cdp_field(reply, "result"), "value")
+}
+
+/// Runs JavaScript in each document that this attempt loads, before the scripts of the page.
+pub fn BrowserPage.add_init_script(mut page: BrowserPage, script: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    let params = std.json.object()
+    params.push("source", .Str(script.clone()))
+    let reply = page.send("Page.addScriptToEvaluateOnNewDocument", params.finish().encode())?
+    if cdp_field(reply, "identifier").as_str() is .Some(id) { page.init_scripts.push(id.clone()) }
+}
+
+/// Sets a cookie for a URL. The session keeps it, like those that the page sets.
+pub fn BrowserPage.set_cookie(mut page: BrowserPage, url: str, name: str, value: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    let params = std.json.object()
+    params.push("url", .Str(url.clone()))
+    params.push("name", .Str(name.clone()))
+    params.push("value", .Str(value.clone()))
+    let reply = page.send("Network.setCookie", params.finish().encode())?
+    if cdp_field(reply, "success").as_bool() == .Some(false) { fail RouteError.HandlerFailed { message: "Chromium refused the cookie $name" } }
+}
+
+/// Loads a URL in the tab, and its status replaces the one before. With `respect_robots_txt` the rules count for it too.
+/// It can come from the cache, so use `reload` to ask the site for the same page again.
+pub fn BrowserPage.goto(mut page: BrowserPage, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    page.next_id += 1
+    let id = page.next_id
+    provide { http.LiteralLookup, tls.Unaudited } {
+        navigate(mut page, id, url) catch { error => fail RouteError.HandlerFailed { message: error.message.clone() } }
+    }
+}
+
+/// Loads a URL for the crawler or a hook. A new document gets a verdict of its own.
+priv fn navigate(mut page: BrowserPage, id: i64, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    let old = page.policies.clone()
+    forget_answer(mut page)
+    page.policies.wait_until = page.wait_until
+    let params = navigate_params(page, url)
+    let reply = cdp_call(mut page.socket, page.deadline, id, "Page.navigate", params, mut page.policies)?
+    if cdp_field(reply, "loaderId").as_str() is .None {
+        // Only the fragment changed. The document is still the one before, and so is the verdict on it.
+        page.policies.status = old.status
+        page.policies.retry_after_ms = old.retry_after_ms
+        page.policies.was_refused_by_proxy = old.was_refused_by_proxy
+        page.policies.loaded_url = old.loaded_url.clone()
+    }
+}
+
+/// Asks the site for the page again, for example after a challenge. Its status replaces the one before.
+pub fn BrowserPage.reload(mut page: BrowserPage)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    let tree = page.send("Page.getFrameTree")?
+    let old = cdp_field(cdp_field(cdp_field(tree, "frameTree"), "frame"), "loaderId").as_str() ?? ""
+    forget_answer(mut page)
+    page.policies.wait_until = page.wait_until
+    page.next_id += 1
+    provide { http.LiteralLookup, tls.Unaudited } {
+        reload_document(mut page.socket, page.deadline, page.next_id, old, mut page.policies) catch {
+            error => fail RouteError.HandlerFailed { message: error.message.clone() }
+        }
+    }
+}
+
+priv fn forget_answer(mut page: BrowserPage) {
+    page.policies.status = .None
+    page.policies.retry_after_ms = .None
+    page.policies.was_refused_by_proxy = false
+    page.policies.loaded_url = ""
+}
+
+/// Lets the page work, for example until a script has loaded more.
+pub fn BrowserPage.wait(mut page: BrowserPage, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { RouteError }
+{
+    provide { http.LiteralLookup, tls.Unaudited } {
+        listen_for(mut page.socket, ms, mut page.policies) catch { error => fail RouteError.HandlerFailed { message: error.message.clone() } }
+    }
+}
+
+priv fn navigate_params(page: BrowserPage, url: str) -> str {
+    let params = std.json.object()
+    params.push("url", .Str(url.clone()))
+    if page.referrer is .Some(from) { params.push("referrer", .Str(from.clone())) }
+    params.finish().encode()
+}
+
+priv fn no_page_hook(mut _page: BrowserPage, _is_loaded: bool) -> Result<(), RouteError> { .Ok(()) }
+
+priv fn no_browser_hook(mut _page: BrowserPage, mut _request: Request, mut _context: Context) -> Result<(), RouteError> { .Ok(()) }
+
+/// The hook for one request, which may not change its URL and its key.
+priv fn run_browser_hook(mut page: BrowserPage, mut request: Request, mut context: Context, hook: (mut BrowserPage, mut Request, mut Context) -> Result<(), RouteError>) -> Result<(), RouteError> {
+    let changed = request.clone()
+    let outcome = hook(mut page, mut changed, mut context).clone()
+    match try accept_changes(mut request, changed) {
+        .Ok(_) => ()
+        .Err(error) => outcome = .Err(error.clone())
+    }
+    page.is_skipped = request.skip_navigation
+    outcome
+}
+
+/// Runs the crawler with the layer that provides `BrowserHooks`, and with its stored page handler.
+pub fn BrowserCrawler.run_with_hooks(crawler: BrowserCrawler, mut context: Context) -> BrowserRun
+    needs { BrowserHooks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    let stored = crawler.handler
+    crawler.run_with_inline_hooks(mut context,
+        { page, request, inner => BrowserHooks.before_navigation(mut page, mut request, mut inner) },
+        { page, request, inner => BrowserHooks.after_navigation(mut page, mut request, mut inner) },
+    ) { request, text, inner => stored(request, text, mut inner).clone() }?
+}
+
+/// The same with checkpoints, see `BrowserCrawler.run_with_checkpoints`.
+pub fn BrowserCrawler.run_with_hooks_and_checkpoints(crawler: BrowserCrawler, mut context: Context, options: CheckpointOptions) -> BrowserRun
+    needs { BrowserHooks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, StorageError, CdpError }
+{
+    let stored = crawler.handler
+    browse_hooked(crawler, mut context, options, no_provider, unprepared,
+        { page, request, inner => BrowserHooks.before_navigation(mut page, mut request, mut inner) },
+        { page, request, inner => BrowserHooks.after_navigation(mut page, mut request, mut inner) },
+        { request, text, inner => stored(request, text, mut inner).clone() }, true,
+    )?
+}
+
+/// Runs the crawler with inline hooks before and after each navigation, and an inline page handler. All three can use
+/// what the caller has, such as `std.sys.Net`.
+pub fn BrowserCrawler.run_with_inline_hooks(
+    crawler: BrowserCrawler, mut context: Context,
+    before: (mut BrowserPage, mut Request, mut Context) -> Result<(), RouteError>,
+    after: (mut BrowserPage, mut Request, mut Context) -> Result<(), RouteError>,
+    handler: (Request, str, mut Context) -> Result<(), RouteError>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    run_hooked_browser(crawler, mut context, { _, _ => true }, .None, no_provider, unprepared, before, after, handler, true)?
+}

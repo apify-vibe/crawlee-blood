@@ -121,10 +121,10 @@ priv fn document_retry_after(headers: std.json.Value) -> Option<u64> needs { std
     .None
 }
 
-priv fn loaded_document(message: std.json.Value) -> Option<str> {
+priv fn loaded_document(message: std.json.Value, event: PageEvent = .Load) -> Option<str> {
     if cdp_field(message, "method").as_str() != .Some("Page.lifecycleEvent") { return .None }
     let params = cdp_field(message, "params")
-    if cdp_field(params, "name").as_str() != .Some("load") { return .None }
+    if cdp_field(params, "name").as_str() != .Some(event_name(event)) { return .None }
     cdp_field(params, "loaderId").as_str()
 }
 
@@ -141,7 +141,7 @@ priv fn cdp_call(mut socket: http.WsConn, deadline: u64, id: i64, method: str, p
     let loaded: Vec<str> = []
     let result = loop {
         let reply = next_message(mut socket, deadline, method, mut policies)?
-        if loaded_document(reply) is .Some(loader) { loaded.push(loader.clone()) }
+        if loaded_document(reply, policies.wait_until) is .Some(loader) { loaded.push(loader.clone()) }
         let reply_id = cdp_field(reply, "id").as_i64()
         if reply_id is .Some(other) && other != id { continue }
         // A malformed envelope can trigger a protocol error without an ID.
@@ -164,12 +164,37 @@ priv fn cdp_call(mut socket: http.WsConn, deadline: u64, id: i64, method: str, p
             if !loaded.contains(loader) {
                 loop {
                     let event = next_message(mut socket, deadline, method, mut policies)?
-                    if loaded_document(event) == .Some(loader.clone()) { break }
+                    if loaded_document(event, policies.wait_until) == .Some(loader.clone()) { break }
                 }
             }
         }
     }
     result
+}
+
+/// Reloads the page and waits for its new document. The reply of Chromium doesn't name that, and events can come first.
+priv fn reload_document(mut socket: http.WsConn, deadline: u64, id: i64, old_loader: str, mut policies: BrowserPolicies)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    let command = cdp_command(id, "Page.reload", "{}")?
+    socket.send_text(command, deadline + policies.extra_ns) catch { err => fail CdpError { message: "Page.reload send failed: $err" } }
+    let is_answered = false
+    let is_loaded = false
+    while !is_answered || !is_loaded {
+        let message = next_message(mut socket, deadline, "Page.reload", mut policies)?
+        if cdp_field(message, "id").as_i64() == .Some(id) {
+            let error = cdp_field(message, "error")
+            if !error.is_null() { fail CdpError { message: "Page.reload failed: ${cdp_field(error, "message").as_str() ?? "protocol error"}" } }
+            is_answered = true
+            continue
+        }
+        // Frames have events too.
+        let is_main = cdp_field(cdp_field(message, "params"), "frameId").as_str() == .Some(policies.frame.clone())
+        if is_main && loaded_document(message, policies.wait_until) is .Some(loader) && loader != old_loader { is_loaded = true }
+    }
+    // Chromium shows a page of its own then.
+    if policies.status is .None { fail CdpError { message: "Page.reload got no answer from the site" } }
 }
 
 priv fn evaluate_text(reply: std.json.Value) -> str fails { CdpError } {
@@ -190,10 +215,12 @@ pub fn rendered_text(port: u16, url: str) -> str
     fails { CdpError }
 {
     let unchecked = BrowserPolicies {}
-    render_page(port, url, mut unchecked)?
+    render_page(port, url, mut unchecked, no_page_hook)?
 }
 
-priv fn render_page(port: u16, url: str, mut policies: BrowserPolicies) -> str
+priv fn render_page(port: u16, url: str, mut policies: BrowserPolicies,
+    hook: (mut BrowserPage, bool) -> Result<(), RouteError>,
+) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { CdpError }
 {
@@ -201,7 +228,7 @@ priv fn render_page(port: u16, url: str, mut policies: BrowserPolicies) -> str
         let endpoint = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             page_socket(port, devtools_get(port, "/json/list")?)?
         }
-        render_at(endpoint, url, mut policies)?
+        render_at(endpoint, url, mut policies, hook)?
     }
 }
 
@@ -221,7 +248,9 @@ priv fn connect_devtools(endpoint: str) -> http.WsConn
     }
 }
 
-priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
+priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies,
+    hook: (mut BrowserPage, bool) -> Result<(), RouteError>,
+) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { CdpError }
 {
@@ -252,6 +281,10 @@ priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
     if policies.recheck.remove(url) {
         let _ = cdp_call(mut socket, deadline, 9, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#, mut policies)?
     }
+    if policies.blanks_tab {
+        // The document of the last attempt is still open. Its cookies stay.
+        let _ = cdp_call(mut socket, deadline, 13, "Page.navigate", r#"{"url":"about:blank"}"#, mut policies)?
+    }
     let has_login = proxy_login(policies.proxy) is .Some(_)
     if policies.config.respect_robots_txt || has_login {
         // The document comes first. Chromium reuses the login of the proxy for everything after it.
@@ -263,11 +296,49 @@ priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
         agent.push("userAgent", std.json.Value.Str(ROBOTS_AGENT))
         let _ = cdp_call(mut socket, deadline, 7, "Network.setUserAgentOverride", agent.finish().encode(), mut policies)?
     }
-    let params = std.json.object()
-    params.push("url", std.json.Value.Str(url.clone()))
-    let _ = cdp_call(mut socket, deadline, 3, "Page.navigate", params.finish().encode(), mut policies)?
-    if policies.rules.retry_on_blocked { deadline = judge_page(mut socket, deadline, mut policies)? }
+    let page = BrowserPage { socket, policies: policies.clone(), deadline }
+    let text = try render_open(mut page, url, hook)
+    for script in page.init_scripts.clone() {
+        let gone = std.json.object()
+        gone.push("identifier", .Str(script.clone()))
+        let _ = cdp_call(mut page.socket, http.read_deadline(std.sys.Clock.now(), 2000), 12, "Page.removeScriptToEvaluateOnNewDocument", gone.finish().encode(), mut page.policies) catch {
+            // Then the connection is gone, and with it the tab or its next page.
+            CdpError { .. } => std.json.Value.Null
+        }
+    }
+    let BrowserPage { socket: still_open, policies: kept, .. } = move page
+    policies = kept
+    socket = still_open
+    text?
+}
+
+/// The navigation with its hooks. `hook` runs twice, and the flag says whether the page is loaded.
+priv fn render_open(mut page: BrowserPage, url: str,
+    hook: (mut BrowserPage, bool) -> Result<(), RouteError>,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    if hook(mut page, false) is .Err(error) {
+        page.policies.hook_error = .Some(error.clone())
+        fail CdpError { message: "The hook before the navigation failed" }
+    }
+    if page.is_skipped {
+        forget_answer(mut page)
+        return ""
+    }
+    navigate(mut page, 3, url)?
+    if hook(mut page, true) is .Err(error) {
+        page.policies.hook_error = .Some(error.clone())
+        fail CdpError { message: "The hook after the navigation failed" }
+    }
+    if page.is_skipped {
+        // Nobody judges the status then.
+        forget_answer(mut page)
+        return ""
+    }
+    if page.policies.rules.retry_on_blocked { page.deadline = judge_page(mut page.socket, page.deadline, mut page.policies)? }
     let evaluation = r#"{"expression":"document.body.innerText","returnByValue":true}"#
-    let reply = cdp_call(mut socket, deadline, 4, "Runtime.evaluate", evaluation, mut policies)?
+    let reply = cdp_call(mut page.socket, page.deadline, 4, "Runtime.evaluate", evaluation, mut page.policies)?
     evaluate_text(reply)?
 }

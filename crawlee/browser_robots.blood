@@ -14,6 +14,12 @@ priv struct BrowserPolicies {
     status: Option<u64> = .None
     /// Where the last document came from.
     loaded_url: str = ""
+    /// Whether all pages share a tab and a hook expects it to be blank.
+    blanks_tab: bool = false
+    /// Which event ends a navigation.
+    wait_until: PageEvent = .Load
+    /// What a hook failed with, because rendering has errors of its own.
+    hook_error: Option<RouteError> = .None
     retry_after_ms: Option<u64> = .None
     /// What shows that the site blocked the page, with `retry_on_blocked`.
     signs: str = ""
@@ -47,13 +53,15 @@ priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
 }
 
 /// Renders a page whose own URL is allowed already. `None` if it redirects to one that isn't.
-priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies, mut session: Option<SessionUse>) -> Option<str>
+priv fn checked_text(port: u16, address: str, mut policies: BrowserPolicies, mut session: Option<SessionUse>,
+    hook: (mut BrowserPage, bool) -> Result<(), RouteError>,
+) -> Option<str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
     policies.decision = .Ok(true)
     policies.extra_ns = 0
-    let page = try attempt_text(port, address, mut policies, mut session)
+    let page = try attempt_text(port, address, mut policies, mut session, hook)
     // The site refused the session, wherever the page wanted to go after that.
     if page is .Err(error) && (error is .Session(_) || error is .RateLimited { .. }) { fail error.clone() }
     match policies.decision {

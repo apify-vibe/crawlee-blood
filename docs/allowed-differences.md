@@ -81,6 +81,7 @@ the 429, handlers that block, and the three extras. BLOOD then does what JavaScr
 | `alwaysEnqueue` in a `RequestList` | The list takes the request and has made its key already | `RequestList` refuses `always_enqueue` and names `request.draw_key()?`, which makes such a key | A `Request` in BLOOD is plain data, and making a random key needs `std.sys.Random`. The queue makes its keys without it, because it sees all others. A list doesn't |
 | The HTTP client | `impit`, which looks like a browser in TLS and HTTP/2 | BLOOD's own client. `crawlee_impit` adds impit | impit is Rust code outside BLOOD, and nobody should need it to build a crawler. [Crawlee for Rust][rs] has the same under "Default HTTP client" |
 | Handlers with I/O | Any stored router function can call `sendRequest` | Stored `Router` functions are pure; handlers that call `send_request` use `run_*_with_handler` or an `HttpHandler` / `BasicHandler` / `BrowserHandler` service layer | BLOOD functions name their services in `needs`, and stored `fn` values carry none. Inline handlers and service layers work across `HttpCrawler`, `BasicCrawler`, and `BrowserCrawler` in every run mode (sequential without `Tasks`, concurrent, autoscaled, and checkpoints) without loosening BLOOD's effect system |
+| Hooks of `BrowserCrawler` | `preNavigationHooks` and `postNavigationHooks` are functions in the options, and use `page` of Playwright or Puppeteer and `gotoOptions` | A `BrowserHooks` layer or two inline functions, run with `run_with_hooks` or `run_with_inline_hooks`. They get the open tab as `BrowserPage`, whose `send` takes every command of the DevTools Protocol. `wait_until`, `referrer` and `extend_timeout` stand for `gotoOptions` | The same reason as for handlers with I/O: a hook that talks to the browser needs the network, and a stored function has no services |
 
 ## Extras
 
@@ -103,5 +104,4 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 
 | Area | Crawlee for JavaScript | BLOOD today |
 |---|---|---|
-| Hooks of `BrowserCrawler` | `preNavigationHooks` and `postNavigationHooks`, which can also use the open `page` | Only `HttpCrawler` has hooks |
 | Options of a crawler | `keepAlive`, `statusMessageCallback` | None of them |

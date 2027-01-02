@@ -60,6 +60,7 @@ priv fn page_for(path: str, seen: u64, away: str) -> str {
         "/asset" => page([], "<script src='/part/x'></script>")
         "/kinds" => page(["deep=1; Path=/deep", "long=1; Path=/; Max-Age=3600", "strict=1; Path=/; SameSite=Strict; HttpOnly"])
         "/to-private" => answer("302 Found", ["out=1; Path=/"], "", "/private")
+        "/fetches" => page([], "<script>addEventListener('load', () => setTimeout(() => fetch('/part/x').then(() => window.late = 'late'), 100))</script>")
         "/leave" => answer("302 Found", [], "", "$away/left")
         "/waits" => page(["waits=1; Path=/"], "<img src='/never'>")
         // The same cookie for the host, then for all of its domain instead, and back.
@@ -548,7 +549,7 @@ priv fn strays_of(port: u16, site: str) -> Vec<str>
         let context = Context.new()
         let used = taken_session(mut context, config)
         let policies = BrowserPolicies { config: config.clone() }
-        let result = try attempt_text(port, url, mut policies, mut used)
+        let result = try attempt_text(port, url, mut policies, mut used, no_page_hook)
         let shown = match result {
             .Ok(text) => text.clone()
             .Err(error) => "$error"
@@ -562,7 +563,7 @@ priv fn strays_of(port: u16, site: str) -> Vec<str>
     for _ in 0..30 {
         let used = taken_session(mut context, config)
         let policies = BrowserPolicies { config: config.clone() }
-        let _ = try attempt_text(port, "$site/js", mut policies, mut used)
+        let _ = try attempt_text(port, "$site/js", mut policies, mut used, no_page_hook)
         end_session(mut context, move used, .Ok(()))
     }
     let left = open_in(port)?
@@ -659,7 +660,7 @@ priv fn load_page(port: u16, mut context: Context, url: str) needs { std.sys.Net
     let config = HttpCrawlerOptions { session_pool: pool_with(1) }
     let used = taken_session(mut context, config)
     let policies = BrowserPolicies { config: config.clone() }
-    let _ = try attempt_text(port, url, mut policies, mut used)
+    let _ = try attempt_text(port, url, mut policies, mut used, no_page_hook)
     end_session(mut context, move used, .Ok(()))
 }
 

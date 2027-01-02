@@ -1,0 +1,261 @@
+/// Hooks of a `BrowserCrawler` with the open page, by the order of browser-crawler.ts in Crawlee for JavaScript 4.0.2.
+namespace crawlee
+
+/// The rows of a crawl and what the site was asked for, besides the favicon.
+priv struct HookedVisit {
+    stats: CrawlStats
+    hits: Vec<str>
+    rows: Vec<str>
+}
+
+priv fn hooked_visit(
+    paths: [str], pool: Option<SessionPoolOptions>, mut context: Context,
+    before: (mut BrowserPage, mut Request, mut Context) -> Result<(), RouteError>,
+    after: (mut BrowserPage, mut Request, mut Context) -> Result<(), RouteError>,
+) -> HookedVisit
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, CdpError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let _ = context.add_requests([Request.new("$site$path") for path in paths])
+    let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 1 })
+    crawler.disable_chromium_sandbox = true
+    crawler.session_pool = pool
+    crawler.on_failed(save_reason)
+    scope {
+        let server = fork { answer_all(listener, site)? }
+        let run: Option<BrowserRun> = try crawler.run_with_inline_hooks(mut context, before, after) { request, text, inner => save_shown(request, text, mut inner) }
+        let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+        let hits = server.join()?
+        let _ = stop?
+        let .Some(done) = run else { fail CdpError { message: "The run failed" } }
+        HookedVisit { stats: done.stats.clone(), hits, rows: [(row.as_str() ?? "$row").replace(site, "") for row in context.dataset.items] }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "browser hooks work with the open page before and after the navigation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for pool in [pool_with(1), .None] {
+            let context = Context.new()
+            let visit = hooked_visit(["/show", "/end"], pool, mut context, { page, request, inner =>
+                try {
+                    if request.url.ends_with("/show") {
+                        page.set_cookie(request.url, "hook", "1")?
+                        page.add_init_script("window.early = document.readyState")?
+                        page.referrer = .Some("http://from.test/")
+                        request.label = .Some("marked")
+                    }
+                    inner.push_data(.Str("before ${request.url} ${page.status() ?? 0}${page.url()}"))
+                }
+            }, { page, request, inner =>
+                try {
+                    let seen = page.evaluate("Promise.resolve([window.early || 'none', document.referrer])")?
+                    inner.push_data(.Str("after ${page.status() ?? 0} ${page.url()} $seen ${request.label ?? "none"}"))
+                }
+            })?
+            assert visit.stats == CrawlStats { requests_finished: 2 }
+            // The cookie stays for the next page, and the script doesn't, also in the tab that all pages share.
+            assert visit.hits == ["/show hook=1", "/end hook=1"]
+            assert visit.rows[0] == "before /show 0" && visit.rows[3] == "before /end 0"
+            assert visit.rows[1] == r#"after 200 /show ["loading","http://from.test/"] marked"#
+            assert visit.rows[4] == r#"after 200 /end ["none",""] none"#
+            assert visit.rows[2].starts_with("/show|hook=1|") && visit.rows[5].starts_with("/end|hook=1|")
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser hook can answer a refusal with a reload, and the last status counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for solves in [true, false] {
+            let context = Context.new()
+            // The site refuses the first request for each of these pages.
+            let visit = hooked_visit(["/refused/403"], pool_with(1), mut context, { _, _, _ => .Ok(()) }, { page, request, inner =>
+                try {
+                    inner.push_data(.Str("saw ${page.status() ?? 0}"))
+                    if solves && page.status() == .Some(403) {
+                        page.wait(20)?
+                        page.reload()?
+                        inner.push_data(.Str("then ${page.status() ?? 0}"))
+                        page.goto(request.url.replace("/refused/403", "/show"))?
+                    }
+                }
+            })?
+            if solves {
+                assert visit.stats == CrawlStats { requests_finished: 1 } && visit.rows.len() == 3
+                assert visit.rows[0] == "saw 403" && visit.rows[1] == "then 200"
+                assert visit.hits == ["/refused/403", "/refused/403 mark=1", "/show mark=1"] && visit.rows[2].starts_with("/show|")
+            } else {
+                // The attempt with the 403 left nothing, and its session is gone.
+                assert visit.stats == CrawlStats { requests_finished: 1, retries: 1 } && visit.rows.len() == 2
+                assert visit.rows[0] == "saw 200" && visit.hits == ["/refused/403", "/refused/403"]
+            }
+            assert context.sessions.sessions.len() == 1
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser hook can fail the attempt or skip the navigation, and its writes follow the attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let context = Context.new()
+        let failed = hooked_visit(["/show"], pool_with(1), mut context, { _, request, inner =>
+            inner.push_data(.Str("lost"))
+            let _ = inner.add_requests([Request.new("http://127.0.0.1/lost")])
+            if request.retry_count == 0 { .Err(.HandlerFailed { message: "before" }) } else { .Ok(()) }
+        }, { page, _, inner =>
+            inner.push_data(.Str("lost too"))
+            match try page.evaluate("missing()") {
+                .Err(error) => .Err(error.clone())
+                .Ok(_) => .Ok(())
+            }
+        })?
+        assert failed.stats == CrawlStats { requests_failed: 1, retries: 1 } && failed.hits == ["/show"]
+        assert failed.rows.len() == 1 && failed.rows[0].contains("threw an exception: ReferenceError")
+        assert context.requests.pending_count() == 0
+        let other = Context.new()
+        let skipped = hooked_visit(["/show"], pool_with(1), mut other, { _, request, _ =>
+            request.skip_navigation = true
+            .Ok(())
+        }, { _, _, _ => .Err(.Permanent { message: "must not run" }) })?
+        assert skipped.stats == CrawlStats { requests_finished: 1 } && skipped.hits.is_empty() && skipped.rows == [""]
+        // After the page has come, this also skips the verdict on its status.
+        let late = Context.new()
+        let emptied = hooked_visit(["/refused/403"], pool_with(1), mut late, { _, _, _ => .Ok(()) }, { _, request, _ =>
+            request.skip_navigation = true
+            .Ok(())
+        })?
+        assert emptied.stats == CrawlStats { requests_finished: 1 } && emptied.hits == ["/refused/403"] && emptied.rows == [""]
+        assert late.sessions.sessions.len() == 1
+        let rekeyed = Context.new()
+        let wrong = hooked_visit(["/show"], pool_with(1), mut rekeyed, { _, _, _ => .Ok(()) }, { _, request, _ =>
+            request.unique_key = "wrong"
+            .Err(.HandlerFailed { message: "again" })
+        })?
+        assert wrong.stats == CrawlStats { requests_failed: 1 } && wrong.rows[0].contains("changed the unique_key of")
+        let moved = Context.new()
+        let refused = hooked_visit(["/show"], pool_with(1), mut moved, { _, request, _ =>
+            request.url = "http://127.0.0.1/elsewhere"
+            .Ok(())
+        }, { _, _, _ => .Ok(()) })?
+        assert refused.stats == CrawlStats { requests_failed: 1 } && refused.hits.is_empty()
+        assert refused.rows[0].contains("changed the URL of")
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser hook can wait until the network is quiet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for (event, expected) in [(PageEvent.Load, "\"early\""), (.NetworkIdle, "\"late\"")] {
+            let context = Context.new()
+            let visit = hooked_visit(["/fetches"], pool_with(1), mut context, { page, _, _ =>
+                page.wait_until = event
+                .Ok(())
+            }, { page, _, inner =>
+                try { inner.push_data(.Str("${page.evaluate("window.late || 'early'")?}")) }
+            })?
+            assert visit.stats == CrawlStats { requests_finished: 1 } && visit.rows[0] == expected
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "each document of a browser hook is judged on its own, and the hook before the navigation gets a blank page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        // A change of the fragment loads nothing, so the refusal stays.
+        let fragment = Context.new()
+        let kept = hooked_visit(["/refused/403"], pool_with(1), mut fragment, { _, _, _ => .Ok(()) }, { page, request, inner =>
+            try {
+                page.goto("${request.url}#detail")?
+                inner.push_data(.Str("${page.status() ?? 0} ${page.url()}"))
+            }
+        })?
+        assert kept.stats == CrawlStats { requests_finished: 1, retries: 1 } && kept.hits.len() == 2
+        assert kept.rows[0] == "200 /refused/403"
+        // A page that the hook loads first says nothing about the one of the request.
+        let warmed = Context.new()
+        let clean = hooked_visit(["/show"], pool_with(1), mut warmed, { page, request, _ =>
+            try { page.goto(request.url.replace("/show", "/refused/403"))? }
+        }, { page, _, inner =>
+            inner.push_data(.Str("${page.status() ?? 0} ${page.url()}"))
+            .Ok(())
+        })?
+        assert clean.stats == CrawlStats { requests_finished: 1 } && clean.hits == ["/refused/403", "/show mark=1"]
+        assert clean.rows[0] == "200 /show"
+        // The same for the navigation of the crawler, if a hook has loaded the document before.
+        let early = Context.new()
+        let same = hooked_visit(["/refused/403#detail"], pool_with(1), mut early, { page, request, _ =>
+            try { page.goto(request.url.replace("#detail", ""))? }
+        }, { page, _, inner =>
+            inner.push_data(.Str("${page.status() ?? 0}"))
+            .Ok(())
+        })?
+        assert same.stats == CrawlStats { requests_finished: 1, retries: 1 } && same.hits.len() == 2 && same.rows[0] == "200"
+        // And nobody judges what a hook loaded if the page is skipped then.
+        let left = Context.new()
+        let unjudged = hooked_visit(["/show"], pool_with(1), mut left, { page, request, _ =>
+            request.skip_navigation = true
+            try { page.goto(request.url.replace("/show", "/refused/403"))? }
+        }, { _, _, _ => .Err(.Permanent { message: "must not run" }) })?
+        assert unjudged.stats == CrawlStats { requests_finished: 1 } && unjudged.hits == ["/refused/403"] && unjudged.rows == [""]
+        assert left.sessions.sessions.len() == 1
+        // Without sessions and proxies all pages have one tab.
+        for pool in [pool_with(1), .None] {
+            let context = Context.new()
+            let visit = hooked_visit(["/js", "/end"], pool, mut context, { page, _, inner =>
+                try { inner.push_data(.Str("${page.evaluate("[window.marker || 0, location.href]")?}")) }
+            }, { page, _, _ =>
+                try { let _ = page.evaluate("window.marker = 72")? }
+            })?
+            assert visit.stats == CrawlStats { requests_finished: 2 } && visit.hits == ["/js", "/end js=1"]
+            assert visit.rows[0] == r#"[0,"about:blank"]"# && visit.rows[2] == r#"[0,"about:blank"]"#
+        }
+    }
+}
+
+priv layer TitleHooks(title: str): BrowserHooks
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    fn before_navigation(mut page: BrowserPage, mut _request: Request, mut _context: Context) -> Result<(), RouteError> {
+        page.wait_until = .DomContentLoaded
+        .Ok(())
+    }
+
+    fn after_navigation(mut page: BrowserPage, mut _request: Request, mut _context: Context) -> Result<(), RouteError> {
+        let changed = try page.evaluate("document.body.textContent = '$title ' + document.readyState")
+        let _ = changed?
+        .Ok(())
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a layer with browser hooks runs with the stored handler, and can go on before the load event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let context = Context.new()
+        // This page has an image that never comes.
+        let _ = context.add_requests([Request.new("$site/waits")])
+        let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        scope {
+            let server = fork { answer_all(listener, site)? }
+            let run: Option<BrowserRun> = provide { TitleHooks("changed") } { try crawler.run_with_hooks(mut context) }
+            let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+            let _ = server.join()?
+            let _ = stop?
+            assert run is .Some(done) && done.stats == CrawlStats { requests_finished: 1 }
+            assert context.dataset.items[0].as_str() == .Some("changed interactive")
+        }
+    }
+}

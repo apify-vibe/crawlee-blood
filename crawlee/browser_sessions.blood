@@ -4,12 +4,16 @@
 namespace crawlee
 
 /// The rendered text for one attempt, with its session if it has one.
-priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut used: Option<SessionUse>) -> str
+priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut used: Option<SessionUse>,
+    hook: (mut BrowserPage, bool) -> Result<(), RouteError>,
+) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { RouteError }
 {
     policies.status = .None
     policies.loaded_url = ""
+    policies.wait_until = .Load
+    policies.hook_error = .None
     policies.retry_after_ms = .None
     policies.signs = ""
     policies.was_challenged = false
@@ -25,19 +29,21 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
     }
     let page = match std.mem.replace(mut used, .None) {
         .None => if policies.proxy is .None && policies.config.proxies is .None {
-            try render_page(port, url, mut policies)
+            try render_page(port, url, mut policies, hook)
         } else {
             // Every turn of a proxy configuration gets its own context, even a direct turn.
             let unused: Vec<SavedCookie> = []
-            try render_in_context(port, url, mut policies, [], mut unused)
+            try render_in_context(port, url, mut policies, [], mut unused, hook)
         }
         .Some(attempt) => {
-            let result = try render_in_context(port, url, mut policies, saved_cookies(attempt.session), mut attempt.changed)
+            let result = try render_in_context(port, url, mut policies, saved_cookies(attempt.session), mut attempt.changed, hook)
             attempt.is_blocked = policies.status == .Some(429) && retires_session(policies.rules, 429)
             used = .Some(attempt)
             result
         }
     }
+    // The hooks come before the verdict on the status.
+    if policies.hook_error is .Some(error) { fail error.clone() }
     // Even if the page then didn't finish loading. The error retires the session.
     if policies.status == .Some(429) {
         if used is .None { let _ = policies.recheck.insert(url.clone()) }
@@ -60,7 +66,9 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
     }
 }
 
-priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, cookies: [SavedCookie], mut changed: Vec<SavedCookie>) -> str
+priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, cookies: [SavedCookie], mut changed: Vec<SavedCookie>,
+    hook: (mut BrowserPage, bool) -> Result<(), RouteError>,
+) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { CdpError }
 {
@@ -81,14 +89,14 @@ priv fn render_in_context(port: u16, url: str, mut policies: BrowserPolicies, co
         }
         send_cookies(mut socket, deadline, in_context, cookies)
         // Not what the jar holds: Chromium changes some, such as a long lifetime, which it cuts to 400 days.
-        let before = chromium_cookies(cdp_call(mut socket, deadline, 5, "Storage.getCookies", in_context, mut unchecked)?)
+        let sent = chromium_cookies(cdp_call(mut socket, deadline, 5, "Storage.getCookies", in_context, mut unchecked)?)
         let tab = "${in_context[0..in_context.len() - 1]},\"url\":\"about:blank\"}"
         let target = cdp_call(mut socket, deadline, 2, "Target.createTarget", tab, mut unchecked)?
         let id = cdp_field(target, "targetId").as_str() ?? ""
-        let page = try render_at("ws://127.0.0.1:$port/devtools/page/$id", url, mut policies)
+        let page = try render_at("ws://127.0.0.1:$port/devtools/page/$id", url, mut policies, hook)
         // A page that failed can have set cookies before that.
         let reply = try cdp_call(mut socket, http.read_deadline(std.sys.Clock.now(), 5000), 3, "Storage.getCookies", in_context, mut unchecked)
-        if reply is .Ok(held) { changed = cookie_changes(before, chromium_cookies(held)) }
+        if reply is .Ok(held) { changed = cookie_changes(sent, chromium_cookies(held)) }
         let text = page?
         let _ = reply?
         text

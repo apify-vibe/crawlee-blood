@@ -656,6 +656,37 @@ crawler.add_post_navigation_hook(refuse_empty)
   it with `context.crawl.extend_handler_timeout`. BLOOD can't interrupt a hook, so one that takes too long fails the
   attempt when it returns.
 
+#### Use the open page in a browser hook
+
+The hooks of `BrowserCrawler` get the open tab, so they can set cookies, run JavaScript or solve a challenge:
+
+```blood
+let run = crawler.run_with_inline_hooks(mut context, { page, request, _ =>
+    try {
+        page.set_cookie(request.url, "consent", "yes")?
+        page.add_init_script("window.isCrawler = true")?
+        page.wait_until = .DomContentLoaded
+    }
+}, { page, _, _ =>
+    try {
+        if page.status() == .Some(403) { page.reload()? }
+        let _ = page.evaluate("document.querySelector('#more')?.click()")?
+    }
+}) { request, text, inner =>
+    inner.push_data(.Str("${request.url}: $text"))
+    .Ok(())
+}?
+```
+
+- `evaluate` returns the value of the script as JSON and waits for a promise. `send` takes any command of the
+  [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/).
+- `reload` and `goto` load a page in the same tab, and its status replaces the one before.
+- `wait_until` ends the navigation at `.Load` (default), `.DomContentLoaded` or `.NetworkIdle`.
+- The hooks and the page share ten seconds. `page.extend_timeout` adds more.
+- The session keeps the cookies that a hook sets. Init scripts count for one attempt.
+- To keep the stored page handler, provide a layer for `BrowserHooks` and call `run_with_hooks`, or
+  `run_with_hooks_and_checkpoints`.
+
 ### Choose which answers are errors
 
 By default `HttpCrawler` and `BrowserCrawler` try a page again after status 500 and above, and after 401 and 403,
