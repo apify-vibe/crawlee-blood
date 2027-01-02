@@ -234,6 +234,20 @@ priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
     policies.frame = cdp_field(root, "id").as_str() ?? ""
     if policies.frame.is_empty() { fail CdpError { message: "Missing main frame" } }
     let _ = cdp_call(mut socket, deadline, 8, "Network.enable", "{}", mut policies)?
+    let ignore_tls = policies.proxy is .Some(used) && used.ignore_tls_errors
+    if ignore_tls || policies.proxy is .Some(_) || policies.config.proxies is .Some(_) {
+        let params = if ignore_tls { r#"{"ignore":true}"# } else { r#"{"ignore":false}"# }
+        let _ = cdp_call(mut socket, deadline, 10, "Security.setIgnoreCertificateErrors", params, mut policies)?
+    }
+    defer {
+        if ignore_tls {
+            let reset_deadline = http.read_deadline(std.sys.Clock.now(), 2000)
+            let unused = BrowserPolicies {}
+            let _ = cdp_call(mut socket, reset_deadline, 999999, "Security.setIgnoreCertificateErrors", r#"{"ignore":false}"#, mut unused) catch {
+                CdpError { .. } => std.json.Value.Null
+            }
+        }
+    }
     if policies.recheck.remove(url) {
         let _ = cdp_call(mut socket, deadline, 9, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#, mut policies)?
     }

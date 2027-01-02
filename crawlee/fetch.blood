@@ -21,7 +21,7 @@ pub fn fetch(
     let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: timeout_ms })
     let asked = request.clone()
     let response = send_with_redirects(move request, config, max_redirects, proxy, native_transport, .Some(IMPIT_WITHOUT_SESSION))?
-    if native_transport is .None || has_unknown_coding(response) { return response }
+    if !uses_native_for(native_transport, response.url, proxy) || has_unknown_coding(response) { return response }
     // A browser asks for compressed answers, which BLOOD's own transport doesn't do here.
     decoded(move response, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES) catch {
         error => fail hop_error(asked, .Transport { detail: route_error_text(error) })
@@ -70,7 +70,7 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    if proxy is .None && native is .None {
+    if proxy is .None && !(native is .Some(t) && !t.tls_bypass_only) {
         if config.allow_private_ips {
             return provide { tls.Unaudited, http.ClientFetch(config) } {
                 http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?

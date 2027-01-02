@@ -368,7 +368,9 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
 - Sitemaps have a `native_transport` of their own, in `SitemapOptions` and `SitemapDiscoverOptions`. They look
   like Chrome 142 too and still say `User-Agent: CrawleeBlood`.
 - `download` uses the `native_transport` of its options and looks like Chrome 142 as well, except that it asks for
-  no compression. The sink gets the bytes while they arrive, as without impit.
+  no compression. With `tls_bypass_transport`, only HTTPS hops through a proxy with `ignore_tls_errors: true`
+  route through impit (without a browser fingerprint). In both modes, the sink gets the bytes while they arrive,
+  as without impit.
 - Pages are unpacked by BLOOD, with the same limits and the same `crawlee_compat` rules as without impit. The
   build turns unpacking in impit off through a [small patch](native/impit/patches/impit-client-hook.patch).
 - **https pages of sessions with different browsers can wait for each other.** impit keeps its HTTP/2
@@ -800,6 +802,20 @@ These sources select one route for the session, including its first
 with `session.proxy_info()`. Its URL and credentials are sensitive.
 Log `page.proxy` for the address alone. `ProxyInfo.parse` keeps the supplied
 URL and decodes each credential. `ProxyInfo.from_url` uses the canonical URL.
+
+Use `ProxyConfiguration.from_infos` for a static list of `ProxyInfo` entries
+when individual proxies need `ignore_tls_errors: true` (default `false`).
+Setting `ignore_tls_errors: true` is unsafe: it disables TLS certificate
+verification for requests through that proxy, allowing any network
+intermediary to read or modify responses. Certificate verification stays on by
+default everywhere. In `HttpCrawler` and `download`, HTTPS requests through a
+proxy with `ignore_tls_errors: true` route automatically through `crawlee_impit`
+when `HttpCrawlerOptions.native_transport` or `HttpCrawlerOptions.tls_bypass_transport`
+is attached (with `tls_bypass_transport`, all other requests keep BLOOD's own
+transport). If neither is attached, static configurations fail immediately at
+startup with an error naming `crawlee_impit`. `BrowserCrawler` applies
+`ignore_tls_errors` per browser context in Chromium (and accepts
+`BrowserCrawler.tls_bypass_transport` for HTTPS `robots.txt` lookups).
 
 #### Proxy failures and address rules
 

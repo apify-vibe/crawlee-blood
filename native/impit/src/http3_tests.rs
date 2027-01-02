@@ -95,6 +95,7 @@ async fn ask(clients: &Clients, host: &str, address: SocketAddr) -> String {
         in_parts: false,
         addresses: vec![address],
         proxies: Vec::new(),
+        ignore_tls_errors: false,
     };
     match exchange(call, Vec::new(), clients).await {
         Ok(answer) => String::from_utf8(answer.body).unwrap(),

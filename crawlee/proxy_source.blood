@@ -21,12 +21,49 @@ pub fn ProxyConfiguration.from_entries(entries: [Option<str>]) -> ProxyConfigura
             }
             config.urls.push(url.clone())
             config.direct.push(false)
+            config.ignore_tls_errors.push(false)
         } else {
             config.urls.push("")
             config.direct.push(true)
+            config.ignore_tls_errors.push(false)
         }
     }
     config
+}
+
+/// Each entry gets a turn, including `None` for a direct connection, while preserving
+/// each entry's `ignore_tls_errors` policy. Credentials must match the URL.
+pub fn ProxyConfiguration.from_infos(entries: [Option<ProxyInfo>]) -> ProxyConfiguration fails { InvalidProxy } {
+    if entries.is_empty() { fail InvalidProxy { reason: "the list of proxies is empty" } }
+    let config = ProxyConfiguration {}
+    for i in 0..entries.len() {
+        if entries[i] is .Some(info) {
+            let parsed = ProxyInfo.parse(info.url) catch {
+                _ => fail InvalidProxy { reason: "proxy ${i + 1} in the list isn't a valid URL" }
+            }
+            if info.password is .None {
+                fail InvalidProxy { reason: "proxy ${i + 1} in the list has no password" }
+            }
+            if parsed.username != info.username || parsed.password != info.password {
+                fail InvalidProxy { reason: "proxy ${i + 1} in the list has credentials that disagree with its URL" }
+            }
+            config.urls.push(info.url.clone())
+            config.direct.push(false)
+            config.ignore_tls_errors.push(info.ignore_tls_errors)
+        } else {
+            config.urls.push("")
+            config.direct.push(true)
+            config.ignore_tls_errors.push(false)
+        }
+    }
+    config
+}
+
+priv fn has_ignore_tls_errors(config: ProxyConfiguration) -> bool {
+    for flag in config.ignore_tls_errors {
+        if flag { return true }
+    }
+    false
 }
 
 /// Supply a parsed URL or select a direct connection. The callback gets the rotation's next number.
@@ -70,13 +107,32 @@ pub fn ProxyRotation.new_proxy_info(
         return result
     }
     if previous is .Some(saved) {
-        if saved.password is .Some(_) { return previous.clone() }
+        if saved.password is .Some(pw) && !pw.is_empty() {
+            let saved_key = saved.without_password().url
+            let allow_tls = saved.ignore_tls_errors && !saved_key.is_empty() && for i in 0..config.urls.len() {
+                if !config.direct.is_empty() && config.direct[i] { continue }
+                let candidate = ProxyInfo.parse(config.urls[i])?
+                if candidate.without_password().url == saved_key
+                    && !config.ignore_tls_errors.is_empty() && config.ignore_tls_errors[i] { break true }
+            } else { false }
+            return .Some(ProxyInfo { ignore_tls_errors: allow_tls, ..saved.clone() })
+        }
         if (try saved.proxy_url()) is .Ok(target) {
+            let fallback: Option<ProxyInfo> = .None
             for i in 0..config.urls.len() {
                 if !config.direct.is_empty() && config.direct[i] { continue }
                 let candidate = ProxyInfo.parse(config.urls[i])?
-                if candidate.without_password().url == target.href() { return .Some(candidate) }
+                if !config.ignore_tls_errors.is_empty() { candidate.ignore_tls_errors = config.ignore_tls_errors[i] }
+                if candidate.without_password().url == target.href() {
+                    if candidate.ignore_tls_errors == saved.ignore_tls_errors { return .Some(candidate) }
+                    if fallback is .None { fallback = .Some(candidate) }
+                }
             }
+            if fallback is .Some(_) { return fallback }
+        }
+        // Keep a passwordless sticky address on restart, but require a current opt-in for TLS bypass.
+        if saved.password is .Some(_) {
+            return .Some(ProxyInfo { ignore_tls_errors: false, ..saved.clone() })
         }
     }
 
@@ -93,7 +149,11 @@ pub fn ProxyRotation.new_proxy_info(
     }
     if !config.direct.is_empty() && config.direct[number % config.direct.len()] { return .None }
     if config.urls.is_empty() && config.choose is .None { fail InvalidProxy { reason: "the list of proxies is empty" } }
-    .Some(ProxyInfo.parse(proxy_at(config, .None, number).url)?)
+    let picked = ProxyInfo.parse(proxy_at(config, .None, number).url)?
+    if !config.ignore_tls_errors.is_empty() {
+        picked.ignore_tls_errors = config.ignore_tls_errors[number % config.ignore_tls_errors.len()]
+    }
+    .Some(picked)
 }
 
 /// Await a provider under the caller's task and I/O services. The callback may capture

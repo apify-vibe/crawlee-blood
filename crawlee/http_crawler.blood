@@ -79,11 +79,13 @@ pub struct HttpCrawlerOptions {
     /// impit from the package `crawlee_impit`. A session then looks like one browser version, in TLS,
     /// HTTP/2 and its headers, and `use_fingerprint_headers` adds nothing.
     pub native_transport: Option<NativeTransport> = .None
+    /// Keep BLOOD's transport for normal requests, and route only HTTPS requests through proxies with
+    /// `ProxyInfo.ignore_tls_errors = true` automatically through `crawlee_impit`.
+    pub tls_bypass_transport: Option<NativeTransport> = .None
 }
 
 /// What fetching a page needs from `HttpCrawlerOptions`. Workers can't share those, because the
 /// proxies can hold a function.
-@derive(Copy)
 priv struct HopOptions {
     crawlee_compat: bool = false
     compat_redirects: bool
@@ -99,6 +101,13 @@ priv struct HopOptions {
 }
 
 priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOptions {
+    let native_transport: Option<NativeTransport> = match options.native_transport {
+        .Some(transport) => .Some(transport)
+        .None => match options.tls_bypass_transport {
+            .Some(transport) => .Some(NativeTransport { tls_bypass_only: true, ..transport })
+            .None => .None
+        }
+    }
     HopOptions {
         crawlee_compat: options.crawlee_compat,
         compat_redirects: queued && options.crawlee_compat,
@@ -110,7 +119,7 @@ priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOpti
         has_proxies: options.proxies is .Some(_),
         max_decoded_bytes: options.max_decoded_bytes,
         client: options.client,
-        native_transport: options.native_transport
+        native_transport
     }
 }
 
@@ -169,6 +178,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
     }
     let pacer = http_pacer(crawler.options)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
+    if check_tls_bypass_startup(crawler.options) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     if resume_sessions(mut context, crawler.options.session_pool, crawler.options.proxies) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     let policies: Map<str, CachedRobots> = Map.new()
@@ -389,6 +399,7 @@ priv fn drive_fixed(
     let limit = initial
     let pacer = http_pacer(config)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
+    if check_tls_bypass_startup(config) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     if resume_with(mut context, config.session_pool, config.proxies, provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())

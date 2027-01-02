@@ -44,6 +44,9 @@ pub struct Call {
     pub addresses: Vec<std::net::SocketAddr>,
     /// The same proxy, once for each of its addresses.
     pub proxies: Vec<String>,
+    /// Opt-in per-proxy TLS bypass for intercepting proxies. Off by default.
+    #[serde(default)]
+    pub ignore_tls_errors: bool,
 }
 
 /// Why a request failed. No text goes back, because those of impit can quote the login of a proxy.

@@ -12,6 +12,8 @@ pub struct NativeTransport {
     priv port: u16
     /// What the client wants to see first, because others on this machine can reach the port too.
     priv key: [u8; 32]
+    /// When true, only HTTPS requests through proxies with `ignore_tls_errors` route here.
+    priv tls_bypass_only: bool = false
 }
 
 pub fn NativeTransport.new(port: u16, key: [u8; 32]) -> NativeTransport {
@@ -32,6 +34,35 @@ priv const NATIVE_GRACE_MS: u64 = 5_000
 /// The first byte of an answer that isn't a failure, and a fault of `wire.rs`.
 priv const NATIVE_ANSWER: u8 = 1
 priv const NATIVE_LOST: u8 = 7
+priv const MISSING_IMPIT_TLS_BYPASS: str =
+    "Proxy ignore_tls_errors requires crawlee_impit; build with native/impit and set HttpCrawlerOptions.native_transport or tls_bypass_transport from crawlee_impit.start()"
+
+priv fn url_is_https(url: str) -> bool {
+    (try http.parse_url(url)) is .Ok(parsed) && parsed.scheme is .Https
+}
+
+priv fn needs_tls_bypass(request_url: str, proxy: Option<Proxy>) -> bool {
+    proxy is .Some(through) && through.ignore_tls_errors && url_is_https(request_url)
+}
+
+priv fn uses_native_for(native: Option<NativeTransport>, request_url: str, proxy: Option<Proxy>) -> bool {
+    let .Some(transport) = native else { return false }
+    !transport.tls_bypass_only || needs_tls_bypass(request_url, proxy)
+}
+
+priv fn uses_native_fingerprint(native: Option<NativeTransport>) -> bool {
+    native is .Some(transport) && !transport.tls_bypass_only
+}
+
+/// Fail fast at startup when a static proxy configuration asks for `ignore_tls_errors`
+/// without `crawlee_impit` attached.
+priv fn check_tls_bypass_startup(options: HttpCrawlerOptions) -> Option<str> {
+    if options.native_transport is .Some(_) || options.tls_bypass_transport is .Some(_) { return .None }
+    if options.proxies is .Some(config) && has_ignore_tls_errors(config) {
+        return .Some(MISSING_IMPIT_TLS_BYPASS)
+    }
+    .None
+}
 
 /// The statuses of `is_hop_refusal`. impit doesn't read their body, which can be broken.
 priv fn native_refusals(proxy: Option<Proxy>, is_forwarded: bool) -> Vec<u16> {
@@ -59,16 +90,25 @@ priv fn impit_browser_of(used: Option<SessionUse>) -> Option<str> {
     impit_browser(attempt.session)
 }
 
-/// Sends one request without following redirects: with the native client if there is one, otherwise as
-/// `send_hop` does.
+/// Sends one request without following redirects: with the native client if there is one,
+/// or automatically through a `tls_bypass_only` native client when an HTTPS request uses
+/// a proxy with `ignore_tls_errors`.
 priv fn send_hop_by(native: Option<NativeTransport>, browser: Option<str>, request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>)
     -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    let .Some(transport) = native else { return send_hop(request, config, proxy)? }
-    // The socket can also do TLS, which this one never does.
-    provide { tls.Unaudited } { send_native(transport, browser, request, config, proxy)? }
+    if native is .Some(transport) && !transport.tls_bypass_only {
+        // The socket can also do TLS, which this one never does.
+        return provide { tls.Unaudited } { send_native(transport, browser, request, config, proxy)? }
+    }
+    if needs_tls_bypass(request.url, proxy) {
+        let .Some(transport) = native else {
+            fail hop_error(request, .Tls { kind: .BadCert, detail: MISSING_IMPIT_TLS_BYPASS })
+        }
+        return provide { tls.Unaudited } { send_native(transport, .None, request, config, proxy)? }
+    }
+    send_hop(request, config, proxy)?
 }
 
 /// The body comes back as the server sent it, so the caller unpacks it like any other.
@@ -138,6 +178,7 @@ priv fn open_native(transport: NativeTransport, browser: Option<str>, request: h
         in_parts
         addresses
         proxies
+        ignore_tls_errors: proxy is .Some(through) && through.ignore_tls_errors && url.scheme is .Https
     })
     let reply = ask_native(transport, request, call)?
     errdefer close_native(move reply)
@@ -197,6 +238,7 @@ priv struct NativeCall {
     in_parts: bool
     addresses: Vec<str>
     proxies: Vec<str>
+    ignore_tls_errors: bool = false
 }
 
 /// impit adds the headers of the browser for every name that isn't here.

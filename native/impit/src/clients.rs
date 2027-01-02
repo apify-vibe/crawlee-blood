@@ -112,6 +112,7 @@ fn settings_of(http2: &Http2Fingerprint) -> Settings {
 pub struct Key {
     browser: Option<String>,
     is_https: bool,
+    ignore_tls_errors: bool,
     way: Way,
 }
 
@@ -163,12 +164,17 @@ impl Clients {
         Clients { config, relay, cache: Mutex::default() }
     }
 
-    fn key(&self, browser: &Option<String>, is_https: bool, way: Way) -> Key {
-        Key { browser: self.config.browser.clone().or_else(|| browser.clone()), is_https, way }
+    fn key(&self, browser: &Option<String>, is_https: bool, ignore_tls_errors: bool, way: Way) -> Key {
+        Key {
+            browser: self.config.browser.clone().or_else(|| browser.clone()),
+            is_https,
+            ignore_tls_errors: self.config.ignore_tls_errors || ignore_tls_errors,
+            way,
+        }
     }
 
-    pub fn proxy_key(&self, browser: &Option<String>, is_https: bool, proxy: &str) -> Key {
-        self.key(browser, is_https, Way::Proxy(proxy.to_owned()))
+    pub fn proxy_key(&self, browser: &Option<String>, is_https: bool, ignore_tls_errors: bool, proxy: &str) -> Key {
+        self.key(browser, is_https, ignore_tls_errors, Way::Proxy(proxy.to_owned()))
     }
 
     /// `limit` is for connecting to all the addresses together.
@@ -176,7 +182,7 @@ impl Clients {
         let mut addresses = addresses.to_vec();
         addresses.sort();
         addresses.dedup();
-        self.key(browser, is_https, Way::Direct { addresses, limit })
+        self.key(browser, is_https, false, Way::Direct { addresses, limit })
     }
 
     fn cached(&self, key: &Key) -> Option<Arc<Client>> {
@@ -258,7 +264,7 @@ impl Clients {
         // is set here, or the client ignores the variables, which would turn HTTP/3 off too.
         let mut builder = Impit::<reqwest::cookie::Jar>::builder()
             .with_redirect(RedirectBehavior::ManualRedirect)
-            .with_ignore_tls_errors(self.config.ignore_tls_errors)
+            .with_ignore_tls_errors(key.ignore_tls_errors)
             .with_fallback_to_vanilla(self.config.vanilla_fallback)
             .with_client_hook(hook);
         builder = match proxy {
@@ -326,7 +332,7 @@ mod tests {
         let clients = Clients::new(Config::default(), relay);
         let firefox = settings_of(&fingerprint("firefox_144").unwrap().http2);
         let turn = turns::enter(firefox.clone()).await;
-        let key = |is_https| clients.proxy_key(&Some("chrome_142".into()), is_https, "http://127.0.0.1:1");
+        let key = |is_https| clients.proxy_key(&Some("chrome_142".into()), is_https, false, "http://127.0.0.1:1");
         let short = std::time::Duration::from_millis(200);
         // A new client and then the same again.
         for _ in 0..2 {
@@ -339,5 +345,17 @@ mod tests {
         drop(turn);
         let (_, own) = clients.open(key(true)).await.unwrap();
         assert!(own.is_some());
+    }
+
+    #[tokio::test]
+    async fn proxy_tls_bypass_clients_stay_isolated() {
+        let relay = Relay::listen(None).await.unwrap();
+        let clients = Clients::new(Config::default(), relay);
+        let verified = clients.proxy_key(&None, true, false, "http://127.0.0.1:1");
+        let bypassed = clients.proxy_key(&None, true, true, "http://127.0.0.1:1");
+        assert_ne!(verified, bypassed);
+        let (first, _) = clients.open(verified).await.unwrap();
+        let (second, _) = clients.open(bypassed).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 }

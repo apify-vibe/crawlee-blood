@@ -21,6 +21,9 @@ pub struct BrowserCrawler {
     /// A session keeps its proxy. Without a session pool the proxies take turns, and each attempt gets a
     /// browser context of its own, so pages share nothing. A SOCKS5 proxy can't have a login here.
     pub proxies: Option<ProxyConfiguration> = .None
+    /// Optional `crawlee_impit` transport for HTTPS `robots.txt` lookups through proxies with
+    /// `ProxyInfo.ignore_tls_errors = true`. Browser pages handle `ignore_tls_errors` directly in Chromium.
+    pub tls_bypass_transport: Option<NativeTransport> = .None
     /// Only for trusted local fixtures in a locked-down, offline container.
     pub disable_chromium_sandbox: bool = false
 }
@@ -136,6 +139,14 @@ priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (m
 {
     if context.store.recording { return BrowserRun { stats: CrawlStats {}, pid: 0 } }
     check_browser_proxies(crawler.proxies)?
+    let config = HttpCrawlerOptions {
+        respect_robots_txt: crawler.respect_robots_txt, client: crawler.robots_client
+        session_pool: crawler.session_pool, proxies: crawler.proxies.clone()
+        tls_bypass_transport: crawler.tls_bypass_transport
+    }
+    if crawler.respect_robots_txt && check_tls_bypass_startup(config) is .Some(reason) {
+        return BrowserRun { stats: CrawlStats { critical_error: .Some(reason) }, pid: 0 }
+    }
     let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
     let profile = "/tmp/crawlee-chromium-$owner-$nonce"
     std.sys.Fs.create_dir_mode(profile, 0o700)?
@@ -144,10 +155,6 @@ priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (m
     // Abort terminates the entire process group and reaps the leader, including on startup failure.
     defer std.sys.IoChild.abort(move child)
     let port = devtools_port(profile, mut child)?
-    let config = HttpCrawlerOptions {
-        respect_robots_txt: crawler.respect_robots_txt, client: crawler.robots_client
-        session_pool: crawler.session_pool, proxies: crawler.proxies.clone()
-    }
     // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
     if resume_with(mut context, config.session_pool, config.proxies, provider, prepare) is .Some(reason) {
         return BrowserRun { stats: CrawlStats { critical_error: .Some(reason) }, pid: child.pid() }

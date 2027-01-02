@@ -23,7 +23,7 @@ priv fn query_source(mut rotation: ProxyRotation, config: ProxyConfiguration, ol
     provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
 ) -> Option<ProxyInfo> fails { InvalidProxy } {
     if config.source is .Some(.ScopedUrl) && old is .Some(info) && info.password is .Some(_) {
-        return old.clone()
+        return .Some(ProxyInfo { ignore_tls_errors: false, ..info.clone() })
     }
     if config.source is .Some(.Scoped) || config.source is .Some(.ScopedUrl) {
         let number = rotation.next

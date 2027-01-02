@@ -1,0 +1,795 @@
+/// Opt-in per-proxy `ProxyInfo.ignore_tls_errors` over loopback HTTPS through a CONNECT proxy:
+/// pages, `HttpContext.send_request`, `robots.txt`, `download`, and automatic `tls_bypass_transport`.
+namespace crawlee_impit.tests
+
+priv fn mitm_reply(path: str) -> Vec<u8> {
+    match path {
+        "/robots.txt" => std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 36\r\nConnection: close\r\n\r\nUser-agent: *\nDisallow: /blocked\n\n\n\n")
+        "/file" => std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 22\r\nConnection: close\r\n\r\ndownload-payload-12345")
+        "/redir-https" => std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: https://shop.example/file\r\nContent-Length: 26\r\nConnection: close\r\n\r\nredirect-body-twenty-six-b")
+        "/429-body" => std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 26\r\nConnection: close\r\n\r\nrate-limit-twenty-six-byte")
+        "/extra" => reply("<title>extra-ok</title>")
+        "/blocked" => reply("<title>secret</title>")
+        _ => reply("<title>page-$path</title><body>rendered-$path</body>")
+    }
+}
+
+/// Serves one TLS 1.3 request inside an HTTP CONNECT tunnel using an untrusted self-signed cert.
+priv fn serve_untrusted_in_tunnel(mut socket: http.Socket, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [test_identity()?], fallback: .Some(0), alpn: ["http/1.1"] })?
+    defer tls.Tls.close_server(move server)
+    let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
+    defer tls.Tls.close(move conn)
+    let sealed: Vec<u8> = []
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut sealed, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if !(step is .NeedMore) { break }
+        read_sealed(mut socket, mut sealed, deadline)?
+    }
+    let plain: Vec<u8> = []
+    while !std.text.from_utf8_lossy(plain).contains("\r\n\r\n") {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if step is .PeerClosed { return "" }
+        if step is .NeedMore { read_sealed(mut socket, mut sealed, deadline)? }
+    }
+    let request = std.text.from_utf8_lossy(plain)
+    let words = request.split(" ")
+    let path = if words.len() >= 2 { words[1].clone() } else { "/" }
+    let sent: Vec<u8> = []
+    tls.Tls.seal(conn, mitm_reply(path), mut sent)?
+    socket.write_all(sent, deadline)?
+    path
+}
+
+/// Serves one chunked TLS 1.3 response inside an HTTP CONNECT tunnel, holding chunk 2 until `signal` is readable.
+priv fn serve_stream_in_tunnel(mut socket: http.Socket, deadline: u64, signal: std.os.Fd) -> (str, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [test_identity()?], fallback: .Some(0), alpn: ["http/1.1"] })?
+    defer tls.Tls.close_server(move server)
+    let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
+    defer tls.Tls.close(move conn)
+    let sealed: Vec<u8> = []
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut sealed, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if !(step is .NeedMore) { break }
+        read_sealed(mut socket, mut sealed, deadline)?
+    }
+    let plain: Vec<u8> = []
+    while !std.text.from_utf8_lossy(plain).contains("\r\n\r\n") {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if step is .PeerClosed { return ("", false) }
+        if step is .NeedMore { read_sealed(mut socket, mut sealed, deadline)? }
+    }
+    let request = std.text.from_utf8_lossy(plain)
+    let words = request.split(" ")
+    let path = if words.len() >= 2 { words[1].clone() } else { "/" }
+    let first: Vec<u8> = []
+    tls.Tls.seal(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\nfirst-part\r\n"), mut first)?
+    socket.write_all(first, deadline)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, signal.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(3_000_000_000))?
+    let second: Vec<u8> = []
+    tls.Tls.seal(conn, std.bytes.of_str("c\r\n-second-part\r\n0\r\n\r\n"), mut second)?
+    socket.write_all(second, deadline)?
+    (path, ready > 0)
+}
+
+/// HTTP CONNECT proxy on loopback whose tunnel ends at an untrusted TLS server.
+/// Stops on `GET http://proxy/stop` and returns the inner paths served (or `"http:<path>"` for forwarded HTTP).
+priv fn serve_http_mitm_proxy(listener: std.os.Fd) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError }
+{
+    let served: Vec<str> = []
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            error => { std.sys.Net.close_quiet(move fd); fail error }
+        }
+        let socket = http.Socket.from_fd(move fd)?
+        defer socket.close_before(0)
+        let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+        let rx = std.bytes.Bytes.new()
+        let ok = true
+        while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+            let count: Option<u64> = try socket.read(mut rx, 4096, deadline)
+            if !(count is .Some(n) && n > 0) { ok = false; break }
+        }
+        if !ok { continue }
+        let request = rx.to_str() ?? ""
+        let words = request.split(" ")
+        if words.len() < 2 { continue }
+        if words[1] == "http://proxy/stop" { break }
+        if words[0] == "CONNECT" {
+            let established: Option<()> = try socket.write_all("HTTP/1.1 200 Connection established\r\n\r\n", deadline)
+            if established is .None { continue }
+            let inner: Option<str> = try serve_untrusted_in_tunnel(mut socket, deadline)
+            if inner is .Some(path) && !path.is_empty() { served.push("tls:$path") }
+            continue
+        }
+        if words[1] == "http://shop.example/redir-to-https" {
+            let ua = header_of(request, "user-agent")
+            let sent_redir: Option<()> = try socket.write_all(
+                "HTTP/1.1 302 Found\r\nLocation: https://shop.example/file\r\nContent-Length: 26\r\nConnection: close\r\n\r\nredirect-body-twenty-six-b",
+                deadline,
+            )
+            if sent_redir is .Some(_) { served.push("http-redir:$ua") }
+            continue
+        }
+        let sent_plain: Option<()> = try socket.write_all(reply("<title>plain-http</title>"), deadline)
+        if sent_plain is .Some(_) { served.push("http:${words[1]}") }
+    }
+    served
+}
+
+/// Accepts one CONNECT request and serves a signal-gated chunked TLS response.
+priv fn serve_one_mitm_stream(listener: std.os.Fd, signal: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.accept(listener)?
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        error => { std.sys.Net.close_quiet(move fd); fail error }
+    }
+    let socket = http.Socket.from_fd(move fd)?
+    defer socket.close_before(0)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+        let count: Option<u64> = try socket.read(mut rx, 4096, deadline)
+        if !(count is .Some(n) && n > 0) { return false }
+    }
+    let established: Option<()> = try socket.write_all("HTTP/1.1 200 Connection established\r\n\r\n", deadline)
+    if established is .None { return false }
+    let inner: Option<(str, bool)> = try serve_stream_in_tunnel(mut socket, deadline, signal)
+    inner is .Some((path, ready)) && path == "/stream" && ready
+}
+
+priv fn stop_mitm_proxy(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, "GET http://proxy/stop HTTP/1.1\r\n\r\n")?
+}
+
+priv fn mitm_proxy_info(port: u16, ignore_tls_errors: bool) -> crawlee.ProxyInfo fails { crawlee.InvalidProxy } {
+    let base = crawlee.ProxyInfo.parse("http://127.0.0.1:$port")?
+    crawlee.ProxyInfo { ignore_tls_errors, ..base }
+}
+
+priv fn make_bypass_options(impit: crawlee_impit.Impit, use_auto_bypass: bool) -> crawlee.HttpCrawlerOptions {
+    let options = crawlee.HttpCrawlerOptions { client: LOCAL, max_request_retries: 0 }
+    if use_auto_bypass {
+        options.tls_bypass_transport = .Some(impit.tls_bypass_transport())
+    } else {
+        options.native_transport = .Some(impit.transport())
+    }
+    options
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors pages with default verification and automatic tls_bypass_transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            let impit = crawlee_impit.start_tls_bypass()?
+            defer impit.stop()
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+
+            // Turn 0: ignore_tls_errors = false (fails cert check).
+            // Turn 1: ignore_tls_errors = true (succeeds over HTTPS).
+            // Turn 2: ignore_tls_errors = true on plain HTTP (succeeds).
+            let p0 = mitm_proxy_info(port, false)?
+            let p1 = mitm_proxy_info(port, true)?
+            let p2 = mitm_proxy_info(port, true)?
+            let proxies = crawlee.ProxyConfiguration.from_infos([.Some(p0), .Some(p1), .Some(p2)])?
+            proxies.allow_private_ips = true
+            let options = make_bypass_options(impit, use_auto_bypass)
+            options.proxies = .Some(proxies)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([
+                crawlee.Request.new("https://shop.example/strict")
+                crawlee.Request.new("https://shop.example/bypass")
+                crawlee.Request.new("http://shop.example/plain")
+            ])
+            scope {
+                let server = fork {
+                    provide { tls.Unaudited } { serve_http_mitm_proxy(listener) ?? [] }
+                }
+                let stats = crawler_for(options).run(mut context)
+                let stop = try stop_mitm_proxy(port)
+                let served = server.join_ok()
+                stop?
+                assert stats.requests_failed == 1 && stats.requests_finished == 2
+                let rows = rows_of(context)
+                assert rows.len() == 3
+                assert outcome(rows[0]) == "RouteError.Permanent"
+                assert rows[1].contains("200 page-/bypass")
+                assert rows[2].contains("200 plain-http")
+                assert served == ["tls:/bypass", "http:http://shop.example/plain"]
+            }
+        }
+    }
+}
+
+priv fn run_send_request_bypass(use_auto_bypass: bool, ignore_tls: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, crawlee_impit.Native }
+    fails { std.sys.IoError, crawlee_impit.StartError, crawlee.InvalidProxy }
+{
+    let impit = crawlee_impit.start_tls_bypass()?
+    defer impit.stop()
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let p = mitm_proxy_info(port, ignore_tls)?
+    let proxies = crawlee.ProxyConfiguration.from_infos([.Some(p)])?
+    proxies.allow_private_ips = true
+    let options = make_bypass_options(impit, use_auto_bypass)
+    options.proxies = .Some(proxies)
+    let context = crawlee.Context.new()
+    // Start on plain HTTP so the handler runs in both cases and invokes send_request to HTTPS.
+    let _ = context.add_requests([crawlee.Request.new("http://shop.example/start")])
+    let extra_outcome = ""
+    let crawler = crawler_for(options)
+    scope {
+        let server = fork {
+            provide { tls.Unaudited } { serve_http_mitm_proxy(listener) ?? [] }
+        }
+        let stats = crawler.run_with_handler(mut context, 1) { _req, visit =>
+            match try visit.send_request(crawlee.Request.new("https://shop.example/extra")) {
+                .Ok(page) => {
+                    let titles = page.document.select("title") ?? []
+                    let title = if titles.is_empty() { "" } else { page.document.text(titles[0]) }
+                    extra_outcome = "${page.status} $title"
+                }
+                .Err(err) => extra_outcome = if err is .Permanent(_) { "Permanent" } else { "Other" }
+            }
+            .Ok(())
+        }
+        let stop = try stop_mitm_proxy(port)
+        let served = server.join_ok()
+        stop?
+        assert stats.requests_finished == 1
+        if ignore_tls {
+            assert extra_outcome == "200 extra-ok"
+            assert served == ["http:http://shop.example/start", "tls:/extra"]
+        } else {
+            assert extra_outcome == "Permanent"
+            assert served == ["http:http://shop.example/start"]
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors send_request with false and true" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            for ignore_tls in [false, true] {
+                run_send_request_bypass(use_auto_bypass, ignore_tls)?
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors robots.txt with false and true" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            for ignore_tls in [false, true] {
+                let impit = crawlee_impit.start_tls_bypass()?
+                defer impit.stop()
+                let listener = listen()?
+                defer std.sys.Net.close_quiet(move listener)
+                let port = std.sys.Net.local_port(listener)?
+                let p = mitm_proxy_info(port, ignore_tls)?
+                let proxies = crawlee.ProxyConfiguration.from_infos([.Some(p)])?
+                proxies.allow_private_ips = true
+                let options = make_bypass_options(impit, use_auto_bypass)
+                options.proxies = .Some(proxies)
+                options.respect_robots_txt = true
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([
+                    crawlee.Request.new("https://shop.example/allowed")
+                    crawlee.Request.new("https://shop.example/blocked")
+                ])
+                scope {
+                    let server = fork {
+                        provide { tls.Unaudited } { serve_http_mitm_proxy(listener) ?? [] }
+                    }
+                    let stats = crawler_for(options).run(mut context)
+                    let stop = try stop_mitm_proxy(port)
+                    let served = server.join_ok()
+                    stop?
+                    if ignore_tls {
+                        assert stats.requests_finished == 1 && stats.requests_skipped == 1 && stats.requests_failed == 0
+                        assert served == ["tls:/robots.txt", "tls:/allowed"]
+                    } else {
+                        assert stats.requests_finished == 0 && stats.requests_failed == 2
+                        assert served.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn download_once(url: str, options: crawlee.HttpCrawlerOptions, max_bytes: u64, accept: bool)
+    -> Result<(crawlee.DownloadInfo, Vec<u8>), crawlee.RouteError>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let received: Vec<u8> = []
+    let result = try crawlee.download(crawlee.Request.new(url), options, max_bytes) { chunk =>
+        if accept { received.push_bytes(chunk) }
+        accept
+    }
+    match result {
+        .Ok(done) => .Ok((done, received))
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors download with false and true" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            let impit = crawlee_impit.start_tls_bypass()?
+            defer impit.stop()
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let p_strict = mitm_proxy_info(port, false)?
+            let strict_proxies = crawlee.ProxyConfiguration.from_infos([.Some(p_strict)])?
+            strict_proxies.allow_private_ips = true
+            let strict_opts = make_bypass_options(impit, use_auto_bypass)
+            strict_opts.proxies = .Some(strict_proxies)
+            let p_mitm = mitm_proxy_info(port, true)?
+            let mitm_proxies = crawlee.ProxyConfiguration.from_infos([.Some(p_mitm)])?
+            mitm_proxies.allow_private_ips = true
+            let mitm_opts = make_bypass_options(impit, use_auto_bypass)
+            mitm_opts.proxies = .Some(mitm_proxies)
+            scope {
+                let server = fork {
+                    provide { tls.Unaudited } { serve_http_mitm_proxy(listener) ?? [] }
+                }
+                // ignore_tls_errors = false rejects the destination certificate.
+                let denied = download_once("https://shop.example/file", strict_opts, 4096, true)
+
+                // ignore_tls_errors = true downloads exact raw bytes.
+                let ok_result = download_once("https://shop.example/file", mitm_opts, 4096, true)
+
+                // Sink returning false cancels the download.
+                let cancelled = download_once("https://shop.example/file", mitm_opts, 4096, false)
+
+                // max_bytes cap rejects oversized responses.
+                let capped = download_once("https://shop.example/file", mitm_opts, 10, true)
+
+                let stop = try stop_mitm_proxy(port)
+                let served = server.join_ok()
+                stop?
+                assert denied is .Err(.Permanent(_))
+                assert ok_result is .Ok((done, received))
+                    && done.status == 200 && done.bytes_written == 22
+                    && std.text.from_utf8_lossy(received) == "download-payload-12345"
+                assert cancelled is .Err(.Permanent { message }) && message.contains("cancelled")
+                assert capped is .Err(.Permanent(_))
+                assert served == ["tls:/file", "tls:/file", "tls:/file"]
+            }
+        }
+    }
+}
+
+priv fn read_one_plain_request(listener: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.accept(listener)?
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        error => { std.sys.Net.close_quiet(move fd); fail error }
+    }
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(0)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+        let n: Option<u64> = try sock.read(mut rx, 4096, deadline)
+        if !(n is .Some(count) && count > 0) { break }
+    }
+    let captured = rx.to_str() ?? ""
+    let _: Option<()> = try sock.write_all(reply("<title>ok</title>"), deadline)
+    captured
+}
+
+priv fn capture_plain_headers(with_tls_bypass: bool) -> (str, str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, crawlee_impit.Native }
+    fails { std.sys.IoError, crawlee_impit.StartError, crawlee.InvalidProxy }
+{
+    let impit = crawlee_impit.start_tls_bypass()?
+    defer impit.stop()
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let p = mitm_proxy_info(port, false)?
+    let proxies = crawlee.ProxyConfiguration.from_infos([.Some(p)])?
+    proxies.allow_private_ips = true
+    let options = crawlee.HttpCrawlerOptions {
+        client: LOCAL
+        max_request_retries: 0
+        proxies: .Some(proxies)
+        use_fingerprint_headers: true
+        session_pool: .Some(crawlee.SessionPoolOptions {
+            max_pool_size: 1
+            fingerprint: .Some(crawlee.SessionFingerprint { browser: .Some(.Firefox) })
+        })
+    }
+    if with_tls_bypass { options.tls_bypass_transport = .Some(impit.tls_bypass_transport()) }
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("http://shop.example/normal")])
+    scope {
+        let server = fork { provide { tls.Unaudited } { read_one_plain_request(listener) ?? "" } }
+        let stats = crawler_for(options).run(mut context)
+        let raw = server.join_ok()
+        assert stats.requests_finished == 1
+        (header_of(raw, "user-agent"), header_of(raw, "accept-encoding"))
+    }
+}
+
+@timeout(ms: 60000)
+test "impit tls_bypass_transport keeps BLOOD fingerprint and Accept-Encoding headers on normal pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let (ua_without, enc_without) = capture_plain_headers(false)?
+        let (ua_with, enc_with) = capture_plain_headers(true)?
+        assert !ua_without.is_empty() && !enc_without.is_empty()
+        assert ua_with == ua_without
+        assert enc_with == enc_without
+    }
+}
+
+priv fn run_session_setup_bypass(use_auto_bypass: bool, ignore_tls: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, crawlee_impit.Native }
+    fails { std.sys.IoError, crawlee_impit.StartError, crawlee.InvalidProxy }
+{
+    let impit = crawlee_impit.start_tls_bypass()?
+    defer impit.stop()
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let p = mitm_proxy_info(port, ignore_tls)?
+    let proxies = crawlee.ProxyConfiguration.from_infos([.Some(p)])?
+    proxies.allow_private_ips = true
+    let options = make_bypass_options(impit, use_auto_bypass)
+    options.proxies = .Some(proxies)
+    options.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 1 })
+    let login_options = options.clone()
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("https://shop.example/after-login")])
+    let login_status: u16 = 0
+    let crawler = crawler_for(options)
+    scope {
+        let server = fork {
+            provide { tls.Unaudited } { serve_http_mitm_proxy(listener) ?? [] }
+        }
+        let stats = crawler.run_with_session_setup(mut context, 1) { session =>
+            match try session.send_request(crawlee.Request.new("https://shop.example/extra"), login_options) {
+                .Ok(page) => {
+                    login_status = page.status
+                    .Ok(())
+                }
+                .Err(err) => .Err(err.clone())
+            }
+        }
+        let stop = try stop_mitm_proxy(port)
+        let served = server.join_ok()
+        stop?
+        if ignore_tls {
+            assert stats.requests_finished == 1 && stats.requests_failed == 0
+            assert login_status == 200
+            assert served == ["tls:/extra", "tls:/after-login"]
+        } else {
+            assert stats.requests_finished == 0 && stats.requests_failed == 1
+            assert login_status == 0
+            assert served.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors Session.send_request with false and true" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            for ignore_tls in [false, true] {
+                run_session_setup_bypass(use_auto_bypass, ignore_tls)?
+            }
+        }
+    }
+}
+
+priv fn run_robots_order_a(impit: crawlee_impit.Impit, use_auto_bypass: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    // Order A: true (/allowed) then false (/blocked) on the same origin and proxy.
+    // Strict request must fail certificate verification instead of reusing unverified rules and skipping.
+    let listener_a = listen()?
+    defer std.sys.Net.close_quiet(move listener_a)
+    let port_a = std.sys.Net.local_port(listener_a)?
+    let proxies_a = crawlee.ProxyConfiguration.from_infos([
+        .Some(mitm_proxy_info(port_a, true)?),
+        .Some(mitm_proxy_info(port_a, false)?),
+    ])?
+    proxies_a.allow_private_ips = true
+    let opts_a = make_bypass_options(impit, use_auto_bypass)
+    opts_a.proxies = .Some(proxies_a)
+    opts_a.respect_robots_txt = true
+    let ctx_a = crawlee.Context.new()
+    let _ = ctx_a.add_requests([
+        crawlee.Request.new("https://shop.example/allowed")
+        crawlee.Request.new("https://shop.example/blocked")
+    ])
+    scope {
+        let server = fork { provide { tls.Unaudited } { serve_http_mitm_proxy(listener_a) ?? [] } }
+        let stats_a = crawler_for(opts_a).run(mut ctx_a)
+        let stop = try stop_mitm_proxy(port_a)
+        let served_a = server.join_ok()
+        stop?
+        assert stats_a.requests_finished == 1 && stats_a.requests_failed == 1 && stats_a.requests_skipped == 0
+        let rows_a = rows_of(ctx_a)
+        assert rows_a.len() == 2 && rows_a[0].contains("200 page-/allowed") && outcome(rows_a[1]) == "RouteError.Permanent"
+        assert served_a == ["tls:/robots.txt", "tls:/allowed"]
+    }
+}
+
+priv fn run_robots_order_b(impit: crawlee_impit.Impit, use_auto_bypass: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    // Order B: false (/blocked) then true (/blocked/sub) then true (/allowed).
+    // Strict request fails cert check; bypass fetches and caches its own unverified rules.
+    let listener_b = listen()?
+    defer std.sys.Net.close_quiet(move listener_b)
+    let port_b = std.sys.Net.local_port(listener_b)?
+    let proxies_b = crawlee.ProxyConfiguration.from_infos([
+        .Some(mitm_proxy_info(port_b, false)?),
+        .Some(mitm_proxy_info(port_b, true)?),
+        .Some(mitm_proxy_info(port_b, true)?),
+    ])?
+    proxies_b.allow_private_ips = true
+    let opts_b = make_bypass_options(impit, use_auto_bypass)
+    opts_b.proxies = .Some(proxies_b)
+    opts_b.respect_robots_txt = true
+    let ctx_b = crawlee.Context.new()
+    let _ = ctx_b.add_requests([
+        crawlee.Request.new("https://shop.example/blocked")
+        crawlee.Request.new("https://shop.example/blocked/sub")
+        crawlee.Request.new("https://shop.example/allowed")
+    ])
+    scope {
+        let server = fork { provide { tls.Unaudited } { serve_http_mitm_proxy(listener_b) ?? [] } }
+        let stats_b = crawler_for(opts_b).run(mut ctx_b)
+        let stop = try stop_mitm_proxy(port_b)
+        let served_b = server.join_ok()
+        stop?
+        assert stats_b.requests_failed == 1 && stats_b.requests_skipped == 1 && stats_b.requests_finished == 1
+        let rows_b = rows_of(ctx_b)
+        assert rows_b.len() == 2 && outcome(rows_b[0]) == "RouteError.Permanent" && rows_b[1].contains("200 page-/allowed")
+        assert served_b == ["tls:/robots.txt", "tls:/allowed"]
+    }
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors robots.txt cache isolates verified and unverified lookups in both orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            let impit = crawlee_impit.start_tls_bypass()?
+            defer impit.stop()
+            run_robots_order_a(impit, use_auto_bypass)?
+            run_robots_order_b(impit, use_auto_bypass)?
+        }
+    }
+}
+
+priv fn save_browser_text(_req: crawlee.Request, text: str, mut ctx: crawlee.Context) -> Result<(), crawlee.RouteError> {
+    ctx.push_data(std.json.Value.Str(text.clone()))
+    .Ok(())
+}
+
+priv fn save_browser_failure(_req: crawlee.Request, err: crawlee.RouteError, mut ctx: crawlee.Context) {
+    ctx.push_data(std.json.Value.Str("ERR:$err"))
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "impit BrowserCrawler robots.txt cache isolates verified and unverified lookups in both orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start_tls_bypass()?
+        defer impit.stop()
+
+        // Order A: true (/allowed) then false (/blocked).
+        let listener_a = listen()?
+        defer std.sys.Net.close_quiet(move listener_a)
+        let port_a = std.sys.Net.local_port(listener_a)?
+        let proxies_a = crawlee.ProxyConfiguration.from_infos([
+            .Some(mitm_proxy_info(port_a, true)?),
+            .Some(mitm_proxy_info(port_a, false)?),
+        ])?
+        proxies_a.allow_private_ips = true
+        let browser_a = crawlee.BrowserCrawler.new(save_browser_text, crawlee.CrawlerOptions { max_request_retries: 0 })
+        browser_a.disable_chromium_sandbox = true
+        browser_a.respect_robots_txt = true
+        browser_a.robots_client = LOCAL
+        browser_a.proxies = .Some(proxies_a)
+        browser_a.tls_bypass_transport = .Some(impit.tls_bypass_transport())
+        browser_a.on_failed(save_browser_failure)
+        let ctx_a = crawlee.Context.new()
+        let _ = ctx_a.add_requests([
+            crawlee.Request.new("https://shop.example/allowed")
+            crawlee.Request.new("https://shop.example/blocked")
+        ])
+        scope {
+            let server = fork { provide { tls.Unaudited } { serve_http_mitm_proxy(listener_a) ?? [] } }
+            let run_a: Option<crawlee.BrowserRun> = try browser_a.run(mut ctx_a)
+            let stop = try stop_mitm_proxy(port_a)
+            let served_a = server.join_ok()
+            stop?
+            let assert .Some(done_a) = run_a
+            assert done_a.stats.requests_finished == 1 && done_a.stats.requests_failed == 1 && done_a.stats.requests_skipped == 0
+            let rows_a = rows_of(ctx_a)
+            assert rows_a.len() == 2
+            assert rows_a[0].contains("rendered-/allowed")
+            assert rows_a[1].starts_with("ERR:")
+            assert served_a == ["tls:/robots.txt", "tls:/allowed"]
+        }
+
+        // Order B: false (/blocked) then true (/blocked/sub) then true (/allowed).
+        let listener_b = listen()?
+        defer std.sys.Net.close_quiet(move listener_b)
+        let port_b = std.sys.Net.local_port(listener_b)?
+        let proxies_b = crawlee.ProxyConfiguration.from_infos([
+            .Some(mitm_proxy_info(port_b, false)?),
+            .Some(mitm_proxy_info(port_b, true)?),
+            .Some(mitm_proxy_info(port_b, true)?),
+        ])?
+        proxies_b.allow_private_ips = true
+        let browser_b = crawlee.BrowserCrawler.new(save_browser_text, crawlee.CrawlerOptions { max_request_retries: 0 })
+        browser_b.disable_chromium_sandbox = true
+        browser_b.respect_robots_txt = true
+        browser_b.robots_client = LOCAL
+        browser_b.proxies = .Some(proxies_b)
+        browser_b.tls_bypass_transport = .Some(impit.tls_bypass_transport())
+        browser_b.on_failed(save_browser_failure)
+        let ctx_b = crawlee.Context.new()
+        let _ = ctx_b.add_requests([
+            crawlee.Request.new("https://shop.example/blocked")
+            crawlee.Request.new("https://shop.example/blocked/sub")
+            crawlee.Request.new("https://shop.example/allowed")
+        ])
+        scope {
+            let server = fork { provide { tls.Unaudited } { serve_http_mitm_proxy(listener_b) ?? [] } }
+            let run_b: Option<crawlee.BrowserRun> = try browser_b.run(mut ctx_b)
+            let stop = try stop_mitm_proxy(port_b)
+            let served_b = server.join_ok()
+            stop?
+            let assert .Some(done_b) = run_b
+            assert done_b.stats.requests_failed == 1 && done_b.stats.requests_skipped == 1 && done_b.stats.requests_finished == 1
+            let rows_b = rows_of(ctx_b)
+            assert rows_b.len() == 2
+            assert rows_b[0].starts_with("ERR:")
+            assert rows_b[1].contains("rendered-/allowed")
+            assert served_b == ["tls:/robots.txt", "tls:/allowed"]
+        }
+    }
+}
+
+priv fn run_download_status_and_redirect(impit: crawlee_impit.Impit, use_auto_bypass: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let p_mitm = mitm_proxy_info(port, true)?
+    let mitm_proxies = crawlee.ProxyConfiguration.from_infos([.Some(p_mitm)])?
+    mitm_proxies.allow_private_ips = true
+    let mitm_opts = make_bypass_options(impit, use_auto_bypass)
+    mitm_opts.proxies = .Some(mitm_proxies)
+
+    scope {
+        let server = fork {
+            provide { tls.Unaudited } { serve_http_mitm_proxy(listener) ?? [] }
+        }
+
+        // 1. HTTPS 302 with a 26-byte body -> 22-byte final file succeeds at max_bytes = 22.
+        let redir_https = download_once("https://shop.example/redir-https", mitm_opts, 22, true)
+
+        // 2. Plain HTTP 302 with a 26-byte body -> HTTPS 22-byte file succeeds at max_bytes = 22,
+        //    keeping the HTTP hop on BLOOD's own transport when tls_bypass_transport is used.
+        let redir_http = download_once("http://shop.example/redir-to-https", mitm_opts, 22, true)
+
+        // 3. HTTPS 429 with a 26-byte body and Retry-After: 30 preserves RateLimited at max_bytes = 22.
+        let limited = download_once("https://shop.example/429-body", mitm_opts, 22, true)
+
+        let stop = try stop_mitm_proxy(port)
+        let served = server.join_ok()
+        stop?
+
+        assert redir_https is .Ok((done1, body1))
+            && done1.status == 200 && done1.bytes_written == 22
+            && std.text.from_utf8_lossy(body1) == "download-payload-12345"
+        assert redir_http is .Ok((done2, body2))
+            && done2.status == 200 && done2.bytes_written == 22
+            && std.text.from_utf8_lossy(body2) == "download-payload-12345"
+        assert limited is .Err(.RateLimited { retry_after_ms: .Some(30_000), .. })
+
+        assert served.len() == 5
+        assert served[0] == "tls:/redir-https" && served[1] == "tls:/file"
+        if use_auto_bypass {
+            assert served[2] == "http-redir:blood"
+        } else {
+            assert served[2].contains("Chrome/142.")
+        }
+        assert served[3] == "tls:/file" && served[4] == "tls:/429-body"
+    }
+}
+
+priv fn run_download_stream_before_eof(impit: crawlee_impit.Impit, use_auto_bypass: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, crawlee.InvalidProxy }
+{
+    // 4. Streaming reaches the sink before the server writes chunk 2 or EOF.
+    let stream_listener = listen()?
+    defer std.sys.Net.close_quiet(move stream_listener)
+    let stream_port = std.sys.Net.local_port(stream_listener)?
+    let sig_listener = listen()?
+    defer std.sys.Net.close_quiet(move sig_listener)
+    let sig_port = std.sys.Net.local_port(sig_listener)?
+    let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(sig_port), .None)?
+    defer std.sys.Net.close_quiet(move sender)
+    let signal = std.sys.Net.accept(sig_listener)?
+    defer std.sys.Net.close_quiet(move signal)
+    let stream_proxies = crawlee.ProxyConfiguration.from_infos([.Some(mitm_proxy_info(stream_port, true)?)])?
+    stream_proxies.allow_private_ips = true
+    let stream_opts = make_bypass_options(impit, use_auto_bypass)
+    stream_opts.proxies = .Some(stream_proxies)
+    let streamed = ""
+    scope {
+        let server = fork {
+            provide { tls.Unaudited } { serve_one_mitm_stream(stream_listener, signal) ?? false }
+        }
+        let stream_res = try crawlee.download(crawlee.Request.new("https://shop.example/stream"), stream_opts, 64) { chunk =>
+            streamed.push(std.text.from_utf8_lossy(chunk))
+            if streamed == "first-part" {
+                return (try std.sys.Net.send(sender, "go")) is .Ok(_)
+            }
+            true
+        }
+        assert server.join_ok()
+        assert stream_res is .Ok(done4) && done4.bytes_written == 22 && streamed == "first-part-second-part"
+    }
+}
+
+@timeout(ms: 60000)
+test "impit proxy ignore_tls_errors download checks status before max_bytes, streams before EOF, and switches hop on HTTP to HTTPS redirect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for use_auto_bypass in [true, false] {
+            let impit = crawlee_impit.start_tls_bypass()?
+            defer impit.stop()
+            run_download_status_and_redirect(impit, use_auto_bypass)?
+            run_download_stream_before_eof(impit, use_auto_bypass)?
+        }
+    }
+}

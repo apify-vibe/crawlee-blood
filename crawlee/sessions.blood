@@ -619,7 +619,12 @@ priv fn unprepared(mut _session: Session) -> Result<(), RouteError> { .Ok(()) }
 /// Lets `Session.proxy_info` say which proxy of a list or a function the session has.
 priv fn show_proxy(mut session: Session, config: ProxyConfiguration) {
     let .Some(number) = session.proxy_number else { return }
-    session.selected_proxy = try ProxyInfo.parse(proxy_at(config, .Some(session.id()), number).url)
+    let chosen = proxy_at(config, .Some(session.id()), number)
+    let parsed: Option<ProxyInfo> = try ProxyInfo.parse(chosen.url)
+    session.selected_proxy = match parsed {
+        .Some(info) => .Some(ProxyInfo { ignore_tls_errors: chosen.ignore_tls_errors, ..info })
+        .None => .None
+    }
     session.allows_private_proxy = config.allow_private_ips
 }
 

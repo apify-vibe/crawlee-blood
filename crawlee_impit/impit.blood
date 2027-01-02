@@ -160,6 +160,17 @@ pub fn start(options: Options = Options {}) -> Impit needs { Native } fails { St
 /// For `HttpCrawlerOptions.native_transport`. After `stop` every request with it fails.
 pub fn Impit.transport(impit: Impit) -> crawlee.NativeTransport { impit.transport }
 
+/// For `HttpCrawlerOptions.tls_bypass_transport` (and `BrowserCrawler.tls_bypass_transport`):
+/// keeps BLOOD's transport for normal requests and routes only HTTPS requests through proxies
+/// with `ProxyInfo.ignore_tls_errors = true` through impit.
+pub fn Impit.tls_bypass_transport(impit: Impit) -> crawlee.NativeTransport { impit.transport }
+
+/// Starts impit with certificate verification enabled by default, ready to serve opt-in
+/// per-proxy `ProxyInfo.ignore_tls_errors = true` HTTPS requests.
+pub fn start_tls_bypass() -> Impit needs { Native } fails { StartError } {
+    start(Options {})?
+}
+
 /// Ends impit and its connections. Waits up to two seconds for requests that still run.
 pub fn Impit.stop(move impit: Impit) needs { Native } {
     let Impit { handle, .. } = move impit

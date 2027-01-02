@@ -392,11 +392,17 @@ priv fn resume_with(mut context: Context, pool: Option<SessionPoolOptions>, prox
     if proxies is .Some(config) && uses_source(config) {
         for session in mut context.sessions.sessions {
             if !session.has_selection { continue }
-            let valid = if config.source is .Some(_) {
-                !config.source_id.is_empty() && session.selection_id == config.source_id
+            let valid = if config.source is .Some(source_kind) {
+                let url_only = source_kind is .TextUrl(_) | .Parsed(_) | .ScopedUrl
+                let has_tls_bypass = session.selected_proxy is .Some(info) && info.ignore_tls_errors
+                !config.source_id.is_empty() && session.selection_id == config.source_id && !(url_only && has_tls_bypass)
             } else {
                 match session.selected_proxy.clone() {
-                    .Some(info) => config.urls.contains(info.url)
+                    .Some(info) => for i in 0..config.urls.len() {
+                        if !config.direct.is_empty() && config.direct[i] { continue }
+                        let ignore_tls = !config.ignore_tls_errors.is_empty() && config.ignore_tls_errors[i]
+                        if config.urls[i] == info.url && ignore_tls == info.ignore_tls_errors { break true }
+                    } else { false }
                     .None => config.direct.contains(true)
                 }
             }

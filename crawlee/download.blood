@@ -29,6 +29,9 @@ pub fn download(
         max_stream_body_bytes: .Some(max_bytes)
     }
     let hop = hop_options(options, false)
+    if check_tls_bypass_startup(options) is .Some(reason) {
+        fail RouteError.Permanent { message: reason }
+    }
     let wire = wire_request(request, hop)?
     if options.proxies is .Some(proxies) {
         let rotation = ProxyRotation.new()
@@ -36,16 +39,19 @@ pub fn download(
         let proxy: Option<Proxy> = if uses_source(proxies) {
             let info = select_proxy(mut rotation, proxies, .None, [], no_provider)?
             match info {
-                .Some(selected) => Option<Proxy>.Some(Proxy { url: selected.url.clone(), allow_private_ips: proxies.allow_private_ips })
+                .Some(selected) => Option<Proxy>.Some(Proxy {
+                    url: selected.url.clone(),
+                    allow_private_ips: proxies.allow_private_ips,
+                    ignore_tls_errors: selected.ignore_tls_errors,
+                })
                 .None => .None
             }
         } else { .Some(rotation.pick(proxies)) }
-        if hop.native_transport is .Some(transport) { return download_native(move wire, transport, hop, proxy, sink)? }
         return download_through(move wire, hop, proxy, sink)?
     }
-    if hop.native_transport is .Some(transport) {
+    if uses_native_fingerprint(hop.native_transport) {
         wire.max_response_bytes = max_bytes
-        return download_native(move wire, transport, hop, .None, sink)?
+        return download_through(move wire, hop, .None, sink)?
     }
     if untyped_text(wire) {
         wire.max_response_bytes = max_bytes
@@ -97,7 +103,8 @@ priv fn allow_download(wire: http.ClientRequest, options: HopOptions, proxy: Opt
     let .Ok(url) = try http.parse_url(wire.url) else {
         fail RouteError.Permanent { message: "Invalid HTTP URL" }
     }
-    let is_allowed = check_policy(url, options, proxy, .Some(IMPIT_WITHOUT_SESSION), mut policies) catch {
+    let browser: Option<str> = if uses_native_fingerprint(options.native_transport) { .Some(IMPIT_WITHOUT_SESSION) } else { .None }
+    let is_allowed = check_policy(url, options, proxy, browser, mut policies) catch {
         // Only a crawler has a session to retire.
         RouteError.Session { message } => fail RouteError.HandlerFailed { message: message.clone() }
         error => fail error
@@ -105,44 +112,89 @@ priv fn allow_download(wire: http.ClientRequest, options: HopOptions, proxy: Opt
     if !is_allowed { fail RouteError.Permanent { message: "Download denied by robots.txt" } }
 }
 
-/// The same download with native code outside BLOOD.
-@inline
-priv fn download_native(move wire: http.ClientRequest, transport: NativeTransport, options: HopOptions, proxy: Option<Proxy>, sink: ([u8]) -> bool) -> DownloadInfo
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
-    fails { RouteError }
-{
-    let policies: Map<str, CachedRobots> = Map.new()
-    let hops: u32 = 0
-    provide { tls.Unaudited } {
-        loop {
-            allow_download(wire, options, proxy, mut policies)?
-            // A browser's `Accept-Encoding` would bring bytes that the sink can't use. An empty one means none.
-            // In each round, because a redirect to another origin drops the headers.
-            if !wire.headers.contains("Accept-Encoding") {
-                let added = try wire.headers.set("Accept-Encoding", "")
-                assert added is .Ok(_)
-            }
-            let reply = open_native(transport, .Some(IMPIT_WITHOUT_SESSION), wire, options.client, proxy, true) catch { error => fail fetch_error(error, "$error") }
-            defer close_native(move reply)
-            if next_hop(wire, reply.status, reply.headers, hops, options)? is .Some(next) {
-                wire = next
-                hops += 1
-                continue
-            }
-            check_download(reply.status, reply.headers)?
-            loop {
-                let part = next_native(mut reply, wire, proxy) catch {
-                    error => fail RouteError.Permanent { message: "Download interrupted: $error" }
-                }
-                let .Some(chunk) = part else { break }
-                if !sink(chunk.view_of()) { fail RouteError.Permanent { message: "Download cancelled by sink" } }
-            }
-            return DownloadInfo { url: wire.url.clone(), status: reply.status, headers: reply.headers.clone(), bytes_written: reply.taken }
-        }
+priv struct DownloadReply {
+    status: u16
+    headers: http.ClientHeaders
+    stream: Option<ProxyReply> = .None
+    native: Option<NativeReply> = .None
+}
+
+priv fn close_download_reply(move reply: DownloadReply) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } {
+    let DownloadReply { stream, native, .. } = move reply
+    match move stream {
+        .Some(opened) => close_reply(move opened)
+        .None => ()
+    }
+    match move native {
+        .Some(opened) => close_native(move opened)
+        .None => ()
     }
 }
 
-/// The same download over the wire transport.
+/// Chooses the transport per hop so a redirect from plain HTTP to HTTPS through a proxy with
+/// `ignore_tls_errors` switches to the native stream without sending normal hops to impit.
+priv fn open_download_reply(wire: http.ClientRequest, options: HopOptions, proxy: Option<Proxy>) -> DownloadReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { RouteError }
+{
+    if uses_native_for(options.native_transport, wire.url, proxy) {
+        let assert .Some(transport) = options.native_transport
+        let browser: Option<str> = if transport.tls_bypass_only { .None } else { .Some(IMPIT_WITHOUT_SESSION) }
+        // A browser's `Accept-Encoding` would bring bytes that the sink can't use. An empty one means none.
+        // In each round, because a redirect to another origin drops the headers.
+        let download_wire = wire.clone()
+        if !download_wire.headers.contains("Accept-Encoding") {
+            let added = try download_wire.headers.set("Accept-Encoding", "")
+            assert added is .Ok(_)
+        }
+        let opened = open_native(transport, browser, download_wire, options.client, proxy, true) catch {
+            error => fail fetch_error(error, "$error")
+        }
+        let status = opened.status
+        let headers = opened.headers.clone()
+        return DownloadReply { status, headers, native: .Some(move opened) }
+    }
+    if needs_tls_bypass(wire.url, proxy) {
+        fail RouteError.Permanent { message: MISSING_IMPIT_TLS_BYPASS }
+    }
+    let opened = open_through(wire, options.client, proxy) catch { error => fail fetch_error(error, "$error") }
+    let status = opened.status
+    let headers = opened.headers.clone()
+    DownloadReply { status, headers, stream: .Some(move opened) }
+}
+
+priv fn next_download_chunk(mut reply: DownloadReply, wire: http.ClientRequest, proxy: Option<Proxy>) -> Option<std.bytes.Bytes>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { RouteError }
+{
+    if std.mem.replace(mut reply.native, .None) is .Some(opened) {
+        let part = try next_native(mut opened, wire, proxy)
+        let prev = std.mem.replace(mut reply.native, .Some(move opened))
+        match move prev {
+            .Some(unused) => close_native(move unused)
+            .None => ()
+        }
+        match move part {
+            .Ok(chunk) => return chunk
+            .Err(error) => fail RouteError.Permanent { message: "Download interrupted: $error" }
+        }
+    }
+    if std.mem.replace(mut reply.stream, .None) is .Some(opened) {
+        let part = try next_chunk(mut opened, wire, proxy)
+        let prev = std.mem.replace(mut reply.stream, .Some(move opened))
+        match move prev {
+            .Some(unused) => close_reply(move unused)
+            .None => ()
+        }
+        match move part {
+            .Ok(chunk) => return chunk
+            .Err(error) => fail RouteError.Permanent { message: "Download interrupted: $error" }
+        }
+    }
+    .None
+}
+
+/// The same download over the wire or native stream, decided per hop.
 @inline
 priv fn download_through(move wire: http.ClientRequest, options: HopOptions, proxy: Option<Proxy>, sink: ([u8]) -> bool) -> DownloadInfo
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -153,22 +205,23 @@ priv fn download_through(move wire: http.ClientRequest, options: HopOptions, pro
     provide { tls.Unaudited } {
         loop {
             allow_download(wire, options, proxy, mut policies)?
-            let reply = open_through(wire, options.client, proxy) catch { error => fail fetch_error(error, "$error") }
-            defer close_reply(move reply)
-            if next_hop(wire, reply.status, reply.headers, hops, options)? is .Some(next) {
+            let reply = open_download_reply(wire, options, proxy)?
+            defer close_download_reply(move reply)
+            let status = reply.status
+            let headers = reply.headers.clone()
+            if next_hop(wire, status, headers, hops, options)? is .Some(next) {
                 wire = next
                 hops += 1
                 continue
             }
-            check_download(reply.status, reply.headers)?
+            check_download(status, headers)?
+            let bytes_written: u64 = 0
             loop {
-                let part = next_chunk(mut reply, wire, proxy) catch {
-                    error => fail RouteError.Permanent { message: "Download interrupted: $error" }
-                }
-                let .Some(chunk) = part else { break }
+                let .Some(chunk) = next_download_chunk(mut reply, wire, proxy)? else { break }
                 if !sink(chunk.view_of()) { fail RouteError.Permanent { message: "Download cancelled by sink" } }
+                bytes_written += chunk.len()
             }
-            return DownloadInfo { url: wire.url.clone(), status: reply.status, headers: reply.headers.clone(), bytes_written: reply.taken }
+            return DownloadInfo { url: wire.url.clone(), status, headers, bytes_written }
         }
     }
 }

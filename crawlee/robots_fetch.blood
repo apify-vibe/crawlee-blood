@@ -24,7 +24,7 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, brows
     let request = identified_get("$origin/robots.txt", config.timeout_ms) catch {
         _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
     }
-    if config.native_transport is .None { accept_compressed(mut request) }
+    if !uses_native_for(config.native_transport, request.url, proxy) { accept_compressed(mut request) }
     // Its 407 page isn't the site's, and would count as a site without rules.
     let through: Option<Proxy> = match proxy {
         .Some(used) => .Some(Proxy { passes_407: false, ..used.clone() })
@@ -44,22 +44,28 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, brows
     .None
 }
 
-/// Whether the rules of this origin are here and not too old.
-priv fn has_policy(origin: str, cache: Map<str, CachedRobots>) -> bool needs { std.sys.Clock } {
-    cache.get_view_str(origin) is .Some(entry) && std.sys.Clock.now() - entry.fetched < ROBOTS_TTL_NS
+/// Separate unverified (`ignore_tls_errors`) robots.txt lookups from verified ones.
+priv fn robots_cache_key(origin: str, proxy: Option<Proxy>) -> str {
+    if proxy is .Some(through) && through.ignore_tls_errors { "$origin#ignore-tls" } else { origin }
+}
+
+/// Whether the rules of this origin and verification policy are here and not too old.
+priv fn has_policy(cache_key: str, cache: Map<str, CachedRobots>) -> bool needs { std.sys.Clock } {
+    cache.get_view_str(cache_key) is .Some(entry) && std.sys.Clock.now() - entry.fetched < ROBOTS_TTL_NS
 }
 
 priv fn check_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, browser: Option<str>, mut cache: Map<str, CachedRobots>) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
-    if has_policy(http.origin(url), cache) { return apply_policy(url, cache) }
+    let cache_key = robots_cache_key(http.origin(url), proxy)
+    if has_policy(cache_key, cache) { return apply_policy(url, cache_key, cache) }
     load_policy(url, config, proxy, browser, mut cache)?
 }
 
 /// For rules that `has_policy` has found.
-priv fn apply_policy(url: http.Url, cache: Map<str, CachedRobots>) -> bool {
-    cache.get_view_str(http.origin(url)) is .Some(entry) && entry.rules is .Some(rules) && robots_allowed(rules, url.target)
+priv fn apply_policy(url: http.Url, cache_key: str, cache: Map<str, CachedRobots>) -> bool {
+    cache.get_view_str(cache_key) is .Some(entry) && entry.rules is .Some(rules) && robots_allowed(rules, url.target)
 }
 
 priv fn load_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, browser: Option<str>, mut cache: Map<str, CachedRobots>) -> bool
@@ -67,10 +73,11 @@ priv fn load_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, bro
     fails { RouteError }
 {
     let origin = http.origin(url)
+    let cache_key = robots_cache_key(origin, proxy)
     let now = std.sys.Clock.now()
     let policy = read_policy(origin, config, proxy, browser)?
     let allowed = policy is .Some(rules) && robots_allowed(rules, url.target)
-    cache.insert(origin, CachedRobots { fetched: now, rules: policy })
+    cache.insert(cache_key, CachedRobots { fetched: now, rules: policy })
     allowed
 }
 
@@ -93,10 +100,10 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
     let wire = request.clone()
     // Apply once. Further hops use the headers retained by next_hop.
     // impit sends the headers of its browser version, `Accept-Encoding` too.
-    if config.native_transport is .None {
-        if hops == 0 && config.use_fingerprint_headers && session is .Some(attempt) {
-            apply_fingerprint(mut wire, attempt.session.fingerprint())
-        }
+    if hops == 0 && config.use_fingerprint_headers && !uses_native_fingerprint(config.native_transport) && session is .Some(attempt) {
+        apply_fingerprint(mut wire, attempt.session.fingerprint())
+    }
+    if !uses_native_for(config.native_transport, wire.url, proxy) {
         accept_compressed(mut wire)
     }
     let response = send_with_session(wire, config.client, proxy, mut session, config.native_transport) catch {
@@ -199,8 +206,10 @@ priv fn allow_page_hop(
             }
         }
     }
-    // Asked only once, because the rules can get too old between two looks at the clock.
-    let is_known = has_policy(origin, cache)
+    // Asked only once per policy key, because the rules can get too old between two looks at the clock.
+    let early_proxy = if hops > 0 || selected { attempt.proxy.clone() } else { lookup_proxy(context, options, key) }
+    let early_key = robots_cache_key(origin, early_proxy)
+    let is_known = has_policy(early_key, cache)
     let reserved: Option<Reservation> = .None
     // Without a lookup nothing passes between the verdict and the page.
     if hops == 0 && !selected && !is_known {
@@ -219,6 +228,8 @@ priv fn allow_page_hop(
         } else { Route { proxy: lookup_proxy(context, options, key) } }
     }
     let proxy = planned.proxy.clone()
+    let policy_key = robots_cache_key(origin, proxy)
+    let is_cached = if policy_key == early_key { is_known } else { has_policy(policy_key, cache) }
     // Two logins at one address are two proxies. This key never leaves the function.
     let route = "$origin ${proxy_key(proxy)}"
     let verdict = match failures.get_cloned_str(route) {
@@ -226,12 +237,12 @@ priv fn allow_page_hop(
             attempt.reused_robots_error = true
             Result<bool, RouteError>.Err(error)
         }
-        .None => if is_known { Result<bool, RouteError>.Ok(apply_policy(url, cache)) } else {
+        .None => if is_cached { Result<bool, RouteError>.Ok(apply_policy(url, policy_key, cache)) } else {
             try load_policy(url, config, proxy, impit_browser_of(planned.session), mut cache)
         }
     }
     if hops == 0 && pacer.options.respect_crawl_delay && verdict is .Ok(_) {
-        if cache.get_view_str(origin) is .Some(entry) && entry.rules is .Some(rules) {
+        if cache.get_view_str(policy_key) is .Some(entry) && entry.rules is .Some(rules) {
             raise_crawl_delay(mut pacer, request.url, rules.crawl_delay_ms)
         }
     }

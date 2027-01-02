@@ -32,7 +32,12 @@ pub fn Session.send_request(mut session: Session, request: Request, options: Htt
     let wire = wire_request(request, hop)?
     // The session knows its proxy also if a provider of the run chose it, which `options` doesn't show.
     let proxy: Option<Proxy> = match session.selected_proxy {
-        .Some(info) => .Some(Proxy { url: info.url.clone(), allow_private_ips: session.allows_private_proxy, passes_407: options.crawlee_compat })
+        .Some(info) => .Some(Proxy {
+            url: info.url.clone(),
+            allow_private_ips: session.allows_private_proxy,
+            passes_407: options.crawlee_compat,
+            ignore_tls_errors: info.ignore_tls_errors,
+        })
         .None => .None
     }
     if proxy is .None && !session.has_selection && options.proxies is .Some(_) {

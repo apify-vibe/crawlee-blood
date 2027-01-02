@@ -1,0 +1,336 @@
+/// Opt-in per-proxy `ignore_tls_errors`: static configuration, fail-fast startup
+/// without `crawlee_impit`, and `BrowserCrawler` per-context verification on loopback.
+namespace crawlee
+
+test "ProxyConfiguration.from_infos preserves ignore_tls_errors and rejects inconsistent credentials" {
+    let normal = ProxyInfo.parse("http://ann:secret@127.0.0.1:8001")?
+    assert !normal.ignore_tls_errors
+    let mitm = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse("http://bob:pw@127.0.0.1:8002")? }
+    let proxies = ProxyConfiguration.from_infos([.Some(normal), .None, .Some(mitm.clone())])?
+    assert has_ignore_tls_errors(proxies)
+
+    let rotation = ProxyRotation.new()
+    let first = rotation.new_proxy_info(proxies)?
+    let second = rotation.new_proxy_info(proxies)?
+    let third = rotation.new_proxy_info(proxies)?
+    assert first is .Some(a) && !a.ignore_tls_errors
+    assert second is .None
+    assert third is .Some(c) && c.ignore_tls_errors
+
+    // Session restore recovers password and preserves ignore_tls_errors from the list.
+    let saved = mitm.without_password()
+    saved.ignore_tls_errors = false
+    let restored = rotation.new_proxy_info(proxies, .Some(saved))?
+    assert restored is .Some(r) && r.password == .Some("pw") && r.ignore_tls_errors
+
+    // Same-URL mixed policies restore the matching ignore_tls_errors entry first.
+    let same_strict = ProxyInfo.parse("http://bob:pw@127.0.0.1:8002")?
+    let mixed = ProxyConfiguration.from_infos([.Some(same_strict), .Some(mitm.clone())])?
+    let saved_mitm = mitm.without_password()
+    let mixed_rot = ProxyRotation.new()
+    let restored_mitm = mixed_rot.new_proxy_info(mixed, .Some(saved_mitm))?
+    assert restored_mitm is .Some(rm) && rm.password == .Some("pw") && rm.ignore_tls_errors
+
+    // Missing or mismatched credentials fail before creating the configuration.
+    assert (try ProxyConfiguration.from_infos([.Some(mitm.without_password())])) is .Err(_)
+    let bad_pw = ProxyInfo { password: .Some("other"), ..mitm.clone() }
+    assert (try ProxyConfiguration.from_infos([.Some(bad_pw)])) is .Err(_)
+    let bad_user = ProxyInfo { username: "eve", ..mitm.clone() }
+    assert (try ProxyConfiguration.from_infos([.Some(bad_user)])) is .Err(_)
+
+    // Reusing a context in a crawler whose list flips ignore_tls_errors drops the old selection.
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let ctx = Context.new()
+        let pool = SessionPoolOptions { max_pool_size: 1 }
+        let s = Session.new("tls_flip_session", pool)?
+        remember_selection(mut s, proxies, .Some(mitm.clone()))
+        ctx.sessions.sessions.push(s)
+        let strict_only = ProxyConfiguration.from_infos([.Some(ProxyInfo.parse("http://bob:pw@127.0.0.1:8002")?)])?
+        assert resume_sessions(mut ctx, .Some(pool), .Some(strict_only)) is .None
+        assert !ctx.sessions.sessions[0].has_selection
+    }
+
+    // Saving and reloading a passwordless from_infos entry follows the current list's ignore_tls_errors in both directions.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let open_strict = ProxyInfo.parse("http://open.example")?
+        let open_mitm = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse("http://open.example")? }
+        let list_mitm = ProxyConfiguration.from_infos([.Some(open_mitm.clone())])?
+        let list_strict = ProxyConfiguration.from_infos([.Some(open_strict.clone())])?
+
+        let before_tf = crawl_with(1, lasting_through(list_mitm))
+        before_tf.save("storage-tf")?
+        let loaded_tf = Context.load("storage-tf")?
+        let opts_strict = lasting_through(list_strict)
+        assert resume_sessions(mut loaded_tf, opts_strict.session_pool, opts_strict.proxies) is .None
+        let assert .Some(restored_tf) = loaded_tf.sessions.sessions[0].proxy_info()
+        assert restored_tf.hostname == "open.example" && restored_tf.password == .Some("") && !restored_tf.ignore_tls_errors
+
+        let before_ft = crawl_with(1, lasting_through(list_strict))
+        before_ft.save("storage-ft")?
+        let loaded_ft = Context.load("storage-ft")?
+        let opts_mitm = lasting_through(list_mitm)
+        assert resume_sessions(mut loaded_ft, opts_mitm.session_pool, opts_mitm.proxies) is .None
+        let assert .Some(restored_ft) = loaded_ft.sessions.sessions[0].proxy_info()
+        assert restored_ft.hostname == "open.example" && restored_ft.password == .Some("") && restored_ft.ignore_tls_errors
+    }
+}
+
+priv fn strict_url_source(_number: u64) -> Result<Option<str>, InvalidProxy> {
+    .Ok(.Some("http://new.example"))
+}
+
+priv fn strict_parsed_source(_number: u64) -> Option<std.url.Url> {
+    try std.url.parse("http://new.example")
+}
+
+priv fn refresh_keep_source(previous: Option<ProxyInfo>, _number: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    .Ok(previous.clone())
+}
+
+test "reloading a passwordless ignore_tls_errors proxy into a different or strict source clears TLS bypass" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let old_mitm = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse("http://old-open.example")? }
+        let original = ProxyConfiguration.from_infos([.Some(old_mitm)])?
+        let before = crawl_with(1, lasting_through(original))
+        before.save("storage-missing-url")?
+
+        // Reload with max_pool_size 1 and a different strict URL via from_infos:
+        // startup passes, sticky address stays, and take_route clears ignore_tls_errors to false.
+        let new_strict = ProxyConfiguration.from_infos([.Some(ProxyInfo.parse("http://new-strict.example")?)])?
+        let opts_infos = options_for(.UseUntilFailure, 1, .Some(new_strict))
+        assert check_tls_bypass_startup(opts_infos) is .None
+        let ctx_infos = Context.load("storage-missing-url")?
+        assert resume_sessions(mut ctx_infos, opts_infos.session_pool, opts_infos.proxies) is .None
+        let Route { proxy: picked_infos, .. } = take_route(mut ctx_infos, opts_infos, "page")?
+        assert picked_infos is .Some(p) && "$p" == "http://old-open.example:80" && !p.ignore_tls_errors
+
+        // Reload into from_entries with a different URL also clears ignore_tls_errors.
+        let opts_entries = options_for(.UseUntilFailure, 1, .Some(ProxyConfiguration.from_entries([.Some("http://new-strict.example")])?))
+        let ctx_entries = Context.load("storage-missing-url")?
+        assert resume_sessions(mut ctx_entries, opts_entries.session_pool, opts_entries.proxies) is .None
+        let Route { proxy: picked_entries, .. } = take_route(mut ctx_entries, opts_entries, "page")?
+        assert picked_entries is .Some(p) && "$p" == "http://old-open.example:80" && !p.ignore_tls_errors
+
+        // Reload into URL-only callbacks (TextUrl, Parsed, ScopedUrl) keeps sticky address with ignore_tls_errors = false.
+        let opts_text = options_for(.UseUntilFailure, 1, .Some(ProxyConfiguration.with_url_function("strict_url", strict_url_source)))
+        let ctx_text = Context.load("storage-missing-url")?
+        assert resume_sessions(mut ctx_text, opts_text.session_pool, opts_text.proxies) is .None
+        let Route { proxy: picked_text, .. } = take_route(mut ctx_text, opts_text, "page")?
+        assert picked_text is .Some(p) && "$p" == "http://old-open.example:80" && !p.ignore_tls_errors
+
+        let opts_parsed = options_for(.UseUntilFailure, 1, .Some(ProxyConfiguration.with_new_url_function("strict_parsed", strict_parsed_source)))
+        let ctx_parsed = Context.load("storage-missing-url")?
+        assert resume_sessions(mut ctx_parsed, opts_parsed.session_pool, opts_parsed.proxies) is .None
+        let Route { proxy: picked_parsed, .. } = take_route(mut ctx_parsed, opts_parsed, "page")?
+        assert picked_parsed is .Some(p) && "$p" == "http://old-open.example:80" && !p.ignore_tls_errors
+
+        let new_scoped = ProxyInfo.parse("http://new.example")?
+        let scoped_cfg = scoped_config(.None, "scoped_url", .ScopedUrl)
+        let opts_scoped = options_for(.UseUntilFailure, 1, .Some(scoped_cfg))
+        let ctx_scoped = Context.load("storage-missing-url")?
+        assert resume_with(mut ctx_scoped, opts_scoped.session_pool, opts_scoped.proxies, { _, _ => .Ok(.Some(new_scoped.clone())) }, unprepared) is .None
+        let assert .Some(scoped_info) = ctx_scoped.sessions.sessions[0].proxy_info()
+        assert scoped_info.hostname == "old-open.example" && !scoped_info.ignore_tls_errors
+
+        // Refresh callback explicitly opts in by returning previous with ignore_tls_errors = true.
+        let opts_refresh = options_for(.UseUntilFailure, 1, .Some(ProxyConfiguration.from_source("refresh_keep", refresh_keep_source)))
+        let ctx_refresh = Context.load("storage-missing-url")?
+        assert resume_sessions(mut ctx_refresh, opts_refresh.session_pool, opts_refresh.proxies) is .None
+        let Route { proxy: picked_refresh, .. } = take_route(mut ctx_refresh, opts_refresh, "page")?
+        assert picked_refresh is .Some(p) && "$p" == "http://old-open.example:80" && p.ignore_tls_errors
+
+        // Direct new_proxy_info with a non-empty password also requires a current opt-in for TLS bypass.
+        let pw_mitm = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse("http://ann:secret@old-pw.example")? }
+        let strict_list = ProxyConfiguration.from_infos([.Some(ProxyInfo.parse("http://ann:secret@old-pw.example")?)])?
+        let rot = ProxyRotation.new()
+        let kept = rot.new_proxy_info(strict_list, .Some(pw_mitm.clone()))?
+        assert kept is .Some(k) && k.password == .Some("secret") && !k.ignore_tls_errors
+        let mitm_list = ProxyConfiguration.from_infos([.Some(pw_mitm.clone())])?
+        let allowed = rot.new_proxy_info(mitm_list, .Some(pw_mitm))?
+        assert allowed is .Some(a) && a.password == .Some("secret") && a.ignore_tls_errors
+    }
+}
+
+test "robots cache separates freshness and crawl delay by proxy ignore_tls_errors policy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let now = std.sys.Clock.now()
+        let mitm = Proxy { url: "http://127.0.0.1:8001", allow_private_ips: true, ignore_tls_errors: true }
+        let strict = Proxy { url: "http://127.0.0.1:8001", allow_private_ips: true, ignore_tls_errors: false }
+        let mitm_key = robots_cache_key("https://shop.example", .Some(mitm))
+        let strict_key = robots_cache_key("https://shop.example", .Some(strict))
+        assert mitm_key != strict_key
+
+        // Freshness is tracked independently per verification policy.
+        let cache: Map<str, CachedRobots> = Map.new()
+        let delayed_rules = parse_robots("User-agent: *\nDisallow: /blocked\nCrawl-delay: 5\n", ROBOTS_AGENT, true)
+        cache.insert(mitm_key.clone(), CachedRobots { fetched: now, rules: .Some(delayed_rules) })
+        assert has_policy(mitm_key, cache)
+        assert !has_policy(strict_key, cache)
+
+        // Crawl delay and cached rules apply to the bypass proxy without leaking into strict requests.
+        let mitm_info = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse("http://127.0.0.1:8001")? }
+        let strict_info = ProxyInfo.parse("http://127.0.0.1:8001")?
+        let proxies = ProxyConfiguration.from_infos([.Some(mitm_info), .Some(strict_info)])?
+        proxies.allow_private_ips = true
+        let options = HttpCrawlerOptions {
+            respect_robots_txt: true
+            proxies: .Some(proxies)
+            throttling: ThrottlingOptions { respect_crawl_delay: true }
+        }
+        let config = hop_options(options)
+        let context = Context.new()
+        let pacer_mitm = new_pacer(0, 60_000, ThrottlingOptions { respect_crawl_delay: true })
+        let req_allowed = Request.new("https://shop.example/allowed")
+        let attempt_mitm = Attempt {}
+        let failures: Map<str, RouteError> = Map.new()
+        assert allow_page_hop(
+            mut context, req_allowed, wire_request(req_allowed, config)?, options, config,
+            mut cache, mut pacer_mitm, mut attempt_mitm, mut failures, 0, no_provider, unprepared,
+        )
+        assert attempt_mitm.loaded is .None && attempt_mitm.proxy is .Some(p) && p.ignore_tls_errors
+        // Crawl-delay: 5s raised the pacer's host interval.
+        let host = host_index(mut pacer_mitm, req_allowed.url)
+        assert pacer_mitm.hosts[host].delay_ns == 5_000_000_000
+
+        // Next turn is strict: must NOT reuse the #ignore-tls cache (must fail lookup offline, not skip /blocked).
+        let pacer_strict = new_pacer(0, 60_000, ThrottlingOptions { respect_crawl_delay: true })
+        let req_blocked = Request.new("https://shop.example/blocked")
+        let attempt_strict = Attempt {}
+        assert !allow_page_hop(
+            mut context, req_blocked, wire_request(req_blocked, config)?, options, config,
+            mut cache, mut pacer_strict, mut attempt_strict, mut failures, 0, no_provider, unprepared,
+        )
+        assert attempt_strict.loaded is .Some(.Err(_))
+        let strict_host = host_index(mut pacer_strict, req_blocked.url)
+        assert pacer_strict.hosts[strict_host].delay_ns == 0
+
+        // Independent expiry: expire bypass while verified entry is fresh.
+        cache.insert(strict_key.clone(), CachedRobots { fetched: now + ROBOTS_TTL_NS - 10, rules: .Some(RobotsRules {}) })
+        std.sys.Clock.sleep(std.time.nanos(ROBOTS_TTL_NS))
+        assert !has_policy(mitm_key, cache)
+        assert has_policy(strict_key, cache)
+    }
+}
+
+priv fn tls_bypass_noop_handler(_req: Request, mut _ctx: HttpContext) -> Result<(), RouteError> { .Ok(()) }
+
+priv fn tls_bypass_dynamic_source(_prev: Option<ProxyInfo>, _n: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    match try ProxyInfo.parse("http://127.0.0.1:1") {
+        .Ok(info) => .Ok(.Some(ProxyInfo { ignore_tls_errors: true, ..info }))
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+@timeout(ms: 10000)
+test "HttpCrawler and download fail immediately when proxy ignore_tls_errors lacks crawlee_impit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let mitm = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse("http://127.0.0.1:1")? }
+        let proxies = ProxyConfiguration.from_infos([.Some(mitm)])?
+        proxies.allow_private_ips = true
+        let options = HttpCrawlerOptions {
+            proxies: .Some(proxies.clone())
+            client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            max_request_retries: 0
+        }
+
+        // Sequential HttpCrawler.run fails at startup before sending any request.
+        let router = Router<HttpContext>.new()
+        router.add_default_handler(tls_bypass_noop_handler)
+        let ctx1 = Context.new()
+        let _ = ctx1.add_requests([Request.new("https://shop.example/page")])
+        let stats1 = HttpCrawler.new(move router, options.clone()).run(mut ctx1)
+        assert stats1.critical_error is .Some(msg1) && msg1.contains("crawlee_impit")
+        assert stats1.requests_finished == 0 && stats1.requests_failed == 0
+
+        // Concurrent HttpCrawler.run_concurrent fails at startup too.
+        let router2 = Router<HttpContext>.new()
+        router2.add_default_handler(tls_bypass_noop_handler)
+        let ctx2 = Context.new()
+        let _ = ctx2.add_requests([Request.new("https://shop.example/page")])
+        let stats2 = HttpCrawler.new(move router2, options.clone()).run_concurrent(mut ctx2, 2)
+        assert stats2.critical_error is .Some(msg2) && msg2.contains("crawlee_impit")
+        assert stats2.requests_finished == 0 && stats2.requests_failed == 0
+
+        // download fails immediately with a clear error naming crawlee_impit.
+        let downloaded = try download(Request.new("https://shop.example/file"), options.clone(), 4096) { _ => true }
+        assert downloaded is .Err(.Permanent { message }) && message.contains("crawlee_impit")
+
+        // BrowserCrawler with respect_robots_txt fails fast before launching Chromium when tls_bypass_transport is absent.
+        let browser = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+        browser.respect_robots_txt = true
+        browser.proxies = .Some(proxies.clone())
+        let bctx = Context.new()
+        let _ = bctx.add_requests([Request.new("https://shop.example/page")])
+        let brun = browser.run(mut bctx)?
+        assert brun.pid == 0 && brun.stats.critical_error is .Some(bmsg) && bmsg.contains("crawlee_impit")
+
+        // A dynamic source that selects ignore_tls_errors fails HTTPS without silently bypassing verification.
+        let dynamic = ProxyConfiguration.from_source("mitm", tls_bypass_dynamic_source)
+        dynamic.allow_private_ips = true
+        let dyn_opts = HttpCrawlerOptions { proxies: .Some(dynamic), max_request_retries: 0 }
+        let failed_reason = ""
+        let router3 = Router<HttpContext>.new()
+        let crawler3 = HttpCrawler.new(move router3, dyn_opts)
+        crawler3.on_failed(save_reason)
+        let ctx3 = Context.new()
+        let _ = ctx3.add_requests([Request.new("https://shop.example/page")])
+        let stats3 = crawler3.run_with_handler(mut ctx3, 1) { _req, _visit =>
+            failed_reason = "unexpected-success"
+            .Ok(())
+        }
+        assert failed_reason.is_empty() && stats3.requests_failed == 1
+        assert ctx3.dataset.items.len() == 1
+        let err_msg = ctx3.dataset.items[0].as_str() ?? ""
+        assert err_msg.contains("crawlee_impit")
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 120000)
+test "BrowserCrawler verifies destination certificates by default and honors per-proxy ignore_tls_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = std.sys.Net.local_port(listener)?
+        let url = "http://ann:p%40ss@127.0.0.1:$at"
+
+        let mitm = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo.parse(url)? }
+        let strict = ProxyInfo.parse(url)?
+        assert !strict.ignore_tls_errors
+
+        // One BrowserCrawler run (one Chromium process, no --ignore-certificate-errors flag):
+        // turn 0 has ignore_tls_errors = true (succeeds), turn 1 has ignore_tls_errors = false (fails cert check).
+        let proxies = ProxyConfiguration.from_infos([.Some(mitm), .Some(strict)])?
+        proxies.allow_private_ips = true
+        let context = Context.new()
+        let _ = context.add_requests([
+            Request.new("https://shop.example/allow")
+            Request.new("https://shop.example/verify")
+        ])
+        let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.proxies = .Some(proxies)
+        crawler.on_failed(save_reason)
+
+        scope {
+            let server = fork { run_gate(listener, .Tunnel)? }
+            let run_result: Result<BrowserRun, str> = try {
+                .Ok(crawler.run(mut context)?)
+            } catch {
+                CdpError { message } => .Err(message.clone())
+                std.sys.IoError { .. } => .Err("io error")
+            }
+            let stop = try stop_gate(at)
+            let hits = server.join()?
+            stop?
+            let assert .Ok(run) = run_result
+            assert run.stats == CrawlStats { requests_finished: 1, requests_failed: 1 }
+            assert context.dataset.items.len() == 2
+            assert context.dataset.items[0].as_str() == .Some("/allow|inner=1|1")
+            let second = context.dataset.items[1].as_str() ?? ""
+            assert second.contains("ERR_CERT") && !second.contains("p@ss") && !second.contains("p%40ss")
+            assert hits.contains("inside /allow false")
+            assert !hits.contains("inside /verify false")
+        }
+    }
+}

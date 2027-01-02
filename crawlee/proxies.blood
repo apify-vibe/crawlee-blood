@@ -16,6 +16,8 @@ pub struct Proxy {
     priv allow_private_ips: bool = false
     /// With `crawlee_compat` a page with status 407 from the proxy goes to the handler.
     priv passes_407: bool = false
+    /// Opt-in per-proxy TLS bypass for intercepting proxies. Off by default.
+    priv ignore_tls_errors: bool = false
 }
 
 impl Show for Proxy {
@@ -37,6 +39,7 @@ pub struct ProxyConfiguration {
     priv source: Option<ProxySource> = .None
     priv source_id: str = ""
     priv direct: Vec<bool> = []
+    priv ignore_tls_errors: Vec<bool> = []
     priv urls: Vec<str> = []
     priv tier_ends: Vec<u64> = []
     priv choose: Option<ProxyFunction> = .None
@@ -87,7 +90,7 @@ pub fn ProxyRotation.pick(mut rotation: ProxyRotation, config: ProxyConfiguratio
     if uses_source(config) {
         // This legacy API promises a proxy. A direct choice or failure must not open a connection.
         let .Ok(.Some(info)) = try select_proxy(mut rotation, config, .None, [], no_provider) else { return Proxy { url: "" } }
-        return Proxy { url: info.url.clone(), allow_private_ips: config.allow_private_ips }
+        return Proxy { url: info.url.clone(), allow_private_ips: config.allow_private_ips, ignore_tls_errors: info.ignore_tls_errors }
     }
     let number = next_number(mut rotation, config, .None, [])
     proxy_at(config, .None, number)
@@ -102,7 +105,10 @@ priv fn proxy_at(config: ProxyConfiguration, session_id: Option<str>, number: u6
     } else {
         config.urls[number % config.urls.len()].clone()
     }
-    Proxy { url, allow_private_ips: config.allow_private_ips }
+    let ignore_tls = config.apify is .None && config.choose is .None
+        && !config.ignore_tls_errors.is_empty()
+        && config.ignore_tls_errors[number % config.ignore_tls_errors.len()]
+    Proxy { url, allow_private_ips: config.allow_private_ips, ignore_tls_errors: ignore_tls }
 }
 
 /// The next number whose proxy isn't among the failed ones. If there is none, the next one.
@@ -170,7 +176,10 @@ priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: O
             select_proxy(mut context.proxies, config, .None, failed, provider)?
         }
         let .Some(info) = selected else { return .None }
-        return .Some(Proxy { url: info.url.clone(), allow_private_ips: config.allow_private_ips, passes_407: options.crawlee_compat })
+        return .Some(Proxy {
+            url: info.url.clone(), allow_private_ips: config.allow_private_ips,
+            passes_407: options.crawlee_compat, ignore_tls_errors: info.ignore_tls_errors
+        })
     }
     if session is .Some(used) && used.session.proxy_number is .Some(number) {
         return .Some(Proxy { passes_407: options.crawlee_compat, ..proxy_at(config, .Some(used.session.id()), number) })
@@ -302,10 +311,10 @@ priv fn proxy_label(proxy: Option<Proxy>) -> Option<str> {
     .Some("$used")
 }
 
-/// Tells proxies apart by their whole URL. It holds the login, so keep it out of messages.
+/// Tells proxies apart by their whole URL and TLS policy. It holds the login, so keep it out of messages.
 priv fn proxy_key(proxy: Option<Proxy>) -> str {
     let .Some(used) = proxy else { return "" }
-    used.url.clone()
+    if used.ignore_tls_errors { "${used.url}#ignore-tls" } else { used.url.clone() }
 }
 
 /// Where a proxy listens, with the login encoded for its protocol.

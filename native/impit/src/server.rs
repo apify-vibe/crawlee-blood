@@ -143,7 +143,7 @@ async fn try_routes(
     let mut last = Failure::from(Fault::Proxy);
     for route in routes {
         let key = match route {
-            Some(proxy) => clients.proxy_key(&call.browser, is_https, proxy),
+            Some(proxy) => clients.proxy_key(&call.browser, is_https, call.ignore_tls_errors, proxy),
             None => clients.direct_key(&call.browser, is_https, &call.addresses, limit),
         };
         let (client, turn) = clients.open(key).await?;
@@ -349,6 +349,7 @@ mod tests {
             in_parts: false,
             addresses: vec![address],
             proxies: Vec::new(),
+            ignore_tls_errors: false,
         }
     }
 
