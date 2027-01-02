@@ -28,6 +28,7 @@ See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where t
 `scripts/test.sh` doesn't include the optional [impit package](#look-like-a-browser-in-tls-and-http2-with-impit).
 Run `scripts/test.sh impit` for it, which ends with `OK: impit` if everything passed. Its first run
 downloads and compiles Rust packages, and the tests then run offline. Both have to pass before a push.
+After a change in `native/impit`, run `scripts/test.sh impit-http3` too.
 
 To run either example on its own, use
 
@@ -368,7 +369,7 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
 - `download` uses the `native_transport` of its options and looks like Chrome 142 as well, except that it asks for
   no compression. The sink gets the bytes while they arrive, as without impit.
 - Pages are unpacked by BLOOD, with the same limits and the same `crawlee_compat` rules as without impit. The
-  build turns unpacking in impit off with a [small patch](native/impit/patches/impit-raw-bodies.patch).
+  build turns unpacking in impit off through a [small patch](native/impit/patches/impit-client-hook.patch).
 - **https pages of sessions with different browsers can wait for each other.** impit keeps its HTTP/2
   settings in one place for the whole process. So while a Chrome session waits for the headers of an
   https page, a Firefox session waits too. Requests of browsers with the same settings run together. The
@@ -376,7 +377,13 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
   Plain HTTP never waits. Set one `browser` if speed matters more to you.
 - The fingerprints are impit's, and they aren't perfect. Its Chrome 124 sends no GREASE values, unlike
   its other Chrome versions for sessions.
-- HTTP/3 is off.
+- **HTTP/3 is off by default.** `scripts/test.sh impit-http3` builds and tests a library that has it, and
+  `crawlee_impit.Options { http3: true }` turns it on. https pages then use HTTP/3 once their server has offered it in
+  an `Alt-Svc` header or an HTTPS record in DNS, and still connect only to the addresses that the crawler looked up.
+  impit asks the system's DNS servers for that record itself. Requests through a proxy never use HTTP/3, because
+  it would go around the proxy. As in Crawlee for Rust, impit doesn't go back to HTTP/2 if HTTP/3 stops working, for
+  example behind a firewall that blocks UDP. In such a library every connection pool holds a UDP socket with a buffer
+  of 2 MB or more, also with the option off.
 
 ### Extract text and structured data
 

@@ -28,9 +28,13 @@ pub struct Options {
     /// Leave the post-quantum key X25519MLKEM768 out, which saves about 1.2 KB per connection.
     pub classic_key_exchange: bool = false
     /// How many combinations of a browser with a proxy, or with the addresses of a site, keep their connections.
+    /// With 0 every request opens a new one.
     pub max_clients: u64 = 256
     /// Connect from this IP address.
     pub local_address: Option<str> = .None
+    /// Use HTTP/3 for https pages once their server has offered it, but never through a proxy. Only a library
+    /// that was built with HTTP/3 can do that.
+    pub http3: bool = false
     /// Headers for every request. Those of a request win.
     pub headers: Vec<(str, str)> = []
 }
@@ -70,6 +74,8 @@ pub enum StartError {
     InvalidOptions
     /// The system gives no port on 127.0.0.1 or no thread.
     CannotListen
+    /// The library was built without HTTP/3.
+    NoHttp3
     /// The native code failed in another way. Nothing runs.
     Failed
 }
@@ -119,6 +125,7 @@ priv struct NativeConfig {
     classic_key_exchange: bool
     max_clients: u64
     local_address: Option<str>
+    http3: bool
     headers: Vec<(str, str)>
 }
 
@@ -135,6 +142,7 @@ pub fn start(options: Options = Options {}) -> Impit needs { Native } fails { St
         classic_key_exchange: options.classic_key_exchange
         max_clients: options.max_clients
         local_address: options.local_address.clone()
+        http3: options.http3
         headers: options.headers.clone()
     })
     let key = [0u8; 32]
@@ -144,6 +152,7 @@ pub fn start(options: Options = Options {}) -> Impit needs { Native } fails { St
         0 => Impit { handle, transport: crawlee.NativeTransport.new(port, key) }
         2 => fail StartError.InvalidOptions
         3 => fail StartError.CannotListen
+        6 => fail StartError.NoHttp3
         _ => fail StartError.Failed
     }
 }

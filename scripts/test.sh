@@ -8,6 +8,7 @@
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page
 #   scripts/test.sh impit [COMMAND]  build native/impit (needs network) and test crawlee_impit offline
+#   scripts/test.sh impit-http3      the same for a library with HTTP/3, which costs more memory per client
 #   scripts/test.sh impit-lock       print a Cargo.lock for a changed native/impit/Cargo.toml
 #   scripts/test.sh test -k NAME     any single blood command instead
 #
@@ -51,10 +52,13 @@ image=$("$engine" build -q -t localhost/crawlee-blood-toolchain -f Containerfile
 run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
-if [[ ${1:-} == impit ]]; then
+if [[ ${1:-} == impit || ${1:-} == impit-http3 ]]; then
+    features=
+    if [[ $1 == impit-http3 ]]; then features=http3; fi
     # Not quiet, because the Rust compiler and its tests report their errors here.
     built=$(mktemp)
-    "$engine" build --iidfile "$built" --build-arg "TOOLCHAIN=$image" -t localhost/crawlee-impit-toolchain \
+    "$engine" build --iidfile "$built" --build-arg "TOOLCHAIN=$image" --build-arg "FEATURES=$features" \
+        -t "localhost/crawlee-impit-toolchain${features:+-$features}" \
         -f native/impit/Containerfile native/impit >&2
     image=$(cat "$built")
     rm "$built"

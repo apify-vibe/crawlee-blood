@@ -66,7 +66,7 @@ fn limit_of(call: &Call) -> Duration {
 }
 
 /// The time limit holds for all of it, so a request that waits for its turn can't outlast it.
-async fn exchange(call: Call, body: Vec<u8>, clients: &Clients) -> Result<Answer, Failure> {
+pub async fn exchange(call: Call, body: Vec<u8>, clients: &Clients) -> Result<Answer, Failure> {
     let limit = limit_of(&call);
     let answer = async {
         let response = try_routes(&call, &body, clients, limit).await?;
@@ -191,7 +191,7 @@ fn head_of(response: &Response) -> Vec<u8> {
     head
 }
 
-/// Nothing unpacks the body, see `patches/impit-raw-bodies.patch`. BLOOD does that, after it has looked at the status.
+/// Nothing unpacks the body, see the hook in `clients.rs`. BLOOD does that, after it has looked at the status.
 async fn receive(mut response: Response, call: &Call) -> Result<Answer, Failure> {
     let status = response.status().as_u16();
     let head = head_of(&response);
@@ -396,6 +396,41 @@ mod tests {
         assert!(both.is_ok());
         assert_eq!(send(&[two, one], 5000).await, both);
         assert_eq!(ones.load(Ordering::SeqCst) + twos.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_kept_clients_every_request_has_its_own_connection() {
+        for (max_clients, connections) in [(1, 1), (0, 3)] {
+            let (address, count) = answering("one").await;
+            let config = Config { max_clients, ..Config::default() };
+            let clients = Clients::new(config, Relay::listen(None).await.unwrap());
+            for _ in 0..3 {
+                let answer = exchange(call(format!("http://{address}/"), "chrome_142", address, 5000), Vec::new(), &clients).await;
+                assert!(answer.is_ok());
+                // The connection needs a moment until others can use it.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert_eq!(count.load(Ordering::SeqCst), connections);
+        }
+    }
+
+    /// A reader that stops takes no more than what fits in between, and a limit ends the body early.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_body_in_parts_keeps_to_the_limits() {
+        let (address, _) = answering("0123456789").await;
+        let clients = Clients::new(Config::default(), Relay::listen(None).await.unwrap());
+        for (max_bytes, end) in [(10, vec![10, 0, 0, 0].into_iter().chain(*b"0123456789").chain([0; 5]).collect::<Vec<u8>>()), (9, vec![0, 0, 0, 0, Fault::TooLarge as u8])] {
+            let call = Call { in_parts: true, max_bytes, ..call(format!("http://{address}/"), "chrome_142", address, 5000) };
+            let mut output = Vec::new();
+            pass_on(call, Vec::new(), &clients, &mut output).await.unwrap();
+            assert_eq!(output[0], crate::wire::ANSWER);
+            assert!(output.ends_with(&end), "{output:?}");
+        }
+        let never = silent().await;
+        let call = Call { in_parts: true, ..call(format!("http://{never}/"), "chrome_142", never, 150) };
+        let mut output = Vec::new();
+        pass_on(call, Vec::new(), &clients, &mut output).await.unwrap();
+        assert_eq!(output[..2], [crate::wire::FAILURE, Fault::Timeout as u8]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

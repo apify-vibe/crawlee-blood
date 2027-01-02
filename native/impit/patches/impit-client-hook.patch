@@ -1,0 +1,60 @@
+impit has no setting for what BLOOD needs from the reqwest clients inside it, and reqwest has one for all of it.
+With this hook `clients.rs` turns unpacking off, because BLOOD looks at the status first and reads some files in
+another way, and gives HTTP/3 the addresses that BLOOD approved.
+
+--- a/impit/src/impit.rs
++++ b/impit/src/impit.rs
+@@ -28,4 +28,16 @@
+     tls,
+ };
++
++/// Changes every `reqwest` client of an [`Impit`] instance, after everything else is set.
++#[derive(Clone)]
++pub struct ClientHook(
++    pub Arc<dyn Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync>,
++);
++
++impl Debug for ClientHook {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("ClientHook")
++    }
++}
+
+ /// Impit is the main struct used to make (impersonated) requests.
+@@ -106,4 +118,5 @@
+     headers: Option<Vec<(String, String)>>,
+     local_address: Option<IpAddr>,
++    client_hook: Option<ClientHook>,
+ }
+
+@@ -121,4 +134,5 @@
+             headers: self.headers.clone(),
+             local_address: self.local_address,
++            client_hook: self.client_hook.clone(),
+         }
+     }
+@@ -138,4 +152,5 @@
+             headers: None,
+             local_address: None,
++            client_hook: None,
+         }
+     }
+@@ -248,4 +263,9 @@
+     }
+
++    pub fn with_client_hook(mut self, hook: ClientHook) -> Self {
++        self.client_hook = Some(hook);
++        self
++    }
++
+     /// Whether requests go through a proxy: the one set with [`with_proxy`](Self::with_proxy), or one
+     /// that `reqwest` reads from the environment for HTTPS URLs.
+@@ -339,4 +359,8 @@
+         // Redirects are followed by `Impit::send`, so they can be configured per request.
+         client = client.redirect(reqwest::redirect::Policy::none());
++
++        if let Some(hook) = &config.client_hook {
++            client = (hook.0)(client);
++        }
+
+         client

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use impit::fingerprint::database as browsers;
 use impit::fingerprint::{BrowserFingerprint, Http2Fingerprint, KeyExchangeGroup};
-use impit::impit::{Impit, RedirectBehavior};
+use impit::impit::{ClientHook, Impit, RedirectBehavior};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 
 use crate::relay::{Relay, Route};
@@ -25,9 +26,11 @@ pub struct Config {
     pub vanilla_fallback: bool,
     /// Leaves X25519MLKEM768 out of the ClientHello.
     pub classic_key_exchange: bool,
-    /// How many clients to keep. Each has its own connections.
+    /// How many clients to keep. Each has its own connections. With 0 every request gets a new one.
     pub max_clients: usize,
     pub local_address: Option<IpAddr>,
+    /// Uses HTTP/3 once a server has offered it, but never through a proxy. Needs the feature `http3`.
+    pub http3: bool,
     /// Sent with every request. The request's own headers win.
     pub headers: Vec<(String, String)>,
 }
@@ -41,6 +44,7 @@ impl Default for Config {
             classic_key_exchange: false,
             max_clients: 256,
             local_address: None,
+            http3: false,
             headers: Vec::new(),
         }
     }
@@ -119,6 +123,17 @@ enum Way {
     Direct { addresses: Vec<SocketAddr>, limit: Duration },
 }
 
+/// Answers every lookup with the addresses that BLOOD approved, so that a client without the relay reaches no
+/// other. A host that is an address isn't looked up, and is then the only address that BLOOD approved.
+struct Approved(Vec<SocketAddr>);
+
+impl Resolve for Approved {
+    fn resolve(&self, _: Name) -> Resolving {
+        let addresses: Addrs = Box::new(self.0.clone().into_iter());
+        Box::pin(std::future::ready(Ok(addresses)))
+    }
+}
+
 /// What a request without a browser asks for. BLOOD unpacks these.
 const ACCEPTED_CODINGS: &str = "gzip, deflate, br, zstd";
 
@@ -174,11 +189,14 @@ impl Clients {
     }
 
     fn keep(&self, key: Key, client: Arc<Client>) {
+        if self.config.max_clients == 0 {
+            return;
+        }
         let mut cache = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.uses += 1;
         let now = cache.uses;
         cache.clients.insert(key, (client, now));
-        if cache.clients.len() > self.config.max_clients.max(1) {
+        if cache.clients.len() > self.config.max_clients {
             let oldest = cache.clients.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| key.clone());
             oldest.and_then(|key| cache.clients.remove(&key));
         }
@@ -211,21 +229,45 @@ impl Clients {
     }
 
     fn build(&self, key: &Key, fingerprint: Option<BrowserFingerprint>, settings: Option<Settings>) -> Result<Client, Fault> {
+        // The relay is a proxy for impit, and QUIC doesn't go through proxies.
+        let approved = match &key.way {
+            Way::Direct { addresses, .. } if self.config.http3 && key.is_https => Some(Arc::new(Approved(addresses.clone()))),
+            _ => None,
+        };
         let (proxy, route) = match &key.way {
-            Way::Proxy(url) => (url.clone(), None),
+            _ if approved.is_some() => (None, None),
+            Way::Proxy(url) => (Some(url.clone()), None),
             Way::Direct { addresses, limit } => {
                 let route = self.relay.route(addresses, *limit);
-                (route.url(), Some(route))
+                (Some(route.url()), Some(route))
             }
         };
+        let hook = ClientHook(Arc::new({
+            let approved = approved.clone();
+            move |client| {
+                // BLOOD unpacks bodies itself. The headers stay those of the browser.
+                let client = client.no_gzip().no_brotli().no_zstd().no_deflate();
+                match &approved {
+                    Some(approved) => client.no_proxy().dns_resolver(approved.clone()),
+                    None => client,
+                }
+            }
+        }));
         let mut headers = self.config.headers.clone();
-        // BLOOD follows redirects and keeps the cookies. A proxy is always set, so impit never takes one
-        // from the environment.
+        // BLOOD follows redirects and keeps the cookies. impit never takes a proxy from the environment: either one
+        // is set here, or the hook turns them off.
         let mut builder = Impit::<reqwest::cookie::Jar>::builder()
             .with_redirect(RedirectBehavior::ManualRedirect)
             .with_ignore_tls_errors(self.config.ignore_tls_errors)
             .with_fallback_to_vanilla(self.config.vanilla_fallback)
-            .with_proxy(proxy);
+            .with_client_hook(hook);
+        if let Some(proxy) = proxy {
+            builder = builder.with_proxy(proxy);
+        }
+        #[cfg(feature = "http3")]
+        if approved.is_some() {
+            builder = builder.with_http3();
+        }
         if let Some(mut fingerprint) = fingerprint {
             if key.is_https {
                 if self.config.classic_key_exchange {

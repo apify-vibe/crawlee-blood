@@ -22,15 +22,23 @@ RUN mkdir src && touch src/lib.rs && cargo metadata --format-version 1 > /dev/nu
 CMD ["cat", "Cargo.lock"]
 
 FROM rust AS native
+# Empty or http3.
+ARG FEATURES=
+ENV RUSTFLAGS="--cfg reqwest_unstable"
 # The dependencies in a layer of their own, so that a change in src doesn't build them again.
-RUN mkdir src && touch src/lib.rs && cargo build --release --locked --lib && cargo test --release --locked --no-run
+RUN mkdir src && touch src/lib.rs \
+    && cargo build --release --locked --lib --features "$FEATURES" \
+    && cargo test --release --locked --no-run --features "${FEATURES:+$FEATURES-tests}"
 COPY src ./src
 RUN touch src/lib.rs \
-    && cargo test --release --locked -- --test-threads=1 \
-    && cargo build --release --locked --lib \
+    && cargo test --release --locked --features "${FEATURES:+$FEATURES-tests}" -- --test-threads=1 \
+    && cargo build --release --locked --lib --features "$FEATURES" \
     && nm -D --defined-only target/release/libcrawlee_impit.so | grep -c ' T crawlee_impit_' | grep -qx 2
 
 FROM ${TOOLCHAIN}
+ARG FEATURES=
+# For the tests.
+ENV IMPIT_FEATURES=${FEATURES}
 USER root
 COPY --from=native /src/target/release/libcrawlee_impit.so /usr/local/lib/
 RUN ldconfig

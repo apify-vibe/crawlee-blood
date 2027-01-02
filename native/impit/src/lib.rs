@@ -9,6 +9,8 @@
 //! programs on the machine can reach the port too.
 
 mod clients;
+#[cfg(all(test, feature = "http3-tests"))]
+mod http3_tests;
 mod relay;
 mod server;
 mod turns;
@@ -25,6 +27,7 @@ const BAD_CONFIG: i32 = 2;
 const CANNOT_LISTEN: i32 = 3;
 const UNKNOWN_HANDLE: i32 = 4;
 const PANICKED: i32 = 5;
+const NO_HTTP3: i32 = 6;
 
 /// What a connection has to send first.
 pub const KEY_LEN: usize = 32;
@@ -94,6 +97,9 @@ fn start(config: &[u8]) -> Result<([u8; KEY_LEN], u16, u64), i32> {
     let object: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(config).map_err(|_| BAD_CONFIG)?;
     let config: clients::Config = serde_json::from_value(object.into()).map_err(|_| BAD_CONFIG)?;
     config.check().map_err(|()| BAD_CONFIG)?;
+    if config.http3 && !cfg!(feature = "http3") {
+        return Err(NO_HTTP3);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("crawlee-impit")

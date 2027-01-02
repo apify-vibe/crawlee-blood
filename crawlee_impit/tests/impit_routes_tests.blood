@@ -254,3 +254,24 @@ test "a download through impit reaches the sink before the server has sent all o
         }
     }
 }
+
+@timeout(ms: 30000)
+test "impit starts with HTTP/3 only if the library has it, and pages load as before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let options = crawlee_impit.Options { http3: true }
+        if (std.os.env("IMPIT_FEATURES") ?? "") != "http3" {
+            let refused = match move try crawlee_impit.start(options) {
+                .Ok(impit) => {
+                    impit.stop()
+                    false
+                }
+                .Err(error) => error == .NoHttp3
+            }
+            assert refused
+            return
+        }
+        let impit = crawlee_impit.start(options)?
+        defer impit.stop()
+        assert visit(options_for(impit), ["/a", "/zipped"])?.rows == ["200 /a 17", "200 zipped 5021"]
+    }
+}
