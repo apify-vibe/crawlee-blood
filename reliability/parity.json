@@ -4009,6 +4009,144 @@
   "matches": "js",
   "why": "The header says `iso-8859-1`, and `force_response_encoding` says `windows-1250`. Python has no such option."
  },
+ "hooks around the navigation": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "extra a 200"
+   ],
+   "gets": "a (X-Test: hook twice)"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "extra a 200"
+   ],
+   "gets": "a (X-Test: hook twice)"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "extra a 200"
+   ],
+   "gets": "a (X-Test: hook twice)"
+  }
+ },
+ "hook before the navigation fails": {
+  "blood": {
+   "result": [
+    "extra hook-fails/a 200",
+    "hook-fails/a 200 \"A\""
+   ],
+   "gets": "hook-fails/a (X-Test: hook twice)"
+  },
+  "python": {
+   "result": [
+    "extra hook-fails/a 200",
+    "hook-fails/a 200 \"A\""
+   ],
+   "gets": "hook-fails/a (X-Test: hook twice)"
+  },
+  "js": {
+   "result": [
+    "extra hook-fails/a 200",
+    "hook-fails/a 200 \"A\""
+   ],
+   "gets": "hook-fails/a (X-Test: hook twice)"
+  }
+ },
+ "hook after the navigation fails": {
+  "blood": {
+   "result": [
+    "after-fails/a 200 \"A\"",
+    "extra after-fails/a 200"
+   ],
+   "gets": "after-fails/a (X-Test: hook twice), after-fails/a (X-Test: hook twice)"
+  },
+  "python": {
+   "result": [
+    "after-fails/a 200 \"A\"",
+    "extra after-fails/a 200"
+   ],
+   "gets": "after-fails/a (X-Test: hook twice), after-fails/a (X-Test: hook twice)"
+  },
+  "js": {
+   "result": [
+    "after-fails/a 200 \"A\"",
+    "extra after-fails/a 200"
+   ],
+   "gets": "after-fails/a (X-Test: hook twice), after-fails/a (X-Test: hook twice)"
+  }
+ },
+ "hook that skips the navigation": {
+  "blood": {
+   "result": [
+    "hook-skips/a 0 null end=None"
+   ],
+   "gets": ""
+  },
+  "python": {
+   "result": [
+    "extra hook-skips/a 200",
+    "hook-skips/a 200 \"A\""
+   ],
+   "gets": "hook-skips/a (X-Test: hook twice)"
+  },
+  "js": {
+   "result": [
+    "hook-skips/a 0 null end=None"
+   ],
+   "gets": ""
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "In BLOOD and JavaScript a hook can skip the navigation, and the other hooks with it. Python has no such option."
+ },
+ "hooks and status 503": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a (X-Test: hook twice), a (X-Test: hook twice)"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a (X-Test: hook twice), a (X-Test: hook twice)"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a (X-Test: hook twice), a (X-Test: hook twice)"
+  }
+ },
+ "hooks and status 404": {
+  "blood": {
+   "result": [
+    "a 404 \"A\"",
+    "extra a 404"
+   ],
+   "gets": "a (X-Test: hook twice)"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a (X-Test: hook twice)"
+  },
+  "js": {
+   "result": [
+    "a 404 \"A\"",
+    "extra a 404"
+   ],
+   "gets": "a (X-Test: hook twice)"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "The hook after the navigation saves the status, and BLOOD and JavaScript give the 404 page to the handler. Python fails the request, and drops what the hook saved."
+ },
  "page through a proxy": {
   "blood": {
    "result": [

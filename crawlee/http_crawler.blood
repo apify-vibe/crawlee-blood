@@ -128,11 +128,13 @@ priv struct HopOptions {
     /// takes every type.
     page_types: Option<Vec<str>> = .None
     rules: AnswerRules = AnswerRules {}
+    /// The hooks after the navigation come before the verdict on the status, and only the caller can run them.
+    judges_later: bool = false
     client: http.ClientFetchConfig
     native_transport: Option<NativeTransport> = .None
 }
 
-priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOptions {
+priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true, judges_later: bool = false) -> HopOptions {
     let native_transport: Option<NativeTransport> = match options.native_transport {
         .Some(transport) => .Some(transport)
         .None => match options.tls_bypass_transport {
@@ -152,6 +154,7 @@ priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOpti
         max_decoded_bytes: options.max_decoded_bytes,
         page_types: if queued { .Some(options.additional_mime_types.clone()) } else { .None },
         rules: if queued { answer_rules(options) } else { AnswerRules {} },
+        judges_later,
         client: options.client,
         native_transport
     }
@@ -162,6 +165,7 @@ pub struct HttpCrawler {
     priv router: Router<HttpContext>
     priv options: HttpCrawlerOptions
     priv on_failure: FailureHandlers = FailureHandlers {}
+    priv hooks: NavigationHooks = NavigationHooks {}
 }
 
 pub fn HttpContext.add_requests(mut context: HttpContext, move requests: Vec<Request>) -> u64 {
@@ -245,16 +249,29 @@ priv fn run_pages_with_handler(
         let started = std.sys.Clock.now()
         note_start(mut pacer, request.url, started)
         let attempt = begin_request_attempt(mut context, mut request, started)
-        let hop = hop_options(crawler.options)
+        let hop = hop_options(crawler.options, true, !crawler.hooks.after.is_empty())
         let session: Option<SessionUse> = .None
         let through: Option<Proxy> = .None
         let is_sent = false
+        let state = NavigationState {}
         let loaded: Result<Page, RouteError> = match try wire_request(request, hop) {
             .Ok(wire) => match try route_for(mut context, crawler.options, request) {
                 .Ok(Route { session: taken, proxy }) => {
-                    session = taken
-                    is_sent = !request.skip_navigation
-                    let result = if is_sent { try load_wire(wire, hop, proxy, mut session) } else { .Ok(skipped_page(request.url)) }
+                    let ready = Attempt { session: taken, proxy: proxy.clone() }
+                    let sending = prepare_navigation(mut context, crawler.hooks, hop, mut request, mut ready, wire.clone())
+                    let Attempt { session: prepared, loaded: early, state: hooked, .. } = move ready
+                    session = prepared
+                    state = hooked
+                    let result: Result<Page, RouteError> = if move sending is .Some(next) {
+                        is_sent = true
+                        let sent_at = std.sys.Clock.now()
+                        let answer = try load_wire(move next, hop, proxy, mut session)
+                        state.spent_ns += std.sys.Clock.now() - sent_at
+                        answer
+                    } else {
+                        let assert .Some(known) = move early
+                        known
+                    }
                     note_proxy(mut context, crawler.options, request.unique_key, proxy, result)
                     through = proxy
                     result
@@ -264,12 +281,14 @@ priv fn run_pages_with_handler(
             .Err(error) => .Err(error.clone())
         }
         let status_code = loaded_status_code(loaded)
-        let refusal = refuse_redirect(request, mut loaded)
+        let sent = sent_write(request, is_sent)
         prepare_children(mut context, request, crawler.options.max_depth)
-        let (outcome, write) = dispatch_page(crawler, request, mut context, move loaded, move session, move through, mut policies, handler)
+        let (outcome, write, refusal) = dispatch_page(
+            crawler, mut request, mut context, move loaded, move state, move session, move through, mut policies, handler,
+        )
         let ended = std.sys.Clock.now()
         let at_once = retries_at_once(crawler.options, outcome)
-        if !at_once && write is .None && replayable(request) && outcome is .Err(err) {
+        if !at_once && write is .None && sent is .None && outcome is .Err(err) {
             if err is .RateLimited { retry_after_ms, .. } && reserve_rate_limit_retry(mut pacer, request.unique_key) {
                 let retry_count = request.retry_count
                 end_attempt_session(mut context, outcome)
@@ -291,7 +310,7 @@ priv fn run_pages_with_handler(
             let host = host_index(mut pacer, request.url)
             pause_after_limit(mut pacer, host, retry_after_ms)
         }
-        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, write, false, is_sent, refusal)
+        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, last_write(sent, write), false, refusal)
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }
     }
@@ -312,7 +331,20 @@ priv fn interrupted_write(method: str) -> RouteError {
     .Permanent { message: "Interrupted $method may have reached the server. Check before resubmitting." }
 }
 
-/// Finishes an attempt that wasn't put back at the front of the host queue.
+/// The method of a page that went out and may not go out again. Ask before the hooks after the navigation, because they
+/// can change the request for the next attempt.
+priv fn sent_write(request: Request, is_sent: bool) -> Option<str> {
+    if is_sent && !replayable(request) { .Some(request.method.clone()) } else { .None }
+}
+
+/// The write that decides whether the attempt may be repeated: that of the page or of an extra request. A PATCH is never
+/// repeated, and `crawlee_compat` repeats a POST.
+priv fn last_write(sent: Option<str>, extra: Option<str>) -> Option<str> {
+    if sent == .Some("PATCH") { .Some("PATCH") } else if extra is .Some(method) { .Some(method.clone()) } else { sent.clone() }
+}
+
+/// Finishes an attempt that wasn't put back at the front of the host queue. `write` is what may not go out again, the page
+/// or an extra request.
 priv fn settle(
     mut pacer: Pacer,
     mut context: Context,
@@ -323,25 +355,23 @@ priv fn settle(
     status_code: Option<u16>,
     outcome: Result<(), RouteError>,
     ended_at_ns: u64,
-    extra_write: Option<str> = .None,
+    write: Option<str> = .None,
     before_pause: bool = false,
-    is_sent: bool = true,
     refusal: Option<SkipReason> = .None,
 ) {
     // Without a page the host gave no answer.
-    if !before_pause && !request.skip_navigation && !(outcome is .Err(.RateLimited { .. })) {
+    let has_answer = !request.skip_navigation || status_code is .Some(_)
+    if !before_pause && has_answer && !(outcome is .Err(.RateLimited { .. })) {
         accept(mut pacer, request.url, outcome is .Ok(_))
     }
-    let write: Option<str> = if extra_write is .Some(_) || replayable(request) { extra_write } else { .Some(request.method.clone()) }
     let at_once = retries_at_once(crawler.options, outcome)
     let retry_post = crawler.options.crawlee_compat && (at_once || outcome is .Err(.HandlerFailed(_)))
-        && request.method != "PATCH" && write == .Some("POST")
+        && write == .Some("POST")
     // Any other 429 reaching settlement either exhausted its own budget or cannot be replayed.
     let retries = if (write is .None || retry_post) && (at_once || !(outcome is .Err(.RateLimited { .. }))) { retry_limit(request, crawler.options.max_request_retries) } else { 0u64 }
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
-        // A stop before the request went out, such as from the function of the session pool, leaves it waiting.
-        request, attempt, status_code, outcome, ended_at_ns, if is_sent { write } else { extra_write }, at_once, refusal,
+        request, attempt, status_code, outcome, ended_at_ns, write, at_once, refusal,
     )
 }
 
@@ -394,17 +424,18 @@ priv fn drive_with_handler(
     let config = crawler.options
     // Inline providers cannot wait for background workers. Sessions, proxies
     // and robots need the caller to assign routes before workers start.
-    if measure || initial <= 1 || std.tasks.Tasks.width() == 1 || config.respect_robots_txt ||
+    // So do the hooks before the navigation.
+    if measure || initial <= 1 || std.tasks.Tasks.width() == 1 || config.respect_robots_txt || !crawler.hooks.before.is_empty() ||
         config.session_pool is .Some(_) || config.proxies is .Some(_) {
         return drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler, provider, prepare) { ctx, batch, options =>
-            unchecked_pages(mut ctx, batch, options, no_provider, unprepared)
+            unchecked_pages(mut ctx, mut batch, options, crawler.hooks, no_provider, unprepared)
         }
     }
     let jobs = std.sync.Channel.new<BatchJob>(initial)
     let results = std.sync.Channel.new<BatchResult>(initial)
     defer std.sync.Channel.release(move jobs)
     defer std.sync.Channel.release(move results)
-    let hop = hop_options(config)
+    let hop = hop_options(config, true, !crawler.hooks.after.is_empty())
     scope {
         let workers = fork {
             let _ = std.tasks.run_workers<u64>(initial - 1) { _ =>
@@ -451,7 +482,7 @@ priv fn drive_fixed(
     next_limit: (BatchLoad, mut RequestQueue) -> u64,
     handler: (Request, mut HttpContext) -> Result<(), RouteError>,
     provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
-    fetch_batch: (mut Context, [Request], HttpCrawlerOptions) -> Vec<Attempt>,
+    fetch_batch: (mut Context, mut Vec<Request>, HttpCrawlerOptions) -> Vec<Attempt>,
 ) -> CrawlStats
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -477,15 +508,15 @@ priv fn drive_fixed(
             req_attempts.push(begin_request_attempt(mut context, mut batch[idx], batch_started))
         }
         let attempts = if config.respect_robots_txt {
-            checked_pages(mut context, batch, config, mut policies, mut pacer, provider, prepare)
+            checked_pages(mut context, mut batch, config, crawler.hooks, mut policies, mut pacer, provider, prepare)
         } else if selects_route(config) || config.session_pool is .Some(_) {
-            unchecked_pages(mut context, batch, config, provider, prepare)
+            unchecked_pages(mut context, mut batch, config, crawler.hooks, provider, prepare)
         } else {
-            fetch_batch(mut context, batch, config)
+            fetch_batch(mut context, mut batch, config)
         }
         let activity = dispatch_attempts(
             crawler, mut context, mut stats, mut pacer, mut policies,
-            batch, req_attempts, move attempts, measure, false, std.VecDeque.new(), handler,
+            mut batch, req_attempts, move attempts, measure, false, std.VecDeque.new(), handler,
         )
         if stats.critical_error is .Some(_) { break }
         if measure {
@@ -507,7 +538,7 @@ priv fn dispatch_attempts(
     mut stats: CrawlStats,
     mut pacer: Pacer,
     mut policies: Map<str, CachedRobots>,
-    batch: [Request],
+    mut batch: Vec<Request>,
     req_attempts: [RequestAttempt],
     move attempts: Vec<Attempt>,
     measure: bool,
@@ -522,7 +553,7 @@ priv fn dispatch_attempts(
     let refused: Vec<(u64, Option<u64>, bool)> = []
     let again: Vec<str> = []
     for attempt in move attempts {
-        let Attempt { started, session, proxy, loaded, reused_robots_error } = move attempt
+        let Attempt { started, session, proxy, loaded, reused_robots_error, state } = move attempt
         let req_attempt = req_attempts[i].clone()
         if loaded is .Some(result) { note_proxy(mut context, config, batch[i].unique_key, proxy, result) }
         if stopping || stats.critical_error is .Some(_) {
@@ -572,22 +603,28 @@ priv fn dispatch_attempts(
                 let page = move fetched
                 if measure {
                     activity.requests += 1
-                    if page is .Err(.HandlerFailed(_)) || page is .Err(.RateLimited { .. }) {
+                    // The hooks can still hand the handler something better, but the server had trouble.
+                    let is_bad = match page {
+                        .Ok(answer) => !crawler.hooks.after.is_empty() && answer.status != 0
+                            && status_refusal(answer.url, answer.status, answer.headers, answer_rules(config), false) is .Some(_)
+                        .Err(error) => error is .HandlerFailed(_) || error is .RateLimited { .. }
+                    }
+                    if is_bad {
                         activity.errors += 1
                     }
                 }
                 let status_code: Option<u16> = if reused_robots_error { .None } else { loaded_status_code(page) }
-                let refusal = refuse_redirect(batch[i], mut page)
+                let sent = sent_write(batch[i], started is .Some(_))
                 prepare_children(mut context, batch[i], config.max_depth)
-                let (outcome, write) = dispatch_page(
-                    crawler, batch[i], mut context, move page, move session, move proxy, mut policies, handler,
+                let (outcome, write, refusal) = dispatch_page(
+                    crawler, mut batch[i], mut context, move page, move state, move session, move proxy, mut policies, handler,
                 )
                 let ended = std.sys.Clock.now()
                 let at_once = retries_at_once(config, outcome)
                 if at_once { again.push(batch[i].unique_key.clone()) }
                 if !at_once && outcome is .Err(err) && err is .RateLimited { retry_after_ms, .. } {
                     // A completed extra write still pauses the domain, but must never run again.
-                    let replay = write is .None && replayable(batch[i])
+                    let replay = write is .None && sent is .None
                         && reserve_rate_limit_retry(mut pacer, batch[i].unique_key)
                     refused.push((i, retry_after_ms, replay))
                     if replay {
@@ -607,7 +644,7 @@ priv fn dispatch_attempts(
                 }
                 settle(
                     mut pacer, mut context, mut stats, crawler,
-                    batch[i], req_attempt, status_code, outcome, ended, write, before_pause, started is .Some(_), refusal,
+                    batch[i], req_attempt, status_code, outcome, ended, last_write(sent, write), before_pause, refusal,
                 )
             }
             .None => {
@@ -688,14 +725,14 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
     attempts
 }
 
-priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCrawlerOptions,
+priv fn unchecked_pages(mut context: Context, mut batch: Vec<Request>, config: HttpCrawlerOptions, hooks: NavigationHooks,
     provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>, prepare: (mut Session) -> Result<(), RouteError>,
 ) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    let hop = hop_options(config)
+    let hop = hop_options(config, true, !hooks.after.is_empty())
     // Each slot has exactly one job. Run the first on the caller and collect in queue order.
-    if config.session_pool is .None && !hop.has_proxies {
+    if config.session_pool is .None && !hop.has_proxies && hooks.before.is_empty() {
         return std.tasks.run_workers<Attempt>(batch.len()) { i =>
             match try poolless_wire(batch[i], hop) {
                 .Err(error) => Attempt { loaded: .Some(.Err(error)) }
@@ -704,25 +741,48 @@ priv fn unchecked_pages(mut context: Context, batch: [Request], config: HttpCraw
         }
     }
 
-    // Only the caller can take sessions and proxies, and only valid requests consume a turn.
-    let wires = [try wire_request(request, hop) for request in batch]
-    let routes: Vec<Route> = []
+    // Only the caller can take sessions and proxies and run hooks, and only valid requests consume a turn.
+    let wires: Vec<Option<http.ClientRequest>> = []
+    let attempts: Vec<Attempt> = []
     for i in 0..batch.len() {
-        let route = Route {}
-        if wires[i] is .Ok(_) {
-            match try route_with(mut context, config, batch[i], provider, prepare) {
-                .Ok(taken) => route = taken.clone()
-                .Err(error) => wires[i] = .Err(error.clone())
+        let attempt = Attempt {}
+        let ready: Option<http.ClientRequest> = .None
+        match try wire_request(batch[i], hop) {
+            .Ok(wire) => match try route_with(mut context, config, batch[i], provider, prepare) {
+                .Ok(Route { session, proxy }) => {
+                    attempt.session = session
+                    attempt.proxy = proxy
+                    ready = prepare_navigation(mut context, hooks, hop, mut batch[i], mut attempt, wire.clone())
+                }
+                .Err(error) => attempt.loaded = .Some(.Err(error.clone()))
             }
+            .Err(error) => attempt.loaded = .Some(.Err(error.clone()))
         }
-        routes.push(route)
+        wires.push(move ready)
+        attempts.push(move attempt)
     }
-    std.tasks.run_workers<Attempt>(batch.len()) { i =>
+    let fetched = std.tasks.run_workers<Option<Attempt>>(batch.len()) { i =>
         match wires[i] {
-            .Err(error) => Attempt { loaded: .Some(.Err(error.clone())) }
-            .Ok(wire) => load_attempt(batch[i], wire.clone(), hop, routes[i].clone())
+            .Some(wire) => .Some(fetch_attempt(wire.clone(), hop, Route { session: attempts[i].session.clone(), proxy: attempts[i].proxy.clone() }))
+            .None => .None
         }
     }
+    let i: u64 = 0
+    for done in move fetched {
+        if move done is .Some(loaded) { take_answer(mut attempts[i], move loaded) }
+        i += 1
+    }
+    attempts
+}
+
+/// The state of the hooks stays with the caller, and the page adds its time.
+priv fn take_answer(mut attempt: Attempt, move fetched: Attempt) {
+    let Attempt { started, session, proxy, loaded, state, .. } = move fetched
+    attempt.started = started
+    attempt.session = session
+    attempt.proxy = proxy
+    attempt.loaded = loaded
+    attempt.state.spent_ns += state.spent_ns
 }
 
 /// For the paths that take no route, because the crawler has neither sessions nor proxies.
@@ -746,7 +806,8 @@ priv fn fetch_attempt(move wire: http.ClientRequest, hop: HopOptions, move route
     let Route { session, proxy } = move route
     let started = std.sys.Clock.now()
     let loaded = try load_wire(move wire, hop, proxy, mut session)
-    Attempt { started: .Some(started), session, proxy, loaded: .Some(loaded) }
+    let state = NavigationState { spent_ns: std.sys.Clock.now() - started }
+    Attempt { started: .Some(started), session, proxy, loaded: .Some(loaded), state }
 }
 
 /// What came of one request in a batch.
@@ -759,35 +820,53 @@ priv struct Attempt {
     loaded: Option<Result<Page, RouteError>> = .None
     /// True when `loaded` reuses an earlier robots.txt lookup error in the same batch.
     reused_robots_error: bool = false
+    state: NavigationState = NavigationState {}
 }
 
-/// One call of the handler. The session stays in `Context.attempt_session` for `finish_attempt`.
+/// The hooks after the navigation and one call of the handler, with what an extra request wrote and why the crawler itself
+/// skips the page. The session stays in `Context.attempt_session` for `finish_attempt`.
 priv fn dispatch_page(
     crawler: HttpCrawler,
-    request: Request,
+    mut request: Request,
     mut context: Context,
     move loaded: Result<Page, RouteError>,
+    move state: NavigationState,
     move used: Option<SessionUse>,
     move proxy: Option<Proxy>,
     mut policies: Map<str, CachedRobots>,
     handler: (Request, mut HttpContext) -> Result<(), RouteError>,
-) -> (Result<(), RouteError>, Option<str>) needs { std.sys.Clock } {
+) -> (Result<(), RouteError>, Option<str>, Option<SkipReason>) needs { std.sys.Clock } {
     let session = return_session(mut context, move used)
     match move loaded {
         .Err(error) => {
             context.attempt_session = session
-            (Result<(), RouteError>.Err(error), .None)
+            (Result<(), RouteError>.Err(error), .None, .None)
         }
         .Ok(page) => {
             // The handler's context owns the crawl for the length of the call.
-            let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
+            let left = navigation_time_left(state, crawler.options.timeout_ms)
+            let call = begin_handler(mut context, std.sys.Clock.now(), left ?? 0)
+            let NavigationState { writes, .. } = move state
+            apply_hook_writes(mut context, move writes)
             context.in_http_handler = true
             let visit = HttpContext {
                 crawl: std.mem.replace(mut context, Context.new()), request_url: request.url.clone(), page, session,
                 origin_request: .Some(request.clone()),
                 sender: Sender { hop: hop_options(crawler.options, false), proxy, policies: std.mem.replace(mut policies, Map.new()) }
             }
-            let returned = handler(request, mut visit)
+            let refusal: Option<SkipReason> = .None
+            let ready = Result<(), RouteError>.Ok(())
+            if !request.skip_navigation && !crawler.hooks.after.is_empty() {
+                ready = if left is .None { .Err(navigation_timed_out(request.url, crawler.options.timeout_ms)) }
+                    else { try run_post_hooks(crawler.hooks, crawler.options, mut request, mut visit) }
+            }
+            if ready is .Ok(_) && leaves_strategy(request, visit.page.url) {
+                refusal = .Some(.Redirect)
+                ready = .Err(.Skipped { message: REDIRECT_REFUSAL })
+            }
+            // From here on the time counts for the handler.
+            visit.crawl.handler_window = .Some(HandlerWindow { start_ns: std.sys.Clock.now(), limit_ms: crawler.options.request_handler_timeout_ms })
+            let returned = if ready is .Ok(_) { handler(request, mut visit) } else { ready }
             let HttpContext { crawl, session: marked, sender, .. } = move visit
             context = crawl
             context.in_http_handler = false
@@ -800,7 +879,7 @@ priv fn dispatch_page(
                 note_proxy(mut context, crawler.options, request.unique_key, through, .Err(.Session { message: "proxy failed" }))
             }
             context.attempt_session = marked
-            (outcome, write)
+            (outcome, write, refusal)
         }
     }
 }
@@ -861,7 +940,7 @@ priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
     if is_malformed || error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
-priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None, rules: AnswerRules = AnswerRules {}, is_cut: bool = false) -> Page
+priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None, rules: AnswerRules = AnswerRules {}, is_cut: bool = false, judges_later: bool = false) -> Page
     needs { std.sys.Clock } fails { RouteError }
 {
     let status = response.status
@@ -870,28 +949,32 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     if page_types is .Some(additional) && !takes_any_type {
         check_page_type(url, response, additional) catch { error => fail with_status(error, status) }
     }
-    if is_rate_limit(rules, status) {
-        fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
-    }
-    let is_refused = is_blocked_status(rules, status) || (is_error_status(rules, status) && !(status >= 500 && return_server_errors))
-    if is_refused && takes_any_type {
-        fail RouteError.HandlerFailed { message: "$url responded with status $status" }
-    }
+    let refusal = status_refusal(url, status, response.headers, rules, return_server_errors)
+    if !judges_later && refusal is .Some(error) && (takes_any_type || error is .RateLimited { .. }) { fail error.clone() }
     // `is_cut` says that the transport stopped at the limit. A refusal counts by its status even then.
     if is_cut || response.body.len() > max_decoded_bytes {
-        if is_refused { fail RouteError.HandlerFailed { message: "$url responded with status $status" } }
+        if refusal is .Some(error) { fail error.clone() }
         fail with_status(.Permanent { message: "$url is larger than $max_decoded_bytes bytes" }, status)
     }
     let answer = if crawlee_compat {
-        decoded_like_crawlee(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
+        decoded_like_crawlee(move response, max_decoded_bytes) catch { error => fail refusal ?? with_status(error, status) }
     } else if has_unknown_coding(response) { response } else {
-        decoded(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
+        decoded(move response, max_decoded_bytes) catch { error => fail refusal ?? with_status(error, status) }
     }
-    if page_types is .Some(_) { check_page_charset(url, answer, rules) catch { error => fail with_status(error, status) } }
-    if is_refused { fail RouteError.HandlerFailed { message: "$url responded with status $status" } }
+    if page_types is .Some(_) { check_page_charset(url, answer, rules) catch { error => fail refusal ?? with_status(error, status) } }
+    if !judges_later && refusal is .Some(error) { fail error.clone() }
     let body = decode_body(answer, known_encoding(rules.suggested), known_encoding(rules.forced))
     let document = response_document(answer, body)
     Page { url: without_fragment(answer.url), status, headers: answer.headers.clone(), body, document }
+}
+
+/// The error for a status that is a rate limit, means blocked or is an error.
+priv fn status_refusal(url: str, status: u16, headers: http.ClientHeaders, rules: AnswerRules, return_server_errors: bool) -> Option<RouteError> needs { std.sys.Clock } {
+    if is_rate_limit(rules, status) {
+        return .Some(.RateLimited { message: "$url responded with status 429", retry_after_ms: retry_after_ms(headers) })
+    }
+    let is_refused = is_blocked_status(rules, status) || (is_error_status(rules, status) && !(status >= 500 && return_server_errors))
+    if is_refused { .Some(.HandlerFailed { message: "$url responded with status $status" }) } else { .None }
 }
 
 /// Adds the status to an error about the body of a page, in the words that `error_status_code` looks for, so

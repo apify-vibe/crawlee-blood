@@ -40,7 +40,7 @@ priv fn scale_batches(crawler: HttpCrawler, mut context: Context, mut pool: Auto
     defer std.sync.Channel.release(move jobs)
     defer std.sync.Channel.release(move results)
     let width = pool.options.max_concurrency
-    let config = hop_options(crawler.options)
+    let config = hop_options(crawler.options, true, !crawler.hooks.after.is_empty())
     // Inline providers cannot wait for the caller to feed their channel.
     if std.tasks.Tasks.width() == 1 { return run_window(crawler, mut context, mut pool, jobs, results, save, provider, prepare, handler) }
     scope {

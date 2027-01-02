@@ -14,7 +14,7 @@ Every other difference is a parity bug. It stands under [Differences to fix](#di
 
 ## Scenarios
 
-The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 182 scenarios, 162 do the
+The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 188 scenarios, 168 do the
 same as Crawlee for JavaScript, and 20 don't. [parity.md](parity.md) has what each crawler did, also where only
 Crawlee for Python differs.
 
@@ -53,6 +53,7 @@ the 429, handlers that block, and the three extras. BLOOD then does what JavaScr
 | robots.txt lookups | Requests that need the file before it's cached each fetch it | One lookup per origin. A failed one counts for the requests that start together and is then tried again | The site gets one request instead of one for each page that starts at the same time. [Crawlee for Rust][rs] has the same under "robots.txt files" |
 | HTTP/3 | Every impit client opens a UDP socket with a buffer of at least 2 MB, whether HTTP/3 is on or not | HTTP/3 needs a separate build of `crawlee_impit` and is off by default | Each session with a proxy has a client of its own, and a proxied request never uses HTTP/3. [Crawlee for Rust][rs] has the same under "HTTP/3 support" |
 | CPU signal of the autoscaled pool | Overloaded above 40% of the window, over the last 5 s | Overloaded above 90% CPU, and the start window is 20 s | With the JavaScript values a crawl near its best throughput keeps stopping and starting. [Crawlee for Rust][rs] measured this, see "CPU load signal and start window". Set `max_cpu_percent` and `current_history_ms` to change it |
+| When `HttpCrawler` reads the body of a page | After the `postNavigationHooks`, so one that throws stops the download | Before them, so they also get `page.body` and `page.document` | A worker loads the whole page while the caller runs hooks and handlers. If it stopped for a hook after the headers, it would hold an open connection until the caller gets to that page. `timeout_ms` and `max_decoded_bytes` still end a download that is slow or large |
 
 ## Probable JS bugs
 
@@ -61,6 +62,7 @@ the 429, handlers that block, and the three extras. BLOOD then does what JavaScr
 | Compressed pages that are saved damaged | Of a gzip body with two members the handler gets the first. `x-gzip` and `deflate, gzip` reach it as compressed bytes. `deflate` without a zlib header fails | Unpacks all of them | The page counts as a success, but half of it or all of it is missing, and nothing says so. RFC 1952 makes several members one file, and RFC 9110 makes `x-gzip` the same as `gzip` and lets a server stack codings. Browsers read `deflate` in both forms |
 | Charset labels and byte order marks | `iconv-lite` resolves the label. It doesn't know `iso-2022-jp`, so the page fails. A byte order mark is ignored: a UTF-8 page sent as `iso-8859-1` gives `CafÃ©`, and a UTF-16 page without a label has no title. `€` in a page sent as `iso-8859-1` becomes a control character. `hex` and `base64` encode raw bytes into ASCII text, and bare `utf16` without a BOM guesses byte order | Follows the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/) first, as browsers do, then falls back to `iconv-lite` labels (DOS/Mac code pages, UTF-32, CESU-8, UTF-7, UTF-7-IMAP). A mark decides before the label, and `iso-8859-1` means `windows-1252`. `hex`, `base64` and `base64url` decode as UTF-8, and bare `utf16` without a BOM maps to UTF-16LE | The crawler saves text that nobody sees in a browser. [Crawlee for Rust][rs] does the same as BLOOD under "Charset labels" (including UTF-8 for `hex`/`base64`/`base64url` and UTF-16LE for bare `utf16`), but counts it as a design difference, because JavaScript chose `iconv-lite` |
 | Redirects to pages that robots.txt forbids | With `respectRobotsTxtFile` only the queued URL is checked. A redirect to a forbidden path is followed, and its page reaches the handler | Checks every hop and skips the page | The option says that it skips URLs that aren't allowed. The site gets a request that its robots.txt forbids |
+| A hook that changes the URL | The crawler loads the new URL. It asks robots.txt and waits for the domain only for the queued one | The attempt fails, and the error says why. Queue another request instead | With `respectRobotsTxtFile` the page of a forbidden URL reaches the handler |
 | The error page of a proxy | When a proxy refuses a plain HTTP request with 407, its error page goes to the handler as the page | Counts as a proxy that refuses, and the retry takes another one | The dataset gets the text of the proxy under the URL of the site |
 | No pause after a 429 | The request is tried again at once, as an ordinary retry, whatever `Retry-After` says. Only with `sameDomainDelaySecs` or a `ThrottlingRequestManager` the crawler waits. A 429 for robots.txt allows every page | The host gets a pause as long as `Retry-After` asks for, or one that grows, and the request keeps its retries. If the pause is longer than `max_rate_limit_ms`, the requests stay in the queue. With `crawlee_compat` and without `same_domain_delay_ms` or `throttling` it does what JavaScript does | JavaScript [logs a warning](https://github.com/apify/crawlee/blob/v4.0.2/packages/basic-crawler/src/internals/basic-crawler.ts#L2633) that it doesn't honour `Retry-After` and names the option that would. A server that has too many requests gets the next one at once, and the retries are used up before the pause is over |
 | Uses of a session | A use counts when the attempt ends, so attempts that run together can take a session past `maxUsageCount` | A use counts when the attempt starts | The option says how often a session may be used |
@@ -101,4 +103,5 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 
 | Area | Crawlee for JavaScript | BLOOD today |
 |---|---|---|
-| Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `keepAlive`, `statusMessageCallback` | None of them |
+| Hooks of `BrowserCrawler` | `preNavigationHooks` and `postNavigationHooks`, which can also use the open `page` | Only `HttpCrawler` has hooks |
+| Options of a crawler | `keepAlive`, `statusMessageCallback` | None of them |

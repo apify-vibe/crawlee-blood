@@ -30,6 +30,26 @@ const crawler = new CheerioCrawler({
     ...(job.retryOnBlocked === undefined ? {} : { retryOnBlocked: job.retryOnBlocked }),
     ...(job.suggestEncoding === undefined ? {} : { suggestResponseEncoding: job.suggestEncoding }),
     ...(job.forceEncoding === undefined ? {} : { forceResponseEncoding: job.forceEncoding }),
+    ...(job.hooks
+        ? {
+              preNavigationHooks: [
+                  ({ request }) => {
+                      request.headers = { ...request.headers, 'X-Test': 'hook' };
+                      if (request.url.includes('/hook-skips/')) request.skipNavigation = true;
+                      if (request.url.includes('/hook-fails/') && request.retryCount === 0) throw new Error('hook');
+                  },
+                  ({ request }) => {
+                      request.headers = { ...request.headers, 'X-Test': `${request.headers['X-Test']} twice` };
+                  },
+              ],
+              postNavigationHooks: [
+                  async ({ request, response, pushData }) => {
+                      await pushData({ event: 'extra', url: request.url, status: response.status });
+                      if (request.url.includes('/after-fails/') && request.retryCount === 0) throw new Error('hook');
+                  },
+              ],
+          }
+        : {}),
     async requestHandler(context) {
         const { request, enqueueLinks, pushData, sendRequest } = context;
         // Reading these throws if there is no page.

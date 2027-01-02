@@ -1,0 +1,228 @@
+/// What runs before and after an `HttpCrawler` loads a page, like `preNavigationHooks` and `postNavigationHooks` of
+/// Crawlee for JavaScript. Hooks run on the caller, one after the other, and share the time limit of the navigation.
+namespace crawlee
+
+/// What a hook before the navigation works with. Its attempt has passed robots.txt and has its session and proxy.
+pub struct NavigationContext {
+    /// Change the method, the headers, the payload, the label or `user_data`, or set `skip_navigation`. The handler gets
+    /// the request like this, and so does a retry. The URL and the key have to stay.
+    pub request: Request
+    /// The one in the pool, so that changes count for every page that has it, whatever comes of this one.
+    pub session: Option<Session>
+    /// The proxy of the attempt, as `scheme://host:port` without user name and password.
+    pub proxy: Option<str>
+    priv store: KeyValueStore
+    priv writes: Vec<HookWrite> = []
+    priv extra_ms: u64 = 0
+}
+
+/// Other attempts run their handlers between the hooks and the handler of this one. So its writes wait for its handler
+/// and then belong to it.
+priv enum HookWrite {
+    Row { item: std.json.Value }
+    Value { key: str, value: std.json.Value }
+    Requests { requests: Vec<Request>, forefront: bool }
+}
+
+/// Adds a row, which is dropped if the attempt fails.
+pub fn NavigationContext.push_data(mut context: NavigationContext, move item: std.json.Value) {
+    context.writes.push(.Row { item })
+}
+
+/// Queues requests like `HttpContext.add_requests`, if the attempt succeeds.
+pub fn NavigationContext.add_requests(mut context: NavigationContext, move requests: Vec<Request>) {
+    context.writes.push(.Requests { requests, forefront: false })
+}
+
+/// Queues requests like `HttpContext.add_requests_forefront`, if the attempt succeeds.
+pub fn NavigationContext.add_requests_forefront(mut context: NavigationContext, move requests: Vec<Request>) {
+    context.writes.push(.Requests { requests, forefront: true })
+}
+
+/// Sets a value in the key-value store, if the attempt succeeds.
+pub fn NavigationContext.set_value(mut context: NavigationContext, key: str, move value: std.json.Value) {
+    context.writes.push(.Value { key: key.clone(), value })
+}
+
+/// The value in the key-value store, with what the hooks of this attempt have set.
+pub fn NavigationContext.get_value(context: NavigationContext, key: str) -> Option<std.json.Value> {
+    let found = context.store.get(key)
+    for write in context.writes {
+        if write is .Value { key: name, value } && name == key { found = .Some(value.clone()) }
+    }
+    found
+}
+
+/// Adds time to this navigation only. Without a time limit it does nothing.
+pub fn NavigationContext.extend_timeout(mut context: NavigationContext, extra_ms: u64) {
+    context.extra_ms = sat_add(context.extra_ms, extra_ms)
+}
+
+priv struct NavigationHooks {
+    before: Vec<PreNavigationHook> = []
+    after: Vec<PostNavigationHook> = []
+}
+
+@derive(Copy)
+priv struct PreNavigationHook {
+    run: fn(mut NavigationContext) -> Result<(), RouteError>
+}
+
+@derive(Copy)
+priv struct PostNavigationHook {
+    run: fn(mut Request, mut HttpContext) -> Result<(), RouteError>
+}
+
+/// Adds what runs before each page is loaded, after the hooks that were added earlier. An error fails the attempt like
+/// one of the handler. All hooks of a page share `timeout_ms` with it. `skip_navigation` skips them all, and also the
+/// rest of them if one sets it.
+pub fn HttpCrawler.add_pre_navigation_hook(mut crawler: HttpCrawler, hook: fn(mut NavigationContext) -> Result<(), RouteError>) {
+    crawler.hooks.before.push(PreNavigationHook { run: hook })
+}
+
+/// Adds what runs after each page is loaded and before the handler. It also gets pages whose status is an error, and can
+/// put another one in `page`. Only then the crawler judges the status. What a hook writes is undone if the attempt
+/// fails. `Context.extend_handler_timeout` gives the navigation more time here.
+pub fn HttpCrawler.add_post_navigation_hook(mut crawler: HttpCrawler, hook: fn(mut Request, mut HttpContext) -> Result<(), RouteError>) {
+    crawler.hooks.after.push(PostNavigationHook { run: hook })
+}
+
+/// What an attempt carries from its hooks and its page to its handler.
+priv struct NavigationState {
+    writes: Vec<HookWrite> = []
+    /// Only the time of its own hooks and of its page. Waiting for others doesn't count.
+    spent_ns: u64 = 0
+    extra_ms: u64 = 0
+}
+
+/// What is left of the limit, rounded down. `None` if nothing is, and 0 if there is no limit.
+priv fn navigation_time_left(state: NavigationState, limit_ms: u64) -> Option<u64> {
+    if limit_ms == 0 { return .Some(0) }
+    let used = state.spent_ns / 1_000_000 + (if state.spent_ns % 1_000_000 > 0 { 1u64 } else { 0u64 })
+    let limit = sat_add(limit_ms, state.extra_ms)
+    if used >= limit { .None } else { .Some(limit - used) }
+}
+
+priv fn navigation_timed_out(url: str, limit_ms: u64) -> RouteError {
+    .HandlerFailed { message: "$url timed out: its hooks and its page took longer than $limit_ms ms" }
+}
+
+/// Takes over what a hook changed in the request of its attempt.
+priv fn accept_changes(mut request: Request, after: Request) fails { RouteError } {
+    check_hooked_request(request, after)?
+    request = Request { retry_count: request.retry_count, ..after.clone() }
+}
+
+/// robots.txt, the pause of the host and the place in the queue were decided for these two.
+priv fn check_hooked_request(before: Request, after: Request) fails { RouteError } {
+    let changed = if before.url != after.url { "URL" } else if before.unique_key != after.unique_key { "unique_key" } else { return }
+    fail RouteError.Permanent { message: "A navigation hook changed the $changed of ${before.url}. Queue another request instead" }
+}
+
+/// Runs the hooks before the navigation, and returns what to send. Without it `attempt.loaded` says why nothing is sent.
+priv fn prepare_navigation(
+    mut context: Context, hooks: NavigationHooks, hop: HopOptions, mut request: Request, mut attempt: Attempt, move wire: http.ClientRequest,
+) -> Option<http.ClientRequest> needs { std.sys.Clock } {
+    if !request.skip_navigation && !hooks.before.is_empty() {
+        match try run_pre_hooks(mut context, hooks, hop, mut request, mut attempt) {
+            .Ok(.Some(ready)) => wire = ready.clone()
+            .Ok(.None) => ()
+            .Err(error) => {
+                attempt.loaded = .Some(.Err(error.clone()))
+                return .None
+            }
+        }
+    }
+    if request.skip_navigation {
+        attempt.loaded = .Some(.Ok(skipped_page(request.url)))
+        return .None
+    }
+    .Some(wire)
+}
+
+priv fn run_pre_hooks(mut context: Context, hooks: NavigationHooks, hop: HopOptions, mut request: Request, mut attempt: Attempt) -> Option<http.ClientRequest>
+    needs { std.sys.Clock } fails { RouteError }
+{
+    let pooled: Option<u64> = .None
+    if attempt.session is .Some(used) {
+        let at = position_of(context.sessions, used.session.id)
+        if at < context.sessions.sessions.len() { pooled = .Some(at) }
+    }
+    let session: Option<Session> = if pooled is .Some(at) { .Some(context.sessions.sessions[at].clone()) }
+        else if attempt.session is .Some(used) { .Some(used.session.clone()) } else { .None }
+    let visit = NavigationContext {
+        request: request.clone(), session, proxy: proxy_label(attempt.proxy), store: std.mem.replace(mut context.store, KeyValueStore.new())
+    }
+    let outcome = Result<(), RouteError>.Ok(())
+    for hook in hooks.before {
+        let run = hook.run
+        let started = std.sys.Clock.now()
+        outcome = run(mut visit).clone()
+        attempt.state.spent_ns += std.sys.Clock.now() - started
+        attempt.state.extra_ms = visit.extra_ms
+        // What a hook changed stays for the next attempt, also if it failed. A change that isn't allowed doesn't.
+        match try accept_changes(mut request, visit.request) {
+            .Ok(_) => ()
+            .Err(error) => outcome = .Err(error.clone())
+        }
+        if outcome is .Ok(_) && navigation_time_left(attempt.state, hop.timeout_ms) is .None { outcome = .Err(navigation_timed_out(request.url, hop.timeout_ms)) }
+        if outcome is .Err(_) || visit.request.skip_navigation { break }
+    }
+    let NavigationContext { session: marked, store, writes, .. } = move visit
+    context.store = store
+    // The crawler still judges the session when the attempt ends, whatever a hook said.
+    if marked is .Some(after) && attempt.session is .Some(used) {
+        let kept = after.clone()
+        kept.is_judged = false
+        if pooled is .Some(at) { context.sessions.sessions[at] = kept.clone() }
+        attempt.session = .Some(SessionUse { session: kept, ..used.clone() })
+    }
+    if outcome is .Err(error) { fail error.clone() }
+    attempt.state.writes = writes
+    if request.skip_navigation { return .None }
+    let left = navigation_time_left(attempt.state, hop.timeout_ms) ?? 0
+    .Some(wire_request(request, HopOptions { timeout_ms: left, ..hop.clone() })?)
+}
+
+/// The writes of the hooks before the navigation become writes of the handler.
+priv fn apply_hook_writes(mut context: Context, move writes: Vec<HookWrite>) {
+    for write in move writes {
+        match move write {
+            .Row { item } => context.push_data(move item)
+            .Value { key, value } => context.store.set(key, move value)
+            .Requests { requests, forefront } => {
+                let _ = if forefront { context.add_requests_forefront(move requests) } else { context.add_requests(move requests) }
+            }
+        }
+    }
+}
+
+/// Runs the hooks after the navigation, which also get pages with a status that is an error. Then judges the page that
+/// they leave, as `page_hop` does without them.
+priv fn run_post_hooks(hooks: NavigationHooks, options: HttpCrawlerOptions, mut request: Request, mut visit: HttpContext) needs { std.sys.Clock } fails { RouteError } {
+    for hook in hooks.after {
+        let run = hook.run
+        let changed = request.clone()
+        let outcome = run(mut changed, mut visit).clone()
+        accept_changes(mut request, changed)?
+        if outcome is .Err(error) { fail error.clone() }
+        if visit.crawl.handler_timed_out() { fail navigation_timed_out(request.url, options.timeout_ms) }
+        if request.skip_navigation {
+            visit.page = skipped_page(request.url)
+            return
+        }
+    }
+    let rules = answer_rules(options)
+    if retires_session(rules, visit.page.status) { retire_visited(mut visit) }
+    if status_refusal(request.url, visit.page.status, visit.page.headers, rules, false) is .Some(error) { fail error }
+    if rules.retry_on_blocked && signs_of_blocking(visit.page) is .Some(found) {
+        retire_visited(mut visit)
+        fail RouteError.HandlerFailed { message: "${request.url} is blocked, the page has $found. The server responded with status ${visit.page.status}" }
+    }
+}
+
+priv fn retire_visited(mut visit: HttpContext) {
+    let .Some(session) = std.mem.replace(mut visit.session, .None) else { return }
+    session.retire()
+    visit.session = .Some(session)
+}

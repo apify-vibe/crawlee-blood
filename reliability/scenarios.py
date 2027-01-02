@@ -304,6 +304,13 @@ def separate_runs(port):
         "forced encoding": (
             at_root({"/s/a": Page(czech, headers={"Content-Type": "text/html; charset=iso-8859-1"})}), ["/s/a"],
             {**one, "forceEncoding": "windows-1250"}),
+        # Two hooks set a header and the one after the navigation saves the status. Their folders name what they do.
+        "hooks around the navigation": (at_root({"/s/a": html("A")}), ["/s/a"], {**one, "hooks": True}),
+        "hook before the navigation fails": (at_root({"/s/hook-fails/a": html("A")}), ["/s/hook-fails/a"], {**one, "hooks": True}),
+        "hook after the navigation fails": (at_root({"/s/after-fails/a": html("A")}), ["/s/after-fails/a"], {**one, "hooks": True}),
+        "hook that skips the navigation": (at_root({"/s/hook-skips/a": html("A")}), ["/s/hook-skips/a"], {**one, "hooks": True}),
+        "hooks and status 503": (at_root({"/s/a": Page(html("A"), 503)}), ["/s/a"], {**one, "hooks": True}),
+        "hooks and status 404": (at_root({"/s/a": Page(html("A"), 404)}), ["/s/a"], {**one, "hooks": True}),
         "page through a proxy": (at_root({"/s/a": html()}), ["/s/a"], {**one, "proxies": [PROXY]}),
         "proxy refuses with 407": (at_root({"/s/a": html()}), ["/s/a"], {**one, "proxies": [REFUSING_PROXY]}),
     }

@@ -23,13 +23,15 @@ priv fn fetch_one(config: HopOptions, move job: FetchJob) -> FetchDone
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let FetchJob { slot, wire } = move job
-    slot.attempt.started = .Some(std.sys.Clock.now())
+    let started = std.sys.Clock.now()
+    slot.attempt.started = .Some(started)
     let redirect: Option<http.ClientRequest> = .None
     match move try page_hop(wire, config, slot.attempt.proxy, slot.hops, mut slot.attempt.session) {
         .Ok(.Redirect(next)) => redirect = .Some(next)
         .Ok(.Page(page)) => slot.attempt.loaded = .Some(.Ok(page))
         .Err(error) => slot.attempt.loaded = .Some(.Err(error))
     }
+    slot.attempt.state.spent_ns += std.sys.Clock.now() - started
     FetchDone { slot, redirect }
 }
 
@@ -61,6 +63,7 @@ priv fn admit_hop(
     mut context: Context,
     mut pacer: Pacer,
     options: HttpCrawlerOptions,
+    hooks: NavigationHooks,
     move slot: FetchSlot,
     move wire: http.ClientRequest,
     jobs: std.sync.Channel<FetchJob>,
@@ -91,10 +94,14 @@ priv fn admit_hop(
             }
         }
     }
-    if slot.request.skip_navigation {
-        slot.attempt.loaded = .Some(.Ok(skipped_page(slot.request.url)))
-        window.ready.insert(slot.number, move slot)
-        return
+    if slot.hops == 0 {
+        match move prepare_navigation(mut context, hooks, hop_options(options), mut slot.request, mut slot.attempt, wire.clone()) {
+            .Some(ready) => wire = ready
+            .None => {
+                window.ready.insert(slot.number, move slot)
+                return
+            }
+        }
     }
     let sent = jobs.send(FetchJob { slot, wire })
     assert sent is .Ok(_)
@@ -129,7 +136,7 @@ priv fn retire_pages(
     }
     let activity = dispatch_attempts(
         crawler, mut context, mut stats, mut pacer, mut window.policies,
-        requests, timings, move attempts, true, stopping, window.waiting, handler,
+        mut requests, timings, move attempts, true, stopping, window.waiting, handler,
     )
     reserve_outstanding(mut pacer, window)
     window.failures = Map.new()
@@ -228,7 +235,7 @@ priv fn run_window(
                 window.next += 1
                 let slot = FetchSlot { number, request, timing }
                 match move try wire_request(slot.request, hop_options(options)) {
-                    .Ok(wire) => admit_hop(mut window, mut context, mut pacer, options, move slot, move wire, jobs, provider, prepare)
+                    .Ok(wire) => admit_hop(mut window, mut context, mut pacer, options, crawler.hooks, move slot, move wire, jobs, provider, prepare)
                     .Err(error) => {
                         slot.attempt.loaded = .Some(.Err(error))
                         window.ready.insert(number, move slot)
@@ -253,7 +260,7 @@ priv fn run_window(
         if !refill { wait = std.num.min(wait, 10_000_000) }
         let response = if inline_fetch {
             let assert .Ok(job) = jobs.try_recv()
-            Result<FetchDone, std.sync.RecvTimeoutError>.Ok(fetch_one(hop_options(options), move job))
+            Result<FetchDone, std.sync.RecvTimeoutError>.Ok(fetch_one(hop_options(options, true, !crawler.hooks.after.is_empty()), move job))
         } else { results.recv_timeout(wait) }
         if response is .Err(.Closed) { break }
         let .Ok(reply) = move response else {
@@ -266,7 +273,7 @@ priv fn run_window(
         let FetchDone { slot, redirect } = move reply
         if !stopping && redirect is .Some(wire) {
             slot.hops += 1
-            admit_hop(mut window, mut context, mut pacer, options, move slot, wire.clone(), jobs, provider, prepare)
+            admit_hop(mut window, mut context, mut pacer, options, crawler.hooks, move slot, wire.clone(), jobs, provider, prepare)
         } else {
             if slot.attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals += 1 }
             window.ready.insert(slot.number, move slot)

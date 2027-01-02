@@ -1,0 +1,373 @@
+/// Hooks around the navigation of an `HttpCrawler`, by the order of http-crawler.ts in Crawlee for JavaScript 4.0.2.
+namespace crawlee.tests
+
+/// Answers with what it was asked. `/status/503` has that status, `/slow` takes 120 ms and `/cookie` sets one.
+priv fn echo_reply(head: str) -> str needs { std.sys.Clock } {
+    let words = head.split(" ")
+    let path = if words.len() > 1 { words[1].clone() } else { "" }
+    if path == "/slow" { std.time.sleep(std.time.nanos(120_000_000)) }
+    let status = if path.starts_with("/status/") { "${path[8..]} Asked" } else { "200 OK" }
+    let found: Vec<str> = []
+    for line in head.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("x-hook: ") || lower.starts_with("cookie: ") { found.push(line[8..].trim().clone()) }
+    }
+    found.sort()
+    let end = if head.contains("\r\n\r\n") { head[head.split("\r\n\r\n")[0].len() + 4..].clone() } else { "" }
+    http_reply(status, "text/html", "<title>${std.text.join(found, ",")}|$end</title>")
+}
+
+priv fn serve_echo(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let text = head.to_str() ?? ""
+        let words = text.split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        let _ = try std.sys.Net.send(peer, if path == "/stop" { http_reply("200 OK", "text/plain", "done") } else { echo_reply(text) })
+        if path == "/stop" { break }
+        hits.push(path)
+    }
+    hits
+}
+
+priv struct HookCrawl {
+    stats: crawlee.CrawlStats
+    hits: Vec<str>
+    rows: Vec<str>
+}
+
+priv fn crawl_with_hooks(crawler: crawlee.HttpCrawler, requests: [crawlee.Request], mode: Mode, mut context: crawlee.Context) -> HookCrawl
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let queued: Vec<crawlee.Request> = []
+    for request in requests { queued.push(crawlee.Request { url: "$site${request.url}", unique_key: request.url.clone(), ..request.clone() }) }
+    let _ = context.add_requests(queued)
+    scope {
+        let server = fork { serve_echo(listener)? }
+        let stats = run_in(mode, crawler, mut context)
+        let stopped = try crawlee.fetch("$site/stop", 2000, LOCAL)
+        let hits = server.join()?
+        let _ = stopped?
+        HookCrawl { stats, hits, rows: [row.replace(site, "") for row in recorded(context)] }
+    }
+}
+
+priv fn hooked_crawler(options: crawlee.HttpCrawlerOptions, handler: fn(crawlee.Request, mut crawlee.HttpContext) -> Result<(), crawlee.RouteError>) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(handler)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000, max_request_retries: 1, ..options.clone() })
+}
+
+priv fn title_of(page: crawlee.Page) -> str {
+    let titles = page.document.select("title") ?? []
+    if titles.is_empty() { "none" } else { page.document.text(titles[0]) }
+}
+
+priv fn save_title(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(.Str("${request.unique_key} ${context.page.status} ${title_of(context.page)}"))
+    .Ok(())
+}
+
+priv fn add_header(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.headers.insert("X-Hook", "one")
+    if context.request.method == "POST" { context.request.payload = .Some("from the hook") }
+    if context.session is .Some(found) {
+        let session = found.clone()
+        let _ = session.set_cookie(context.request.url, "hook=1; Path=/")
+        context.session = .Some(session)
+    }
+    .Ok(())
+}
+
+priv fn extend_header(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    let before = context.request.headers.get_cloned_str("X-Hook") ?? "none"
+    context.request.headers.insert("X-Hook", "$before two")
+    .Ok(())
+}
+
+@timeout(ms: 30000)
+test "hooks before the navigation change headers, payload and cookies in order, in every way to run" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            for robots in [false, true] {
+                for has_pool in [true, false] {
+                    let pool: Option<crawlee.SessionPoolOptions> = if has_pool { .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }) } else { .None }
+                    let crawler = hooked_crawler(crawlee.HttpCrawlerOptions { session_pool: pool, respect_robots_txt: robots }, save_title)
+                    crawler.add_pre_navigation_hook(add_header)
+                    crawler.add_pre_navigation_hook(extend_header)
+                    let context = crawlee.Context.new()
+                    let post = crawlee.Request { method: "POST", ..crawlee.Request.new("/b") }
+                    let crawl = crawl_with_hooks(crawler, [crawlee.Request.new("/a"), post], mode, mut context)?
+                    let cookie = if has_pool { "hook=1," } else { "" }
+                    assert crawl.stats == crawlee.CrawlStats { requests_finished: 2 }
+                    assert crawl.rows == ["/a 200 ${cookie}one two|", "/b 200 ${cookie}one two|from the hook"]
+                }
+            }
+        }
+    }
+}
+
+priv fn write_and_fail_a(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    let key = context.request.unique_key.clone()
+    context.push_data(.Str("hook of $key"))
+    context.set_value("shared", .Str(key.clone()))
+    context.add_requests([crawlee.Request { skip_navigation: true, ..crawlee.Request.with_key("http://127.0.0.1/child", "child of $key") }])
+    assert context.get_value("shared") == .Some(.Str(key))
+    .Ok(())
+}
+
+/// The handler of `/fail` fails, and the child pages end without a page.
+priv fn fail_some(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if request.url.ends_with("/fail") { return .Err(.Permanent { message: "no" }) }
+    if request.unique_key.starts_with("child") { context.push_data(.Str(request.unique_key.clone())) }
+    .Ok(())
+}
+
+@timeout(ms: 30000)
+test "what hooks write belongs to their own attempt, whichever of two fails" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            for order in ["/fail /good", "/good /fail"] {
+                let crawler = hooked_crawler(crawlee.HttpCrawlerOptions { max_depth: 1 }, fail_some)
+                crawler.add_pre_navigation_hook(write_and_fail_a)
+                let context = crawlee.Context.new()
+                let crawl = crawl_with_hooks(crawler, [crawlee.Request.new(path) for path in order.split(" ")], mode, mut context)?
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 1 }
+                // The child skips its navigation, and with it the hooks.
+                assert crawl.rows == ["hook of /good", "child of /good"]
+                assert context.store.get("shared") == .Some(.Str("/good"))
+            }
+        }
+    }
+}
+
+priv fn skip_page(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.skip_navigation = true
+    .Ok(())
+}
+
+priv fn fail_hook(mut _context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> { .Err(.HandlerFailed { message: "hook failed" }) }
+
+priv fn change_url(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.url = "http://127.0.0.1/elsewhere"
+    .Ok(())
+}
+
+priv fn change_key(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.unique_key = "other"
+    .Ok(())
+}
+
+priv fn send_post(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.method = "POST"
+    context.request.payload = .Some("order")
+    .Ok(())
+}
+
+priv fn fail_after_saving(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(.Str("${request.method} ${title_of(context.page)}"))
+    .Err(.HandlerFailed { message: title_of(context.page) })
+}
+
+priv fn save_failure(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) { context.push_data(.Str("$error".replace(request.url, "URL"))) }
+
+@timeout(ms: 30000)
+test "a hook can skip the page and the other hooks, fail the attempt, or ask for what stays fixed" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            let skipping = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_title)
+            skipping.add_pre_navigation_hook(skip_page)
+            skipping.add_pre_navigation_hook(fail_hook)
+            skipping.add_post_navigation_hook({ _request, _context => .Err(.Permanent { message: "must not run" }) })
+            let first = crawlee.Context.new()
+            let skipped = crawl_with_hooks(skipping, [crawlee.Request.new("/a")], mode, mut first)?
+            assert skipped.stats == crawlee.CrawlStats { requests_finished: 1 } && skipped.hits.is_empty()
+            assert skipped.rows == ["/a 0 none"]
+            // A POST that never went out can be tried again.
+            for method in ["GET", "POST"] {
+                let failing = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_title)
+                failing.add_pre_navigation_hook(fail_hook)
+                failing.on_failed(save_failure)
+                let second = crawlee.Context.new()
+                let failed = crawl_with_hooks(failing, [crawlee.Request { method: method.clone(), ..crawlee.Request.new("/a") }], mode, mut second)?
+                assert failed.stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 } && failed.hits.is_empty()
+                assert failed.rows == ["RouteError.HandlerFailed { message: hook failed }"]
+            }
+            for (is_url, name) in [(true, "URL"), (false, "unique_key")] {
+                let changing = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_title)
+                if is_url { changing.add_pre_navigation_hook(change_url) } else { changing.add_pre_navigation_hook(change_key) }
+                changing.on_failed(save_failure)
+                let third = crawlee.Context.new()
+                let refused = crawl_with_hooks(changing, [crawlee.Request.new("/a")], mode, mut third)?
+                assert refused.stats == crawlee.CrawlStats { requests_failed: 1 } && refused.hits.is_empty()
+                assert refused.rows.len() == 1 && refused.rows[0].contains("changed the $name of")
+            }
+            // A queued GET that a hook makes a POST goes out once, like any other POST.
+            let posting = hooked_crawler(crawlee.HttpCrawlerOptions {}, fail_after_saving)
+            posting.add_pre_navigation_hook(send_post)
+            posting.on_failed(save_failure)
+            let fourth = crawlee.Context.new()
+            let posted = crawl_with_hooks(posting, [crawlee.Request.new("/a")], mode, mut fourth)?
+            assert posted.stats == crawlee.CrawlStats { requests_failed: 1 } && posted.hits == ["/a"]
+            assert posted.rows == ["RouteError.HandlerFailed { message: |order }"]
+        }
+    }
+}
+
+/// Each of these spoils what the crawler needs to settle the attempt.
+priv fn spoil_key(mut request: crawlee.Request, mut _context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    request.unique_key = "wrong"
+    .Ok(())
+}
+
+priv fn spoil_url_and_fail(mut request: crawlee.Request, mut _context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    request.url = request.url.replace("/a", "/b")
+    .Err(.HandlerFailed { message: "spoiled" })
+}
+
+priv fn hide_post(mut request: crawlee.Request, mut _context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    request.method = "GET"
+    request.payload = .None
+    .Ok(())
+}
+
+priv fn skip_late(mut request: crawlee.Request, mut _context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    request.skip_navigation = true
+    .Ok(())
+}
+
+priv fn refuse_page(mut _request: crawlee.Request, mut _context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> { .Err(.Permanent { message: "must not run" }) }
+
+priv fn label_and_fail(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    let is_first = context.request.label is .None
+    context.request.label = .Some("labelled")
+    if is_first { .Err(.HandlerFailed { message: "first" }) } else { .Ok(()) }
+}
+
+@timeout(ms: 30000)
+test "a hook after the navigation can't spoil what the attempt is settled with" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            for (is_key, name) in [(true, "unique_key"), (false, "URL")] {
+                let spoiling = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_title)
+                if is_key { spoiling.add_post_navigation_hook(spoil_key) } else { spoiling.add_post_navigation_hook(spoil_url_and_fail) }
+                spoiling.on_failed(save_failure)
+                let context = crawlee.Context.new()
+                let crawl = crawl_with_hooks(spoiling, [crawlee.Request.new("/a")], mode, mut context)?
+                assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 } && crawl.hits == ["/a"]
+                assert crawl.rows.len() == 1 && crawl.rows[0].contains("changed the $name of")
+            }
+            // The POST went out, whatever the request looks like afterwards.
+            for hides in [true, false] {
+                let posting = hooked_crawler(crawlee.HttpCrawlerOptions {}, fail_after_saving)
+                posting.add_pre_navigation_hook(send_post)
+                if hides { posting.add_post_navigation_hook(hide_post) } else { posting.add_post_navigation_hook(skip_late) }
+                let context = crawlee.Context.new()
+                let crawl = crawl_with_hooks(posting, [crawlee.Request.new("/a")], mode, mut context)?
+                assert crawl.stats == crawlee.CrawlStats { requests_failed: 1 } && crawl.hits == ["/a"]
+            }
+            // Also if the page answered with a 429, which would be tried again.
+            let limited = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_title)
+            limited.add_pre_navigation_hook(send_post)
+            limited.add_post_navigation_hook(hide_post)
+            let refused = crawlee.Context.new()
+            let once = crawl_with_hooks(limited, [crawlee.Request.new("/status/429")], mode, mut refused)?
+            assert once.hits == ["/status/429"]
+            // It skips the hooks after it and the verdict on the status.
+            let skipping = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_title)
+            skipping.add_post_navigation_hook(skip_late)
+            skipping.add_post_navigation_hook(refuse_page)
+            let skipped = crawlee.Context.new()
+            let empty = crawl_with_hooks(skipping, [crawlee.Request.new("/status/503")], mode, mut skipped)?
+            assert empty.stats == crawlee.CrawlStats { requests_finished: 1 } && empty.rows == ["/status/503 0 none"]
+            let labelling = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_label)
+            labelling.add_pre_navigation_hook(label_and_fail)
+            let kept = crawlee.Context.new()
+            let labelled = crawl_with_hooks(labelling, [crawlee.Request.new("/a")], mode, mut kept)?
+            assert labelled.stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 } && labelled.rows == ["| labelled"]
+        }
+    }
+}
+
+priv fn note_page(mut request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.crawl.store.set("seen ${request.unique_key} ${request.retry_count}", .Str("${context.page.status}"))
+    context.push_data(.Str("after ${context.page.status}"))
+    .Ok(())
+}
+
+/// What a program does that got the page in another way.
+priv fn replace_page(mut request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    request.label = .Some("replaced")
+    let body = "<title>Solved</title>"
+    context.page = crawlee.Page { url: context.page.url.clone(), status: 200, headers: context.page.headers.clone(), body, document: crawlee.html.parse(body) }
+    .Ok(())
+}
+
+priv fn save_label(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(.Str("${title_of(context.page)} ${request.label ?? "none"}"))
+    .Ok(())
+}
+
+@timeout(ms: 30000)
+test "hooks after the navigation see pages with an error status, and the page that they leave is judged" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            for (status, message) in [("503", "HandlerFailed"), ("403", "HandlerFailed"), ("404", "")] {
+                let noting = hooked_crawler(crawlee.HttpCrawlerOptions { session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }) }, save_title)
+                noting.add_post_navigation_hook(note_page)
+                noting.on_failed(save_failure)
+                let context = crawlee.Context.new()
+                let crawl = crawl_with_hooks(noting, [crawlee.Request.new("/status/$status")], mode, mut context)?
+                if message.is_empty() {
+                    assert crawl.stats == crawlee.CrawlStats { requests_finished: 1 }
+                    assert crawl.rows == ["after 404", "/status/404 404 |"]
+                } else {
+                    // The writes of both attempts are gone.
+                    assert crawl.stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+                    assert crawl.rows == ["RouteError.HandlerFailed { message: URL responded with status $status }"]
+                    assert context.store.get("seen /status/$status 0") is .None && crawl.hits.len() == 2
+                }
+                // 403 retires the session, as without hooks.
+                assert context.sessions.sessions.len() == (if status == "403" { 0u64 } else { 1u64 })
+            }
+            for status in ["403", "503", "429"] {
+                let solving = hooked_crawler(crawlee.HttpCrawlerOptions {}, save_label)
+                solving.add_post_navigation_hook(replace_page)
+                let context = crawlee.Context.new()
+                let crawl = crawl_with_hooks(solving, [crawlee.Request.new("/status/$status")], mode, mut context)?
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 1 } && crawl.rows == ["Solved replaced"]
+                assert context.sessions.sessions.len() == 1 && crawl.hits.len() == 1
+            }
+        }
+    }
+}
+
+priv fn allow_more(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.extend_timeout(5000)
+    .Ok(())
+}
+
+@timeout(ms: 30000)
+test "hooks and the page share one time limit, which a hook can extend" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        for mode in [Mode.Sequential, Mode.Batches, Mode.Autoscaled] {
+            // The page takes 120 ms.
+            let options = crawlee.HttpCrawlerOptions { timeout_ms: 60, max_request_retries: 0 }
+            let router = crawlee.Router.new<crawlee.HttpContext>()
+            router.add_default_handler(save_title)
+            let extended = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions { client: LOCAL, ..options.clone() })
+            extended.add_pre_navigation_hook(allow_more)
+            let context = crawlee.Context.new()
+            let crawl = crawl_with_hooks(extended, [crawlee.Request.new("/slow")], mode, mut context)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 1 }
+        }
+    }
+}

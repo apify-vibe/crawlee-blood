@@ -16,7 +16,7 @@ test stays off.
 
 The suite also runs the [reliability tests](reliability/README.md): soak crawls
 against a server that times out, resets connections and cuts pages off, and a
-[comparison with both Crawlees](docs/parity.md) on 181 scenarios. It fails for a difference from Crawlee for
+[comparison with both Crawlees](docs/parity.md) on 188 scenarios. It fails for a difference from Crawlee for
 JavaScript that [allowed-differences.md](docs/allowed-differences.md) doesn't list, and for a listed one that is gone.
 See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where the defaults differ.
 `scripts/test.sh reliability` runs only these.
@@ -622,6 +622,39 @@ crawler.on_skipped(note_skipped)
 
 The crawler calls it after the handler ends, also after one that fails. The retry then reports the same links again.
 What the callback adds to the queue isn't reported.
+
+### Run hooks around the navigation
+
+Hooks run before and after `HttpCrawler` loads a page, like `preNavigationHooks` and `postNavigationHooks` in Crawlee
+for JavaScript:
+
+```blood
+fn add_token(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.headers.insert("X-Token", "abc")
+    .Ok(())
+}
+
+fn refuse_empty(mut request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if context.page.body.is_empty() { return .Err(.HandlerFailed { message: "${request.url} is empty" }) }
+    .Ok(())
+}
+
+crawler.add_pre_navigation_hook(add_token)
+crawler.add_post_navigation_hook(refuse_empty)
+```
+
+- A hook before the navigation gets the request, its session and its proxy. robots.txt allows the page by then. It can
+  change the method, the headers, the payload, the label and `user_data`. The handler and later attempts see these
+  changes. A hook that changes the URL or the key fails the attempt.
+- `context.request.skip_navigation = true` calls the handler without loading the page. It skips the other hooks too.
+  If a hook after the navigation sets it, the handler gets an empty page, and nobody judges the status.
+- A hook after the navigation also gets pages whose status is an error, and can put another page in `context.page`.
+  The crawler judges the status after the last hook.
+- Hooks run one after the other, in the order in which you added them. An error fails the attempt like an error of the
+  handler, and what the hooks wrote is undone.
+- The hooks and the page share `timeout_ms`. A hook before the navigation can add time with `extend_timeout`, one after
+  it with `context.crawl.extend_handler_timeout`. BLOOD can't interrupt a hook, so one that takes too long fails the
+  attempt when it returns.
 
 ### Choose which answers are errors
 

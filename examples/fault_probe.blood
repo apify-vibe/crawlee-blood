@@ -47,6 +47,8 @@ priv struct Job {
     retry_on_blocked: bool = false
     suggest_encoding: Option<str> = .None
     force_encoding: Option<str> = .None
+    /// Mark each request in two hooks, and save its status in one after the navigation.
+    hooks: bool = false
     /// Start at `concurrency` and let the load decide, instead of keeping it.
     autoscaled: bool = false
     /// Enable Crawlee compatibility mode for compat parity checks.
@@ -122,6 +124,26 @@ priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Resu
         let rounds = (context.crawl.store.get("rounds") ?? .Null).as_u64() ?? 0
         context.crawl.store.set("burned", std.json.Value.from_u64(burn(rounds) % 2))
     }
+    .Ok(())
+}
+
+/// The folders in the URL name what the hooks do besides.
+priv fn mark(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    context.request.headers.insert("X-Test", "hook")
+    if context.request.url.contains("/hook-skips/") { context.request.skip_navigation = true }
+    if context.request.url.contains("/hook-fails/") && context.request.retry_count == 0 { return .Err(.HandlerFailed { message: "hook" }) }
+    .Ok(())
+}
+
+priv fn mark_twice(mut context: crawlee.NavigationContext) -> Result<(), crawlee.RouteError> {
+    let marked = context.request.headers.get_cloned_str("X-Test") ?? ""
+    context.request.headers.insert("X-Test", "$marked twice")
+    .Ok(())
+}
+
+priv fn note_status(mut request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    context.push_data(extra_row(request, context.page))
+    if request.url.contains("/after-fails/") && request.retry_count == 0 { return .Err(.HandlerFailed { message: "hook" }) }
     .Ok(())
 }
 
@@ -239,6 +261,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if job.blocked_statuses is .Some(codes) { options.blocked_status_codes = codes.clone() }
         let crawler = crawlee.HttpCrawler.new(move router, options)
         crawler.on_failed(note_failed)
+        if job.hooks {
+            crawler.add_pre_navigation_hook(mark)
+            crawler.add_pre_navigation_hook(mark_twice)
+            crawler.add_post_navigation_hook(note_status)
+        }
         let run: u64 = 0
         // Short intervals, so that the width changes many times in one crawl. Almost half of the
         // requests fail on purpose, and with the default error limit that would keep the width at 1.

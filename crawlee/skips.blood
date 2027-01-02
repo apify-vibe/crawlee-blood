@@ -30,14 +30,6 @@ priv fn leaves_strategy(request: Request, loaded_url: str) -> bool {
     !request.skip_navigation && !loaded_url.is_empty() && loaded_url != request.url && !url_matches_strategy(loaded_url, request.url, strategy)
 }
 
-/// Gives a page that left its strategy an error instead, so that no handler sees it.
-priv fn refuse_redirect(request: Request, mut loaded: Result<Page, RouteError>) -> Option<SkipReason> {
-    let is_outside = loaded is .Ok(page) && leaves_strategy(request, page.url)
-    if !is_outside { return .None }
-    loaded = .Err(.Skipped { message: REDIRECT_REFUSAL })
-    .Some(.Redirect)
-}
-
 @derive(Copy)
 priv struct SkippedHandler {
     run: fn(Request, SkipReason, mut Context) -> ()

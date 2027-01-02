@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 133 of 182 scenarios all three did the same.
-The other 49 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 137 of 188 scenarios all three did the same.
+The other 51 are below.
 
 The runner sets one retry per request and a 2-second navigation timeout. Scenarios that share a crawl use
 a concurrency of four. Those that run alone use one. The two handler timeout scenarios set a separate
@@ -47,7 +47,7 @@ BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 37 scenarios (29 JavaScript, 8 Python).
+BLOOD does the same as one of them. 39 scenarios (31 JavaScript, 8 Python).
 
 | Scenario | Matches | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|---|
@@ -88,3 +88,5 @@ BLOOD does the same as one of them. 37 scenarios (29 JavaScript, 8 Python).
 | page of a protection service | JavaScript | `a 200 "A"`<br>`b failed`<br>GET `a b b` | `a 200 "A"`<br>`b failed`<br>GET `a b b b b b b b b b b` | `a 200 "A"`<br>`b failed`<br>GET `a b b` | With `retry_on_blocked` all three see that Incapsula answered with status 200. BLOOD and JavaScript retry once. Python rotates sessions before using its retry budget. |
 | suggested encoding | JavaScript | `a 200 "Žluť"`<br>`b 200 "Žluť"`<br>GET `a b` | `a 200 "�lu�"`<br>`b 200 "Žluť"`<br>GET `a b` | `a 200 "Žluť"`<br>`b 200 "Žluť"`<br>GET `a b` | Page a doesn't say that it is `windows-1250`, and `suggest_response_encoding` does. Page b has its own encoding. Python has no such option. |
 | forced encoding | JavaScript | `a 200 "Žluť"`<br>GET `a` | `a 200 "Žlu�"`<br>GET `a` | `a 200 "Žluť"`<br>GET `a` | The header says `iso-8859-1`, and `force_response_encoding` says `windows-1250`. Python has no such option. |
+| hook that skips the navigation | JavaScript | `hook-skips/a 0 null end=None`<br>no request recorded | `extra hook-skips/a 200`<br>`hook-skips/a 200 "A"`<br>GET `hook-skips/a (X-Test: hook twice)` | `hook-skips/a 0 null end=None`<br>no request recorded | In BLOOD and JavaScript a hook can skip the navigation, and the other hooks with it. Python has no such option. |
+| hooks and status 404 | JavaScript | `a 404 "A"`<br>`extra a 404`<br>GET `a (X-Test: hook twice)` | `a failed`<br>GET `a (X-Test: hook twice)` | `a 404 "A"`<br>`extra a 404`<br>GET `a (X-Test: hook twice)` | The hook after the navigation saves the status, and BLOOD and JavaScript give the 404 page to the handler. Python fails the request, and drops what the hook saved. |

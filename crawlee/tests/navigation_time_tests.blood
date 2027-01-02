@@ -1,0 +1,13 @@
+/// The time limit that the hooks and the page of an attempt share.
+namespace crawlee
+
+test "the time of a navigation is that of its hooks and its page, rounded against it" {
+    let state = NavigationState { spent_ns: 9_000_001 }
+    assert navigation_time_left(state, 0) == .Some(0)
+    assert navigation_time_left(state, 11) == .Some(1)
+    assert navigation_time_left(state, 10) is .None
+    state.extra_ms = 5
+    assert navigation_time_left(state, 10) == .Some(5)
+    state.extra_ms = u64.MAX
+    assert navigation_time_left(state, 10) == .Some(u64.MAX - 10)
+}

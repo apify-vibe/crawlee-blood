@@ -58,6 +58,23 @@ async def main(job) -> None:
         respect_robots_txt_file=job.get("respectRobots", False),
         configure_logging=False,
     )
+    if job.get("hooks"):
+        @crawler.pre_navigation_hook
+        async def mark(context) -> None:
+            context.request.headers = {**context.request.headers, "X-Test": "hook"}
+            if "/hook-fails/" in context.request.url and context.request.retry_count == 0:
+                raise RuntimeError("hook")
+
+        @crawler.pre_navigation_hook
+        async def mark_twice(context) -> None:
+            context.request.headers = {**context.request.headers, "X-Test": context.request.headers["X-Test"] + " twice"}
+
+        @crawler.post_navigation_hook
+        async def note(context) -> None:
+            await context.push_data(dict(event="extra", url=context.request.url, status=context.http_response.status_code))
+            if "/after-fails/" in context.request.url and context.request.retry_count == 0:
+                raise RuntimeError("hook")
+
     # Saved rows go through push_data, because Crawlee drops those of a failed attempt.
     @crawler.router.default_handler
     async def save(context: BeautifulSoupCrawlingContext) -> None:
