@@ -1,0 +1,257 @@
+/// Sends requests with an HTTP client that isn't written in BLOOD. It runs in the same process and takes
+/// requests over a loopback socket, in the format of `native/impit/src/wire.rs`. The package
+/// `crawlee_impit` starts one. This file needs no native code, so crawlee builds without it.
+///
+/// The crawler still checks the URL, looks up the host, refuses private addresses, follows redirects and
+/// keeps the cookies. The client connects only to the addresses that it gets from here.
+namespace crawlee
+
+/// See `HttpCrawlerOptions.native_transport`.
+@derive(Copy)
+pub struct NativeTransport {
+    priv port: u16
+    /// What the client wants to see first, because others on this machine can reach the port too.
+    priv key: [u8; 32]
+}
+
+pub fn NativeTransport.new(port: u16, key: [u8; 32]) -> NativeTransport {
+    NativeTransport { port, key }
+}
+
+/// The versions that impit has for a session, as in Crawlee for JavaScript and Rust.
+priv const IMPIT_CHROME: [str; 11] = [
+    "chrome_100", "chrome_101", "chrome_104", "chrome_107", "chrome_110", "chrome_116", "chrome_124",
+    "chrome_125", "chrome_131", "chrome_136", "chrome_142",
+]
+priv const IMPIT_FIREFOX: [str; 4] = ["firefox_128", "firefox_133", "firefox_135", "firefox_144"]
+/// What pages get without a session pool.
+priv const IMPIT_WITHOUT_SESSION: str = "chrome_142"
+
+/// The time that the client gets on top of the limit that it keeps itself.
+priv const NATIVE_GRACE_MS: u64 = 5_000
+/// The first byte of an answer that isn't a failure, and a fault of `wire.rs`.
+priv const NATIVE_ANSWER: u8 = 1
+priv const NATIVE_LOST: u8 = 7
+
+/// The statuses of `is_hop_refusal`. impit doesn't read their body, which can be broken.
+priv fn native_refusals(proxy: Option<Proxy>, is_forwarded: bool) -> Vec<u16> {
+    let .Some(through) = proxy else { return [] }
+    if !is_forwarded { return [] }
+    [status for status in [407u16, 502, 504] if is_hop_refusal(through, status)]
+}
+
+/// The browser version for a session, or `None` if it has no browser. It depends only on the id, so that a
+/// session keeps it after a restart. Edge and Safari count as Chrome, because impit has no versions for
+/// them that sessions use.
+priv fn impit_browser(session: Session) -> Option<str> {
+    let .Some(hints) = session.fingerprint() else { return .None }
+    let .Some(browser) = hints.browser else { return .None }
+    let bytes: [u8] = session.id
+    let draw: u64 = 0
+    for b in bytes { draw = std.rand.splitmix_word(draw ^ b.to_u64(), 1) }
+    if browser == .Firefox { return .Some(IMPIT_FIREFOX[draw % IMPIT_FIREFOX.len()].clone()) }
+    .Some(IMPIT_CHROME[draw % IMPIT_CHROME.len()].clone())
+}
+
+/// Sends one request without following redirects: with the native client if there is one, otherwise as
+/// `send_hop` does.
+priv fn send_hop_by(native: Option<NativeTransport>, browser: Option<str>, request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>)
+    -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError }
+{
+    let .Some(transport) = native else { return send_hop(request, config, proxy)? }
+    // The socket can also do TLS, which this one never does.
+    provide { tls.Unaudited } { send_native(transport, browser, request, config, proxy)? }
+}
+
+/// The same checks as in `open_through`, before anything goes out. The body comes back as the server sent it, so
+/// the caller unpacks it like any other.
+priv fn send_native(transport: NativeTransport, browser: Option<str>, request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>)
+    -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    let url = http.parse_url(request.url) catch { _ => fail hop_error(request, .InvalidUrl { detail: "not an HTTP URL" }) }
+    let name = tls.ServerName.parse(url.host) catch { _ => fail hop_error(request, .InvalidUrl { detail: "invalid host" }) }
+    if url.scheme is .Http && !config.allow_http { fail hop_error(request, .Insecure) }
+    if !config.allow_private_ips && is_private_host(url.host, name) {
+        fail hop_error(request, .PrivateAddress { host: url.host.clone(), addr: url.host.clone() })
+    }
+    let addresses: Vec<str> = []
+    let proxies: Vec<str> = []
+    let is_forwarded = false
+    if proxy is .Some(through) {
+        let endpoint = proxy_endpoint(through) catch {
+            InvalidProxy { reason } => fail hop_error(request, .InvalidUrl { detail: "the proxy URL $reason" })
+        }
+        let targets = proxy_targets(request, through, endpoint)?
+        proxies = native_proxies(through, endpoint, targets)
+        is_forwarded = url.scheme is .Http && endpoint.scheme != "socks5"
+    } else {
+        let endpoint = ProxyEndpoint { scheme: "", host: url.host.clone(), port: url.port }
+        addresses = ["$address" for address in peer_targets(request, endpoint, config.allow_private_ips, url.host, true)?]
+    }
+    let call = std.json.encode(NativeCall {
+        method: http.method_name(request.method)
+        url: http.url_text(url)
+        headers: native_headers(request)?
+        browser: browser.clone()
+        timeout_ms: request.timeout.total_ms
+        max_bytes: request.max_response_bytes
+        skip_body: native_refusals(proxy, is_forwarded)
+        addresses
+        proxies
+    })
+    let NativeAnswer { response, fault, seen } = ask_native(transport, request, call)?
+    if proxy is .Some(through) && native_refusals(proxy, is_forwarded).contains(response.status) {
+        fail proxy_refusal(request, through, response.status)
+    }
+    if fault == 0 { return response }
+    let error = native_error(request, proxy, fault, response.status, seen)
+    // A proxy that hangs up before any header has refused. Once the headers are in, it's like any other
+    // connection that breaks.
+    fail if is_forwarded && fault == NATIVE_LOST { unreachable_by(error) } else { error }
+}
+
+/// What came back. After a failure there are no headers and no body, and without an answer the status is 0.
+priv struct NativeAnswer {
+    response: http.ClientResponse
+    /// Zero for none.
+    fault: u8
+    seen: u64
+}
+
+/// `Call` in `wire.rs`.
+@derive(std.Json)
+priv struct NativeCall {
+    method: str
+    url: str
+    headers: Vec<(str, str)>
+    browser: Option<str>
+    timeout_ms: u64
+    max_bytes: u64
+    skip_body: Vec<u16>
+    addresses: Vec<str>
+    proxies: Vec<str>
+}
+
+/// impit adds the headers of the browser for every name that isn't here.
+priv fn native_headers(request: http.ClientRequest) -> Vec<(str, str)> fails { http.ClientError } {
+    let headers: Vec<(str, str)> = []
+    for header in request.headers.entries() {
+        // It would end up at the page's server.
+        if std.text.ascii_lower_str(header.name) == "proxy-authorization" { continue }
+        let value = std.text.from_utf8_slice(header.value.view_of()) catch {
+            _ => fail hop_error(request, .InvalidUrl { detail: "header ${header.name} isn't UTF-8" })
+        }
+        headers.push((header.name.clone(), value))
+    }
+    if !(request.body is .Text { .. }) && !request.headers.contains("Content-Type") && request.body.default_content_type() is .Some(kind) {
+        headers.push(("Content-Type", kind))
+    }
+    // An empty value means none. A part of a compressed page can't be unpacked.
+    if request.headers.contains("Range") && !request.headers.contains("Accept-Encoding") { headers.push(("Accept-Encoding", "")) }
+    headers
+}
+
+/// The URL of the proxy, once for each address that it may be reached at. impit would look up the name again
+/// and could get another address, so the address takes the place of the name. Only an HTTPS proxy needs its
+/// name, for the certificate. With `socks5h` the proxy looks up the page's host, as in `socks_connect`.
+priv fn native_proxies(proxy: Proxy, endpoint: ProxyEndpoint, targets: Vec<std.sys.SocketAddr>) -> Vec<str> {
+    if endpoint.scheme == "https" { return [proxy.url.clone()] }
+    let scheme = if endpoint.scheme == "socks5" { "socks5h" } else { endpoint.scheme.clone() }
+    let login = match try std.url.parse(proxy.url) {
+        .Ok(url) => if url.userinfo.is_empty() { "" } else { "${url.userinfo}@" }
+        .Err(_) => ""
+    }
+    ["$scheme://$login$target" for target in targets]
+}
+
+priv fn ask_native(transport: NativeTransport, request: http.ClientRequest, call: str) -> NativeAnswer
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { http.ClientError }
+{
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(transport.port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch {
+        _ => fail hop_error(request, .Transport { detail: "the native transport isn't running" })
+    }
+    let socket = http.Socket.from_fd(move fd) catch { error => fail lost(request, .None, .Io { fault: error }) }
+    defer socket.close_before(0)
+    let body = body_bytes(request)
+    let message = std.bytes.Bytes.new()
+    defer message.zeroize()
+    let text: [u8] = call
+    message.push_bytes(transport.key)
+    push_le(mut message, text.len(), 4)
+    push_le(mut message, body.len(), 8)
+    message.push_bytes(text)
+    message.push_bytes(body)
+    // The client keeps the limit itself, also while the request waits for others, see `turns.rs`. This one only
+    // ends a client that hangs.
+    let limit = request.timeout.total_ms
+    let deadline = deadline_after(std.sys.Clock.now(), if limit == 0 { 0 } else { sat_add(limit, NATIVE_GRACE_MS) }, u64.MAX)
+    write(mut socket, message.view_of(), deadline) catch { error => fail lost(request, .None, error) }
+    let rx = std.bytes.Bytes.new()
+    let sizes = take_bytes(mut socket, mut rx, 16, deadline, request)?
+    let is_answer = sizes[0] == NATIVE_ANSWER
+    let fault = if is_answer { 0u8 } else { sizes[1] }
+    let seen = read_le(sizes, 8, 8)
+    let lines = take_bytes(mut socket, mut rx, read_le(sizes, 4, 4), deadline, request)?
+    let received = if is_answer { take_bytes(mut socket, mut rx, seen, deadline, request)? } else { [] }
+    let headers = parse_headers(lines) catch { _ => fail bad_reply(request, .None) }
+    let response = http.ClientResponse {
+        status: read_le(sizes, 2, 2).to_u16(), headers, body: received, method: request.method, url: request.url.clone()
+    }
+    NativeAnswer { response, fault, seen }
+}
+
+priv fn body_bytes(request: http.ClientRequest) -> Vec<u8> {
+    match request.body {
+        .Empty => []
+        .Text { data } | .Json { data } => std.bytes.of_str(data)
+        .Bytes { data } => data.clone()
+    }
+}
+
+/// Takes the next `count` bytes out of `rx`, which it fills from the socket.
+priv fn take_bytes(mut socket: http.Socket, mut rx: std.bytes.Bytes, count: u64, deadline: u64, request: http.ClientRequest) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { http.ClientError }
+{
+    while rx.len() < count {
+        let more = read(mut socket, mut rx, deadline) catch { error => fail lost(request, .None, error) }
+        if !more { fail lost(request, .None, .Truncated { at: .Connected }) }
+    }
+    let taken = rx.view_of()[0..count].to_vec()
+    drop_front(mut rx, count)
+    taken
+}
+
+priv fn push_le(mut out: std.bytes.Bytes, value: u64, count: u64) {
+    for i in 0..count { out.push_byte(((value >> (8 * i)) & 0xff).to_u8()) }
+}
+
+priv fn read_le(bytes: [u8], at: u64, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..count { value = value | (bytes[at + i].to_u64() << (8 * i)) }
+    value
+}
+
+/// The same errors as for a hop that BLOOD sends, so that retries, sessions and proxies go on as usual.
+priv fn native_error(request: http.ClientRequest, proxy: Option<Proxy>, fault: u8, status: u16, seen: u64) -> http.ClientError {
+    let via = route_suffix(proxy)
+    match fault {
+        1 => hop_error(request, .InvalidUrl { detail: "impit can't send this request" })
+        2 | 3 => {
+            let peer = if proxy is .Some(through) { "proxy $through" } else { "the server" }
+            hop_error(request, .Connect { detail: "can't connect to $peer" })
+        }
+        4 => hop_error(request, .Tls { kind: .BadCert, detail: "the certificate isn't valid$via" })
+        5 => hop_error(request, .Tls { kind: .Handshake, detail: "the TLS handshake failed$via" })
+        6 => hop_error(request, .Transport { detail: "the connection$via timed out" })
+        7 => hop_error(request, .Transport { detail: "the connection$via was lost" })
+        8 => hop_error(request, .Transport { detail: "the connection$via ended early. The server responded with status $status" })
+        10 => too_large(request, status, seen)
+        _ => bad_reply(request, proxy)
+    }
+}

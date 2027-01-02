@@ -1,0 +1,268 @@
+/// What impit sends before any HTTP, seen by a listener on loopback. A service on the web that echoes
+/// fingerprints would only see the proxy in front of it. After `tests/client_hello.rs` in Crawlee for Rust.
+namespace crawlee_impit.tests
+
+priv struct ClientHello {
+    ciphers: Vec<u16>
+    extensions: Vec<u16>
+    /// The groups of `supported_groups` without GREASE.
+    groups: Vec<u16>
+    alpn: Vec<str>
+}
+
+priv const SUPPORTED_GROUPS: u16 = 10
+priv const ALPN: u16 = 16
+priv const RECORD_SIZE_LIMIT: u16 = 28
+priv const DELEGATED_CREDENTIALS: u16 = 34
+priv const ENCRYPTED_CLIENT_HELLO: u16 = 65037
+priv const X25519_MLKEM768: u16 = 0x11ec
+
+priv fn is_grease(value: u16) -> bool { value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff }
+
+priv fn has_grease(hello: ClientHello) -> bool {
+    for cipher in hello.ciphers { if is_grease(cipher) { return true } }
+    false
+}
+
+/// ALPS, which only Chrome sends, has an old and a new number.
+priv fn has_alps(hello: ClientHello) -> bool { hello.extensions.contains(17513) || hello.extensions.contains(17613) }
+
+priv fn parse_hello(record: [u8]) -> ClientHello {
+    assert record[0] == 0x16 && record[5] == 1
+    // The headers of the record and the handshake, the version and the random bytes.
+    let at: u64 = 5 + 4 + 2 + 32
+    at += 1 + record[at].to_u64()
+    let hello = ClientHello { ciphers: [], extensions: [], groups: [], alpn: [] }
+    let ciphers_end = at + 2 + std.bytes.load_u16_be(record, at).to_u64()
+    at += 2
+    while at < ciphers_end {
+        hello.ciphers.push(std.bytes.load_u16_be(record, at))
+        at += 2
+    }
+    at += 1 + record[at].to_u64()
+    let end = at + 2 + std.bytes.load_u16_be(record, at).to_u64()
+    at += 2
+    while at + 4 <= end {
+        let kind = std.bytes.load_u16_be(record, at)
+        let size = std.bytes.load_u16_be(record, at + 2).to_u64()
+        let inner = at + 6
+        while kind == SUPPORTED_GROUPS && inner < at + 4 + size {
+            let group = std.bytes.load_u16_be(record, inner)
+            if !is_grease(group) { hello.groups.push(group) }
+            inner += 2
+        }
+        while kind == ALPN && inner < at + 4 + size {
+            let length = record[inner].to_u64()
+            hello.alpn.push(std.text.from_utf8_lossy(record[inner + 1..inner + 1 + length]))
+            inner += 1 + length
+        }
+        hello.extensions.push(kind)
+        at += 4 + size
+    }
+    hello
+}
+
+/// Takes the first record of one connection and hangs up. The handshake can't end, which is fine here.
+priv fn take_hello(listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let received = std.bytes.Bytes.new()
+    while received.len() < 5 || received.len() < 5 + std.bytes.load_u16_be(received.view_of(), 3).to_u64() {
+        if std.sys.Net.recv(peer, mut received)? == 0 { break }
+    }
+    received.view_of().to_vec()
+}
+
+priv fn hello_of(options: crawlee.HttpCrawlerOptions) -> ClientHello
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/")])
+    scope {
+        let server = fork { take_hello(listener)? }
+        assert crawler_for(options).run(mut context).requests_failed == 1
+        parse_hello(server.join()?)
+    }
+}
+
+/// What a version sends, by the profiles in impit's source (`fingerprint/database`) at the pinned revision.
+/// Chrome 101 to 116 have the TLS profile of 100, and Firefox 144 has that of 135.
+priv struct Marks {
+    browser: crawlee_impit.Browser
+    /// A GREASE cipher. impit's profile of Chrome 124 has none, unlike those of its neighbours.
+    grease: bool = false
+    /// The number of ALPS, which only Chrome sends.
+    alps: Option<u16> = .None
+    ech: bool = true
+    groups: Vec<u16>
+}
+
+priv fn chrome_marks(browser: crawlee_impit.Browser, grease: bool, alps: u16, ech: bool, post_quantum: bool) -> Marks {
+    Marks { browser, grease, alps: .Some(alps), ech, groups: if post_quantum { [X25519_MLKEM768, 0x1d, 0x17, 0x18] } else { [0x1d, 0x17, 0x18] } }
+}
+
+priv fn firefox_marks(browser: crawlee_impit.Browser, post_quantum: bool) -> Marks {
+    // With P-521 and two groups of finite fields.
+    let groups: Vec<u16> = if post_quantum { [X25519_MLKEM768] } else { [] }
+    for group in [0x1du16, 0x17, 0x18, 0x19, 0x100, 0x101] { groups.push(group) }
+    Marks { browser, groups }
+}
+
+/// Every version that a session can get.
+priv fn expected_marks() -> Vec<Marks> {
+    [
+        chrome_marks(.Chrome100, true, 17513, false, false)
+        chrome_marks(.Chrome101, true, 17513, false, false)
+        chrome_marks(.Chrome104, true, 17513, false, false)
+        chrome_marks(.Chrome107, true, 17513, false, false)
+        chrome_marks(.Chrome110, true, 17513, false, false)
+        chrome_marks(.Chrome116, true, 17513, false, false)
+        chrome_marks(.Chrome124, false, 17513, true, true)
+        chrome_marks(.Chrome125, true, 17513, true, false)
+        chrome_marks(.Chrome131, true, 17513, true, true)
+        chrome_marks(.Chrome136, true, 17613, true, true)
+        chrome_marks(.Chrome142, true, 17613, true, true)
+        firefox_marks(.Firefox128, false)
+        firefox_marks(.Firefox133, true)
+        firefox_marks(.Firefox135, true)
+        firefox_marks(.Firefox144, true)
+    ]
+}
+
+@timeout(ms: 120000)
+test "each impit browser version of a session sends its own ClientHello" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for marks in expected_marks() {
+            let impit = crawlee_impit.start(crawlee_impit.Options { browser: .Some(marks.browser) })?
+            defer impit.stop()
+            let hello = hello_of(options_for(impit))?
+            let alps: Option<u16> = if hello.extensions.contains(17513) { .Some(17513) } else if hello.extensions.contains(17613) { .Some(17613) } else { .None }
+            let ech = hello.extensions.contains(ENCRYPTED_CLIENT_HELLO)
+            // One text each, so that a failure names the version.
+            let got = "${marks.browser} grease ${has_grease(hello)} alps $alps ech $ech groups ${hello.groups} both protocols ${hello.alpn == ["h2", "http/1.1"]}"
+            let want = "${marks.browser} grease ${marks.grease} alps ${marks.alps} ech ${marks.ech} groups ${marks.groups} both protocols true"
+            assert got == want
+            let is_firefox = marks.alps is .None
+            for mark in [DELEGATED_CREDENTIALS, RECORD_SIZE_LIMIT] { assert hello.extensions.contains(mark) == is_firefox }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "impit sends the ClientHello of the session's browser, and BLOOD's transport has none of its marks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        // Whatever version the session draws, these tell the two browsers apart.
+        let chrome = hello_of(options_for(impit, .Some(.Chrome)))?
+        assert has_alps(chrome) && !chrome.extensions.contains(DELEGATED_CREDENTIALS)
+        let firefox = hello_of(options_for(impit, .Some(.Firefox)))?
+        assert !has_alps(firefox) && firefox.extensions.contains(DELEGATED_CREDENTIALS)
+        let options = options_for(impit, .Some(.Chrome))
+        options.native_transport = .None
+        let plain = hello_of(options)?
+        assert !has_grease(plain) && !has_alps(plain) && plain.alpn != ["h2", "http/1.1"]
+        for mark in [RECORD_SIZE_LIMIT, DELEGATED_CREDENTIALS, ENCRYPTED_CLIENT_HELLO] { assert !plain.extensions.contains(mark) }
+    }
+}
+
+@timeout(ms: 60000)
+test "one impit browser version has its own marks, with and without the post-quantum key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for classic in [false, true] {
+            let groups: Vec<u16> = if classic { [0x1d, 0x17, 0x18] } else { [X25519_MLKEM768, 0x1d, 0x17, 0x18] }
+            let impit = crawlee_impit.start(crawlee_impit.Options { browser: .Some(.Chrome142), classic_key_exchange: classic })?
+            defer impit.stop()
+            let hello = hello_of(options_for(impit, .Some(.Firefox)))?
+            assert has_grease(hello) && hello.extensions.contains(ENCRYPTED_CLIENT_HELLO) && hello.groups == groups
+        }
+    }
+}
+
+priv fn test_identity() -> tls.ServerIdentity fails { tls.CertWriteError, tls.ServerConfigError } {
+    let valid = tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 7_000_000_000_000_000_000 } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Test CA", key: [7u8; 32], serial: [1u8; 16], validity: valid })?
+    let leaf = tls.cert_leaf_p256("shop.example", valid, ca.view_of(), [7u8; 32], [9u8; 32], [2u8; 16])?
+    tls.ServerIdentity.from_pem(tls.cert_pem(leaf.view_of()), tls.p256_pkcs8_pem([9u8; 32])?.view_of(), ["shop.example"])?
+}
+
+/// Answers one https request with a page, or returns "" if the client doesn't accept the certificate.
+priv fn serve_page(listener: std.os.Fd) -> str
+    needs { std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    provide { tls.Unaudited } {
+        let server = tls.Tls.open_server(tls.ServerConfig { identities: [test_identity()?], fallback: .Some(0), alpn: ["http/1.1"] })?
+        defer tls.Tls.close_server(move server)
+        let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
+        let request = read_page_request(peer, conn) ?? ""
+        let tx: Vec<u8> = []
+        if !request.is_empty() && (try tls.Tls.seal(conn, reply("<title>secure</title>"), mut tx)) is .Ok(_) {
+            let _ = tls.Tls.close_notify(move conn, mut tx)
+        } else {
+            tls.Tls.close(move conn)
+        }
+        let _ = try std.sys.Net.send(peer, tx)
+        request
+    }
+}
+
+priv fn read_page_request(peer: std.os.Fd, conn: tls.Conn) -> str needs { std.sys.Net, tls.Tls } fails { std.sys.IoError, tls.Error } {
+    let sealed: Vec<u8> = []
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut sealed, mut tx)?
+        std.sys.Net.send(peer, tx)?
+        if !(step is .NeedMore) { break }
+        receive_sealed(peer, mut sealed)?
+    }
+    let plain: Vec<u8> = []
+    while !std.text.from_utf8_lossy(plain).contains("\r\n\r\n") {
+        let tx: Vec<u8> = []
+        if tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)? is .NeedMore { receive_sealed(peer, mut sealed)? }
+    }
+    std.text.from_utf8_lossy(plain)
+}
+
+priv fn receive_sealed(peer: std.os.Fd, mut sealed: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError, tls.Error } {
+    let chunk = std.bytes.Bytes.new()
+    if std.sys.Net.recv(peer, mut chunk)? == 0 { fail tls.Error.Truncated { at: .Connected } }
+    sealed.push_bytes(chunk.view_of())
+}
+
+@timeout(ms: 30000)
+test "impit loads an https page, but not one with a bad certificate unless it's told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for ignore_tls_errors in [true, false] {
+            let impit = crawlee_impit.start(crawlee_impit.Options { ignore_tls_errors })?
+            defer impit.stop()
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/page")])
+            let options = options_for(impit, .Some(.Firefox))
+            options.max_request_retries = 2
+            scope {
+                let server = fork {
+                    let served: Option<str> = try serve_page(listener)
+                    served
+                }
+                let stats = crawler_for(options).run(mut context)
+                // Without a handshake the server fails.
+                let request = server.join_ok() ?? ""
+                if ignore_tls_errors {
+                    assert request.starts_with("GET /page HTTP/1.1") && rows_of(context) == ["200 secure 21"]
+                } else {
+                    // Another attempt would find the same certificate.
+                    assert request == "" && stats == crawlee.CrawlStats { requests_failed: 1 }
+                    assert rows_of(context)[0].contains("certificate")
+                }
+            }
+        }
+    }
+}

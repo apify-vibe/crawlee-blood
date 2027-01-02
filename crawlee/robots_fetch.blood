@@ -23,13 +23,13 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Op
     let request = identified_get("$origin/robots.txt", config.timeout_ms) catch {
         _ => fail RouteError.HandlerFailed { message: "Invalid User-Agent" }
     }
-    accept_compressed(mut request)
+    if config.native_transport is .None { accept_compressed(mut request) }
     // Its 407 page isn't the site's, and would count as a site without rules.
     let through: Option<Proxy> = match proxy {
         .Some(used) => .Some(Proxy { passes_407: false, ..used.clone() })
         .None => .None
     }
-    let response = send_with_redirects(move request, config.client, config.max_redirects, through) catch {
+    let response = send_with_redirects(move request, config.client, config.max_redirects, through, config.native_transport) catch {
         error => fail hop_failure(error, "$origin/robots.txt lookup failed: $error", proxy)
     }
     if response.status == 429 {
@@ -77,11 +77,14 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
 {
     let wire = request.clone()
     // Apply once. Further hops use the headers retained by next_hop.
-    if hops == 0 && config.use_fingerprint_headers && session is .Some(attempt) {
-        apply_fingerprint(mut wire, attempt.session.fingerprint())
+    // impit sends the headers of its browser version, `Accept-Encoding` too.
+    if config.native_transport is .None {
+        if hops == 0 && config.use_fingerprint_headers && session is .Some(attempt) {
+            apply_fingerprint(mut wire, attempt.session.fingerprint())
+        }
+        accept_compressed(mut wire)
     }
-    accept_compressed(mut wire)
-    let response = send_with_session(wire, config.client, proxy, mut session) catch {
+    let response = send_with_session(wire, config.client, proxy, mut session, config.native_transport) catch {
         error => fail hop_failure(error, "$error", proxy)
     }
     if next_hop(wire, response.status, response.headers, hops, config)? is .Some(target) {

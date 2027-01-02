@@ -1,0 +1,20 @@
+/// impit for crawlee: TLS and HTTP/2 that look like Chrome or Firefox.
+///
+/// This package links `libcrawlee_impit`, which is native code written in Rust. It runs with all rights of the
+/// process, and BLOOD checks nothing in it. `native/impit` has its source and the pinned revision of impit.
+/// Programs that use it need `Dep { name: "crawlee_impit", allow_ffi: true }` and the library.
+Package {
+    name: "crawlee_impit"
+    version: "0.0.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "crawlee", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["crawlee_impit_start", "crawlee_impit_stop"]
+        linux: Link { libs: ["crawlee_impit"], ld_flags: ["-L/usr/local/lib"] }
+    }
+}

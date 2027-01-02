@@ -56,12 +56,12 @@ priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, pr
     }
 }
 
-priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>)
+priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>, native: Option<NativeTransport> = .None)
     -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    if proxy is .None {
+    if proxy is .None && native is .None {
         if config.allow_private_ips {
             return provide { tls.Unaudited, http.ClientFetch(config) } {
                 http.execute_with_redirects(request, http.RedirectConfig { max_redirects })?
@@ -75,7 +75,7 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
     }
     let hops: u32 = 0
     loop {
-        let response = send_hop(request, config, proxy)?
+        let response = send_hop_by(native, .None, request, config, proxy)?
         let location = if http.is_redirect(response.status) { redirect_location(request, response.headers)? } else { "" }
         if location.is_empty() { return response }
         if hops >= max_redirects {

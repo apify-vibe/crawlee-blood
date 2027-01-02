@@ -1,0 +1,38 @@
+[package]
+name = "crawlee-impit-native"
+description = "Runs impit inside a BLOOD program and serves its requests over an authenticated loopback socket."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "crawlee_impit"
+crate-type = ["cdylib", "rlib"]
+
+# The same revision of impit and of its patched dependencies as crates/crawlee-impit in crawlee-rs at
+# e145ed1c4f1d0be8a415a62c9efcab8c885d3c5f. The Containerfile has the revision of impit,
+# de686e2df9f15c155df87856933e1defd40b455c, and applies what is in patches/ to it.
+[dependencies]
+impit = { path = "../impit/impit" }
+reqwest = { version = "0.13", default-features = false, features = ["cookies"] }
+libc = "0.2"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+url = "2"
+
+[patch.crates-io]
+h2 = { git = "https://github.com/apify/h2", rev = "7d1c54a5e3f9c5c6ae31ce534d75a6d7cd82e22f" }
+rustls = { git = "https://github.com/apify/rustls", rev = "800ae48131094ddcaf9469d0ba773130b65ece63" }
+tower-http = { git = "https://github.com/apify/tower-http", rev = "4d96dbd81f86559c38cf76b8ce671089544a26e3" }
+hyper-util = { git = "https://github.com/apify/hyper-util", rev = "401e6fb99bb6bd4956a0fafca39f4b7b37be8a0a" }
+reqwest = { git = "https://github.com/seanmonstar/reqwest", rev = "2230ed3945fb2908692b88dad1dcd06db9fb2ca6" }
+
+# Panics have to unwind, so that none crosses the C boundary.
+[profile.release]
+strip = true
+lto = "thin"
+panic = "unwind"

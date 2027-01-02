@@ -1,0 +1,158 @@
+/// Starts impit in this process for `HttpCrawlerOptions.native_transport`.
+///
+/// ```blood
+/// provide { crawlee_impit.Native } {
+///     let impit = crawlee_impit.start()?
+///     defer impit.stop()
+///     let options = crawlee.HttpCrawlerOptions { native_transport: .Some(impit.transport()) }
+/// }
+/// ```
+///
+/// The C functions copy what they need before they return, and they keep no pointer.
+namespace crawlee_impit
+
+/// Provide it in `main` or a test.
+pub extern service Native {
+    priv fn start(config: [u8], mut key: [u8], mut port: u16, mut handle: u64) -> i32 = "crawlee_impit_start"
+    priv fn stop(handle: u64) -> i32 = "crawlee_impit_stop"
+}
+
+/// What holds for every request, as in `ImpitTransport` of Crawlee for Rust.
+pub struct Options {
+    /// Look like this browser in every request, whatever the session says.
+    pub browser: Option<Browser> = .None
+    /// Accept every certificate. Anyone on the way can then read and change the pages.
+    pub ignore_tls_errors: bool = false
+    /// Try again without a browser if the connection fails with one.
+    pub vanilla_fallback: bool = false
+    /// Leave the post-quantum key X25519MLKEM768 out, which saves about 1.2 KB per connection.
+    pub classic_key_exchange: bool = false
+    /// How many combinations of a browser with a proxy, or with the addresses of a site, keep their connections.
+    pub max_clients: u64 = 256
+    /// Connect from this IP address.
+    pub local_address: Option<str> = .None
+    /// Headers for every request. Those of a request win.
+    pub headers: Vec<(str, str)> = []
+}
+
+/// The browsers that impit imitates. Sessions pick from Chrome 100 to 142 and Firefox 128 to 144.
+@derive(Copy, Eq, Show)
+pub enum Browser {
+    Chrome100
+    Chrome101
+    Chrome104
+    Chrome107
+    Chrome110
+    Chrome116
+    Chrome124
+    Chrome125
+    Chrome131
+    Chrome136
+    Chrome142
+    Chrome151
+    Chrome155
+    Chrome156
+    Chrome157
+    Firefox128
+    Firefox133
+    Firefox135
+    Firefox144
+    Firefox158
+    SafariIos18
+    OkHttp3
+    OkHttp4
+    OkHttp5
+}
+
+@derive(Copy, Eq, Show)
+pub enum StartError {
+    /// An option isn't valid, such as the local address.
+    InvalidOptions
+    /// The system gives no port on 127.0.0.1 or no thread.
+    CannotListen
+    /// The native code failed in another way. Nothing runs.
+    Failed
+}
+
+/// impit, running. It ends with `stop`, not with the program's scope.
+pub linear struct Impit {
+    priv handle: u64
+    priv transport: crawlee.NativeTransport
+}
+
+/// The names in `clients.rs`.
+priv fn native_name(browser: Browser) -> str {
+    match browser {
+        .Chrome100 => "chrome_100"
+        .Chrome101 => "chrome_101"
+        .Chrome104 => "chrome_104"
+        .Chrome107 => "chrome_107"
+        .Chrome110 => "chrome_110"
+        .Chrome116 => "chrome_116"
+        .Chrome124 => "chrome_124"
+        .Chrome125 => "chrome_125"
+        .Chrome131 => "chrome_131"
+        .Chrome136 => "chrome_136"
+        .Chrome142 => "chrome_142"
+        .Chrome151 => "chrome_151"
+        .Chrome155 => "chrome_155"
+        .Chrome156 => "chrome_156"
+        .Chrome157 => "chrome_157"
+        .Firefox128 => "firefox_128"
+        .Firefox133 => "firefox_133"
+        .Firefox135 => "firefox_135"
+        .Firefox144 => "firefox_144"
+        .Firefox158 => "firefox_158"
+        .SafariIos18 => "safari_ios_18"
+        .OkHttp3 => "okhttp_3"
+        .OkHttp4 => "okhttp_4"
+        .OkHttp5 => "okhttp_5"
+    }
+}
+
+/// `Config` in `clients.rs`.
+@derive(std.Json)
+priv struct NativeConfig {
+    browser: Option<str>
+    ignore_tls_errors: bool
+    vanilla_fallback: bool
+    classic_key_exchange: bool
+    max_clients: u64
+    local_address: Option<str>
+    headers: Vec<(str, str)>
+}
+
+/// Starts impit with threads and connections of its own. Several can run at the same time.
+pub fn start(options: Options = Options {}) -> Impit needs { Native } fails { StartError } {
+    let browser: Option<str> = match options.browser {
+        .Some(chosen) => .Some(native_name(chosen))
+        .None => .None
+    }
+    let config = std.json.encode(NativeConfig {
+        browser
+        ignore_tls_errors: options.ignore_tls_errors
+        vanilla_fallback: options.vanilla_fallback
+        classic_key_exchange: options.classic_key_exchange
+        max_clients: options.max_clients
+        local_address: options.local_address.clone()
+        headers: options.headers.clone()
+    })
+    let key = [0u8; 32]
+    let port: u16 = 0
+    let handle: u64 = 0
+    match Native.start(config, mut key, mut port, mut handle) {
+        0 => Impit { handle, transport: crawlee.NativeTransport.new(port, key) }
+        2 => fail StartError.InvalidOptions
+        3 => fail StartError.CannotListen
+        _ => fail StartError.Failed
+    }
+}
+
+/// For `HttpCrawlerOptions.native_transport`. After `stop` every request with it fails.
+pub fn Impit.transport(impit: Impit) -> crawlee.NativeTransport { impit.transport }
+
+/// Ends impit and its connections. Waits up to two seconds for requests that still run.
+pub fn Impit.stop(move impit: Impit) needs { Native } {
+    let Impit { handle, .. } = move impit
+    let _ = Native.stop(handle)
+}

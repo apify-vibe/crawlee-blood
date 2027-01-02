@@ -7,6 +7,8 @@
 #   scripts/test.sh reliability      soak crawls with injected faults, see reliability/README.md
 #   scripts/test.sh example http     crawl the loopback shop
 #   scripts/test.sh example browser  render a local JavaScript page
+#   scripts/test.sh impit [COMMAND]  build native/impit (needs network) and test crawlee_impit offline
+#   scripts/test.sh impit-lock       print a Cargo.lock for a changed native/impit/Cargo.toml
 #   scripts/test.sh test -k NAME     any single blood command instead
 #
 # CONTAINER_ENGINE=docker|podman picks the engine. Default: the first one that answers.
@@ -37,6 +39,11 @@ if [[ ${1:-} == example ]]; then
     set -- run --offline examples.browser.main
 fi
 
+if [[ ${1:-} == impit-lock ]]; then
+    lock=$("$engine" build -q --target lock -f native/impit/Containerfile native/impit)
+    exec "$engine" run --rm --network none "$lock"
+fi
+
 # Different worktrees can build different dependency pins under the same tag.
 # Keep using this build's immutable image ID for every step in the suite.
 image=$("$engine" build -q -t localhost/crawlee-blood-toolchain -f Containerfile .)
@@ -44,6 +51,15 @@ image=$("$engine" build -q -t localhost/crawlee-blood-toolchain -f Containerfile
 run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)
+if [[ ${1:-} == impit ]]; then
+    # Not quiet, because the Rust compiler and its tests report their errors here.
+    built=$(mktemp)
+    "$engine" build --iidfile "$built" --build-arg "TOOLCHAIN=$image" -t localhost/crawlee-impit-toolchain \
+        -f native/impit/Containerfile native/impit >&2
+    image=$(cat "$built")
+    rm "$built"
+    exec "${run[@]}" -e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash scripts/in-impit.sh "${@:2}"
+fi
 suite=(-e BLOOD_OFFLINE=1 -v "$PWD:/work:ro" "$image" bash scripts/in-container.sh)
 
 if [[ ${1:-test} == test || ${1:-} == actor || ${1:-} == reliability ]]; then

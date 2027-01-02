@@ -25,6 +25,10 @@ against a server that times out, resets connections and cuts pages off, and a
 See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where the defaults differ.
 `scripts/test.sh reliability` runs only these.
 
+`scripts/test.sh` doesn't include the optional [impit package](#look-like-a-browser-in-tls-and-http2-with-impit).
+Run `scripts/test.sh impit` for it, which ends with `OK: impit` if everything passed. Its first run
+downloads and compiles Rust packages, and the tests then run offline. Both have to pass before a push.
+
 To run either example on its own, use
 
 ```sh
@@ -309,6 +313,63 @@ to HTTPS on the same host, drops all three headers. Queued pages in
 compatibility mode can forward them. With robots enabled, the crawler
 sends `User-Agent: CrawleeBlood`. The profiles use fixed sample versions
 and leave the TLS handshake, HTTP transport, and Chromium unchanged.
+
+### Look like a browser in TLS and HTTP/2 with impit
+
+Sites can tell a crawler from a browser by its TLS handshake and its HTTP/2 settings. BLOOD's own
+transport has no option for either. [impit](https://github.com/apify/impit) has: it sends what
+Chrome or Firefox would, and it's the default HTTP client of Crawlee for JavaScript.
+
+> **This is native code outside BLOOD.** impit is written in Rust. It runs inside your program with
+> all of its rights, and BLOOD can't check it. It brings its own TLS and has more than 200 Rust
+> packages in it. Without this option crawlee uses no native code and needs no Rust to build.
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crawlee_impit.Native } {
+    let impit = crawlee_impit.start()?
+    defer impit.stop()
+    let options = crawlee.HttpCrawlerOptions {
+        native_transport: .Some(impit.transport())
+        session_pool: .Some(crawlee.SessionPoolOptions {})
+    }
+    // Make the crawler with these options and run it in here.
+}
+```
+
+Each session looks like one version of its browser for as long as it lives, also after a restart:
+Chrome 100 to 142 or Firefox 128 to 144. Edge and Safari sessions look like Chrome, as in Crawlee.
+impit also sends the headers of that version, so leave `use_fingerprint_headers` off. Headers of a
+request win over them. Without a session pool every page looks like Chrome 142.
+
+`crawlee_impit.Options` can set one browser for all requests, more headers, a local address, a
+second try without a browser, and `ignore_tls_errors`, which accepts every certificate.
+
+To build it, run `scripts/test.sh impit`. That compiles [`native/impit`](native/impit) in a container
+with the revision of impit that Crawlee for Rust uses,
+`de686e2df9f15c155df87856933e1defd40b455c`, and tests it offline. [`Cargo.lock`](native/impit/Cargo.lock)
+pins everything else. For your own program, install `libcrawlee_impit.so` from that build in
+`/usr/local/lib`, add the package `crawlee_impit` to your workspace, and depend on it with
+`allow_ffi: true`. This works on Linux only so far.
+
+- The library listens on two ports of 127.0.0.1 until `stop`. Both want a random key, which stays in
+  the process. The crawler sends its requests to one. The other makes the connections.
+- **The crawler still decides where a request goes.** It looks up the host, refuses plain HTTP and
+  private addresses unless `client` allows them, and hands impit the addresses. impit can't connect to
+  any other. If a later lookup gives other addresses, impit opens a new connection, even while an old
+  one is still open. The exception is a proxy with `https://`: impit looks up its name again, because
+  it needs the name for the certificate.
+- Redirects, cookies, sessions, proxies, retries and robots.txt work as before. robots.txt is read
+  through impit too, but without a browser's fingerprint.
+- Pages are unpacked by BLOOD, with the same limits and the same `crawlee_compat` rules as without impit. The
+  build turns unpacking in impit off with a [small patch](native/impit/patches/impit-raw-bodies.patch).
+- **https pages of sessions with different browsers can wait for each other.** impit keeps its HTTP/2
+  settings in one place for the whole process. So while a Chrome session waits for the headers of an
+  https page, a Firefox session waits too. Requests of browsers with the same settings run together. The
+  wait counts as time of the request, so `timeout_ms` ends it with the usual timeout error and a retry.
+  Plain HTTP never waits. Set one `browser` if speed matters more to you.
+- The fingerprints are impit's, and they aren't perfect. Its Chrome 124 sends no GREASE values, unlike
+  its other Chrome versions for sessions.
+- `fetch`, `download` and sitemaps don't use impit. HTTP/3 is off.
 
 ### Extract text and structured data
 

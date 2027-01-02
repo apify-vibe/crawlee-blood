@@ -1,0 +1,5 @@
+*
+!Cargo.toml
+!Cargo.lock
+!patches/*.patch
+!src/*.rs

@@ -1,0 +1,645 @@
+/// impit against servers on loopback. Every name has "impit" in it, which scripts/test.sh impit selects.
+namespace crawlee_impit.tests
+
+priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+/// gzip of a page with the title "zipped" and 5,000 spaces, 5,021 bytes in all.
+priv fn zipped() -> Vec<u8> { [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 199, 33, 17, 0, 32, 16, 0, 176, 42, 52, 160, 0, 71, 26, 16, 220, 33, 94, 188, 34, 61, 130, 12, 184, 205, 173, 229, 202, 61, 251, 89, 17, 115, 180, 250, 86, 0, 0, 0, 0, 128, 239, 46, 160, 43, 153, 104, 157, 19, 0, 0] }
+
+priv fn reply(body: str, headers: str = "", status: str = "200 OK") -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n$body")
+}
+
+priv fn packed(status: str, headers: str = "") -> Vec<u8> {
+    let bytes = std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: ${zipped().len()}\r\nConnection: close\r\n$headers\r\n")
+    bytes.push_bytes(zipped())
+    bytes
+}
+
+priv fn broken_gzip(status: str, headers: str = "") -> Vec<u8> {
+    reply("broken gzip", "Content-Encoding: gzip\r\n$headers", status)
+}
+
+priv fn without_body(status: str) -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: 71\r\nConnection: close\r\n\r\n")
+}
+
+priv fn answer_for(path: str) -> Vec<u8> {
+    match path {
+        "/login" => reply("", "Set-Cookie: user=ann; Path=/\r\nSet-Cookie: step=1; Path=/\r\nLocation: /home\r\n", "302 Found")
+        "/home" => reply("<title>home</title>")
+        "/blocked" => reply("", "", "403 Forbidden")
+        "/zipped" => packed("200 OK")
+        // A gzip file in two parts.
+        "/twice" => {
+            let bytes = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: ${2 * zipped().len()}\r\nConnection: close\r\n\r\n")
+            bytes.push_bytes(zipped())
+            bytes.push_bytes(zipped())
+            bytes
+        }
+        "/broken" => broken_gzip("200 OK")
+        "/broken-404" => broken_gzip("404 Not Found")
+        "/broken-403" => broken_gzip("403 Forbidden")
+        "/broken-500" => broken_gzip("500 Internal Server Error")
+        "/broken-429" => broken_gzip("429 Too Many Requests", "Retry-After: 30\r\n")
+        "/broken-moved" => broken_gzip("302 Found", "Location: /home\r\n")
+        "/listed" => {
+            let bytes = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: identity, gzip\r\nContent-Length: ${zipped().len()}\r\nConnection: close\r\n\r\n")
+            bytes.push_bytes(zipped())
+            bytes
+        }
+        "/long" => reply(std.text.repeat("x", 3000))
+        "/401" | "/403" | "/404" | "/407" | "/429" | "/500" | "/502" | "/504" => reply(std.text.repeat("x", 3000), "", "${path[1..]} Status")
+        "/zipped-403" => packed("403 Forbidden")
+        "/zipped-404" => packed("404 Not Found")
+        "/zipped-429" => packed("429 Too Many Requests")
+        "/zipped-502" => packed("502 Bad Gateway")
+        "/zipped-moved" => packed("302 Found", "Location: /home\r\n")
+        "/hangup" => []
+        // Only what a page would have.
+        "/head" => without_body("200 OK")
+        "/not-modified" => without_body("304 Not Modified")
+        "/no-content" => std.bytes.of_str("HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
+        "/cut-502" => std.bytes.of_str("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: 500\r\n\r\nshort")
+        "/garbage" => std.bytes.of_str("garbage\r\n\r\n")
+        "/cut" => std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 500\r\n\r\nshort")
+        _ => reply("<title>$path</title>")
+    }
+}
+
+/// Reads one request with its body.
+priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let received = std.bytes.Bytes.new()
+    while std.sys.Net.recv(peer, mut received)? > 0 {
+        let text = received.to_str() ?? ""
+        let end = text.find("\r\n\r\n") ?? continue
+        let length: u64 = 0
+        for line in text[0..end].clone().split("\r\n") {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") { length = std.num.parse_u64(line[15..].trim()) ?? 0 }
+        }
+        if text.len() >= end + 4 + length { break }
+    }
+    received.to_str() ?? ""
+}
+
+/// Answers one connection at a time until "/stop" and returns the requests before it. `/silent` gets no answer.
+priv fn serve_site(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_request(peer) ?? ""
+        let words = request.split(" ")
+        if words.len() < 2 { continue }
+        if words[1] == "/stop" { break }
+        requests.push(request.clone())
+        let target = words[1].split("/")
+        // As a proxy this listener refuses everything for one host.
+        let path = if header_of(request, "host") == "locked.example" { "/407" } else { "/${target[target.len() - 1]}" }
+        if path == "/silent" {
+            // Until the client gives up.
+            let _ = read_request(peer) ?? ""
+            continue
+        }
+        let _ = try std.sys.Net.send(peer, answer_for(path))
+    }
+    requests
+}
+
+priv fn stop_site(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(peer, "GET /stop HTTP/1.1\r\n\r\n")?
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+}
+
+priv fn save_title(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let titles = context.page.document.select("title") ?? []
+    let title = if titles.is_empty() { "" } else { context.page.document.text(titles[0]) }
+    context.push_data(std.json.Value.Str("${context.page.status} $title ${context.page.body.len()}"))
+    .Ok(())
+}
+
+priv fn save_headers(_request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    let page = context.page
+    let coding = page.headers.get("Content-Encoding") ?? "-"
+    let length = page.headers.get("Content-Length") ?? "-"
+    context.push_data(std.json.Value.Str("${page.status} $coding $length ${page.body.len()}"))
+    .Ok(())
+}
+
+priv fn save_error(_request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    context.push_data(std.json.Value.Str("$error"))
+}
+
+priv fn rows_of(context: crawlee.Context) -> Vec<str> { [item.as_str() ?? "" for item in context.dataset.get_data()] }
+
+priv fn crawler_for(options: crawlee.HttpCrawlerOptions, want_headers: bool = false) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    if want_headers { router.add_default_handler(save_headers) } else { router.add_default_handler(save_title) }
+    let crawler = crawlee.HttpCrawler.new(move router, options)
+    crawler.on_failed(save_error)
+    crawler
+}
+
+priv fn options_for(impit: crawlee_impit.Impit, browser: Option<crawlee.FingerprintBrowser> = .None) -> crawlee.HttpCrawlerOptions {
+    let fingerprint: Option<crawlee.SessionFingerprint> = match browser {
+        .Some(_) => .Some(crawlee.SessionFingerprint { browser })
+        .None => .None
+    }
+    crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 3000, max_request_retries: 0, native_transport: .Some(impit.transport())
+        session_pool: .Some(crawlee.SessionPoolOptions { max_pool_size: 1, fingerprint })
+    }
+}
+
+priv struct Visit {
+    stats: crawlee.CrawlStats
+    requests: Vec<str>
+    rows: Vec<str>
+}
+
+/// Crawls these paths of a site on loopback. Through a proxy the site has a name that only the proxy knows,
+/// and the listener is the proxy.
+priv fn visit(options: crawlee.HttpCrawlerOptions, paths: [str], concurrency: u64 = 1, has_proxy: bool = false, method: str = "GET", want_headers: bool = false) -> Visit
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let context = crawlee.Context.new()
+    let site = if has_proxy { "http://shop.example" } else { "http://127.0.0.1:$port" }
+    for path in paths {
+        let request = crawlee.Request.new("$site$path")
+        request.method = method.clone()
+        let _ = context.add_requests([request])
+    }
+    let chosen = options.clone()
+    if has_proxy { chosen.proxies = .Some(one_proxy("http://user:secret@127.0.0.1:$port")) }
+    let crawler = crawler_for(chosen, want_headers)
+    scope {
+        let server = fork { serve_site(listener)? }
+        let stats = crawler.run_concurrent(mut context, concurrency)
+        let stopped = try stop_site(port)
+        let requests = server.join()?
+        let _ = stopped?
+        Visit { stats, requests, rows: rows_of(context) }
+    }
+}
+
+priv fn one_proxy(url: str) -> crawlee.ProxyConfiguration {
+    let assert .Ok(proxies) = try crawlee.ProxyConfiguration.new([url.clone()])
+    proxies.allow_private_ips = true
+    proxies
+}
+
+priv fn header_of(request: str, name: str) -> str {
+    for line in request.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].clone()) == name { return line[colon + 1..].trim() }
+    }
+    ""
+}
+
+@timeout(ms: 30000)
+test "impit starts through the C functions, loads a page and stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let first = crawlee_impit.start()?
+        defer first.stop()
+        let second = crawlee_impit.start()?
+        let gone = second.transport()
+        second.stop()
+        let loaded = visit(options_for(first), ["/a"])?
+        assert loaded.stats == crawlee.CrawlStats { requests_finished: 1 }
+        assert loaded.rows == ["200 /a 17"] && loaded.requests.len() == 1
+        let options = options_for(first)
+        options.native_transport = .Some(gone)
+        let failed = visit(options, ["/a"])?
+        assert failed.requests.is_empty() && failed.stats.requests_failed == 1
+        assert failed.rows[0].contains("isn't running")
+    }
+}
+
+@timeout(ms: 30000)
+test "nothing goes through impit unless the options say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        assert crawlee.HttpCrawlerOptions {}.native_transport is .None
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit, .Some(.Chrome))
+        assert header_of(visit(options, ["/a"])?.requests[0], "user-agent").contains("Chrome/")
+        options.native_transport = .None
+        assert header_of(visit(options, ["/a"])?.requests[0], "user-agent") == "blood"
+    }
+}
+
+@timeout(ms: 30000)
+test "without sessions every page of a batch goes through impit, with the same browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit)
+        options.session_pool = .None
+        for concurrency in [1u64, 4] {
+            // Two full batches and a shorter one, so that the crawler's workers are used again.
+            let batch = visit(options, ["/$i" for i in 0..10], concurrency)?
+            assert batch.stats.requests_finished == 10 && batch.requests.len() == 10
+            for request in batch.requests { assert header_of(request, "user-agent").contains("Chrome/142.") }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "impit options that aren't valid are refused" {
+    provide { crawlee_impit.Native } {
+        for options in [crawlee_impit.Options { local_address: .Some("here") }] {
+            match try crawlee_impit.start(options) {
+                .Ok(impit) => { impit.stop(); assert false }
+                .Err(error) => { assert error == crawlee_impit.StartError.InvalidOptions }
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a session looks like one impit browser version on every page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        for (browser, name) in [(crawlee.FingerprintBrowser.Chrome, "Chrome/"), (.Edge, "Chrome/"), (.Safari, "Chrome/"), (.Firefox, "Firefox/")] {
+            let options = options_for(impit, .Some(browser))
+            // This adds nothing to what impit sends.
+            options.use_fingerprint_headers = true
+            let seen = visit(options, ["/a", "/b", "/c"], 2)?
+            assert seen.stats.requests_finished == 3
+            let agent = header_of(seen.requests[0], "user-agent")
+            assert agent.contains(name)
+            for request in seen.requests {
+                assert header_of(request, "user-agent") == agent
+                assert header_of(request, "accept-encoding").contains("br")
+            }
+        }
+        // Without sessions every page looks like Chrome.
+        let options = options_for(impit)
+        options.session_pool = .None
+        assert header_of(visit(options, ["/a"])?.requests[0], "user-agent").contains("Chrome/142")
+    }
+}
+
+@timeout(ms: 30000)
+test "one impit browser for all requests wins over the sessions, and a request's own headers over impit's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start(crawlee_impit.Options { browser: .Some(.Firefox135), headers: [("X-All", "1"), ("X-Own", "all")] })?
+        defer impit.stop()
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let request = crawlee.Request.new("http://127.0.0.1:$port/form")
+        request.method = "POST"
+        request.payload = .Some("a=1&b=ž")
+        request.headers.insert("X-Own", "mine")
+        request.headers.insert("Accept-Language", "cs")
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([request])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler_for(options_for(impit, .Some(.Chrome))).run(mut context)
+            let stopped = try stop_site(port)
+            let requests = server.join()?
+            let _ = stopped?
+            assert stats.requests_finished == 1 && requests.len() == 1
+            assert requests[0].starts_with("POST /form HTTP/1.1\r\n") && requests[0].ends_with("\r\n\r\na=1&b=ž")
+            assert header_of(requests[0], "user-agent").contains("Firefox/135")
+            assert header_of(requests[0], "x-all") == "1" && header_of(requests[0], "x-own") == "mine"
+            assert header_of(requests[0], "accept-language") == "cs"
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "with impit the crawler still follows redirects, keeps cookies and retires blocked sessions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let seen = visit(options_for(impit, .Some(.Firefox)), ["/login", "/a", "/blocked", "/b"])?
+        let hits = ["${request.split(" ")[1]} ${header_of(request, "cookie")}" for request in seen.requests]
+        assert hits == ["/login ", "/home user=ann; step=1", "/a user=ann; step=1", "/blocked user=ann; step=1", "/b "]
+        assert seen.stats == crawlee.CrawlStats { requests_finished: 3, requests_failed: 1 }
+        assert seen.rows[0] == "200 home 19" && seen.rows[2].contains("403")
+    }
+}
+
+@timeout(ms: 30000)
+test "with impit robots.txt is read through impit too, and a forbidden page isn't asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit, .Some(.Chrome))
+        options.respect_robots_txt = true
+        let seen = visit(options, ["/a"])?
+        assert [request.split(" ")[1].clone() for request in seen.requests] == ["/robots.txt", "/a"]
+        for request in seen.requests { assert header_of(request, "user-agent") == "CrawleeBlood" }
+    }
+}
+
+@timeout(ms: 60000)
+test "pages from impit are unpacked, and its errors mean the same as those of BLOOD's transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit, .Some(.Chrome))
+        let unpacked = visit(options, ["/zipped", "/listed"])?
+        assert unpacked.rows == ["200 zipped 5021", "200 zipped 5021"]
+        // The limit holds for the bytes after unpacking, and another attempt can't help.
+        options.max_decoded_bytes = 2000
+        options.max_request_retries = 2
+        let large = visit(options, ["/zipped"])?
+        assert large.requests.len() == 1 && large.stats == crawlee.CrawlStats { requests_failed: 1 }
+        assert large.rows[0].contains("2000")
+        // A page that came as it is has the limit of the transport, as without impit.
+        assert visit(options, ["/long"])?.rows == ["200  3000"]
+        // These can work the next time.
+        options.max_request_retries = 1
+        options.timeout_ms = 700
+        for path in ["/garbage", "/cut", "/silent"] {
+            let broken = visit(options, [path.clone()])?
+            assert broken.requests.len() == 2 && broken.stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+        }
+        assert visit(options, ["/silent"])?.rows[0].contains("timed out")
+    }
+}
+
+@timeout(ms: 30000)
+test "impit keeps to the address rules of the crawler" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for (url, client, reason) in [
+            ("http://127.0.0.1:$port/", http.ClientFetchConfig { allow_private_ips: true }, "http is not allowed"),
+            ("http://127.0.0.1:$port/", http.ClientFetchConfig { allow_http: true }, "private address"),
+            // Only the lookup shows that this one is private.
+            ("http://shop.example:$port/", http.ClientFetchConfig { allow_http: true }, "private address"),
+        ] {
+            let options = options_for(impit, .Some(.Chrome))
+            options.client = client
+            options.max_request_retries = 2
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new(url)])
+            let stats = provide { PointsTo("127.0.0.1") } { crawler_for(options).run(mut context) }
+            assert stats == crawlee.CrawlStats { requests_failed: 1 } && rows_of(context)[0].contains(reason)
+        }
+        // impit goes where the crawler's lookup says and doesn't look up the name itself: nobody knows this one.
+        let context = crawlee.Context.new()
+        let _ = context.add_requests([crawlee.Request.new("http://shop.example:$port/named")])
+        let options = options_for(impit, .Some(.Chrome))
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = provide { PointsTo("127.0.0.1") } { crawler_for(options).run(mut context) }
+            let stopped = try stop_site(port)
+            let requests = server.join()?
+            let _ = stopped?
+            assert stats.requests_finished == 1 && header_of(requests[0], "host") == "shop.example:$port"
+        }
+    }
+}
+
+priv layer PointsTo(address: str): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> { [address.clone()] }
+}
+
+priv layer PointsToAll(addresses: Vec<str>): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> { addresses.clone() }
+}
+
+/// The public address is the one from `host_lookup_tests`. Nothing answers there, because this runs without network.
+@timeout(ms: 30000)
+test "with impit a private address next to a public one is left out, as with BLOOD's transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        for is_native in [true, false] {
+            for (addresses, reason) in [
+                (["100.64.0.1", "100.63.57.80"], "can't connect")
+                (["100.64.0.1", "127.0.0.1"], "private address")
+            ] {
+                let options = options_for(impit, .Some(.Chrome))
+                if !is_native { options.native_transport = .None }
+                options.client = http.ClientFetchConfig { allow_http: true }
+                options.timeout_ms = 1000
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([crawlee.Request.new("http://shop.example/")])
+                let stats = provide { PointsToAll(addresses.to_vec()) } { crawler_for(options).run(mut context) }
+                assert stats == crawlee.CrawlStats { requests_failed: 1 } && rows_of(context)[0].contains(reason)
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "impit goes through the proxy of the session, and never around it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = options_for(impit, .Some(.Chrome))
+        let proxies = crawlee.ProxyConfiguration.new(["http://user:secret@127.0.0.1:$port"])?
+        proxies.allow_private_ips = true
+        options.proxies = .Some(proxies)
+        let context = crawlee.Context.new()
+        // Nothing answers at these addresses, only the proxy does. It refuses the tunnel.
+        let _ = context.add_requests([crawlee.Request.new("http://shop.example/page"), crawlee.Request.new("https://shop.example/blocked")])
+        scope {
+            let server = fork { serve_site(listener)? }
+            let stats = crawler_for(options).run(mut context)
+            let stopped = try stop_site(port)
+            let requests = server.join()?
+            let _ = stopped?
+            assert stats == crawlee.CrawlStats { requests_finished: 1, requests_failed: 1 }
+            assert requests.len() == 2
+            assert requests[0].starts_with("GET http://shop.example/page HTTP/1.1") && requests[1].starts_with("CONNECT shop.example:443 ")
+            for request in requests { assert header_of(request, "proxy-authorization") == "Basic dXNlcjpzZWNyZXQ=" }
+            for row in rows_of(context) { assert !row.contains("secret") }
+        }
+        // A proxy that can't be reached is the fault of the session.
+        let gone = crawlee.ProxyConfiguration.new(["http://user:secret@127.0.0.1:1", "http://127.0.0.1:2"])?
+        gone.allow_private_ips = true
+        options.proxies = .Some(gone)
+        options.max_request_retries = 1
+        let failed = visit(options, ["/a"])?
+        assert failed.requests.is_empty() && failed.stats == crawlee.CrawlStats { requests_failed: 1, retries: 1 }
+        assert failed.rows[0].starts_with("RouteError.Session") && !failed.rows[0].contains("secret")
+    }
+}
+
+/// The kind of an error, or the row of a page.
+priv fn outcomes(seen: Visit) -> Vec<str> { [outcome(row) for row in seen.rows] }
+
+priv fn outcome(row: str) -> str {
+    for kind in ["RouteError.Session", "RouteError.Permanent", "RouteError.HandlerFailed", "RouteError.RateLimited"] {
+        if row.starts_with(kind) { return kind.clone() }
+    }
+    row.clone()
+}
+
+@timeout(ms: 120000)
+test "each answer ends the same with impit as without it, directly and through a proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        for (path, direct, through_proxy) in [
+            ("/long", "200  3000", "200  3000")
+            ("/zipped", "RouteError.Permanent", "RouteError.Permanent")
+            ("/404", "404  3000", "404  3000")
+            ("/zipped-404", "RouteError.Permanent", "RouteError.Permanent")
+            ("/401", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/403", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/zipped-403", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/500", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/407", "407  3000", "RouteError.Session")
+            ("/502", "RouteError.HandlerFailed", "RouteError.Session")
+            ("/504", "RouteError.HandlerFailed", "RouteError.Session")
+            ("/zipped-502", "RouteError.HandlerFailed", "RouteError.Session")
+            // The proxy has refused by then, whatever becomes of the body.
+            ("/cut-502", "RouteError.HandlerFailed", "RouteError.Session")
+            // The body breaks after the headers, so the proxy did its part.
+            ("/cut", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/garbage", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/hangup", "RouteError.HandlerFailed", "RouteError.Session")
+            // The body of a redirect doesn't matter.
+            ("/zipped-moved", "200 home 19", "200 home 19")
+            ("/broken-moved", "200 home 19", "200 home 19")
+            ("/broken", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/broken-404", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/broken-403", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+            ("/broken-500", "RouteError.HandlerFailed", "RouteError.HandlerFailed")
+        ] {
+            for has_proxy in [false, true] {
+                let options = options_for(impit, .Some(.Chrome))
+                options.max_decoded_bytes = 2000
+                let expected = if has_proxy { through_proxy } else { direct }
+                let native = visit(options, [path.clone()], 1, has_proxy)?
+                assert outcomes(native) == [expected.clone()]
+                options.native_transport = .None
+                assert outcomes(visit(options, [path.clone()], 1, has_proxy)?) == [expected.clone()]
+            }
+        }
+    }
+}
+
+/// Crawls a page whose proxy refuses the lookup of robots.txt. Returns what the proxy was asked for and the outcome.
+priv fn without_rules(options: crawlee.HttpCrawlerOptions) -> (Vec<str>, str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let chosen = options.clone()
+    chosen.respect_robots_txt = true
+    chosen.proxies = .Some(one_proxy("http://user:secret@127.0.0.1:$port"))
+    let crawler = crawler_for(chosen)
+    let context = crawlee.Context.new()
+    let _ = context.add_requests([crawlee.Request.new("http://locked.example/page")])
+    scope {
+        let server = fork { serve_site(listener)? }
+        let _ = crawler.run(mut context)
+        let stopped = try stop_site(port)
+        let requests = server.join()?
+        let _ = stopped?
+        ([request.split(" ")[1].clone() for request in requests], outcome(rows_of(context)[0]))
+    }
+}
+
+priv fn check_compat_407(options: crawlee.HttpCrawlerOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    assert outcomes(visit(options, ["/407", "/502"], 1, true)?) == ["407  3000", "RouteError.Session"]
+    let (asked, result) = without_rules(options)?
+    assert asked == ["http://locked.example/robots.txt"] && result == "RouteError.Session"
+}
+
+@timeout(ms: 60000)
+test "with crawlee_compat impit hands on the 407 page of a proxy, but no other refusal and never for robots.txt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit, .Some(.Chrome))
+        options.crawlee_compat = true
+        check_compat_407(options)?
+        options.native_transport = .None
+        check_compat_407(options)?
+    }
+}
+
+@timeout(ms: 30000)
+test "a 429 of any size pauses the host with impit too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        for path in ["/429", "/zipped-429", "/broken-429"] {
+            for has_proxy in [false, true] {
+                let options = options_for(impit, .Some(.Chrome))
+                options.max_decoded_bytes = 2000
+                // No pause fits in, so the request stays in the queue.
+                options.max_rate_limit_ms = 0
+                let limited = visit(options, [path.clone()], 1, has_proxy)?
+                assert limited.stats == crawlee.CrawlStats { requests_postponed: 1 } && limited.rows.is_empty()
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "answers without a body keep their headers with impit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        for is_native in [true, false] {
+            let options = options_for(impit, .Some(.Firefox))
+            if !is_native { options.native_transport = .None }
+            assert visit(options, ["/head"], 1, false, "HEAD", true)?.rows == ["200 gzip 71 0"]
+            assert visit(options, ["/no-content", "/not-modified"], 1, false, "GET", true)?.rows == ["204 gzip - 0", "304 gzip 71 0"]
+        }
+        // Once a page is unpacked, these headers would be wrong.
+        assert visit(options_for(impit, .Some(.Firefox)), ["/zipped"], 1, false, "GET", true)?.rows == ["200 - - 5021"]
+    }
+}
+
+@timeout(ms: 60000)
+test "with impit a gzip file in two parts is read whole, and only its first part with crawlee_compat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        for (crawlee_compat, row) in [(false, "200 - - 10042"), (true, "200 - - 5021")] {
+            for has_proxy in [false, true] {
+                let options = options_for(impit, .Some(.Chrome))
+                options.crawlee_compat = crawlee_compat
+                assert visit(options, ["/twice"], 1, has_proxy, "GET", true)?.rows == [row.clone()]
+                options.native_transport = .None
+                assert visit(options, ["/twice"], 1, has_proxy, "GET", true)?.rows == [row.clone()]
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "impit asks for compressed pages also without a browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit, .Some(.Chrome))
+        options.respect_robots_txt = true
+        let seen = visit(options, ["/a"])?
+        assert seen.requests.len() == 2 && seen.requests[0].starts_with("GET /robots.txt ")
+        assert header_of(seen.requests[0], "accept-encoding") == "gzip, deflate, br, zstd"
+    }
+}

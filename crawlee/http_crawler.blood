@@ -75,6 +75,10 @@ pub struct HttpCrawlerOptions {
     /// Send everything through these proxies. Each attempt uses one for the page and its redirects.
     /// Sessions keep theirs, otherwise the proxies take turns. See `lookup_proxy` for robots.txt.
     pub proxies: Option<ProxyConfiguration> = .None
+    /// Send pages, extra requests and robots.txt lookups with native code outside BLOOD instead, such as
+    /// impit from the package `crawlee_impit`. A session then looks like one browser version, in TLS,
+    /// HTTP/2 and its headers, and `use_fingerprint_headers` adds nothing.
+    pub native_transport: Option<NativeTransport> = .None
 }
 
 /// What fetching a page needs from `HttpCrawlerOptions`. Workers can't share those, because the
@@ -91,6 +95,7 @@ priv struct HopOptions {
     has_proxies: bool
     max_decoded_bytes: u64
     client: http.ClientFetchConfig
+    native_transport: Option<NativeTransport> = .None
 }
 
 priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOptions {
@@ -104,7 +109,8 @@ priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOpti
         respect_crawl_delay: options.throttling.respect_crawl_delay,
         has_proxies: options.proxies is .Some(_),
         max_decoded_bytes: options.max_decoded_bytes,
-        client: options.client
+        client: options.client,
+        native_transport: options.native_transport
     }
 }
 

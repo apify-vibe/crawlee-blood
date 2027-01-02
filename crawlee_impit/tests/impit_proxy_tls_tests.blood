@@ -1,0 +1,131 @@
+/// A proxy with TLS of its own, and the page's TLS inside its tunnel. scripts/in-impit.sh makes an authority
+/// that impit trusts, with a certificate for the proxy and one for the page.
+namespace crawlee_impit.tests
+
+priv const CERTIFICATES: str = "/tmp/impit-certs"
+
+priv fn trusted_identity(name: str) -> tls.ServerIdentity
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, tls.ServerConfigError }
+{
+    let certificate = std.sys.Fs.read_text("$CERTIFICATES/$name.pem")?
+    let key = std.sys.Fs.read_text("$CERTIFICATES/$name.key")?
+    tls.ServerIdentity.from_pem(std.bytes.of_str(certificate).view_of(), std.bytes.of_str(key).view_of(), ["$name.example"])?
+}
+
+priv fn read_sealed(mut socket: http.Socket, mut sealed: Vec<u8>, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error }
+{
+    let chunk = std.bytes.Bytes.new()
+    if socket.read(mut chunk, 4096, deadline)? == 0 { fail tls.Error.Truncated { at: .Connected } }
+    sealed.push_bytes(chunk.view_of())
+}
+
+/// One that impit trusts, or the one from `test_identity`, which it doesn't.
+priv fn identity_for(name: str, is_trusted: bool) -> tls.ServerIdentity
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, tls.ServerConfigError, tls.CertWriteError }
+{
+    if is_trusted { trusted_identity(name)? } else { test_identity()? }
+}
+
+/// The page's server at the end of the tunnel. Returns its request, or fails if impit refuses the certificate.
+priv fn serve_in_tunnel(mut socket: http.Socket, is_trusted: bool, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { std.sys.IoError, std.Malformed, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [identity_for("shop", is_trusted)?], fallback: .Some(0), alpn: ["http/1.1"] })?
+    defer tls.Tls.close_server(move server)
+    let conn = tls.Tls.accept(server, tls.array32(std.sys.Random.bytes(32)?))?
+    defer tls.Tls.close(move conn)
+    let sealed: Vec<u8> = []
+    while true {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut sealed, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if !(step is .NeedMore) { break }
+        read_sealed(mut socket, mut sealed, deadline)?
+    }
+    let plain: Vec<u8> = []
+    while !std.text.from_utf8_lossy(plain).contains("\r\n\r\n") {
+        let tx: Vec<u8> = []
+        let step = tls.Tls.open_record(conn, mut sealed, mut plain, mut tx)?
+        if !tx.is_empty() { socket.write_all(tx, deadline)? }
+        if step is .PeerClosed { return "" }
+        if step is .NeedMore { read_sealed(mut socket, mut sealed, deadline)? }
+    }
+    let sent: Vec<u8> = []
+    tls.Tls.seal(conn, reply("<title>tunnel</title>"), mut sent)?
+    socket.write_all(sent, deadline)?
+    std.text.from_utf8_lossy(plain)
+}
+
+/// Takes one connection. Returns the request to the proxy and, after CONNECT, the one to the page.
+priv fn serve_tls_proxy(listener: std.os.Fd, is_proxy_trusted: bool, is_page_trusted: bool) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { std.sys.IoError, std.Malformed, tls.Error, tls.ServerConfigError, tls.CertWriteError, std.os.Errno }
+{
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [identity_for("proxy", is_proxy_trusted)?], fallback: .Some(0), alpn: [] })?
+    defer tls.Tls.close_server(move server)
+    let seed = tls.array32(std.sys.Random.bytes(32)?)
+    let fd = std.sys.Net.accept(listener)?
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        error => { std.sys.Net.close_quiet(move fd); fail error }
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let handshake = tls.io.Handshake.server_manual(server, move fd, seed)?
+    let socket = http.Socket.handshake(move handshake, deadline)?
+    defer socket.close_before(0)
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+        if socket.read(mut rx, 4096, deadline)? == 0 { return [] }
+    }
+    let request = rx.to_str() ?? ""
+    if request.starts_with("CONNECT ") {
+        socket.write_all("HTTP/1.1 200 Connection established\r\n\r\n", deadline)?
+        return [request, serve_in_tunnel(mut socket, is_page_trusted, deadline) ?? ""]
+    }
+    socket.write_all(reply("<title>forwarded</title>"), deadline)?
+    [request]
+}
+
+@timeout(ms: 60000)
+test "impit tells a bad certificate of an https proxy from one of the page behind it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        for (url, is_proxy_trusted, is_page_trusted, result, count) in [
+            ("https://shop.example/page", true, true, "200 tunnel 21", 2u64)
+            // Another proxy would show the same certificate, so the session keeps this one.
+            ("https://shop.example/page", true, false, "RouteError.Permanent", 2)
+            ("https://shop.example/page", false, true, "RouteError.Session", 0)
+            ("http://shop.example/page", true, true, "200 forwarded 24", 1)
+            ("http://shop.example/page", false, true, "RouteError.Session", 0)
+        ] {
+            let impit = crawlee_impit.start()?
+            defer impit.stop()
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = options_for(impit, .Some(.Firefox))
+            options.proxies = .Some(one_proxy("https://user:secret@127.0.0.1:${std.sys.Net.local_port(listener)?}"))
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([crawlee.Request.new(url)])
+            scope {
+                let server = fork {
+                    provide { tls.Unaudited } { serve_tls_proxy(listener, is_proxy_trusted, is_page_trusted) ?? [] }
+                }
+                let _ = crawler_for(options).run(mut context)
+                let requests = server.join_ok()
+                let rows = rows_of(context)
+                assert rows.len() == 1 && outcome(rows[0]) == result && !rows[0].contains("secret")
+                assert requests.len() == count
+                if count > 0 { assert header_of(requests[0], "proxy-authorization") == "Basic dXNlcjpzZWNyZXQ=" }
+                if count == 2 {
+                    assert requests[0].starts_with("CONNECT shop.example:443 ")
+                    // The page never sees the login.
+                    assert requests[1].starts_with("GET /page HTTP/1.1") == is_page_trusted && header_of(requests[1], "proxy-authorization") == ""
+                }
+                if count == 1 { assert requests[0].starts_with("GET http://shop.example/page HTTP/1.1") }
+            }
+        }
+    }
+}

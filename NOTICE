@@ -26,7 +26,30 @@ Brotli pages are decoded by the brotli package of BLOOD (MIT License, Copyright 
 which contains the static dictionary of RFC 7932. This repository doesn't include either.
 https://github.com/anomalyco/blood
 
-The BLOOD implementation uses the published Apify API. It includes no Rust source code.
+The BLOOD implementation uses the published Apify API.
+
+The optional package crawlee_impit links a library that native/impit builds from Rust source. This
+repository contains only our own part of it. The build downloads the rest, and Cargo.lock in that
+folder lists it. Whoever passes on the built library has to add the notices of everything in it. The
+parts with a pinned revision, in Cargo.toml or in the Containerfile, are:
+
+impit, Copyright Apify Technologies s.r.o. (Apache License 2.0). The build changes it with the files in
+native/impit/patches.
+https://github.com/apify/impit
+
+Forks of h2 (MIT License, Copyright (c) 2017 h2 authors), hyper-util (MIT License, Copyright (c) 2023-2025
+Sean McArthur), rustls (Apache License 2.0, MIT License or ISC License, Copyright (c) 2016 Joseph
+Birr-Pixton) and tower-http (MIT License, Copyright (c) 2019-2021 Tower Contributors)
+https://github.com/apify/h2
+https://github.com/apify/hyper-util
+https://github.com/apify/rustls
+https://github.com/apify/tower-http
+
+reqwest (Apache License 2.0 or MIT License, Copyright (c) 2016-2026 Sean McArthur)
+https://github.com/seanmonstar/reqwest
+
+The options, the browser versions for sessions and the ClientHello test follow crawlee-impit in Crawlee
+for Rust.
 
 Character encoding tables in `crawlee/charset_tables.blood` implement the
 WHATWG Encoding Standard (https://encoding.spec.whatwg.org/).
