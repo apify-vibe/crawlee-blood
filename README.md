@@ -53,8 +53,10 @@ resolves names separately.
 ## Run the example Actor offline
 
 The [page-title Actor](examples/actor.blood) takes 1 to 100 start URLs,
-visits each distinct page and saves its final URL and title. It uses public
-HTTPS by default. A page without a title gets an empty string.
+visits each distinct page, and saves its final URL and title. It uses public
+HTTPS by default. For the title, the Actor takes the first nonblank value
+from `head > title`, then `og:title`, then `twitter:title`. If all three are
+missing or blank, it saves an empty string.
 
 Run `scripts/test.sh actor` for the [local shop and API stub tests](scripts/test_actor.py).
 The full suite also runs them. Both use loopback without credentials.
@@ -64,8 +66,16 @@ The [example package](examples/package.blood) pins the separate
 [API client](https://github.com/apify-vibe/apify-client-blood) to Git commits.
 The crawler library itself needs neither package.
 
-Run `scripts/test-actors.sh` to build and test the [standalone Actors](docs/actor.md#standalone-actors)
-for link discovery, JavaScript rendering, and queue receipts with optional event charging.
+Run [`scripts/test-actors.sh`](scripts/test-actors.sh) to build the
+[standalone Actors](docs/actor.md#standalone-actors) and test them offline.
+The tests cover link discovery, JavaScript rendering, and queue receipts with optional event charging.
+
+### What ran on the Apify platform
+
+At [`3f25aee`](https://github.com/apify-vibe/crawlee-blood/tree/3f25aeedbbe80cb44bb3223d50ae4a7addc81efd),
+the page-title example and all four standalone Actors built and ran successfully as private Actors.
+The standalone Actors used Crawlee at `b0ef1df`. The storage run skipped charging.
+Those runs didn't test the later changes to proxy selection and browser fingerprints.
 
 ## What works
 
@@ -373,20 +383,20 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
   as without impit.
 - Pages are unpacked by BLOOD, with the same limits and the same `crawlee_compat` rules as without impit. The
   build turns unpacking in impit off through a [small patch](native/impit/patches/impit-client-hook.patch).
-- **https pages of sessions with different browsers can wait for each other.** impit keeps its HTTP/2
-  settings in one place for the whole process. So while a Chrome session waits for the headers of an
-  https page, a Firefox session waits too. Requests of browsers with the same settings run together. The
-  wait counts as time of the request, so `timeout_ms` ends it with the usual timeout error and a retry.
-  Plain HTTP never waits. Set one `browser` if speed matters more to you.
+- **HTTPS requests with different browser fingerprints can delay each other.**
+  impit shares HTTP/2 settings across the process. A Firefox request can wait for a Chrome request
+  to receive its response headers. This wait counts toward `timeout_ms`.
+  HTTPS requests with matching settings can run together, but a second Chrome request
+  queues behind a Firefox request that's already waiting. Plain HTTP skips this queue.
 - The fingerprints are impit's, and they aren't perfect. Its Chrome 124 sends no GREASE values, unlike
   its other Chrome versions for sessions.
-- **HTTP/3 is off by default.** `scripts/test.sh impit-http3` builds and tests a library that has it, and
-  `crawlee_impit.Options { http3: true }` turns it on. https pages then use HTTP/3 once their server has offered it in
-  an `Alt-Svc` header or an HTTPS record in DNS, and still connect only to the addresses that the crawler looked up.
-  impit asks the system's DNS servers for that record itself. Requests through a proxy never use HTTP/3, because
-  it would go around the proxy. As in Crawlee for Rust, impit doesn't go back to HTTP/2 if HTTP/3 stops working, for
-  example behind a firewall that blocks UDP. In such a library every connection pool holds a UDP socket with a buffer
-  of 2 MB or more, also with the option off.
+- **HTTP/3 is off by default.** Build the library with `scripts/test.sh impit-http3` and enable it
+  with `crawlee_impit.Options { http3: true }`. Proxied requests never use HTTP/3.
+  The [Rust loopback tests](native/impit/src/http3_tests.rs) check that a direct request switches
+  to HTTP/3 after the server advertises it in `Alt-Svc` and connects only to approved addresses.
+  impit also asks the system's DNS servers for HTTPS records. The tests don't cover discovery
+  through those records or what happens when a firewall blocks UDP.
+  Don't rely on automatic fallback to HTTP/2.
 
 ### Extract text and structured data
 
@@ -1404,7 +1414,7 @@ pseudo-classes. A [test](crawlee/tests/selector_tests.blood) compares four pages
 fixture in two rendering modes. BLOOD and Chromium's `querySelectorAll` find
 the same elements for 155 valid selectors and reject 34 malformed selectors. Namespaces,
 `:nth-child(… of …)`, and pseudo-classes for state, such as `:checked`, fail as
-unsupported. `:nth-child()` slows down with thousands of siblings.
+unsupported.
 
 The [text decoder](crawlee/charset.blood) implements the WHATWG Encoding
 Standard across all 40 encodings and the strict 228-label table: UTF-8,
@@ -1440,12 +1450,17 @@ for Python and JavaScript.
 
 ## Local crawl benchmarks
 
+[`bench/measure.py`](bench/measure.py) times each client against the same local shop.
+These figures describe the commits listed below. They don't measure public websites or hosted Actor runs.
+
 ### Concurrency precheck on January 2, 2027
 
-At `ac498fa`, BLOOD finished the local crawl sooner with four requests
-in flight than with one. **On 10,000 pages, wall time fell 4.8% and
-client CPU time rose 47%.** With a 2 ms delay per response, BLOOD
-processed 3.51 times as many pages per second at four.
+At `ac498fa`, BLOOD finished sooner with four requests in flight than with one.
+**On 10,000 pages without an added delay, median wall time fell from 1.439 to
+1.370 seconds, but client CPU time rose from 0.543 to 0.800 seconds.**
+On 1,000 pages with a 2 ms delay per response, median throughput rose from
+[348.14](bench/results/2027-01-02T011232Z-ac498fadf9f2.md) to
+[1,221.02](bench/results/2027-01-02T011403Z-ac498fadf9f2.md) pages per second.
 
 On 10,000 pages without a delay, BLOOD finished fastest at both limits but
 had the smallest percentage drop in wall time. Median wall time fell from 9.48 to 7.00
