@@ -1,0 +1,52 @@
+/// Looks for the pages that protection services show instead of the real one, as Crawlee for JavaScript does.
+namespace crawlee
+
+/// How long a challenge has to let the browser through.
+priv const CHALLENGE_MS: u64 = 5000
+
+/// The selectors of `BLOCKED_SELECTORS` that the page has, with commas between them.
+priv fn find_signs(mut socket: http.WsConn, deadline: u64, mut policies: BrowserPolicies) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    let list = [std.json.Value.Str(selector.clone()).encode() for selector in BLOCKED_SELECTORS]
+    let params = std.json.object()
+    params.push("expression", .Str("[${std.text.join(list, ", ")}].filter(s => document.querySelector(s)).join(', ')"))
+    params.push("returnByValue", .Bool(true))
+    evaluate_text(cdp_call(mut socket, deadline, 11, "Runtime.evaluate", params.finish().encode(), mut policies)?)?
+}
+
+/// Keeps answering Chromium, which may ask about robots.txt and logins meanwhile.
+priv fn listen_for(mut socket: http.WsConn, wait_ms: u64, mut policies: BrowserPolicies)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    let end = std.sys.Clock.now() + wait_ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        if (try next_message(mut socket, end, "challenge", mut policies)) is .Err(error) && std.sys.Clock.now() < end { fail error }
+    }
+}
+
+/// Sets `policies.signs`. Cloudflare sends a challenge with status 403 and AWS WAF with 202, and both open the real
+/// page once the browser has solved it. A status that is an error fails the attempt without waiting. Returns the deadline for the rest, which starts again after a challenge.
+priv fn judge_page(mut socket: http.WsConn, deadline: u64, mut policies: BrowserPolicies) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls }
+    fails { CdpError }
+{
+    policies.signs = find_signs(mut socket, deadline, mut policies)?
+    let is_challenge = (policies.status == .Some(403) && policies.signs.contains("cloudflare"))
+        || (policies.status == .Some(202) && policies.signs.contains("awswaf"))
+    if !is_challenge || is_error_status(policies.rules, (policies.status ?? 0).to_u16()) { return deadline }
+    policies.was_challenged = true
+    listen_for(mut socket, CHALLENGE_MS, mut policies)?
+    let later = http.read_deadline(std.sys.Clock.now(), 10000)
+    match try find_signs(mut socket, later, mut policies) {
+        .Ok(found) => policies.signs = found
+        .Err(_) => {
+            // The real page may just be replacing the challenge, which ends what runs in it.
+            listen_for(mut socket, 1000, mut policies)?
+            policies.signs = find_signs(mut socket, later, mut policies)?
+        }
+    }
+    later
+}

@@ -1,0 +1,81 @@
+/// Status codes and blocked pages in Chromium, by the rules of `#processResponse` and `#handleBlockedRequestByContent`
+/// of Crawlee for JavaScript 4.0.2.
+namespace crawlee
+
+priv fn judge_in_browser(paths: [str], rules: AnswerRules, pool: Option<SessionPoolOptions>, mut context: Context) -> SessionVisit
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    visit_by(save_shown, 60_000, mut context, paths, pool, false, 0, "", 0, 0, rules)?
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "the lists of status codes decide which browser pages a handler gets and which sessions stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        // Server errors fail with and without a pool.
+        for pool in [pool_with(1), .None] {
+            let context = Context.new()
+            let usual = judge_in_browser(["/status/503", "/status/404", "/show"], AnswerRules {}, pool, mut context)?
+            assert usual.stats == .Some(CrawlStats { requests_finished: 2, requests_failed: 1 })
+            assert usual.rows[0].contains("/status/503 responded with status 503") && usual.rows[1].starts_with("/status/404|")
+            if pool is .Some(_) {
+                // One failure and two successes with the same session.
+                assert context.sessions.sessions.len() == 1 && context.sessions.sessions[0].usage_count() == 3
+            }
+        }
+        let changed = Context.new()
+        let rules = AnswerRules { ignored: [503], additional: [404, 403], blocked: [418, 403] }
+        let visit = judge_in_browser(["/status/503", "/status/404", "/status/403", "/status/401"], rules, pool_with(1), mut changed)?
+        assert visit.stats == .Some(CrawlStats { requests_finished: 2, requests_failed: 2 })
+        assert visit.rows[0].starts_with("/status/503|") && visit.rows[3].starts_with("/status/401|")
+        assert visit.rows[1].contains("responded with status 404") && visit.rows[2].contains("responded with status 403")
+        // An error comes before the blocked list, so all four had the same session.
+        assert changed.sessions.sessions.len() == 1 && changed.sessions.sessions[0].usage_count() == 4
+        let refused = Context.new()
+        let gone = judge_in_browser(["/status/418"], rules, pool_with(1), mut refused)?
+        assert gone.stats == .Some(CrawlStats { requests_failed: 1 }) && refused.sessions.sessions.is_empty()
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "a browser 429 retires its session only if the list has it, and pauses the host anyway" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let spared = Context.new()
+        let rules = AnswerRules { blocked: [] }
+        assert judge_in_browser(["/closed"], rules, pool_with(1), mut spared)?.stats == .Some(CrawlStats { requests_postponed: 1 })
+        assert spared.sessions.sessions.len() == 1 && spared.sessions.sessions[0].error_score() == 0.0
+        let retired = Context.new()
+        assert judge_in_browser(["/closed"], AnswerRules {}, pool_with(1), mut retired)?.stats == .Some(CrawlStats { requests_postponed: 1 })
+        assert retired.sessions.sessions.is_empty()
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "retry_on_blocked waits for a challenge in the browser, and refuses what is still blocked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rules = AnswerRules { retry_on_blocked: true }
+        let solved = Context.new()
+        let through = judge_in_browser(["/solved-later", "/show"], rules, pool_with(1), mut solved)?
+        assert through.stats == .Some(CrawlStats { requests_finished: 2 })
+        // The session keeps the cookie that the challenge gave it.
+        assert through.rows[0].starts_with("/real|passed=1|") && through.rows[1].starts_with("/show|passed=1|")
+        for (path, sign) in [("/unsolved", "turnstile-wrapper"), ("/captcha", "_Incapsula_Resource")] {
+            let context = Context.new()
+            let visit = judge_in_browser([path.clone()], rules, pool_with(1), mut context)?
+            assert visit.stats == .Some(CrawlStats { requests_failed: 1 }) && context.sessions.sessions.is_empty()
+            assert visit.rows[0].contains("$path is blocked") && visit.rows[0].contains(sign)
+        }
+        // A status that is an error gets no time, and that isn't the session's fault.
+        let hurried = Context.new()
+        let start = std.sys.Clock.now()
+        let strict = AnswerRules { retry_on_blocked: true, additional: [403] }
+        let failed = judge_in_browser(["/unsolved"], strict, pool_with(1), mut hurried)?
+        assert failed.stats == .Some(CrawlStats { requests_failed: 1 }) && hurried.sessions.sessions.len() == 1
+        assert failed.rows[0].contains("responded with status 403") && std.sys.Clock.now() - start < 5_000_000_000
+        let off = Context.new()
+        assert judge_in_browser(["/captcha"], AnswerRules {}, pool_with(1), mut off)?.stats == .Some(CrawlStats { requests_finished: 1 })
+    }
+}

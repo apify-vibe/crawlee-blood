@@ -562,9 +562,9 @@ If you match every variant, add the three new cases. `CrawlStats` and
 
 ### Choose which answers are errors
 
-By default `HttpCrawler` tries a page again after status 500 and above, and after 401 and 403, which also retire the
-session. The handler gets every other status, 404 too. Four options change that, with the meaning they have in Crawlee
-for JavaScript:
+By default `HttpCrawler` and `BrowserCrawler` try a page again after status 500 and above, and after 401 and 403,
+which also retire the session. The handler gets every other status, 404 too. Four options change that, with the
+meaning they have in Crawlee for JavaScript:
 
 ```blood
 let options = crawlee.HttpCrawlerOptions {
@@ -584,7 +584,8 @@ let options = crawlee.HttpCrawlerOptions {
 
 A 429 always [pauses its host](#pace-http-requests-by-domain), whatever the lists say. Only with `crawlee_compat`, and
 without a delay or `throttling` options of your own, the lists decide about it too. With such options a 429 costs the
-session nothing. Without them it retires the session. Extra requests of a handler keep the defaults.
+session nothing. Without them it retires the session if 429 is on the blocked list and not an additional error.
+Extra requests of a handler keep the defaults.
 
 ### Limit the time of a handler
 
@@ -806,7 +807,9 @@ JavaScript, where all pages of a browser share them by default.
 
 - With a pool, status 401 or 403 fails the attempt with `RouteError.Session`
   and retires the session, even if a script navigates away. Without a pool,
-  the handler sees those pages. It sees 5xx pages in both cases.
+  the handler sees those pages. Status 500 and above fails the attempt in both cases.
+- `BrowserCrawler` has the [four options that change this](#choose-which-answers-are-errors) as fields. With
+  `retry_on_blocked` it waits five seconds if Cloudflare or AWS WAF shows a challenge that a browser can solve.
 - A 429 on the main document [pauses the host](#pace-http-requests-by-domain)
   with or without a pool. The handler skips that page. If the attempt used
   a session, the next attempt gets a different one.

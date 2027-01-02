@@ -10,6 +10,8 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
 {
     policies.status = .None
     policies.retry_after_ms = .None
+    policies.signs = ""
+    policies.was_challenged = false
     policies.was_refused_by_proxy = false
     policies.sent_login = false
     if policies.proxy is .Some(proxy) {
@@ -30,7 +32,7 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
         }
         .Some(attempt) => {
             let result = try render_in_context(port, url, mut policies, saved_cookies(attempt.session), mut attempt.changed)
-            attempt.is_blocked = policies.status == .Some(429)
+            attempt.is_blocked = policies.status == .Some(429) && retires_session(policies.rules, 429)
             used = .Some(attempt)
             result
         }
@@ -40,13 +42,17 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
         if used is .None { let _ = policies.recheck.insert(url.clone()) }
         fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: policies.retry_after_ms }
     }
-    if used is .Some(_) && policies.status is .Some(status) && is_refusal(status) {
-        fail RouteError.Session { message: "$url responded with status $status" }
-    }
-    if proxy_fault(url, page, policies) is .Some(reason) {
+    let is_refused = used is .Some(_) && !policies.was_challenged && policies.status is .Some(given) && is_refusal(policies.rules, given)
+    // A status on the blocked list can come from the proxy. Other faults can also follow after the site has refused.
+    if (policies.was_refused_by_proxy || !is_refused) && proxy_fault(url, page, policies) is .Some(reason) {
         policies.proxy_failed = true
         fail RouteError.Session { message: reason }
     }
+    if is_refused { fail RouteError.Session { message: "$url responded with status ${policies.status ?? 0}" } }
+    if !policies.was_challenged && policies.status is .Some(status) && is_error_status(policies.rules, status.to_u16()) {
+        fail RouteError.HandlerFailed { message: "$url responded with status $status" }
+    }
+    if !policies.signs.is_empty() { fail RouteError.Session { message: "$url is blocked, the page has ${policies.signs}" } }
     match move page {
         .Ok(text) => text
         .Err(error) => fail RouteError.HandlerFailed { message: error.message.clone() }

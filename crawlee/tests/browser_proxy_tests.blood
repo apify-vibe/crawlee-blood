@@ -116,7 +116,7 @@ priv struct GateVisit {
 }
 
 /// Crawls `urls` through two proxies, or only through the first if `second` is `None`.
-priv fn crawl_gates(mut context: Context, urls: [str], first: Gate, second: Option<Gate>, pool: Option<SessionPoolOptions>, robots: bool, retries: u64 = 1, prefix: str = "http://", storage_dir: str = "", port: u16 = 0, other_port: u16 = 0) -> GateVisit
+priv fn crawl_gates(mut context: Context, urls: [str], first: Gate, second: Option<Gate>, pool: Option<SessionPoolOptions>, robots: bool, retries: u64 = 1, prefix: str = "http://", storage_dir: str = "", port: u16 = 0, other_port: u16 = 0, tier_rules: Option<AnswerRules> = .None) -> GateVisit
     needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { std.sys.IoError, InvalidProxy }
 {
@@ -127,7 +127,7 @@ priv fn crawl_gates(mut context: Context, urls: [str], first: Gate, second: Opti
     let (a, b) = (std.sys.Net.local_port(one)?, std.sys.Net.local_port(two)?)
     let list: Vec<str> = ["${prefix}127.0.0.1:$a"]
     if second is .Some(_) { list.push("${prefix}127.0.0.1:$b") }
-    let proxies = ProxyConfiguration.new(list)?
+    let proxies = if tier_rules is .Some(_) { ProxyConfiguration.from_tiers([[list[0].clone()], [list[1].clone()]])? } else { ProxyConfiguration.new(list)? }
     proxies.allow_private_ips = true
     let _ = context.add_requests([Request.new(url) for url in urls])
     let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: retries })
@@ -136,6 +136,10 @@ priv fn crawl_gates(mut context: Context, urls: [str], first: Gate, second: Opti
     crawler.robots_client = ON_LOOPBACK
     crawler.session_pool = pool
     crawler.proxies = .Some(proxies)
+    if tier_rules is .Some(rules) {
+        crawler.blocked_status_codes = rules.blocked.clone()
+        crawler.ignore_http_error_status_codes = rules.ignored.clone()
+    }
     crawler.on_failed(save_reason)
     let rows_before = context.dataset.items.len()
     let other = second ?? Gate.Hang
@@ -274,7 +278,24 @@ test "a page's own errors say nothing about the proxy" {
         assert context.proxies.next == 1 && context.proxies.failed.len() == 0
         let broken = Context.new()
         let page = crawl_gates(mut broken, ["http://shop.example/show"], .Status("500 Bad"), .None, pool_with(1), false, 0)?
-        assert page.rows == ["nope"] && broken.sessions.sessions.len() == 1
+        assert page.rows.len() == 1 && page.rows[0].contains("/show responded with status 500")
+        assert broken.sessions.sessions.len() == 1 && broken.proxies.failed.len() == 0
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 90000)
+test "a proxy that refuses makes way for the next tier, also if its status is on the blocked list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        for status in ["407 No", "502 Bad"] {
+            for rules in [AnswerRules {}, AnswerRules { blocked: [407, 502], ignored: [502] }] {
+                let context = Context.new()
+                let visit = crawl_gates(mut context, ["http://shop.example/show"], .Status(status.clone()), .Some(.Serve), pool_with(1), false, 1, "http://", "", 0, 0, .Some(rules.clone()))?
+                assert visit.stats == .Some(CrawlStats { requests_finished: 1, retries: 1 })
+                // Chromium can also ask for the icon of the site.
+                assert visit.first.count { hit => hit == "shop.example/show" } == 1 && visit.second == ["shop.example/show"]
+            }
+        }
     }
 }
 

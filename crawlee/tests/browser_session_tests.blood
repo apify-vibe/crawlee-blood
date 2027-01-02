@@ -15,6 +15,8 @@ priv fn page(set_cookies: [str] = [], before: str = "", status: str = "200 OK") 
     answer(status, set_cookies, "<link rel=icon href='data:,'><body>$before<script>$SHOW</script>")
 }
 
+priv const CHALLENGE: str = "<link rel=icon href='data:,'><body><div id=turnstile-wrapper><iframe src='https://challenges.cloudflare.com/x'></iframe></div>"
+
 priv fn page_for(path: str, seen: u64, away: str) -> str {
     // Page n sets the cookie `c` and n in one of four ways.
     if path.starts_with("/set/") {
@@ -45,6 +47,7 @@ priv fn page_for(path: str, seen: u64, away: str) -> str {
     if path.starts_with("/part/") { return answer("200 OK", ["c${path[6..]}=1; Path=/"], "") }
     if path.starts_with("/away/") { return answer("302 Found", ["trip=1"], "", "$away/landing") }
     if path.starts_with("/refused/") && seen == 0 { return page(["mark=1; Path=/"], "", "${path[9..]} Refused") }
+    if path.starts_with("/status/") { return page([], "", "${path[8..]} Status") }
     if path == "/limited" && seen == 0 {
         return page(["mark=1; Path=/"], "", "429 Limited\r\nrEtRy-AfTeR: 1")
     }
@@ -70,6 +73,10 @@ priv fn page_for(path: str, seen: u64, away: str) -> str {
         "/limited-jump" => page([], "<script>location.replace('/limited')</script><img src='/never'>", "429 Limited\r\nRetry-After: 3600")
         "/closed" => page(["mark=1; Path=/"], "", "429 Limited\r\nRetry-After: 3600")
         "/empty" => answer("429 Limited", [], "")
+        // Like the challenge of Cloudflare. Only the first one opens the real page.
+        "/solved-later" => answer("403 Challenge", ["passed=1; Path=/"], "$CHALLENGE<script>setTimeout(() => location.replace('/real'), 300)</script>")
+        "/unsolved" => answer("403 Challenge", [], CHALLENGE)
+        "/captcha" => answer("200 OK", [], "<link rel=icon href='data:,'><body><iframe src='/_Incapsula_Resource'></iframe>")
         "/spins" => page(["spins=1; Path=/"], "<script>while (true) {}</script>")
         "/robots.txt" => answer("200 OK", [], "User-agent: *\nDisallow: /private\n")
         _ => page()
@@ -145,7 +152,7 @@ priv fn visit_with(mut context: Context, paths: [str], pool: Option<SessionPoolO
 }
 
 /// The same with another handler, which may take `handler_timeout_ms`.
-priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError>, handler_timeout_ms: u64, mut context: Context, paths: [str], pool: Option<SessionPoolOptions>, robots: bool, retries: u64, storage_dir: str, port: u16, max_rate_limit_ms: u64 = 900_000) -> SessionVisit
+priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError>, handler_timeout_ms: u64, mut context: Context, paths: [str], pool: Option<SessionPoolOptions>, robots: bool, retries: u64, storage_dir: str, port: u16, max_rate_limit_ms: u64 = 900_000, rules: AnswerRules = AnswerRules {}) -> SessionVisit
     needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.ClientError }
 {
@@ -162,6 +169,10 @@ priv fn visit_by(handler: fn(Request, str, mut Context) -> Result<(), RouteError
     crawler.robots_client = ON_LOOPBACK
     crawler.session_pool = pool
     crawler.max_rate_limit_ms = max_rate_limit_ms
+    crawler.ignore_http_error_status_codes = rules.ignored.clone()
+    crawler.additional_http_error_status_codes = rules.additional.clone()
+    crawler.blocked_status_codes = rules.blocked.clone()
+    crawler.retry_on_blocked = rules.retry_on_blocked
     crawler.on_failed(save_reason)
     let rows_before = context.dataset.items.len()
     scope {

@@ -99,5 +99,4 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 |---|---|---|
 | Options of a request | `maxRetries`, `noRetry`, `skipNavigation`, `alwaysEnqueue`, `useExtendedUniqueKey` | None of them. `Request.with_key` can stand in for the last two |
 | Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `onSkippedRequest`, `keepAlive`, `statusMessageCallback` | None of them |
-| Status codes in a browser | `ignoreHttpErrorStatusCodes`, `additionalHttpErrorStatusCodes`, `blockedStatusCodes` and `retryOnBlocked` work in every crawler, and a page with status 500 or more is an error | Only `HttpCrawler` has these options. `BrowserCrawler` gives the handler pages with a server error |
 | Extra requests | Every handler can call `sendRequest` | Only an inline handler can, see `run_with_handler` |

@@ -93,7 +93,7 @@ priv fn next_message(mut socket: http.WsConn, deadline: u64, method: str, mut po
             if cdp_field(params, "type").as_str() == .Some("Document") && cdp_field(params, "frameId").as_str() == .Some(policies.frame.clone()) {
                 let response = cdp_field(params, "response")
                 let status = cdp_field(response, "status").as_u64()
-                let was_refused = policies.was_refused_by_proxy || (policies.status is .Some(previous) && is_refusal(previous))
+                let was_refused = policies.was_refused_by_proxy || (policies.status is .Some(previous) && is_refusal(policies.rules, previous))
                 if status == .Some(429) {
                     policies.status = status
                     if document_retry_after(cdp_field(response, "headers")) is .Some(wait) {
@@ -265,6 +265,7 @@ priv fn render_at(endpoint: str, url: str, mut policies: BrowserPolicies) -> str
     let params = std.json.object()
     params.push("url", std.json.Value.Str(url.clone()))
     let _ = cdp_call(mut socket, deadline, 3, "Page.navigate", params.finish().encode(), mut policies)?
+    if policies.rules.retry_on_blocked { deadline = judge_page(mut socket, deadline, mut policies)? }
     let evaluation = r#"{"expression":"document.body.innerText","returnByValue":true}"#
     let reply = cdp_call(mut socket, deadline, 4, "Runtime.evaluate", evaluation, mut policies)?
     evaluate_text(reply)?

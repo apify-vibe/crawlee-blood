@@ -14,7 +14,8 @@ pub struct BrowserCrawler {
     /// budget leaves requests for the queued host pending until the next run.
     pub max_rate_limit_ms: u64 = 900_000
     /// Gives each attempt a session, as in `HttpCrawler`, and a browser context of its own with the
-    /// session's cookies. Status 401 or 403 fails the attempt. Those and 429 retire the session.
+    /// session's cookies. Status 401 or 403 fails the attempt. Those and 429 retire the session, see
+    /// `blocked_status_codes`.
     /// On by default. With `.None` all pages share the cookies, storage and cache of one tab, which is
     /// closer to Crawlee for JavaScript, where the pages of all sessions share those of their browser.
     pub session_pool: Option<SessionPoolOptions> = .Some(SessionPoolOptions {})
@@ -25,6 +26,13 @@ pub struct BrowserCrawler {
     /// Optional `crawlee_impit` transport for HTTPS `robots.txt` lookups through proxies with
     /// `ProxyInfo.ignore_tls_errors = true`. Browser pages handle `ignore_tls_errors` directly in Chromium.
     pub tls_bypass_transport: Option<NativeTransport> = .None
+    /// These four do the same as in `HttpCrawlerOptions`. Status 500 and above fails the attempt. Without
+    /// a session pool the handler gets pages whose status means blocked.
+    pub ignore_http_error_status_codes: Vec<u16> = []
+    pub additional_http_error_status_codes: Vec<u16> = []
+    pub blocked_status_codes: Vec<u16> = [401, 403, 429]
+    /// The crawler gives a challenge of Cloudflare or AWS WAF five seconds to let the browser through.
+    pub retry_on_blocked: bool = false
     /// Only for trusted local fixtures in a locked-down, offline container.
     pub disable_chromium_sandbox: bool = false
 }
@@ -144,6 +152,9 @@ priv fn run_browser_with(crawler: BrowserCrawler, mut context: Context, save: (m
         respect_robots_txt: crawler.respect_robots_txt, client: crawler.robots_client
         session_pool: crawler.session_pool, proxies: crawler.proxies.clone()
         tls_bypass_transport: crawler.tls_bypass_transport
+        ignore_http_error_status_codes: crawler.ignore_http_error_status_codes.clone()
+        additional_http_error_status_codes: crawler.additional_http_error_status_codes.clone()
+        blocked_status_codes: crawler.blocked_status_codes.clone(), retry_on_blocked: crawler.retry_on_blocked
     }
     if crawler.respect_robots_txt && check_tls_bypass_startup(config) is .Some(reason) {
         return BrowserRun { stats: CrawlStats { critical_error: .Some(reason) }, pid: 0 }
@@ -170,7 +181,7 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
 ) -> CrawlStats
     needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
 {
-    let policies = BrowserPolicies { config: config.clone() }
+    let policies = BrowserPolicies { config: config.clone(), rules: answer_rules(config) }
     let pacer = new_pacer(0, crawler.max_rate_limit_ms, ThrottlingOptions { group_by_registrable_domain: false })
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     let stats = CrawlStats {}

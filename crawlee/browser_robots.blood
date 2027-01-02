@@ -4,6 +4,7 @@ namespace crawlee
 /// including redirects that Chromium would otherwise follow on its own.
 priv struct BrowserPolicies {
     config: HttpCrawlerOptions = HttpCrawlerOptions {}
+    rules: AnswerRules = AnswerRules {}
     cache: Map<str, CachedRobots> = Map.new()
     frame: str = ""
     decision: Result<bool, RouteError> = .Ok(true)
@@ -12,6 +13,10 @@ priv struct BrowserPolicies {
     /// A later navigation must not hide a refusal. A 429 also pauses the queued host.
     status: Option<u64> = .None
     retry_after_ms: Option<u64> = .None
+    /// What shows that the site blocked the page, with `retry_on_blocked`.
+    signs: str = ""
+    /// The page was a challenge. What came after it counts, and not its status.
+    was_challenged: bool = false
     /// With a shared browser context even a 429 can carry an explicit cache lifetime.
     recheck: Set<str> = Set.new()
     /// The proxy of the attempt, also for its robots.txt lookups.
@@ -23,8 +28,8 @@ priv struct BrowserPolicies {
     sent_login: bool = false
 }
 
-/// A site answers so if it doesn't want the session.
-priv fn is_refusal(status: u64) -> bool { status == 401 || status == 403 || status == 429 }
+/// A site answers so if it doesn't want the session. A 429 pauses its host in any case.
+priv fn is_refusal(rules: AnswerRules, status: u64) -> bool { status == 429 || retires_session(rules, status.to_u16()) }
 
 priv fn document_allowed(address: str, mut policies: BrowserPolicies) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
