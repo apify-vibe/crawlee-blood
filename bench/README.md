@@ -1,5 +1,7 @@
 # Local crawl benchmark
 
+For TestingURL, the controlled hosted store and the Amazon availability check, see [the catalog benchmark](CATALOG.md).
+
 For the final comparison, run this from a clean checkout:
 
 ```sh

@@ -1,0 +1,15 @@
+namespace examples.catalog_policy
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let delay: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(ms) = delay else { return 2 }
+        let text: Option<str> = try std.sys.Fs.read_text(args[0])
+        let .Some(rules) = text else { return 2 }
+        if !crawlee.catalog_allowed(rules, ms, args[2..args.len()]) { return 1 }
+        std.sys.Stdio.write_out("allowed\n")?
+        0
+    }
+}

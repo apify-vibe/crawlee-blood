@@ -16,4 +16,4 @@ RUN --network=none touch src/main.rs && cargo build --release --frozen -j 4 \
     && test "$(wc -l < revision)" -eq 1 && grep -Eq '^[0-9a-f]{40}$' revision
 
 FROM ${BENCH}
-COPY --from=rust /src/target/release/crawl /src/target/release/public /src/compiler /src/revision /bench/rust/
+COPY --from=rust /src/target/release/crawl /src/target/release/public /src/target/release/catalog /src/compiler /src/revision /bench/rust/

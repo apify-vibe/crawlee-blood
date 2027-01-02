@@ -1,0 +1,179 @@
+/// Catalog client. The driver checks the shared manifest and robots policy first.
+/// catalog_probe ORIGIN LIMIT DELAY_MS PATH...
+namespace examples.catalog_probe
+
+priv const AGENT: str = "CrawleeBlood/1.0 (+https://github.com/apify-vibe/crawlee-blood)"
+
+priv fn first_text(page: crawlee.Page, selector: str) -> str {
+    let found = page.document.select(selector) ?? []
+    if found.is_empty() { "" } else { page.document.text(found[0]) }
+}
+
+priv fn challenged(page: crawlee.Page) -> bool {
+    let body = std.text.ascii_lower_str(page.body)
+    body.contains("captcha") || body.contains("robot check")
+        || body.contains("verify you are human") || body.contains("just a moment")
+        || body.contains("cf-chl-") || body.contains("access denied")
+}
+
+priv fn save(request: crawlee.Request, mut context: crawlee.HttpContext) -> Result<(), crawlee.RouteError> {
+    if challenged(context.page) {
+        context.crawl.store.set("blocked", .Bool(true))
+        return .Ok(())
+    }
+    if context.page.status != 200 {
+        return .Err(.Permanent { message: "HTTP ${context.page.status}" })
+    }
+    let row = std.json.object()
+    row.push("url", .Str(request.url.clone()))
+    row.push("loaded", .Str(context.page.url.clone()))
+    row.push("status", std.json.Value.from_u64(context.page.status.to_u64()))
+    row.push("title", .Str(first_text(context.page, "title")))
+    row.push("heading", .Str(first_text(context.page, "h1")))
+    context.push_data(row.finish())
+    .Ok(())
+}
+
+priv fn note_failed(request: crawlee.Request, error: crawlee.RouteError, mut context: crawlee.Context) {
+    let row = std.json.object()
+    row.push("url", .Str(request.url.clone()))
+    row.push("error", .Str("$error"))
+    context.push_data(row.finish())
+}
+
+/// A single clock for all workers. Sleep outside the lock and check again after
+/// waking, so a response can close the gate while other workers wait.
+priv struct Gate {
+    next: u64 = 0
+    opens: u64 = 0
+    stopped: bool = false
+    blocked: bool = false
+}
+
+priv enum Turn { Start(u64), Wait(u64), Done }
+
+priv fn claim(gate: std.sync.Shared<std.sync.Mutex<Gate>>, count: u64, delay_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let turn: Turn = gate.with_mutex { mut state =>
+            if state.stopped || state.next == count { Turn.Done }
+            else if now < state.opens { Turn.Wait(state.opens - now) }
+            else {
+                state.opens = now + delay_ns
+                state.next += 1
+                Turn.Start(state.next - 1)
+            }
+        }
+        match turn {
+            .Start(index) => return .Some(index)
+            .Wait(duration) => std.time.sleep(std.time.nanos(duration))
+            .Done => return .None
+        }
+    }
+}
+
+/// A fresh context per URL keeps queued requests from starting after a block.
+/// Only the pages already in flight can finish after the gate closes.
+priv fn worker(origin: str, paths: [str], delay_ns: u64, client: http.ClientFetchConfig, gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> Vec<str>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        max_depth: 0
+        max_request_retries: 0
+        max_redirects: 0
+        max_rate_limit_ms: 0
+        // Inspect challenge pages even when the site reports a server error.
+        ignore_http_error_status_codes: [code.to_u16() for code in 500..600]
+        session_pool: .None
+        client
+    })
+    crawler.on_failed(note_failed)
+    let lines: Vec<str> = []
+    while claim(gate, paths.len(), delay_ns) is .Some(i) {
+        let context = crawlee.Context.new()
+        let request = crawlee.Request.new("$origin${paths[i]}")
+        request.headers.insert("User-Agent", AGENT.clone())
+        let _ = context.add_requests([move request])
+        let stats = crawler.run(mut context)
+        let codes = context.statistics.snapshot(std.sys.Clock.now()).requests_with_status_code
+        let blocked = stats.requests_postponed > 0 || codes.contains(403) || codes.contains(429)
+            || context.store.get("blocked") is .Some(_)
+        if blocked || stats.requests_finished != 1 {
+            gate.with_mutex { mut state =>
+                state.stopped = true
+                if blocked { state.blocked = true }
+            }
+            if blocked { break }
+        }
+        let rows = context.dataset.get_data()
+        if rows.is_empty() {
+            let row = std.json.object()
+            row.push("url", .Str("$origin${paths[i]}"))
+            row.push("error", .Str(stats.critical_error ?? "no response"))
+            lines.push(row.finish().encode())
+            break
+        }
+        for item in rows { lines.push(item.encode()) }
+    }
+    lines
+}
+
+priv fn crawl(origin: str, paths: [str], limit: u64, delay_ms: u64, client: http.ClientFetchConfig)
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let gate = std.sync.Shared.new_mutex<Gate>(Gate {})
+    defer std.sync.Shared.release_mutex<Gate>(move gate)
+    let results = std.tasks.run_workers<Vec<str>>(std.num.min(limit, paths.len())) { _ =>
+        worker(origin, paths, delay_ms * 1_000_000, client, gate)
+    }
+    for lines in results {
+        for line in lines { std.sys.Stdio.write_out("$line\n")? }
+    }
+    let blocked: bool = gate.with_mutex { mut state => state.blocked }
+    if blocked { std.sys.Stdio.write_out("{\"blocked\":true}\n")? }
+}
+
+priv fn hosted(origin: str) -> bool {
+    let prefix = "https://"
+    let suffix = ".runs.apify.net"
+    if !origin.starts_with(prefix) || !origin.ends_with(suffix) || origin.len() <= prefix.len() + suffix.len() { return false }
+    let name = origin[prefix.len()..origin.len() - suffix.len()]
+    if name.len() > 63 || name.starts_with("-") || name.ends_with("-") { return false }
+    let bytes: [u8] = name
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '-' { return false } }
+    true
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 4 || args.len() > 10_003 { return 2 }
+        let origin = args[0]
+        let limit: Option<u64> = try std.num.parse_u64(args[1])
+        let delay: Option<u64> = try std.num.parse_u64(args[2])
+        let .Some(width) = limit else { return 2 }
+        let .Some(ms) = delay else { return 2 }
+        if (width != 1 && width != 4) || ms > 60_000 { return 2 }
+        let paths = args[3..args.len()]
+        for path in paths {
+            if !path.starts_with("/") || path.starts_with("//") || path.contains("#") { return 2 }
+        }
+        if (origin == "https://testingurl.dev" && ms >= 250 && paths.len() <= 1000)
+            || (origin == "https://www.amazon.com" && width == 1 && ms >= 5000 && paths.len() <= 10) || hosted(origin) {
+            provide { http.DnsLookup } { crawl(origin, paths, width, ms, http.ClientFetchConfig {})? }
+            return 0
+        }
+        // Only a literal loopback address can use the offline fixture.
+        let host = "http://127.0.0.1:"
+        if !origin.starts_with(host) { return 2 }
+        let port: Option<u64> = try std.num.parse_u64(origin[host.len()..])
+        let .Some(n) = port else { return 2 }
+        if n == 0 || n > 65535 || "$host$n" != origin { return 2 }
+        let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.LiteralLookup } { crawl(origin, paths, width, ms, client)? }
+        0
+    }
+}

@@ -1,0 +1,9 @@
+/// Compiled beside crawlee/robots.blood only in the catalog launcher.
+namespace crawlee
+
+pub fn catalog_allowed(text: str, delay_ms: u64, paths: [str]) -> bool {
+    let rules = parse_robots(text, "CrawleeBlood", true)
+    if rules.crawl_delay_ms > delay_ms { return false }
+    for path in paths { if !robots_allowed(rules, path) { return false } }
+    true
+}
