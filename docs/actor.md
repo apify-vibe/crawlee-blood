@@ -84,14 +84,48 @@ for its `Retry-After` interval on HTTP 429 (from either a page or
 `robots.txt`), deferring remaining requests for that host if the pause exceeds
 the 30 s rate-limit budget.
 
-Chromium runs with its Linux sandbox enabled (never `--no-sandbox`) and an
-explicit minimal environment containing no `APIFY_*` credentials or parent
-environment variables. All browser network egress goes through a local proxy
-that allows only HTTPS (`CONNECT`) to public IP addresses and dials verified
-IPs directly to prevent private-network access and DNS rebinding. CDP request
-interception enforces egress policy and cached RFC 9309 `robots.txt` rules
-across navigations, HTTP, JavaScript and meta-refresh redirects, iframes, and
-subresources.
+Chromium runs as the non-root `blood` user (UID 1000). The Actor tries
+Chromium's built-in Linux sandbox first and captures startup stderr in a
+bounded 4 KiB circular buffer. When Chromium exits early before DevTools is
+ready, the Actor reads at most the final 2 KiB of captured stderr (dropping a
+truncated first line), redacts credentials (including quoted values), and
+classifies the redacted capture before shortening it to a 512-byte log summary
+that preserves the matched sandbox cause line. Only when that capture matches
+a specific Linux Chromium sandbox failure reason (`No usable sandbox`,
+`sys_chroot`, `Failed to move to new namespace`, SUID/setuid sandbox
+configuration or launch failures, `namespace sandbox failed`, or a
+`clone(CLONE_NEWUSER)`/`unshare` failure) does the Actor log the bounded,
+redacted summary and retry once non-root with
+`--no-sandbox --disable-setuid-sandbox`, relying on the Actor container itself
+as the OS isolation boundary (similar to running Crawlee with
+`disableBrowserSandbox` inside a non-root container such as Apify's `myuser`
+browser images). Generic zygote launch or premature-exit errors (including bare sandbox mode
+suffixes such as `(namespace sandbox)` or `(setuid sandbox)` without a specific
+sandbox failure reason), timeouts, and other Chromium startup errors are not
+retried without the sandbox and fail immediately with the bounded, redacted
+stderr summary. Note that the first live Apify platform failure had
+Chromium's stderr discarded, so the exact platform startup cause was not yet
+observed; bounded stderr logging now surfaces it directly.
+
+A non-dumpable three-phase launcher (`prctl(PR_SET_DUMPABLE, 0)`) separates
+Actor credentials from browser execution: input fetch (`--get-input`) finishes
+before Chromium starts, dataset upload (`--push-data`) runs only after
+Chromium exits, and the crawl phase (`--crawl`) and Chromium receive an
+explicit minimal environment containing zero `APIFY_*` credentials. Because
+the launcher is non-dumpable, `/proc/<launcher>/environ` and
+`/proc/<launcher>/mem` return `EACCES` to UID 1000, and input/output pass over
+anonymous pipes rather than disk. Chromium stays in the crawl phase's process
+group (`PR_SET_PDEATHSIG=SIGKILL`), and `SIGTERM`/`SIGINT` terminates the
+phase process group and removes the temporary Chromium profile before exiting.
+All browser network egress goes through a local proxy that allows only HTTPS
+(`CONNECT`) to public IP addresses and dials verified IPs directly to block
+loopback, metadata (`169.254.169.254`), private networks, and DNS rebinding.
+CDP request interception enforces egress policy and cached RFC 9309
+`robots.txt` rules across navigations, HTTP, JavaScript and meta-refresh
+redirects, iframes, and subresources. Note that when `--no-sandbox` fallback
+is active, an arbitrary native-code V8 escape is contained by the Actor
+container and non-dumpable credential boundary rather than Chromium's
+per-renderer seccomp-BPF sandbox.
 
 Each request renders in a disposable `BrowserContext` (downloads denied, no
 shared cookies or storage) and extracts the final `url`, rendered `text`, and
@@ -100,10 +134,11 @@ bounds `robots.txt` lookup, navigation, redirects, subresources, script
 execution, and extraction. The Actor rejects rendered text larger than 1 MiB,
 saves successful rows before reporting failed or postponed requests with a
 nonzero exit code, and fails if no pages were rendered. Offline tests in
-`scripts/test-actors.sh` run with `--network none`, `--read-only`,
-`--cap-drop ALL`, `--security-opt no-new-privileges`, and
-`scripts/chromium-seccomp.json` (Podman's default seccomp profile with only
-`chroot` permitted inside Chromium's nested user namespace).
+`scripts/test-actors.sh` run the full suite under default Podman seccomp with
+`--network none --read-only --cap-drop ALL --security-opt no-new-privileges`
+(exercising the sandbox-failure fallback path triggered by default seccomp
+blocking `chroot`), and also verify the nested Chromium sandbox path with
+`scripts/chromium-seccomp.json`.
 
 ### [Queue receipt](../actors/storage/.actor/main.blood)
 

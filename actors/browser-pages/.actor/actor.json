@@ -2,7 +2,7 @@
     "actorSpecification": 1,
     "name": "crawlee-blood-browser-pages",
     "title": "BLOOD Browser Page Text",
-    "description": "Crawl public HTTPS pages in sandboxed Chromium with real JavaScript, follow same-host links created by JavaScript, and extract rendered page text.",
+    "description": "Crawl public HTTPS pages in non-root Chromium with real JavaScript, follow same-host links created by JavaScript, and extract rendered page text.",
     "version": "0.1",
     "meta": {
         "generatedBy": "Codex GPT-6"

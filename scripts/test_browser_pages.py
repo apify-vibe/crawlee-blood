@@ -191,6 +191,13 @@ class Shop(BaseHTTPRequestHandler):
             self.send_body(200, "text/html", b"<body><script>while (true) {}</script></body>")
         elif self.path == "/huge-text":
             self.send_body(200, "text/html", b"<body><script>document.body.textContent = 'x'.repeat(1048577)</script></body>")
+        elif self.path.startswith("/exact-"):
+            n = int(self.path.split("-")[1].split("?")[0])
+            self.send_body(200, "text/html", f"<body><script>document.body.textContent = 'a'.repeat({n})</script></body>".encode())
+        elif self.path.startswith("/quotes-"):
+            self.send_body(200, "text/html", b"""<body><script>document.body.textContent = '"'.repeat(900000)</script></body>""")
+        elif self.path.startswith("/long-query"):
+            self.send_body(200, "text/html", b"<body><script>document.body.textContent = 'long-query-ok'</script></body>")
         elif self.path == "/cookie-set":
             html = b"""<!doctype html><body><script>
                 document.cookie = 'leak=1; path=/';
@@ -230,7 +237,7 @@ class BrowserPagesTests(unittest.TestCase):
         self.secret_worker.join()
         self.secret.server_close()
 
-    def crawl(self, urls, maximum=1, *, fixture=True, expected=0, extra_env=None, timeout=30):
+    def crawl(self, urls, maximum=1, *, fixture=True, expected=0, extra_env=None, timeout=30, return_stderr=False):
         with tempfile.TemporaryDirectory() as root:
             source = Path(root) / "key_value_stores/default/INPUT.json"
             source.parent.mkdir(parents=True)
@@ -244,7 +251,10 @@ class BrowserPagesTests(unittest.TestCase):
             result = subprocess.run(["/usr/local/bin/actor"], capture_output=True, timeout=timeout, env=env)
             self.assertEqual(result.returncode, expected, (result.stderr, result.stdout))
             files = sorted((Path(root) / "datasets/default").glob("[0-9]*.json"))
-            return [json.loads(path.read_text()) for path in files]
+            rows = [json.loads(path.read_text()) for path in files]
+            if return_stderr:
+                return rows, result.stderr.decode("utf-8", "replace")
+            return rows
 
     def test_real_javascript_external_script_fetch_and_isolated_extraction(self):
         page = self.origin + "/page"
@@ -282,21 +292,47 @@ class BrowserPagesTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             os.chroot("/tmp")
 
-        observed = {"browsers": [], "renderers": []}
+        require_chromium_sandbox = os.environ.get("REQUIRE_CHROMIUM_SANDBOX") == "1"
+        observed = {"launchers": {}, "crawlers": {}, "browsers": {}, "renderers": {}, "tmp_leak": False}
         stop_watch = threading.Event()
         own_user = os.readlink("/proc/self/ns/user")
         own_pid = os.readlink("/proc/self/ns/pid")
         own_net = os.readlink("/proc/self/ns/net")
+        own_uid = os.getuid()
+        self.assertNotEqual(own_uid, 0)
 
         def watch_proc():
-            seen = set()
             while not stop_watch.is_set():
                 for entry in Path("/proc").iterdir():
-                    if not entry.name.isdigit() or entry.name in seen:
+                    if not entry.name.isdigit():
                         continue
                     try:
                         cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
                     except OSError:
+                        continue
+                    if "/usr/local/bin/actor\x00" == cmdline or cmdline == "/usr/local/bin/actor":
+                        try:
+                            (entry / "environ").read_bytes()
+                            readable = True
+                        except PermissionError:
+                            readable = False
+                        except OSError:
+                            continue
+                        observed["launchers"][entry.name] = {"pid": entry.name, "environ_readable": readable}
+                        continue
+                    if "--run-bounded-stderr" in cmdline:
+                        continue
+                    if "/usr/local/bin/actor-bin" in cmdline and "--crawl" in cmdline:
+                        try:
+                            env_bytes = (entry / "environ").read_bytes()
+                            status = (entry / "status").read_text()
+                        except OSError:
+                            continue
+                        observed["crawlers"][entry.name] = {
+                            "cmdline": cmdline,
+                            "environ": env_bytes.decode("utf-8", "replace"),
+                            "status": status,
+                        }
                         continue
                     if "chromium" not in cmdline:
                         continue
@@ -316,51 +352,82 @@ class BrowserPagesTests(unittest.TestCase):
                         "ns_pid": ns_pid,
                         "ns_net": ns_net,
                     }
-                    seen.add(entry.name)
                     if "--type=renderer" in cmdline:
-                        observed["renderers"].append(info)
+                        observed["renderers"][entry.name] = info
                     elif "--type=" not in cmdline:
-                        observed["browsers"].append(info)
+                        observed["browsers"][entry.name] = info
+                # Ensure no readable file under /tmp holds the secret token while Chromium runs.
+                for tmp_file in Path("/tmp").glob("crawlee-chromium-*/*"):
+                    try:
+                        if tmp_file.is_file() and b"apify_api_SuperSecretTokenXYZ" in tmp_file.read_bytes():
+                            observed["tmp_leak"] = True
+                    except OSError:
+                        pass
                 time.sleep(0.05)
 
         watcher = threading.Thread(target=watch_proc, daemon=True)
         watcher.start()
         try:
-            rows = self.crawl(
+            rows, stderr_text = self.crawl(
                 [self.origin + "/inspect"],
                 1,
                 extra_env={
-                    "APIFY_TOKEN": "super-secret-token-xyz",
+                    "APIFY_TOKEN": "apify_api_SuperSecretTokenXYZ",
                     "APIFY_API_BASE_URL": f"http://127.0.0.1:{self.secret.server_port}",
                     "MY_SECRET_KEY": "do-not-leak",
                 },
+                return_stderr=True,
             )
         finally:
             stop_watch.set()
             watcher.join()
 
+        launchers = list(observed["launchers"].values())
+        crawlers = list(observed["crawlers"].values())
+        browsers = list(observed["browsers"].values())
+        renderers = list(observed["renderers"].values())
+
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["text"], "sandbox-ok")
-        self.assertTrue(observed["browsers"], "Expected to observe Chromium browser process")
-        self.assertTrue(observed["renderers"], "Expected to observe Chromium renderer process")
-        for proc in observed["browsers"] + observed["renderers"]:
-            self.assertNotIn("--no-sandbox", proc["cmdline"])
+        self.assertFalse(observed["tmp_leak"], "Secret token leaked into a temporary file")
+        self.assertNotIn("apify_api_SuperSecretTokenXYZ", stderr_text)
+        self.assertTrue(launchers, "Expected to observe non-dumpable launcher process")
+        for launcher in launchers:
+            self.assertFalse(
+                launcher["environ_readable"],
+                "Launcher /proc/<pid>/environ must be unreadable (EACCES) to same-UID children",
+            )
+        self.assertTrue(crawlers, "Expected to observe scrubbed --crawl phase")
+        self.assertTrue(browsers, "Expected to observe Chromium browser process")
+        self.assertTrue(renderers, "Expected to observe Chromium renderer process")
+        for proc in crawlers + browsers + renderers:
+            self.assertIn(f"Uid:\t{own_uid}\t{own_uid}\t{own_uid}\t{own_uid}", proc["status"])
+            self.assertIn("CapEff:\t0000000000000000", proc["status"])
+            self.assertIn("NoNewPrivs:\t1", proc["status"])
+            self.assertIn("Seccomp:\t2", proc["status"])
             self.assertNotIn("APIFY_TOKEN", proc["environ"])
-            self.assertNotIn("super-secret-token-xyz", proc["environ"])
+            self.assertNotIn("apify_api_SuperSecretTokenXYZ", proc["environ"])
             self.assertNotIn("APIFY_API_BASE_URL", proc["environ"])
             self.assertNotIn("MY_SECRET_KEY", proc["environ"])
-        for renderer in observed["renderers"]:
-            self.assertNotEqual(renderer["ns_user"], own_user)
-            self.assertNotEqual(renderer["ns_pid"], own_pid)
-            self.assertNotEqual(renderer["ns_net"], own_net)
-            self.assertIn("CapEff:\t0000000000000000", renderer["status"])
-            self.assertIn("NoNewPrivs:\t1", renderer["status"])
-            self.assertIn("Seccomp:\t2", renderer["status"])
-            r_filters = 0
-            for line in renderer["status"].splitlines():
-                if line.startswith("Seccomp_filters:\t"):
-                    r_filters = int(line.split("\t", 1)[1])
-            self.assertGreater(r_filters, self_filters, "Expected Chromium renderer to install its own seccomp-BPF filter")
+        if require_chromium_sandbox:
+            for proc in browsers + renderers:
+                self.assertNotIn("--no-sandbox", proc["cmdline"])
+            for renderer in renderers:
+                self.assertNotEqual(renderer["ns_user"], own_user)
+                self.assertNotEqual(renderer["ns_pid"], own_pid)
+                self.assertNotEqual(renderer["ns_net"], own_net)
+                r_filters = 0
+                for line in renderer["status"].splitlines():
+                    if line.startswith("Seccomp_filters:\t"):
+                        r_filters = int(line.split("\t", 1)[1])
+                self.assertGreater(r_filters, self_filters, "Expected Chromium renderer to install its own seccomp-BPF filter")
+        else:
+            # Under default container seccomp, Attempt 1 logs a bounded stderr summary
+            # preserving the explicit sandbox failure cause (sys_chroot) and falls back non-root.
+            self.assertIn("Chromium nested sandbox unavailable", stderr_text)
+            self.assertIn("sys_chroot", stderr_text)
+            self.assertLess(len(stderr_text), 1024)
+            self.assertTrue(any("--no-sandbox" in b["cmdline"] for b in browsers))
 
     def test_private_network_blocked_for_subresources_and_redirects(self):
         # Subresources (img, script, iframe, fetch, WebSocket, metadata IP, file://) are blocked.
@@ -502,6 +569,94 @@ class BrowserPagesTests(unittest.TestCase):
 
     def test_oversize_rendered_text_rejected(self):
         self.assertFalse(self.crawl([self.origin + "/huge-text"], 1, expected=1))
+
+    def test_pipe_reads_eof_long_urls_and_large_escaped_batches(self):
+        # Derive text length so the first NDJSON line (`{"url":"...","text":"..."}\n`) is
+        # exactly 4096 bytes regardless of the ephemeral loopback port width.
+        overhead = len(json.dumps({"url": self.origin + "/exact-0000", "text": ""}, separators=(",", ":"))) + 1
+        exact_n = 4096 - overhead
+        u1 = f"{self.origin}/exact-{exact_n}"
+        encoded_line = json.dumps({"url": u1, "text": "a" * exact_n}, separators=(",", ":")) + "\n"
+        self.assertEqual(len(encoded_line.encode("utf-8")), 4096)
+        u2 = self.origin + "/exact-77"
+        rows = self.crawl([u1, u2], 2)
+        self.assertEqual([r["url"] for r in rows], [u1, u2])
+        self.assertEqual(len(rows[0]["text"]), exact_n)
+        self.assertEqual(len(rows[1]["text"]), 77)
+
+        # Single 4096-char rendered page (>4096 encoded bytes) must not truncate.
+        u3 = self.origin + "/exact-4096"
+        rows = self.crawl([u3], 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows[0]["text"]), 4096)
+
+        # 4500-char start URL query (>4096-byte crawl envelope) must read to EOF cleanly.
+        long_url = self.origin + "/long-query?" + ("q" * 4500)
+        rows = self.crawl([long_url], 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["url"], long_url)
+        self.assertEqual(rows[0]["text"], "long-query-ok")
+
+        # Ten pages each rendering 900,000 double quotes (~18 MiB JSON-escaped) must all save.
+        quote_urls = [f"{self.origin}/quotes-{i}" for i in range(10)]
+        rows = self.crawl(quote_urls, 10, timeout=60)
+        self.assertEqual(len(rows), 10)
+        for idx, row in enumerate(rows):
+            self.assertEqual(row["url"], quote_urls[idx])
+            self.assertEqual(len(row["text"]), 900000)
+
+    def test_sigterm_cleans_up_chromium_and_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "key_value_stores/default/INPUT.json"
+            source.parent.mkdir(parents=True)
+            data = {"startUrls": [{"url": self.origin + "/stall-page"}], "maxRequests": 1}
+            source.write_text(json.dumps(data))
+            env = {"HOME": root, "APIFY_LOCAL_STORAGE_DIR": root, "APIFY_TEST_LOOPBACK": "1"}
+            proc = subprocess.Popen(["/usr/local/bin/actor"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            try:
+                # Wait until Chromium is running and has hit /stall-page.
+                deadline = time.monotonic() + 10.0
+                saw_chromium = False
+                while time.monotonic() < deadline:
+                    if "/stall-page" in self.server.hits:
+                        for entry in Path("/proc").iterdir():
+                            if not entry.name.isdigit():
+                                continue
+                            try:
+                                cmd = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+                            except OSError:
+                                continue
+                            if "chromium" in cmd:
+                                saw_chromium = True
+                                break
+                        if saw_chromium:
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(saw_chromium, "Expected Chromium process on /stall-page before SIGTERM")
+                proc.terminate()
+                rc = proc.wait(timeout=10)
+                self.assertIn(rc, (143, -15))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+
+            # Allow brief kernel reap window, then verify zero Chromium processes and zero temp profiles remain.
+            time.sleep(0.3)
+            lingering = []
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmd = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+                except OSError:
+                    continue
+                if "chromium" in cmd:
+                    lingering.append(entry.name)
+            self.assertEqual(lingering, [], f"Lingering Chromium PIDs after SIGTERM: {lingering}")
+            self.assertEqual(list(Path("/tmp").glob("crawlee-chromium-*")), [])
 
     def test_disposable_browser_contexts_isolate_cookies_and_storage(self):
         rows = self.crawl([self.origin + "/cookie-set"], 2)

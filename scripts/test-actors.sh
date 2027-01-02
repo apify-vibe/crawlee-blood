@@ -31,12 +31,15 @@ BROWSER
             ' test "$tests"
     fi
 done
-echo "== browser-pages Actor"
+echo "== browser-pages Actor (default container seccomp / platform fallback path)"
 project="actors/browser-pages"
 image=$("$engine" build -q --target tests -f "$project/.actor/Dockerfile" "$project")
-# Keep --cap-drop ALL and --security-opt no-new-privileges. Podman's default seccomp
-# profile gates chroot on CAP_SYS_CHROOT even inside a nested unprivileged user
-# namespace; scripts/chromium-seccomp.json is that default profile with only chroot
-# allowed so Chromium's namespace + chroot + seccomp-BPF sandbox runs with zero caps.
-"${run[@]}" --security-opt "seccomp=$PWD/scripts/chromium-seccomp.json" -v "$PWD/scripts/test_browser_pages.py:/test.py:ro" "$image" python3 -B /test.py
+# Run the full offline suite under strict default container isolation (--cap-drop ALL,
+# no-new-privileges, default seccomp) to exercise the exact container-boundary fallback
+# path used on the Apify platform when Chromium's nested sandbox cannot start.
+"${run[@]}" -v "$PWD/scripts/test_browser_pages.py:/test.py:ro" "$image" python3 -B /test.py
+echo "== browser-pages Actor (nested Chromium sandbox path)"
+# Also verify Attempt 1 launches Chromium with its full built-in Linux sandbox when the
+# runtime permits chroot inside a nested unprivileged user namespace (still zero caps).
+"${run[@]}" --security-opt "seccomp=$PWD/scripts/chromium-seccomp.json" -e REQUIRE_CHROMIUM_SANDBOX=1 -v "$PWD/scripts/test_browser_pages.py:/test.py:ro" "$image" python3 -B /test.py BrowserPagesTests.test_sandbox_and_credential_environment_isolation
 echo 'OK: standalone Actors'

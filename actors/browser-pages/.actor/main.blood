@@ -6,7 +6,10 @@ namespace example
 priv const SAME_HOST_DELAY_MS: u64 = 500
 priv const MAX_RATE_LIMIT_MS: u64 = 30_000
 priv const DEFAULT_RATE_LIMIT_MS: u64 = 2_000
+priv const MAX_INPUT_ENVELOPE_BYTES: u64 = 262_144
+priv const MAX_ROWS_PIPE_BYTES: u64 = 67_108_864
 
+@derive(Copy)
 priv struct HostPace {
     last_start_ns: Option<u64> = .None
     backoff_until_ns: u64 = 0
@@ -36,6 +39,13 @@ priv struct Input {
     max_requests: u64
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CrawlEnvelope {
+    local_test: bool
+    input: Input
+}
+
 priv fn effective_page_timeout_ms(local_test: bool) -> u64 needs { std.sys.Env } {
     if local_test {
         let raw = std.os.env("APIFY_TEST_PAGE_TIMEOUT_MS") ?? ""
@@ -53,21 +63,15 @@ priv fn enqueue_discovered(mut queue: crawlee.RequestQueue, from_url: str, links
     }
 }
 
-priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
-    needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, http.HostLookup }
-    fails { apify_client.ActorError }
-{
-    let raw = actor.get_input()?
-    let input = std.json.decode<Input>(raw.encode()) catch {
+priv fn validate_input(raw_json: str, local_test: bool) -> (Input, Vec<u16>, Vec<str>) fails { apify_client.ActorError } {
+    let input = std.json.decode<Input>(raw_json) catch {
         _ => fail apify_client.ActorError { message: "Expected startUrls with a url per entry and maxRequests" }
     }
     if input.start_urls.is_empty() || input.start_urls.len() > 10 || input.max_requests == 0 || input.max_requests > 10 {
         fail apify_client.ActorError { message: "Supply 1 to 10 start URLs and maxRequests between 1 and 10" }
     }
-
     let allowed_ports: Vec<u16> = []
-    let queue = crawlee.RequestQueue.new()
-    let context = crawlee.Context.new()
+    let normalized_urls: Vec<str> = []
     for start in input.start_urls {
         let parsed = std.url.parse(start.url) catch {
             _ => fail apify_client.ActorError { message: "Invalid start URL" }
@@ -85,7 +89,65 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
         } else if parsed.scheme != "https" || is_blocked_hostname(parsed.host) {
             fail apify_client.ActorError { message: "Disallowed start URL" }
         }
-        let _ = queue.add(crawlee.Request.new(parsed.text))
+        normalized_urls.push(parsed.text)
+    }
+    (input, allowed_ports, normalized_urls)
+}
+
+priv fn read_stdin_text(max_bytes: u64) -> str needs { std.sys.Stdio } fails { apify_client.ActorError } {
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let remaining = max_bytes - out.len()
+        // Request up to remaining + 1 so overflow past max_bytes is detected explicitly.
+        let ask = std.num.min(remaining + 1, 65_536)
+        let n = std.sys.Stdio.read_in_max(mut chunk, ask) catch {
+            _ => fail apify_client.ActorError { message: "Could not read phase input" }
+        }
+        if n == 0 { break }
+        if out.len() + n > max_bytes {
+            fail apify_client.ActorError { message: "Phase input exceeded size limit" }
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    out.to_str() catch {
+        _ => fail apify_client.ActorError { message: "Invalid UTF-8 phase input" }
+    }
+}
+
+priv fn phase_get_input()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let actor = apify_sdk.Actor.init() catch {
+        _ => fail apify_client.ActorError { message: "Invalid Actor environment" }
+    }
+    let local_test = !actor.is_at_home() && (std.os.env("APIFY_TEST_LOOPBACK") ?? "") == "1"
+    let raw = actor.get_input()?
+    let (input, _, _) = validate_input(raw.encode(), local_test)?
+    actor.exit()
+    let envelope = std.json.encode(CrawlEnvelope { local_test, input })
+    std.sys.Stdio.write_out("$envelope\n") catch {
+        _ => fail apify_client.ActorError { message: "Could not write validated input" }
+    }
+}
+
+priv fn phase_crawl()
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { apify_client.ActorError }
+{
+    let raw_env = read_stdin_text(MAX_INPUT_ENVELOPE_BYTES)?
+    let envelope = std.json.decode<CrawlEnvelope>(raw_env) catch {
+        _ => fail apify_client.ActorError { message: "Malformed crawl envelope" }
+    }
+    let local_test = envelope.local_test
+    let (input, allowed_ports, normalized_urls) = validate_input(std.json.encode(envelope.input), local_test)?
+
+    let queue = crawlee.RequestQueue.new()
+    let context = crawlee.Context.new()
+    for url in normalized_urls {
+        let _ = queue.add(crawlee.Request.new(url))
     }
 
     let page_timeout_ms = effective_page_timeout_ms(local_test)
@@ -105,12 +167,19 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
         _ => fail apify_client.ActorError { message: "Could not read egress proxy port" }
     }
 
-    let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
-    let profile = "/tmp/crawlee-chromium-$owner-$nonce"
-    std.sys.Fs.create_dir_mode(profile, 0o700) catch {
-        _ => fail apify_client.ActorError { message: "Could not create Chromium profile directory" }
+    let env_profile = std.os.env("CRAWLEE_PROFILE_DIR") ?? ""
+    let own_profile = env_profile.is_empty()
+    let profile = if own_profile {
+        let (owner, nonce) = std.sys.Fs.temp_seed("chromium")
+        let created = "/tmp/crawlee-chromium-$owner-$nonce"
+        std.sys.Fs.create_dir_mode(created, 0o700) catch {
+            _ => fail apify_client.ActorError { message: "Could not create Chromium profile directory" }
+        }
+        created
+    } else {
+        env_profile
     }
-    defer { std.sys.Fs.remove_tree(profile) ?? () }
+    defer { if own_profile { std.sys.Fs.remove_tree(profile) ?? () } }
 
     let stop = std.sync.Atomic.new(false)
     let finished: u64 = 0
@@ -120,14 +189,8 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
     let crawl_err: Option<str> = scope {
         let proxy_task = fork { run_egress_proxy(proxy_listener, policy, stop) }
         let outcome: Option<str> = try {
-            let child = spawn_sandboxed_chromium(profile, proxy_port) catch {
-                _ => fail apify_client.ActorError { message: "Could not launch sandboxed Chromium" }
-            }
+            let (child, devtools_port) = launch_chromium(profile, proxy_port)?
             defer std.sys.IoChild.abort(move child)
-            let devtools_port = wait_devtools_port(profile, mut child) catch {
-                crawlee.CdpError { message } => fail apify_client.ActorError { message: message.clone() }
-                _ => fail apify_client.ActorError { message: "Could not read Chromium DevTools port" }
-            }
 
             let robots: Map<str, CachedPolicy> = Map.new()
             let hosts: Map<str, HostPace> = Map.new()
@@ -156,7 +219,7 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
                     std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
                 }
                 pace.last_start_ns = .Some(std.sys.Clock.now())
-                hosts.insert(host.clone(), pace.clone())
+                hosts.insert(host.clone(), pace)
 
                 let result = try render_page_isolated(devtools_port, request.url, policy, mut robots, page_timeout_ms)
                 queue.mark_handled(request) catch {
@@ -219,12 +282,15 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
         outcome
     }
 
+    let rows = context.dataset.get_data()
+    for row in rows {
+        std.sys.Stdio.write_out("${row.encode()}\n") catch {
+            _ => fail apify_client.ActorError { message: "Could not write rendered rows" }
+        }
+    }
     if crawl_err is .Some(message) {
         fail apify_client.ActorError { message }
     }
-    let rows = context.dataset.get_data()
-    for row in rows { actor.push_data(row)? }
-    std.sys.Stdio.write_out("Items saved: ${rows.len()}\n") ?? ()
     if finished == 0 {
         fail apify_client.ActorError { message: "No pages rendered" }
     }
@@ -233,15 +299,42 @@ priv fn run(mut actor: apify_sdk.Actor, local_test: bool)
     }
 }
 
+priv fn phase_push_data()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { apify_client.ActorError }
+{
+    let actor = apify_sdk.Actor.init() catch {
+        _ => fail apify_client.ActorError { message: "Invalid Actor environment" }
+    }
+    let raw = read_stdin_text(MAX_ROWS_PIPE_BYTES)?
+    let count: u64 = 0
+    for line in raw.split("\n") {
+        if line.trim().is_empty() { continue }
+        let row = std.json.Value.parse(line) catch {
+            _ => fail apify_client.ActorError { message: "Malformed rendered row" }
+        }
+        actor.push_data(row)?
+        count += 1
+    }
+    actor.exit()
+    std.sys.Stdio.write_out("Items saved: $count\n") ?? ()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
-        let .Ok(actor) = try apify_sdk.Actor.init() else {
-            std.sys.Stdio.eprintln("Invalid Actor environment")
-            return 1
+        let args = std.os.args()
+        let mode = if !args.is_empty() { args[0] } else { "" }
+        let outcome = if mode == "--get-input" {
+            try phase_get_input()
+        } else if mode == "--crawl" {
+            try phase_crawl()
+        } else if mode == "--push-data" {
+            try phase_push_data()
+        } else {
+            Result<(), apify_client.ActorError>.Err(apify_client.ActorError {
+                message: "Start this Actor via /usr/local/bin/actor"
+            })
         }
-        let local_test = !actor.is_at_home() && (std.os.env("APIFY_TEST_LOOPBACK") ?? "") == "1"
-        let outcome = try run(mut actor, local_test)
-        actor.exit()
         if outcome is .Err(error) {
             std.sys.Stdio.eprintln(error.message)
             return 1

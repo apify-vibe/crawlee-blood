@@ -38,8 +38,12 @@ RUN blood pkg fetch
 
 WORKDIR /work
 COPY --chown=blood:blood workspace.blood package.lock ./
-COPY --chown=blood:blood .actor/*.blood ./.actor/
-RUN blood check --offline && blood lint --offline && blood build --release --offline example.main -o /work/actor
+COPY --chown=blood:blood .actor/*.blood .actor/launcher.c ./.actor/
+RUN clang -O2 -Wall -Wextra -Werror .actor/launcher.c -o /work/actor \
+    && blood check --offline \
+    && blood lint --offline \
+    && blood test --offline \
+    && blood build --release --offline example.main -o /work/actor-bin
 
 FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS actor
 RUN apt-get update && apt-get install -y --no-install-recommends chromium chromium-sandbox \
@@ -48,6 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium chromi
     && useradd --create-home --uid 1000 blood
 COPY --from=dependencies /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=dependencies /work/actor /usr/local/bin/actor
+COPY --from=dependencies /work/actor-bin /usr/local/bin/actor-bin
 USER blood
 WORKDIR /home/blood
 CMD ["/usr/local/bin/actor"]

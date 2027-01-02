@@ -1,5 +1,6 @@
 *
 !.actor/Dockerfile
 !.actor/*.blood
+!.actor/launcher.c
 !workspace.blood
 !package.lock
