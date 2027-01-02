@@ -72,6 +72,16 @@ The tests cover link discovery, JavaScript rendering, and queue receipts with op
 
 ### What ran on the Apify platform
 
+At [`a55250e`](https://github.com/apify-vibe/crawlee-blood/tree/a55250ede002cae0fa84ad3104412debe28bb7cf),
+the private [browser-pages Actor](docs/actor.md#browser-page-text) saved two pages.
+The [platform check](scripts/platform-browser-pages.sh) found the quote followed by
+its author on `https://quotes.toscrape.com/js/` in the order produced by page
+JavaScript. The check removed the Actor, run and storage afterward.
+
+Chromium couldn't create a Linux namespace on Apify. The Actor retried as a
+non-root user with Chromium's own sandbox disabled. The Actor container
+provided isolation for this run.
+
 At [`3f25aee`](https://github.com/apify-vibe/crawlee-blood/tree/3f25aeedbbe80cb44bb3223d50ae4a7addc81efd),
 the page-title example and all four standalone Actors built and ran successfully as private Actors.
 The standalone Actors used Crawlee at `b0ef1df`. The storage run skipped charging.
@@ -1448,10 +1458,50 @@ It can't switch automatically between HTTP and browser rendering. See the
 [comparison with Crawlee for Rust](docs/gaps.md) for feature coverage and [how the behavior differs](docs/parity.md) from Crawlee
 for Python and JavaScript.
 
+## Public website check
+
+The [January 2, 2027 probe](bench/results/2027-01-02T084912Z-a55250ede002.public.jsonl)
+at `a55250e` failed. [The probe](https://github.com/apify-vibe/crawlee-blood/blob/a55250ede002cae0fa84ad3104412debe28bb7cf/bench/public.sh)
+tried `/robots.txt` on Books to Scrape and Quotes to Scrape, with both hostnames
+pinned to a public IP on the runner. Neither request produced an HTTP status.
+The crawler skipped both homepages. The two 1 ms timings measure failed
+attempts and give no evidence of public crawling speed.
+
 ## Local crawl benchmarks
 
 [`bench/measure.py`](bench/measure.py) times each client against the same local shop.
 These figures describe the commits listed below. They don't measure public websites or hosted Actor runs.
+
+### Final comparison on January 2, 2027
+
+At [`a55250e`](bench/results/2027-01-02T085854Z-a55250ede002.final.md),
+**BLOOD finished sooner with four requests in flight on all three workloads.**
+The difference was largest when the shop waited 2 ms before each response.
+BLOOD processed 1,274 pages per second at four requests, up from 359 at one.
+
+Each pair gives the median wall time in seconds at one request and then at
+four, with five fresh processes per setting.
+
+| Pages | Added delay per page | BLOOD | Crawlee JS 4.0.2 | Crawlee Python 1.11.9 |
+|---:|---:|---:|---:|---:|
+| 1,000 | None | 0.209 to 0.197 | 2.756 to 2.367 | 2.922 to 2.887 |
+| 10,000 | None | 2.043 to 1.931 | 12.957 to 9.509 | 27.679 to 24.838 |
+| 1,000 | 2 ms | 2.785 to 0.785 | 5.978 to 2.502 | 6.067 to 2.729 |
+
+**BLOOD gained the least from concurrency on 10,000 pages**, despite having
+the lowest median wall time on each workload. At that size, wall time
+fell 5.4% for BLOOD, 26.6% for JavaScript and 10.3% for Python. BLOOD used
+33% more client CPU time (0.797 to 1.061 seconds) and more peak memory
+(13.92 to 15.42 MiB) at four requests. On 1,000 pages without delay, the
+wall time ranges for BLOOD overlapped.
+
+All 90 runs returned the expected rows with one GET per page. The clients
+and the loopback shop shared four CPUs and 4 GiB. See the [samples and
+machine load](bench/results/2027-01-02T084803Z-a55250ede002.load.md)
+and [workload and parser differences](bench/README.md#workload).
+
+<details>
+<summary>Earlier measurements and changes to the benchmark</summary>
 
 ### Concurrency precheck on January 2, 2027
 
@@ -1574,6 +1624,8 @@ See the [single-request ranges](bench/results/2027-01-01T203058Z-cea983c87dc6.md
 [four-request ranges](bench/results/2027-01-01T203413Z-cea983c87dc6.md),
 [host and VM checks](bench/results/2027-01-01T203058Z-cea983c87dc6.load.md), and
 [method, raw samples, and commands](bench/README.md).
+
+</details>
 
 ## What it is based on
 

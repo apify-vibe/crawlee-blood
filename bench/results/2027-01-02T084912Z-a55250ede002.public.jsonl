@@ -1,0 +1,3 @@
+{"revision":"a55250ede002cae0fa84ad3104412debe28bb7cf"}
+{"utc":"2027-01-02T08:49:12.645541947Z","url":"https://books.toscrape.com/robots.txt","status":null,"elapsed_ms":1,"decoded_bytes":null,"title_ok":null,"result":"skip"}
+{"utc":"2027-01-02T08:49:17.647320774Z","url":"https://quotes.toscrape.com/robots.txt","status":null,"elapsed_ms":1,"decoded_bytes":null,"title_ok":null,"result":"skip"}
