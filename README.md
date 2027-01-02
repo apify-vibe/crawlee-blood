@@ -1500,7 +1500,38 @@ at `a55250e` failed before it got a page.
 [`bench/measure.py`](bench/measure.py) times each client against the same local shop.
 These figures describe the commits listed below. They don't measure public websites or hosted Actor runs.
 
-### Four clients on January 2, 2027
+### Interim comparison with the default session pool on January 2, 2027
+
+**BLOOD failed the [concurrency check](bench/results/2027-01-02T115636Z-872b7a3c7d44.final.md) at `872b7a3`.**
+With four requests in flight, it took 56.8% longer on 1,000 pages and
+9.4% longer on 10,000. When the shop waited 2 ms per page, four requests
+cut the time by 70.6%.
+
+Each pair shows median wall time in seconds at one request and then four,
+with five fresh processes per setting. BLOOD used its default session pool
+at both limits. The earlier run at `35e134a` used no pool.
+
+| Pages | Added delay per page | BLOOD | Crawlee Rust 21ee2b5 | Crawlee JS 4.0.2 | Crawlee Python 1.11.9 |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | None | 0.166 to 0.260 | 0.353 to 0.254 | 2.524 to 2.951 | 2.373 to 3.467 |
+| 10,000 | None | 1.478 to 1.617 | 3.229 to 1.396 | 10.348 to 7.594 | 18.424 to 18.519 |
+| 1,000 | 2 ms | 2.513 to 0.739 | 2.813 to 0.729 | 5.641 to 2.471 | 5.511 to 2.325 |
+
+BLOOD had the lowest median wall time at one request. Rust had the lowest
+at four on all three workloads. The ranges for Rust and BLOOD overlapped
+on both 1,000-page workloads. On 10,000 pages at four, every Rust run
+finished before the fastest BLOOD run. BLOOD used less client CPU time
+(0.903 vs. 2.648 seconds) and peak memory (15.90 vs. 36.84 MiB) than Rust.
+
+All 120 runs passed the row, GET and request peak checks. Four load
+samples showed one or two other containers. See the [samples and machine
+load](bench/results/2027-01-02T114646Z-872b7a3c7d44.load.md) and
+[workload and parser differences](bench/README.md#workload).
+
+<details>
+<summary>Earlier measurements and changes to the benchmark</summary>
+
+### Four clients without a BLOOD session pool on January 2, 2027
 
 **BLOOD failed the [concurrency check](bench/results/2027-01-02T103455Z-35e134a19e34.final.md) at `35e134a`.**
 On 1,000 pages without a delay, four requests in flight took 23.5% longer
@@ -1529,9 +1560,6 @@ four overlapped on both sizes without a delay. The changing load limits
 what we can attribute to concurrency. All 120 runs returned the expected
 rows with one GET per page. See the [samples and machine load](bench/results/2027-01-02T102038Z-35e134a19e34.load.md)
 and [workload and parser differences](bench/README.md#workload).
-
-<details>
-<summary>Earlier measurements and changes to the benchmark</summary>
 
 ### Three clients on January 2, 2027
 

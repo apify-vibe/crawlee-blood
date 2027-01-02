@@ -15,7 +15,7 @@ const crawler = new CheerioCrawler({
     initialConcurrency: concurrency,
     maxRequestRetries: 0,
     storageBackend: new MemoryStorageBackend(),
-    // Crawlee 4 always has a session pool. Python and BLOOD run without one.
+    // Crawlee 4 always has a session pool. Like the Rust client, skip saving response cookies.
     saveResponseCookies: false,
     retryOnBlocked: false,
     respectRobotsTxtFile: false,

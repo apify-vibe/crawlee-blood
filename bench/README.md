@@ -198,10 +198,15 @@ in the delivery details. An inline script and a comment contain fake
 headings, prices, and links. Following either fake link fails the GET check.
 Clients parse static HTML without running JavaScript or fetching images.
 
-Retries, robots checks, and persistent storage are off. BLOOD and Python run
-without a session pool. The [JavaScript client](js/crawl.mjs) uses Crawlee
-4.0.2, which always has one. It starts with the defaults and doesn't save
-cookies. It fetches with the default HTTP client `impit`, which Crawlee 4
+Retries, robots checks, and persistent storage are off. BLOOD uses its
+default session pool at both request limits. The [earlier run at `35e134a`](results/2027-01-02T103455Z-35e134a19e34.final.md)
+used the old default with no pool. At four requests, BLOOD now assigns
+sessions before starting workers for each batch. Without a pool it reused
+workers across batches. The shop sends no cookies.
+
+Python disables its session pool. The [JavaScript client](js/crawl.mjs)
+uses Crawlee 4.0.2, which always has a pool. It disables response cookie
+saving and fetches with the default HTTP client `impit`, which Crawlee 4
 uses if `@crawlee/impit-client` is installed, so the install size includes it.
 The runs at `8a79a74` and before used Crawlee 3.18.4 without a session pool.
 CheerioCrawler calls htmlparser2's `parseDocument` and then loads the
