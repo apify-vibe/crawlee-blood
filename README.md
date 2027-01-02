@@ -1,11 +1,6 @@
 # Crawlee in BLOOD
 
-This is an unofficial, experimental fork of [Crawlee](https://crawlee.dev) rewritten in [BLOOD](https://blood-lang.org).
-
-> [!WARNING]
-> **Don't use this fork in production.** BLOOD's cryptography and TLS are unaudited.
-> [BLOOD v0.0.29](https://github.com/anomalyco/blood/tree/v0.0.29) is pre-alpha. BLOOD offers no backward compatibility before 1.0.
-> Neither Apify nor the Crawlee team supports this fork.
+Use [Crawlee](https://crawlee.dev) in [BLOOD](https://blood-lang.org) to crawl HTTP pages or render them in Chromium.
 
 ## Run the suite
 
@@ -372,9 +367,9 @@ Sites can tell a crawler from a browser by its TLS handshake and its HTTP/2 sett
 transport has no option for either. [impit](https://github.com/apify/impit) has: it sends what
 Chrome or Firefox would, and it's the default HTTP client of Crawlee for JavaScript.
 
-> **This is native code outside BLOOD.** impit is written in Rust. It runs inside your program with
-> all of its rights, and BLOOD can't check it. It brings its own TLS and has more than 200 Rust
-> packages in it. Without this option crawlee uses no native code and needs no Rust to build.
+impit runs native Rust code with your program's permissions. BLOOD can't check that code.
+impit includes its own TLS implementation and more than 200 Rust packages.
+Without impit, Crawlee uses no native code and builds without Rust.
 
 ```blood
 provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crawlee_impit.Native } {
@@ -929,7 +924,6 @@ startup with an error naming `crawlee_impit`. `BrowserCrawler` applies
   Percent-encode special characters in the username and password. An HTTPS proxy
   must pass certificate verification before receiving the login or request.
   For HTTPS pages, Crawlee verifies the destination separately inside the tunnel.
-  BLOOD's TLS implementation remains unaudited.
 - SOCKS5 uses CONNECT for both HTTP and HTTPS. A status inside the tunnel
   belongs to the destination. Supply both username and password (1 to 255 bytes
   each after decoding), or omit both. SOCKS5 sends credentials in cleartext
@@ -1778,8 +1772,6 @@ Crawlee is a web scraping and browser automation library. This repository rewrit
 
 - [Crawlee for JavaScript and TypeScript](https://github.com/apify/crawlee)
 - [Crawlee for Python](https://github.com/apify/crawlee-python)
-
-If you want a crawler that works today, use one of those.
 
 ## License
 
