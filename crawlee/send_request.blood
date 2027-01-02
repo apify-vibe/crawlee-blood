@@ -60,7 +60,7 @@ priv fn send_extra(move wire: http.ClientRequest, mut sender: Sender, mut used: 
             let .Ok(url) = try http.parse_url(wire.url) else {
                 fail RouteError.Permanent { message: "Invalid HTTP URL" }
             }
-            if !check_policy(url, sender.hop, sender.proxy, mut sender.policies)? {
+            if !check_policy(url, sender.hop, sender.proxy, impit_browser_of(used), mut sender.policies)? {
                 fail RouteError.Skipped { message: "robots.txt" }
             }
         }

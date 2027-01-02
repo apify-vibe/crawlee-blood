@@ -16,7 +16,8 @@ priv fn identified_get(url: str, timeout_ms: u64) -> http.ClientRequest fails { 
 
 /// RFC 9309 section 2.3. Apply a redirected policy to the original origin.
 /// Status 429 pauses the host as it does for a page, and the lookup runs again after that.
-priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Option<RobotsRules>
+/// A native transport sends the lookup with `browser`, the one of the page that it is for.
+priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, browser: Option<str>) -> Option<RobotsRules>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
@@ -29,7 +30,7 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Op
         .Some(used) => .Some(Proxy { passes_407: false, ..used.clone() })
         .None => .None
     }
-    let response = send_with_redirects(move request, config.client, config.max_redirects, through, config.native_transport) catch {
+    let response = send_with_redirects(move request, config.client, config.max_redirects, through, config.native_transport, browser) catch {
         error => fail hop_failure(error, "$origin/robots.txt lookup failed: $error", proxy)
     }
     if response.status == 429 {
@@ -43,7 +44,12 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>) -> Op
     .None
 }
 
-priv fn check_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, mut cache: Map<str, CachedRobots>) -> bool
+/// Whether `check_policy` answers without a request.
+priv fn has_policy(origin: str, cache: Map<str, CachedRobots>) -> bool needs { std.sys.Clock } {
+    cache.get_view_str(origin) is .Some(entry) && std.sys.Clock.now() - entry.fetched < ROBOTS_TTL_NS
+}
+
+priv fn check_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, browser: Option<str>, mut cache: Map<str, CachedRobots>) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { RouteError }
 {
@@ -53,7 +59,7 @@ priv fn check_policy(url: http.Url, config: HopOptions, proxy: Option<Proxy>, mu
         let .Some(rules) = entry.rules else { return false }
         return robots_allowed(rules, url.target)
     }
-    let policy = read_policy(origin, config, proxy)?
+    let policy = read_policy(origin, config, proxy, browser)?
     let allowed = policy is .Some(rules) && robots_allowed(rules, url.target)
     cache.insert(origin, CachedRobots { fetched: now, rules: policy })
     allowed
@@ -184,7 +190,12 @@ priv fn allow_page_hop(
             }
         }
     }
-    let proxy = if hops > 0 || selected { attempt.proxy.clone() } else { lookup_proxy(context, options, key) }
+    let planned = if hops > 0 || selected {
+        Route { session: attempt.session.clone(), proxy: attempt.proxy.clone() }
+    } else if has_policy(origin, cache) {
+        Route { proxy: lookup_proxy(context, options, key) }
+    } else { lookup_route(mut context, options, request) }
+    let proxy = planned.proxy.clone()
     // Two logins at one address are two proxies. This key never leaves the function.
     let route = "$origin ${proxy_key(proxy)}"
     let verdict = match failures.get_cloned_str(route) {
@@ -192,7 +203,7 @@ priv fn allow_page_hop(
             attempt.reused_robots_error = true
             Result<bool, RouteError>.Err(error)
         }
-        .None => try check_policy(url, config, proxy, mut cache)
+        .None => try check_policy(url, config, proxy, impit_browser_of(planned.session), mut cache)
     }
     if hops == 0 && pacer.options.respect_crawl_delay && verdict is .Ok(_) {
         if cache.get_view_str(origin) is .Some(entry) && entry.rules is .Some(rules) {

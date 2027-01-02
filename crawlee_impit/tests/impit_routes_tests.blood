@@ -1,0 +1,256 @@
+/// What goes through impit besides pages. Every name has "impit" in it, which scripts/test.sh impit selects.
+namespace crawlee_impit.tests
+
+priv struct Fetched {
+    answers: Vec<str>
+    requests: Vec<str>
+}
+
+/// Fetches these paths of a site on loopback and describes each answer.
+priv fn fetch_each(transport: Option<crawlee.NativeTransport>, paths: [str], max_redirects: u32 = 10) -> Fetched
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve_site(listener)? }
+        let answers: Vec<str> = []
+        for path in paths {
+            let answer = match try crawlee.fetch("http://127.0.0.1:$port$path", 3000, LOCAL, max_redirects, .None, transport) {
+                .Ok(response) => "${response.status} ${response.body.len()} ${response.url.split("/")[3]}"
+                .Err(_) => "error"
+            }
+            answers.push(answer)
+        }
+        let stopped = try stop_site(port)
+        let requests = server.join()?
+        let _ = stopped?
+        Fetched { answers, requests }
+    }
+}
+
+@timeout(ms: 30000)
+test "fetch goes through impit as a browser, and its answers are those of BLOOD's transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let paths = ["/a", "/login", "/404", "/429", "/403", "/500", "/cut", "/garbage", "/hangup"]
+        let with = fetch_each(.Some(impit.transport()), paths)?
+        let without = fetch_each(.None, paths)?
+        assert with.answers == without.answers
+        assert with.answers[1] == "200 19 home" && with.answers[3] == "429 3000 429"
+        assert !with.requests.is_empty()
+        for request in with.requests { assert header_of(request, "user-agent").contains("Chrome/142.") }
+        for request in without.requests { assert header_of(request, "user-agent") == "blood" }
+        // impit asks for compressed pages like a browser, so it has to unpack them.
+        assert fetch_each(.Some(impit.transport()), ["/zipped"])?.answers == ["200 5021 zipped"]
+        assert fetch_each(.Some(impit.transport()), ["/login"], 0)?.answers == ["error"]
+    }
+}
+
+@timeout(ms: 60000)
+test "impit reads robots.txt as the browser of the session that gets the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let options = options_for(impit, .Some(.Chrome))
+        options.respect_robots_txt = true
+        let brands: Set<str> = Set.new()
+        // Each crawl has a new session, so most of them have different versions.
+        for concurrency in [1u64, 1, 1, 1, 1, 1, 4, 4, 4, 4, 4, 4] {
+            let seen = visit(options, ["/a"], concurrency)?
+            assert [request.split(" ")[1].clone() for request in seen.requests] == ["/robots.txt", "/a"]
+            let brand = header_of(seen.requests[1], "sec-ch-ua")
+            assert !brand.is_empty() && header_of(seen.requests[0], "sec-ch-ua") == brand
+            let _ = brands.insert(brand)
+        }
+        assert brands.len() > 1
+        options.session_pool = .None
+        let bare = visit(options, ["/a"])?
+        for request in bare.requests { assert header_of(request, "sec-ch-ua").contains("142") }
+    }
+}
+
+priv const SITEMAP: str = "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://127.0.0.1/a</loc></url><url><loc>http://127.0.0.1/b</loc></url></urlset>"
+
+priv fn file_answer(path: str, port: u16) -> Vec<u8> {
+    let bytes = std.bytes.of_str(SITEMAP)
+    let (headers, body): (str, Vec<u8>) = match path {
+        "/robots.txt" => ("", std.bytes.of_str("Sitemap: http://127.0.0.1:$port/listed.xml"))
+        "/plain.xml" | "/listed.xml" => ("", bytes)
+        "/coded.xml" => ("Content-Encoding: gzip\r\n", std.compress.gzip.compress(bytes))
+        "/stored.xml.gz" => ("", std.compress.gzip.compress(bytes))
+        // Many servers mark a stored file like this.
+        "/marked.xml.gz" => ("Content-Encoding: gzip\r\n", std.compress.gzip.compress(bytes))
+        "/big" => ("Content-Encoding: gzip\r\n", std.bytes.of_str(std.text.repeat("0123456789abcdef", 200_000)))
+        "/moved" => return std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: /plain.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        "/chunked" => return std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+        "/cut" => return std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nshort")
+        "/429" => return std.bytes.of_str("HTTP/1.1 429 Slow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        "/empty" => ("", [])
+        _ => return std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    let out = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$headers\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Like `serve_site`, with files. Gives back the requests before "/stop".
+priv fn serve_files(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = read_request(peer) ?? ""
+        let words = request.split(" ")
+        if words.len() < 2 { continue }
+        if words[1] == "/stop" { break }
+        requests.push(request.clone())
+        let answer = file_answer(words[1], port)
+        // HEAD gets no body.
+        let end = if words[0] == "HEAD" { (std.text.from_utf8_lossy(answer).find("\r\n\r\n") ?? 0) + 4 } else { answer.len() }
+        let _ = try std.sys.Net.send(peer, answer[0..end])
+    }
+    requests
+}
+
+priv fn read_sitemaps(transport: Option<crawlee.NativeTransport>) -> Fetched
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let site = "http://127.0.0.1:$port"
+    scope {
+        let server = fork { serve_files(listener, port)? }
+        let options = crawlee.SitemapOptions { retries: 0, timeout_ms: 3000, client: LOCAL, enqueue_strategy: .All, native_transport: transport }
+        let answers: Vec<str> = []
+        for path in ["/plain.xml", "/coded.xml", "/stored.xml.gz", "/marked.xml.gz", "/moved", "/missing.xml"] {
+            let found = crawlee.Sitemap.load(["$site$path"], options)
+            answers.push("$path ${found.urls.len()} ${found.errors.len()}")
+        }
+        let discover = crawlee.SitemapDiscoverOptions { request_timeout_ms: 3000, client: LOCAL, native_transport: transport }
+        for found in crawlee.discover_sitemaps(["$site/"], discover) ?? [] { answers.push(found.replace(site, "")) }
+        let stopped = try stop_site(port)
+        let requests = server.join()?
+        let _ = stopped?
+        Fetched { answers, requests }
+    }
+}
+
+@timeout(ms: 30000)
+test "impit loads and finds the same sitemaps as BLOOD's transport, compressed or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let with = read_sitemaps(.Some(impit.transport()))?
+        let without = read_sitemaps(.None)?
+        assert with.answers == without.answers
+        assert with.answers[0..6].to_vec() == ["/plain.xml 2 0", "/coded.xml 2 0", "/stored.xml.gz 2 0", "/marked.xml.gz 2 0", "/moved 2 0", "/missing.xml 0 1"]
+        assert with.answers.contains("/listed.xml")
+        assert [request.split(" HTTP/")[0].clone() for request in with.requests] == [request.split(" HTTP/")[0].clone() for request in without.requests]
+        for request in with.requests {
+            assert header_of(request, "user-agent") == "CrawleeBlood" && header_of(request, "sec-ch-ua").contains("142")
+            assert header_of(request, "accept-encoding").contains("br")
+        }
+        for request in without.requests { assert header_of(request, "sec-ch-ua").is_empty() }
+    }
+}
+
+priv fn download_each(transport: Option<crawlee.NativeTransport>, paths: [str], max_bytes: u64, stop_after: u64 = u64.MAX) -> Fetched
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 5000, native_transport: transport }
+    scope {
+        let server = fork { serve_files(listener, port)? }
+        let answers: Vec<str> = []
+        for path in paths {
+            let hash = std.crypto.Sha256.new()
+            let size: u64 = 0
+            let done = try crawlee.download(crawlee.Request.new("http://127.0.0.1:$port$path"), options, max_bytes) { chunk =>
+                hash.update(chunk)
+                size += chunk.len()
+                size < stop_after
+            }
+            answers.push(match done {
+                .Ok(info) => "$path ${info.status} ${info.bytes_written} $size ${info.headers.get("Content-Encoding") ?? "-"} ${std.enc.hex_str(hash.finish())}"
+                .Err(.Permanent { message }) => "$path ${message.split(":")[0]}"
+                .Err(.RateLimited { .. }) => "$path rate limited"
+                .Err(_) => "$path failed"
+            })
+        }
+        let stopped = try stop_site(port)
+        let requests = server.join()?
+        let _ = stopped?
+        Fetched { answers, requests }
+    }
+}
+
+@timeout(ms: 60000)
+test "a download through impit has the same bytes, limits and errors as with BLOOD's transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let paths = ["/plain.xml", "/big", "/coded.xml", "/chunked", "/moved", "/empty", "/missing", "/429", "/cut"]
+        // No limit that matters, one in the middle, and a sink that has enough.
+        for (max_bytes, stop_after) in [(10_000_000u64, u64.MAX), (4u64, u64.MAX), (10_000_000u64, 3u64)] {
+            let with = download_each(.Some(impit.transport()), paths, max_bytes, stop_after)?
+            let without = download_each(.None, paths, max_bytes, stop_after)?
+            assert with.answers == without.answers
+            for request in with.requests {
+                assert header_of(request, "accept-encoding").is_empty() && header_of(request, "sec-ch-ua").contains("142")
+            }
+        }
+        // The bytes as they came, even if the header says gzip.
+        assert download_each(.Some(impit.transport()), ["/big"], 10_000_000)?.answers[0].starts_with("/big 200 3200000 3200000 gzip ")
+    }
+}
+
+/// Sends the second chunk only after the sink has seen the first.
+priv fn hold_back(listener: std.os.Fd, signal: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let _ = read_request(peer)?
+    std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n")?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, signal.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(3_000_000_000))?
+    std.sys.Net.send(peer, "2\r\nde\r\n0\r\n\r\n")?
+    ready > 0
+}
+
+@timeout(ms: 20000)
+test "a download through impit reaches the sink before the server has sent all of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
+        let impit = crawlee_impit.start()?
+        defer impit.stop()
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let sender = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move sender)
+        let signal = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move signal)
+        let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 8000, native_transport: .Some(impit.transport()) }
+        let output = ""
+        scope {
+            let server = fork { hold_back(listener, signal)? }
+            let result = try crawlee.download(crawlee.Request.new("http://127.0.0.1:$port/report"), options, 5) { chunk =>
+                output.push(std.text.from_utf8_lossy(chunk))
+                if output == "abc" { return (try std.sys.Net.send(sender, "go")) is .Ok(_) }
+                true
+            }
+            assert server.join()?
+            assert result?.bytes_written == 5 && output == "abcde"
+        }
+    }
+}

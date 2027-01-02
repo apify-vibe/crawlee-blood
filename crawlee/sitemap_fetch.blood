@@ -72,6 +72,8 @@ pub struct SitemapOptions {
     pub max_depth: Option<u64> = .None
     pub max_decompressed_bytes: u64 = DEFAULT_MAX_SITEMAP_BYTES
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
+    /// Looks like a browser without a session, see `HttpCrawlerOptions.native_transport`.
+    pub native_transport: Option<NativeTransport> = .None
     pub nested_sitemap_filter: Option<fn(str) -> bool> = .None
 }
 
@@ -81,6 +83,8 @@ pub struct SitemapDiscoverOptions {
     pub request_timeout_ms: u64 = 20_000
     pub max_redirects: u32 = 10
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
+    /// Looks like a browser without a session, see `HttpCrawlerOptions.native_transport`.
+    pub native_transport: Option<NativeTransport> = .None
 }
 
 /// Loaded sitemap page URLs and any fetch, gzip, or XML errors encountered while loading.
@@ -548,7 +552,8 @@ priv fn sitemap_get(url: str, options: SitemapOptions) -> http.ClientRequest fai
         .with_header("Accept", "*/*")?
         .with_header("User-Agent", ROBOTS_AGENT)?
     req.max_response_bytes = max_bytes
-    accept_compressed(mut req)
+    // impit sends the `Accept-Encoding` of its browser.
+    if options.native_transport is .None { accept_compressed(mut req) }
     req
 }
 
@@ -630,10 +635,11 @@ priv fn sitemap_retry_delay_ns(attempt: u64, status: Option<u16>, headers: Optio
     (std.num.min(FIRST_TRANSIENT_BACKOFF_NS << shift, MAX_TRANSIENT_BACKOFF_NS), .None)
 }
 
-priv fn sitemap_execute(request: http.ClientRequest, client: http.ClientFetchConfig, max_redirects: u32)
+priv fn sitemap_execute(request: http.ClientRequest, client: http.ClientFetchConfig, max_redirects: u32, native: Option<NativeTransport>)
     -> Result<http.ClientResponse, http.ClientError>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
+    if native is .Some(_) { return try send_with_redirects(request.clone(), client, max_redirects, .None, native, .Some(IMPIT_WITHOUT_SESSION)) }
     if client.allow_private_ips {
         return provide { tls.Unaudited, http.ClientFetch(client) } {
             try http.execute_with_redirects(request, http.RedirectConfig { max_redirects })
@@ -682,8 +688,8 @@ pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions =
         let found_for_origin = false
         let robots_url = "${group.origin}/robots.txt"
         if (try identified_get(robots_url, options.request_timeout_ms)) is .Ok(req) {
-            accept_compressed(mut req)
-            let resp_res = sitemap_execute(req, options.client, options.max_redirects)
+            if options.native_transport is .None { accept_compressed(mut req) }
+            let resp_res = sitemap_execute(req, options.client, options.max_redirects, options.native_transport)
             match move resp_res {
                 .Ok(resp) => {
                     if resp.is_ok() {
@@ -744,7 +750,7 @@ pub fn discover_sitemaps_detailed(urls: [str], options: SitemapDiscoverOptions =
                 let canon = canonical_url(candidate)
                 if given_canonical.contains_str(canon) { continue }
                 let .Ok(req) = try identified_head(candidate, options.request_timeout_ms) else { continue }
-                let resp_res = sitemap_execute(req, options.client, options.max_redirects)
+                let resp_res = sitemap_execute(req, options.client, options.max_redirects, options.native_transport)
                 match move resp_res {
                     .Ok(resp) => {
                         if resp.status >= 200 && resp.status < 400 {
@@ -883,7 +889,7 @@ priv fn fetch_single_sitemap_detailed(url: str, options: SitemapOptions, mut wai
                 }
             }
         }
-        let resp_res = sitemap_execute(request, options.client, options.max_redirects)
+        let resp_res = sitemap_execute(request, options.client, options.max_redirects, options.native_transport)
         let retry_status: Option<u16> = .None
         let retry_headers: Option<http.ClientHeaders> = .None
         let retryable = false

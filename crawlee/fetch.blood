@@ -5,18 +5,27 @@ namespace crawlee
 /// With a proxy every hop goes through it, and none goes out directly.
 /// The experiment uses BLOOD's unaudited TLS implementation to avoid native
 /// dependencies. Never use it for production traffic.
+/// With `native_transport` the request goes out like a page without a session, see
+/// `HttpCrawlerOptions.native_transport`. The body of a compressed answer is then unpacked.
 pub fn fetch(
     url: str,
     timeout_ms: u64 = 30_000,
     config: http.ClientFetchConfig = http.ClientFetchConfig {},
     max_redirects: u32 = 10,
     proxy: Option<Proxy> = .None,
+    native_transport: Option<NativeTransport> = .None,
 ) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
     let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: timeout_ms })
-    send_with_redirects(move request, config, max_redirects, proxy)?
+    let asked = request.clone()
+    let response = send_with_redirects(move request, config, max_redirects, proxy, native_transport, .Some(IMPIT_WITHOUT_SESSION))?
+    if native_transport is .None || has_unknown_coding(response) { return response }
+    // A browser asks for compressed answers, which BLOOD's own transport doesn't do here.
+    decoded(move response, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES) catch {
+        error => fail hop_error(asked, .Transport { detail: route_error_text(error) })
+    }
 }
 
 /// Drops non-global addresses from a mixed DNS answer so a single private or CGNAT
@@ -56,7 +65,7 @@ priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, pr
     }
 }
 
-priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>, native: Option<NativeTransport> = .None)
+priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>, native: Option<NativeTransport> = .None, browser: Option<str> = .None)
     -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
@@ -75,7 +84,7 @@ priv fn send_with_redirects(move request: http.ClientRequest, config: http.Clien
     }
     let hops: u32 = 0
     loop {
-        let response = send_hop_by(native, .None, request, config, proxy)?
+        let response = send_hop_by(native, browser, request, config, proxy)?
         let location = if http.is_redirect(response.status) { redirect_location(request, response.headers)? } else { "" }
         if location.is_empty() { return response }
         if hops >= max_redirects {

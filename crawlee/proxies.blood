@@ -180,11 +180,27 @@ priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: O
     .Some(Proxy { passes_407: options.crawlee_compat, ..proxy_at(config, .None, number) })
 }
 
-/// The proxy for the robots.txt lookup before the first hop, when the attempt has no session yet: the
-/// one whose turn is next, without taking the turn. With a list, a new session, or an attempt without a
-/// session pool, goes on with the same proxy. The page gets another proxy than its lookup if its session
-/// isn't new, or if a function looks at the session id, which a lookup can't give it. Lookups after a
-/// redirect use the proxy of the attempt.
+/// What `route_for` would take now, without taking it: for the robots.txt lookup before the first hop, when
+/// the attempt has no session yet. So the lookup goes out with the session, the proxy and the browser that
+/// its page gets, and a page that robots.txt forbids uses none of them up. If there is no such session, the
+/// page fails after the lookup, which then uses the proxy whose turn is next. Lookups after a redirect use
+/// what the attempt has.
+priv fn lookup_route(mut context: Context, options: HttpCrawlerOptions, request: Request) -> Route needs { std.sys.Clock, std.sys.Random } {
+    // `route_for` has to draw the same session again.
+    if options.session_pool is .Some(_) && context.sessions.source is .None { context.sessions.source = .Some(new_source()) }
+    let sessions = context.sessions.clone()
+    let proxies = context.proxies.clone()
+    let route = try route_for(mut context, options, request)
+    context.sessions = sessions
+    context.proxies = proxies
+    match move route {
+        .Ok(found) => found
+        .Err(_) => Route { proxy: lookup_proxy(context, options, request.unique_key) }
+    }
+}
+
+/// The proxy whose turn is next, without taking the turn. With a list, a new session, or an attempt without
+/// a session pool, goes on with it.
 priv fn lookup_proxy(context: Context, options: HttpCrawlerOptions, unique_key: str) -> Option<Proxy> {
     let .Some(config) = options.proxies else { return .None }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []

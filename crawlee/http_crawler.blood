@@ -73,7 +73,7 @@ pub struct HttpCrawlerOptions {
     /// Plain HTTP and private addresses are refused unless this allows them.
     pub client: http.ClientFetchConfig = http.ClientFetchConfig {}
     /// Send everything through these proxies. Each attempt uses one for the page and its redirects.
-    /// Sessions keep theirs, otherwise the proxies take turns. See `lookup_proxy` for robots.txt.
+    /// Sessions keep theirs, otherwise the proxies take turns. See `lookup_route` for robots.txt.
     pub proxies: Option<ProxyConfiguration> = .None
     /// Send pages, extra requests and robots.txt lookups with native code outside BLOOD instead, such as
     /// impit from the package `crawlee_impit`. A session then looks like one browser version, in TLS,

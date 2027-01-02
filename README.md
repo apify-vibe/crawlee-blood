@@ -169,7 +169,8 @@ and runs outside the queue, pacing and retry loop.
 
 `download` and `fetch` don't ask for compression. They deliver the bytes as the
 server sends them, and `Content-Encoding` in the returned headers says if they are
-compressed.
+compressed. Only `fetch` with [impit](#look-like-a-browser-in-tls-and-http2-with-impit) asks
+for it like a browser, and then unpacks the answer.
 
 ### Match Crawlee in specific cases
 
@@ -359,7 +360,13 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
   one is still open. The exception is a proxy with `https://`: impit looks up its name again, because
   it needs the name for the certificate.
 - Redirects, cookies, sessions, proxies, retries and robots.txt work as before. robots.txt is read
-  through impit too, but without a browser's fingerprint.
+  through impit too, as the browser of the session that gets the page. Both still say
+  `User-Agent: CrawleeBlood`.
+- `crawlee.fetch` takes the transport as its last argument, looks like Chrome 142 and unpacks the answer.
+- Sitemaps have a `native_transport` of their own, in `SitemapOptions` and `SitemapDiscoverOptions`. They look
+  like Chrome 142 too and still say `User-Agent: CrawleeBlood`.
+- `download` uses the `native_transport` of its options and looks like Chrome 142 as well, except that it asks for
+  no compression. The sink gets the bytes while they arrive, as without impit.
 - Pages are unpacked by BLOOD, with the same limits and the same `crawlee_compat` rules as without impit. The
   build turns unpacking in impit off with a [small patch](native/impit/patches/impit-raw-bodies.patch).
 - **https pages of sessions with different browsers can wait for each other.** impit keeps its HTTP/2
@@ -369,7 +376,7 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
   Plain HTTP never waits. Set one `browser` if speed matters more to you.
 - The fingerprints are impit's, and they aren't perfect. Its Chrome 124 sends no GREASE values, unlike
   its other Chrome versions for sessions.
-- `fetch`, `download` and sitemaps don't use impit. HTTP/3 is off.
+- HTTP/3 is off.
 
 ### Extract text and structured data
 
@@ -729,14 +736,15 @@ let options = crawlee.HttpCrawlerOptions { proxies: .Some(proxies) }
 
 Each attempt uses one proxy for the page and its redirects. Without a session pool
 the proxies take turns. With one, a session keeps its proxy for life. The robots.txt
-lookup before a page uses the proxy whose turn is next, so an older session can load
-the page through another one. With `new`, the crawler never connects directly.
+lookup before a page goes through the proxy that the page gets, and a page that
+robots.txt forbids uses up neither a session nor a turn. With `new`, the crawler never
+connects directly.
 `page.proxy` names the proxy without its login.
 
 `ProxyConfiguration.from_function` takes a function instead of a list. It gets the
-id of the session, if there is one, and a number that goes up. The robots.txt lookup
-comes before the session and has no id. If your function looks at the id, even a new
-session can get another proxy than its lookup.
+id of the session, if there is one, and a number that goes up. It can run twice with
+the same arguments, once for the robots.txt lookup and once for the page, so give the
+same answer both times.
 
 To allow direct connections, include `.None` in an optional list.
 
@@ -846,8 +854,7 @@ let options = crawlee.HttpCrawlerOptions {
 ```
 
 Crawlee adds the pool session ID to the proxy username and preserves the
-SDK's groups and location. The initial robots.txt lookup and requests without
-a session use the original URL. Keep that URL out of logs. It contains the
+SDK's groups and location. Requests without a session use the original URL. Keep that URL out of logs. It contains the
 proxy password.
 
 #### Use proxies in the browser
@@ -859,8 +866,7 @@ crawler.proxies = .Some(proxies)
 
 Each attempt gets a browser context with one proxy, and everything that the page loads
 goes through it: redirects, scripts and images, also from localhost. The robots.txt
-lookup uses the page's route with optional lists and sources. With strict lists, tiers,
-and `from_function`, it can use another proxy. Later lookups use the page's route.
+lookups before a page and after its redirects use the page's route too.
 Turns, sessions, tiers and retries work as in `HttpCrawler`. Without a session pool
 each attempt still gets a context of its own, so pages share no cookies, storage or cache.
 

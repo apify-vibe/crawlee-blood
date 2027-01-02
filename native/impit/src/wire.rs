@@ -7,6 +7,9 @@
 //! headers, `u64` length of the body or, in a failure, of what was seen of it. Then the header lines,
 //! each with CRLF at its end, and the body as the server sent it. A failure has neither, and before the
 //! headers its status is 0.
+//!
+//! With [`Call::in_parts`] the length of the body is [`IN_PARTS`]. The body then follows as it arrives, in
+//! parts with their `u32` length in front. After the last one come a length of 0 and a [`Fault`] or 0.
 
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,6 +18,7 @@ use crate::KEY_LEN;
 
 pub const ANSWER: u8 = 1;
 pub const FAILURE: u8 = 2;
+pub const IN_PARTS: u64 = u64::MAX;
 
 const MAX_CALL: u32 = 4 << 20;
 const MAX_BODY: u64 = 1 << 30;
@@ -34,6 +38,8 @@ pub struct Call {
     pub max_bytes: u64,
     /// Nobody reads the body of an answer with one of these, so it can break or be of any size.
     pub skip_body: Vec<u16>,
+    /// Passes the body on while it arrives.
+    pub in_parts: bool,
     /// Where the host of the URL may be reached, as `ip:port`. Empty with a proxy.
     pub addresses: Vec<std::net::SocketAddr>,
     /// The same proxy, once for each of its addresses.
@@ -97,6 +103,30 @@ pub async fn read_call(stream: &mut (impl AsyncRead + Unpin), key: &[u8; KEY_LEN
     let mut body = vec![0; usize::try_from(body_len).ok()?];
     stream.read_exact(&mut body).await.ok()?;
     Some((serde_json::from_slice(&call).ok()?, body))
+}
+
+/// The start of an answer whose body follows in parts.
+pub async fn write_head(stream: &mut (impl AsyncWrite + Unpin), status: u16, head: &[u8]) -> std::io::Result<()> {
+    let mut out = vec![ANSWER, 0];
+    out.extend(status.to_le_bytes());
+    out.extend((head.len() as u32).to_le_bytes());
+    out.extend(IN_PARTS.to_le_bytes());
+    out.extend(head);
+    stream.write_all(&out).await
+}
+
+pub async fn write_part(stream: &mut (impl AsyncWrite + Unpin), part: &[u8]) -> std::io::Result<()> {
+    // An empty one would be the end. No length is over 4 GiB, because the parts are what came at once.
+    for part in part.chunks(1 << 20) {
+        stream.write_all(&(part.len() as u32).to_le_bytes()).await?;
+        stream.write_all(part).await?;
+    }
+    Ok(())
+}
+
+pub async fn write_end(stream: &mut (impl AsyncWrite + Unpin), fault: Option<Fault>) -> std::io::Result<()> {
+    stream.write_all(&[0, 0, 0, 0, fault.map_or(0, |fault| fault as u8)]).await?;
+    stream.shutdown().await
 }
 
 pub async fn write_result(stream: &mut (impl AsyncWrite + Unpin), result: Result<Answer, Failure>) -> std::io::Result<()> {

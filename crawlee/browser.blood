@@ -174,7 +174,8 @@ priv fn crawl_browser(crawler: BrowserCrawler, config: HttpCrawlerOptions, port:
         let key = request.unique_key.clone()
         let selected = selects_route(config)
         let early: Result<Route, RouteError> = if selected { try route_with(mut context, config, request, provider, prepare) } else {
-            .Ok(Route { proxy: lookup_proxy(context, config, key) })
+            // Without the session, because the lookup hasn't taken it.
+            .Ok(Route { proxy: if config.respect_robots_txt { lookup_route(mut context, config, request).proxy } else { lookup_proxy(context, config, key) } })
         }
         policies.proxy_failed = false
         let allowed: Result<bool, RouteError> = match early {

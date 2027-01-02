@@ -53,6 +53,12 @@ priv fn impit_browser(session: Session) -> Option<str> {
     .Some(IMPIT_CHROME[draw % IMPIT_CHROME.len()].clone())
 }
 
+/// The browser of an attempt, for its page and for the robots.txt lookup before it.
+priv fn impit_browser_of(used: Option<SessionUse>) -> Option<str> {
+    let .Some(attempt) = used else { return .Some(IMPIT_WITHOUT_SESSION) }
+    impit_browser(attempt.session)
+}
+
 /// Sends one request without following redirects: with the native client if there is one, otherwise as
 /// `send_hop` does.
 priv fn send_hop_by(native: Option<NativeTransport>, browser: Option<str>, request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>)
@@ -65,10 +71,39 @@ priv fn send_hop_by(native: Option<NativeTransport>, browser: Option<str>, reque
     provide { tls.Unaudited } { send_native(transport, browser, request, config, proxy)? }
 }
 
-/// The same checks as in `open_through`, before anything goes out. The body comes back as the server sent it, so
-/// the caller unpacks it like any other.
+/// The body comes back as the server sent it, so the caller unpacks it like any other.
 priv fn send_native(transport: NativeTransport, browser: Option<str>, request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>)
     -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    let reply = open_native(transport, browser, request, config, proxy, false)?
+    defer close_native(move reply)
+    let body = take_bytes(mut reply.socket, mut reply.rx, reply.size, reply.deadline, request)?
+    http.ClientResponse { status: reply.status, headers: reply.headers.clone(), body, method: request.method, url: request.url.clone() }
+}
+
+/// An answer whose headers have arrived.
+priv struct NativeReply {
+    socket: http.Socket
+    /// Bytes after the head that haven't been handed out.
+    rx: std.bytes.Bytes
+    deadline: u64
+    status: u16
+    headers: http.ClientHeaders
+    /// Zero for none. After a failure there are no headers, and without an answer the status is 0.
+    fault: u8
+    /// Of the whole body. Says nothing about one that comes in parts.
+    size: u64
+    /// What is left of the current part.
+    part: u64 = 0
+    /// How much of a body in parts has been handed out.
+    taken: u64 = 0
+}
+
+/// Sends the request, after the same checks as in `open_through`, and reads the head of the answer.
+priv fn open_native(transport: NativeTransport, browser: Option<str>, request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>, in_parts: bool)
+    -> NativeReply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, tls.Tls }
     fails { http.ClientError }
 {
@@ -100,26 +135,53 @@ priv fn send_native(transport: NativeTransport, browser: Option<str>, request: h
         timeout_ms: request.timeout.total_ms
         max_bytes: request.max_response_bytes
         skip_body: native_refusals(proxy, is_forwarded)
+        in_parts
         addresses
         proxies
     })
-    let NativeAnswer { response, fault, seen } = ask_native(transport, request, call)?
-    if proxy is .Some(through) && native_refusals(proxy, is_forwarded).contains(response.status) {
-        fail proxy_refusal(request, through, response.status)
+    let reply = ask_native(transport, request, call)?
+    errdefer close_native(move reply)
+    if proxy is .Some(through) && native_refusals(proxy, is_forwarded).contains(reply.status) {
+        fail proxy_refusal(request, through, reply.status)
     }
-    if fault == 0 { return response }
-    let error = native_error(request, proxy, fault, response.status, seen)
-    // A proxy that hangs up before any header has refused. Once the headers are in, it's like any other
-    // connection that breaks.
-    fail if is_forwarded && fault == NATIVE_LOST { unreachable_by(error) } else { error }
+    if reply.fault != 0 {
+        let error = native_error(request, proxy, reply.fault, reply.status, reply.size)
+        // A proxy that hangs up before any header has refused. Once the headers are in, it's like any other
+        // connection that breaks.
+        fail if is_forwarded && reply.fault == NATIVE_LOST { unreachable_by(error) } else { error }
+    }
+    reply
 }
 
-/// What came back. After a failure there are no headers and no body, and without an answer the status is 0.
-priv struct NativeAnswer {
-    response: http.ClientResponse
-    /// Zero for none.
-    fault: u8
-    seen: u64
+/// The next piece of a body in parts, or `None` after the last one.
+priv fn next_native(mut reply: NativeReply, request: http.ClientRequest, proxy: Option<Proxy>) -> Option<std.bytes.Bytes>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { http.ClientError }
+{
+    if reply.part == 0 {
+        reply.part = read_le(take_bytes(mut reply.socket, mut reply.rx, 4, reply.deadline, request)?, 0, 4)
+        if reply.part == 0 {
+            let fault = take_bytes(mut reply.socket, mut reply.rx, 1, reply.deadline, request)?[0]
+            if fault == 0 { return .None }
+            fail native_error(request, proxy, fault, reply.status, sat_add(request.max_response_bytes, 1))
+        }
+    }
+    if reply.rx.is_empty() {
+        let more = read(mut reply.socket, mut reply.rx, reply.deadline) catch { error => fail lost(request, .None, error) }
+        if !more { fail lost(request, .None, .Truncated { at: .Connected }) }
+    }
+    let count = std.num.min(reply.part, std.num.min(reply.rx.len(), http.CLIENT_READ_CHUNK_BYTES))
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_bytes(reply.rx.view_of()[0..count])
+    drop_front(mut reply.rx, count)
+    reply.part -= count
+    reply.taken += count
+    .Some(chunk)
+}
+
+priv fn close_native(move reply: NativeReply) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } {
+    let NativeReply { socket, .. } = move reply
+    socket.close_before(0)
 }
 
 /// `Call` in `wire.rs`.
@@ -132,6 +194,7 @@ priv struct NativeCall {
     timeout_ms: u64
     max_bytes: u64
     skip_body: Vec<u16>
+    in_parts: bool
     addresses: Vec<str>
     proxies: Vec<str>
 }
@@ -168,7 +231,7 @@ priv fn native_proxies(proxy: Proxy, endpoint: ProxyEndpoint, targets: Vec<std.s
     ["$scheme://$login$target" for target in targets]
 }
 
-priv fn ask_native(transport: NativeTransport, request: http.ClientRequest, call: str) -> NativeAnswer
+priv fn ask_native(transport: NativeTransport, request: http.ClientRequest, call: str) -> NativeReply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
     fails { http.ClientError }
 {
@@ -176,7 +239,7 @@ priv fn ask_native(transport: NativeTransport, request: http.ClientRequest, call
         _ => fail hop_error(request, .Transport { detail: "the native transport isn't running" })
     }
     let socket = http.Socket.from_fd(move fd) catch { error => fail lost(request, .None, .Io { fault: error }) }
-    defer socket.close_before(0)
+    errdefer socket.close_before(0)
     let body = body_bytes(request)
     let message = std.bytes.Bytes.new()
     defer message.zeroize()
@@ -195,14 +258,9 @@ priv fn ask_native(transport: NativeTransport, request: http.ClientRequest, call
     let sizes = take_bytes(mut socket, mut rx, 16, deadline, request)?
     let is_answer = sizes[0] == NATIVE_ANSWER
     let fault = if is_answer { 0u8 } else { sizes[1] }
-    let seen = read_le(sizes, 8, 8)
     let lines = take_bytes(mut socket, mut rx, read_le(sizes, 4, 4), deadline, request)?
-    let received = if is_answer { take_bytes(mut socket, mut rx, seen, deadline, request)? } else { [] }
     let headers = parse_headers(lines) catch { _ => fail bad_reply(request, .None) }
-    let response = http.ClientResponse {
-        status: read_le(sizes, 2, 2).to_u16(), headers, body: received, method: request.method, url: request.url.clone()
-    }
-    NativeAnswer { response, fault, seen }
+    NativeReply { socket, rx, deadline, status: read_le(sizes, 2, 2).to_u16(), headers, fault, size: read_le(sizes, 8, 8) }
 }
 
 priv fn body_bytes(request: http.ClientRequest) -> Vec<u8> {

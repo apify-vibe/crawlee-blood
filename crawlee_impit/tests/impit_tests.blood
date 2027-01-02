@@ -636,11 +636,15 @@ test "impit asks for compressed pages also without a browser" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, crawlee_impit.Native } {
         let impit = crawlee_impit.start()?
         defer impit.stop()
-        let options = options_for(impit, .Some(.Chrome))
+        let options = options_for(impit)
+        options.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: 1, fingerprint: .Some(crawlee.SessionFingerprint {}) })
         options.respect_robots_txt = true
         let seen = visit(options, ["/a"])?
         assert seen.requests.len() == 2 && seen.requests[0].starts_with("GET /robots.txt ")
-        assert header_of(seen.requests[0], "accept-encoding") == "gzip, deflate, br, zstd"
+        for request in seen.requests {
+            assert header_of(request, "sec-ch-ua").is_empty()
+            assert header_of(request, "accept-encoding") == "gzip, deflate, br, zstd"
+        }
     }
 }
 

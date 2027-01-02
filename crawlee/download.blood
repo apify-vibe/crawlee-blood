@@ -10,7 +10,8 @@ pub struct DownloadInfo {
 
 /// Stream a successful response in chunks up to 16 KiB, without decoding it.
 /// The sink returns false to cancel. Discard its partial output on any error.
-/// Uses the crawler's transport, timeout, redirect and robots policies. A single
+/// Uses the crawler's transport, timeout, redirect and robots policies. With a native
+/// transport it looks like a browser without a session, but doesn't ask for compression. A single
 /// download has no queue, pacing or automatic retries. It uses the first of `options.proxies`.
 @inline
 pub fn download(
@@ -39,7 +40,12 @@ pub fn download(
                 .None => .None
             }
         } else { .Some(rotation.pick(proxies)) }
+        if hop.native_transport is .Some(transport) { return download_native(move wire, transport, hop, proxy, sink)? }
         return download_through(move wire, hop, proxy, sink)?
+    }
+    if hop.native_transport is .Some(transport) {
+        wire.max_response_bytes = max_bytes
+        return download_native(move wire, transport, hop, .None, sink)?
     }
     if untyped_text(wire) {
         wire.max_response_bytes = max_bytes
@@ -53,7 +59,7 @@ pub fn download(
                 let .Ok(url) = try http.parse_url(wire.url) else {
                     fail RouteError.Permanent { message: "Invalid HTTP URL" }
                 }
-                if !check_policy(url, hop, .None, mut policies)? {
+                if !check_policy(url, hop, .None, .Some(IMPIT_WITHOUT_SESSION), mut policies)? {
                     fail RouteError.Permanent { message: "Download denied by robots.txt" }
                 }
             }
@@ -82,6 +88,60 @@ pub fn download(
     }
 }
 
+/// Fails if robots.txt forbids this hop.
+priv fn allow_download(wire: http.ClientRequest, options: HopOptions, proxy: Option<Proxy>, mut policies: Map<str, CachedRobots>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    if !options.respect_robots_txt { return }
+    let .Ok(url) = try http.parse_url(wire.url) else {
+        fail RouteError.Permanent { message: "Invalid HTTP URL" }
+    }
+    let is_allowed = check_policy(url, options, proxy, .Some(IMPIT_WITHOUT_SESSION), mut policies) catch {
+        // Only a crawler has a session to retire.
+        RouteError.Session { message } => fail RouteError.HandlerFailed { message: message.clone() }
+        error => fail error
+    }
+    if !is_allowed { fail RouteError.Permanent { message: "Download denied by robots.txt" } }
+}
+
+/// The same download with native code outside BLOOD.
+@inline
+priv fn download_native(move wire: http.ClientRequest, transport: NativeTransport, options: HopOptions, proxy: Option<Proxy>, sink: ([u8]) -> bool) -> DownloadInfo
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { RouteError }
+{
+    let policies: Map<str, CachedRobots> = Map.new()
+    let hops: u32 = 0
+    provide { tls.Unaudited } {
+        loop {
+            allow_download(wire, options, proxy, mut policies)?
+            // A browser's `Accept-Encoding` would bring bytes that the sink can't use. An empty one means none.
+            // In each round, because a redirect to another origin drops the headers.
+            if !wire.headers.contains("Accept-Encoding") {
+                let added = try wire.headers.set("Accept-Encoding", "")
+                assert added is .Ok(_)
+            }
+            let reply = open_native(transport, .Some(IMPIT_WITHOUT_SESSION), wire, options.client, proxy, true) catch { error => fail fetch_error(error, "$error") }
+            defer close_native(move reply)
+            if next_hop(wire, reply.status, reply.headers, hops, options)? is .Some(next) {
+                wire = next
+                hops += 1
+                continue
+            }
+            check_download(reply.status, reply.headers)?
+            loop {
+                let part = next_native(mut reply, wire, proxy) catch {
+                    error => fail RouteError.Permanent { message: "Download interrupted: $error" }
+                }
+                let .Some(chunk) = part else { break }
+                if !sink(chunk.view_of()) { fail RouteError.Permanent { message: "Download cancelled by sink" } }
+            }
+            return DownloadInfo { url: wire.url.clone(), status: reply.status, headers: reply.headers.clone(), bytes_written: reply.taken }
+        }
+    }
+}
+
 /// The same download over the wire transport.
 @inline
 priv fn download_through(move wire: http.ClientRequest, options: HopOptions, proxy: Option<Proxy>, sink: ([u8]) -> bool) -> DownloadInfo
@@ -92,19 +152,7 @@ priv fn download_through(move wire: http.ClientRequest, options: HopOptions, pro
     let hops: u32 = 0
     provide { tls.Unaudited } {
         loop {
-            if options.respect_robots_txt {
-                let .Ok(url) = try http.parse_url(wire.url) else {
-                    fail RouteError.Permanent { message: "Invalid HTTP URL" }
-                }
-                let is_allowed = check_policy(url, options, proxy, mut policies) catch {
-                    // Only a crawler has a session to retire.
-                    RouteError.Session { message } => fail RouteError.HandlerFailed { message: message.clone() }
-                    error => fail error
-                }
-                if !is_allowed {
-                    fail RouteError.Permanent { message: "Download denied by robots.txt" }
-                }
-            }
+            allow_download(wire, options, proxy, mut policies)?
             let reply = open_through(wire, options.client, proxy) catch { error => fail fetch_error(error, "$error") }
             defer close_reply(move reply)
             if next_hop(wire, reply.status, reply.headers, hops, options)? is .Some(next) {

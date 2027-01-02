@@ -7,14 +7,15 @@ use std::time::Duration;
 use impit::errors::ImpitError;
 use impit::request::{ImpitBody, RequestOptions};
 use reqwest::Response;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::clients::{Client, Clients, Config};
 use crate::relay::Relay;
 use crate::turns::Turn;
-use crate::wire::{read_call, write_result, Answer, Call, Failure, Fault};
+use crate::wire::{read_call, write_end, write_head, write_part, write_result, Answer, Call, Failure, Fault};
 use crate::KEY_LEN;
 
 /// Stands for no limit. Also what the relay gives each address then.
@@ -47,19 +48,67 @@ async fn serve(mut stream: TcpStream, clients: &Clients, key: &[u8; KEY_LEN]) ->
     };
     let (mut input, mut output) = stream.split();
     let mut rest = [0; 1];
-    let result = tokio::select! {
-        result = exchange(call, body, clients) => result,
+    tokio::select! {
+        written = async {
+            if call.in_parts {
+                pass_on(call, body, clients, &mut output).await
+            } else {
+                write_result(&mut output, exchange(call, body, clients).await).await
+            }
+        } => written,
         // BLOOD sends nothing more, so it has given up and closed the connection.
-        _ = input.read(&mut rest) => return Ok(()),
-    };
-    write_result(&mut output, result).await
+        _ = input.read(&mut rest) => Ok(()),
+    }
+}
+
+fn limit_of(call: &Call) -> Duration {
+    if call.timeout_ms == 0 { FOREVER } else { Duration::from_millis(call.timeout_ms) }
 }
 
 /// The time limit holds for all of it, so a request that waits for its turn can't outlast it.
 async fn exchange(call: Call, body: Vec<u8>, clients: &Clients) -> Result<Answer, Failure> {
-    let limit = if call.timeout_ms == 0 { FOREVER } else { Duration::from_millis(call.timeout_ms) };
-    let routes = try_routes(&call, &body, clients, limit);
-    tokio::time::timeout(limit, routes).await.unwrap_or_else(|_| Err(Fault::Timeout.into()))
+    let limit = limit_of(&call);
+    let answer = async {
+        let response = try_routes(&call, &body, clients, limit).await?;
+        receive(response, &call).await
+    };
+    tokio::time::timeout(limit, answer).await.unwrap_or_else(|_| Err(Fault::Timeout.into()))
+}
+
+/// The same for an answer in parts. Each goes to BLOOD before the next one is read, so a slow reader slows the
+/// server down and nothing piles up here.
+async fn pass_on(call: Call, body: Vec<u8>, clients: &Clients, output: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+    let limit = limit_of(&call);
+    let deadline = Instant::now() + limit;
+    let opened = tokio::time::timeout_at(deadline, try_routes(&call, &body, clients, limit)).await;
+    let mut response = match opened.unwrap_or_else(|_| Err(Fault::Timeout.into())) {
+        Ok(response) => response,
+        Err(failure) => return write_result(output, Err(failure)).await,
+    };
+    let status = response.status().as_u16();
+    write_head(output, status, &head_of(&response)).await?;
+    if call.skip_body.contains(&status) {
+        return write_end(output, None).await;
+    }
+    // A body that says it's too long isn't started.
+    if response.content_length().is_some_and(|length| length > call.max_bytes) {
+        return write_end(output, Some(Fault::TooLarge)).await;
+    }
+    let mut seen = 0;
+    loop {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(part))) => {
+                seen += part.len() as u64;
+                if seen > call.max_bytes {
+                    return write_end(output, Some(Fault::TooLarge)).await;
+                }
+                write_part(output, &part).await?;
+            }
+            Ok(Ok(None)) => return write_end(output, None).await,
+            Ok(Err(_)) => return write_end(output, Some(Fault::Body)).await,
+            Err(_) => return write_end(output, Some(Fault::Timeout)).await,
+        }
+    }
 }
 
 /// Sends the request once. With several addresses for a proxy the next one is tried only if the last
@@ -69,7 +118,7 @@ async fn try_routes(
     body: &[u8],
     clients: &Clients,
     limit: Duration,
-) -> Result<Answer, Failure> {
+) -> Result<Response, Failure> {
     let url = Url::parse(&call.url).map_err(|_| Fault::Invalid)?;
     let is_https = url.scheme() == "https";
     let routes: Vec<Option<&String>> =
@@ -90,7 +139,7 @@ async fn try_routes(
             Some(_) => Way::Proxy,
         };
         match send(&client, turn, call, body, way).await {
-            Ok(answer) => return Ok(answer),
+            Ok(response) => return Ok(response),
             Err((failure, true)) => last = failure,
             Err((failure, false)) => return Err(failure),
         }
@@ -107,7 +156,7 @@ enum Way {
 }
 
 /// An error says whether another address of the proxy may be tried.
-async fn send(client: &Client, turn: Option<Turn>, call: &Call, body: &[u8], way: Way) -> Result<Answer, (Failure, bool)> {
+async fn send(client: &Client, turn: Option<Turn>, call: &Call, body: &[u8], way: Way) -> Result<Response, (Failure, bool)> {
     let url = call.url.clone();
     let body = (!body.is_empty()).then(|| ImpitBody::from(body.to_vec()));
     // `exchange` sets the time limit.
@@ -125,16 +174,13 @@ async fn send(client: &Client, turn: Option<Turn>, call: &Call, body: &[u8], way
     };
     // The headers are in, so h2 doesn't need the variables any more.
     drop(turn);
-    let response = result.map_err(|error| {
+    result.map_err(|error| {
         let (fault, is_unreachable) = classify(&error, way);
         (fault.into(), is_unreachable && way != Way::Direct)
-    })?;
-    receive(response, call).await.map_err(|failure| (failure, false))
+    })
 }
 
-/// Nothing unpacks the body, see `patches/impit-raw-bodies.patch`. BLOOD does that, after it has looked at the status.
-async fn receive(mut response: Response, call: &Call) -> Result<Answer, Failure> {
-    let status = response.status().as_u16();
+fn head_of(response: &Response) -> Vec<u8> {
     let mut head = Vec::new();
     for (name, value) in response.headers() {
         head.extend(name.as_str().as_bytes());
@@ -142,6 +188,13 @@ async fn receive(mut response: Response, call: &Call) -> Result<Answer, Failure>
         head.extend(value.as_bytes());
         head.extend(b"\r\n");
     }
+    head
+}
+
+/// Nothing unpacks the body, see `patches/impit-raw-bodies.patch`. BLOOD does that, after it has looked at the status.
+async fn receive(mut response: Response, call: &Call) -> Result<Answer, Failure> {
+    let status = response.status().as_u16();
+    let head = head_of(&response);
     let mut body: Vec<u8> = Vec::new();
     if call.skip_body.contains(&status) {
         return Ok(Answer { status, head, body });
@@ -277,6 +330,7 @@ mod tests {
             timeout_ms,
             max_bytes: 1000,
             skip_body: Vec::new(),
+            in_parts: false,
             addresses: vec![address],
             proxies: Vec::new(),
         }
