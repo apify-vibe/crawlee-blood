@@ -120,7 +120,7 @@ else
 fi
 
 if [[ $# == 0 ]]; then
-    echo "== HTTP example and three-client smoke test"
+    echo "== HTTP example and four-client smoke test"
     bench/run.sh --smoke
     echo "OK: full suite"
 fi

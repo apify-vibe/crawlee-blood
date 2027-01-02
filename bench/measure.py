@@ -4,6 +4,7 @@ import json
 import math
 import os
 import platform
+import re
 import signal
 import statistics
 import subprocess
@@ -19,6 +20,7 @@ CLIENTS = {
     "CheerioCrawler": ["node", "/bench/js/crawl.mjs"],
     "BeautifulSoupCrawler": ["/venv/bin/python", "/bench/python/crawl.py"],
     "BLOOD HttpCrawler": ["/tmp/blood/client"],
+    "Rust HtmlCrawler": ["/bench/rust/crawl"],
 }
 # What a full report and `compare` both expect.
 REPEATS = 5
@@ -59,6 +61,9 @@ def metadata():
         "python": platform.python_version(),
         "blood": Path("/tmp/blood/compiler.txt").read_text().strip(),
         "blood_binary_bytes": Path("/tmp/blood/client").stat().st_size,
+        "rustc": Path("/bench/rust/compiler").read_text().strip(),
+        "rust_binary_bytes": Path("/bench/rust/crawl").stat().st_size,
+        "crawlee_rs": Path("/bench/rust/revision").read_text().strip(),
         "crawlee_js": json.loads(Path("/bench/js/node_modules/@crawlee/cheerio/package.json").read_text())["version"],
         "crawlee_python": invoke("/venv/bin/python", "-c", "from importlib.metadata import version;print(version('crawlee'))"),
     }
@@ -144,6 +149,7 @@ def benchmark(revision, concurrency, smoke, delayed=False):
         "CheerioCrawler": size_mib("/bench/js/node_modules"),
         "BeautifulSoupCrawler": size_mib("/venv/lib/python3.13/site-packages"),
         "BLOOD HttpCrawler": machine["blood_binary_bytes"] / 2**20,
+        "Rust HtmlCrawler": machine["rust_binary_bytes"] / 2**20,
     }
     report = dict(revision=revision, started_utc=datetime.now(timezone.utc).isoformat(),
                   machine=machine, seed=SEED, concurrency=concurrency,
@@ -242,6 +248,10 @@ def compare(revision, reports):
     machines = [{**report["machine"], "blood_binary_bytes": None} for report in reports]
     if any(machine != machines[0] for machine in machines):
         raise ValueError("the reports come from different machines or versions")
+    machine = machines[0]
+    if not (re.fullmatch(r"[0-9a-f]{40}", machine.get("crawlee_rs", ""))
+            and machine.get("rustc", "").startswith("rustc ") and machine.get("rust_binary_bytes", 0) > 0):
+        raise ValueError("expected the Crawlee Rust commit, compiler and binary size")
     rows = []
     for delay, sizes in SIZES.items():
         workload = {(pages, client) for pages in sizes for client in CLIENTS}

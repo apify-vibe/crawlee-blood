@@ -11,17 +11,21 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from fixture import Site, serve
 from measure import CLIENTS, REPEATS, SIZES, SLOWER, compare, compare_markdown, read_reports
 
 REVISION = "a" * 40
 BLOOD = "BLOOD HttpCrawler"
+RUST = "Rust HtmlCrawler"
 
 
 def report(delay, concurrency, blood_wall=1.0, revision=REVISION):
     """A full report in which every client takes one second, except BLOOD."""
     return dict(
         revision=revision, seed=1, fixture="test", server_workers=16, concurrency=concurrency,
-        response_delay_ms=delay, repetitions=REPEATS, machine=dict(cpus=4, blood_binary_bytes=concurrency),
+        response_delay_ms=delay, repetitions=REPEATS,
+        machine=dict(cpus=4, blood_binary_bytes=concurrency, crawlee_rs="c" * 40,
+                     rustc="rustc 1.90.0", rust_binary_bytes=2**20),
         results=[
             dict(client=client, pages=pages, fixture_sha256=f"digest {pages}",
                  runs=[dict(wall_s=blood_wall if client == BLOOD else 1.0, cpu_s=0.5)] * REPEATS)
@@ -56,7 +60,50 @@ def verdict(rows):
     return status, printed.getvalue()
 
 
+class RustClientTests(unittest.TestCase):
+    def test_handler_failure_exits_without_retrying(self):
+        site = Site(1)
+        site.pages["/p/0"] = b"<h1>Missing price</h1>"
+        with serve(site) as origin:
+            done = subprocess.run([*CLIENTS[RUST], origin + "/p/0", "1"], capture_output=True, timeout=30)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(site.hits, {"/p/0": 1})
+        self.assertFalse(done.stdout)
+
+    def test_same_hostname_and_first_matches(self):
+        site = Site(1)
+        with serve(site) as origin:
+            other = origin.replace("127.0.0.1", "localhost")
+            site.pages["/p/0"] += (
+                f'<h1>Second title</h1><span class="price">0</span><a href="{other}/other">skip</a>'
+            ).encode()
+            rows = subprocess.check_output([*CLIENTS[RUST], origin + "/p/0", "1"], text=True, timeout=30)
+        site.validate(origin, rows.splitlines())
+
+
 class CompareTests(unittest.TestCase):
+    def test_includes_rust_in_every_workload_without_changing_the_blood_gate(self):
+        made = reports()
+        for report_at_four in made[1::2]:
+            for row in report_at_four["results"]:
+                if row["client"] == RUST:
+                    row["runs"] = [dict(wall_s=2.0, cpu_s=1.5)] * REPEATS
+        rows = compare(REVISION, made)
+        rust = [row for row in rows if row["client"] == RUST]
+        self.assertEqual(rust, [
+            dict(pages=pages, delay=delay, client=RUST, wall=[1.0, 2.0], cpu=[0.5, 1.5])
+            for delay, sizes in SIZES.items() for pages in sizes
+        ])
+        self.assertEqual(verdict(rows)[0], 0)
+
+    def test_requires_rust_build_details_even_if_missing_from_every_report(self):
+        for key in ("crawlee_rs", "rustc", "rust_binary_bytes"):
+            made = reports()
+            for one in made:
+                del one["machine"][key]
+            with self.assertRaisesRegex(ValueError, "Crawlee Rust"):
+                compare(REVISION, made)
+
     def test_passes_if_four_requests_take_no_longer(self):
         for at_four in (0.9, 1.0):
             status, text = verdict(compare(REVISION, reports(at_four)))
@@ -99,6 +146,7 @@ class CompareTests(unittest.TestCase):
         for broken in (
             [], reports()[:3], reports() + reports()[:1], reports()[:3] + reports()[:1],
             change(["revision"], "b" * 40), change(["fixture"], "other"), change(["machine", "cpus"], 8),
+            change(["machine", "crawlee_rs"], "d" * 40),
             change(["results"], []), change(["results", 0, "runs"], [dict(wall_s=1.0, cpu_s=0.5)]),
             change(["results", 0, "fixture_sha256"], "other"),
             [report(delay, concurrency, revision="b" * 40) for delay in SIZES for concurrency in (1, 4)],
@@ -183,6 +231,7 @@ class FinalRunTests(unittest.TestCase):
         self.assertEqual(len(final), 1)
         self.assertIn(f"at `{REVISION}`", final[0])
         self.assertIn("Passed.", final[0])
+        self.assertEqual(final[0].count(f"| {RUST} |"), 3)
         self.assertFalse([name for name in saved if name.endswith(".partial")])
 
     def test_a_slower_blood_fails_loudly_and_keeps_the_results(self):
@@ -214,9 +263,12 @@ class FinalRunTests(unittest.TestCase):
     def test_a_comparison_that_is_not_possible_is_no_verdict(self):
         mixed = reports()
         mixed[2] = report(2, 1, revision="b" * 40)
+        missing = reports()
+        missing[3]["results"] = [row for row in missing[3]["results"] if row["client"] != RUST]
         other = [report(delay, concurrency, revision="b" * 40) for delay in SIZES for concurrency in (1, 4)]
         for made, reason in (
             (mixed, "only reports of"), (other, "only reports of"), (twice(reports(1.01)), "exactly one row"),
+            (missing, "exactly one row"),
             *((timed(reports(1.01), "wall_s", value), "positive, finite") for value in BAD_TIMES),
         ):
             done, _, saved = self.final(made)

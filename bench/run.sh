@@ -49,6 +49,9 @@ fi
 engine="${CONTAINER_ENGINE:-podman}"
 toolchain=$("$engine" build -q -f Containerfile -t localhost/crawlee-blood-toolchain .)
 image=$("$engine" build -q -f bench/Containerfile -t localhost/crawlee-bench bench)
+if [[ $mode != example ]]; then
+    image=$("$engine" build -q --build-arg "BENCH=$image" -f bench/rust/Containerfile bench/rust)
+fi
 run=("$engine" run --rm --init --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --memory 4g --memory-swap 4g --cpus 4
     --pids-limit 512 --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g)

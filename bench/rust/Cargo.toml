@@ -1,0 +1,10 @@
+[package]
+name = "crawl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+crawlee = { git = "https://github.com/apify/crawlee-rs", rev = "21ee2b517e9b00686a91cf2354a425dfad188a91" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -28,18 +28,24 @@ bench/run.sh --delayed --concurrency 4
 The smoke tests check the validator and the comparison, and run each client on 31 pages. The
 default limit is one. At that limit the smoke test also runs the five-product
 HTTP example. By default, each full command measures five runs per client
-at 1,000 and 10,000 pages for 30 samples. Keep other work off the VM while timing.
+at 1,000 and 10,000 pages for 40 samples. Keep other work off the VM while timing.
 
 With `--delayed`, the shop waits 2 ms before sending the headers of each
 product page. Requests can wait in parallel. Each full command runs only
-the 1,000-page case for 15 samples. Compare it with the same 1,000 pages
+the 1,000-page case for 20 samples. Compare it with the same 1,000 pages
 at the same request limit without the delay. The JSON records the requested
 wait in `response_delay_ms`. The operating system can wake a worker later.
 
 The runner uses Podman by default. Set `CONTAINER_ENGINE=docker` to use Docker.
 The build downloads the images and dependencies. The measurement container
 has no external network. The launcher saves the raw JSON and Markdown under
-`bench/results/<UTC timestamp>-<commit>`.
+`bench/results/<UTC timestamp>-<commit>`. A full comparison records 120 samples.
+
+The [Rust build](rust/Containerfile) adds the [fourth client](rust/src/main.rs)
+to the local benchmark image. It pins [crawlee-rs at 21ee2b5](https://github.com/apify/crawlee-rs/tree/21ee2b517e9b00686a91cf2354a425dfad188a91)
+in Cargo.toml, fetches the locked dependencies, then runs `cargo build --release --frozen`
+offline. The reports include the resolved commit, compiler and executable size.
+The HTTP example alone skips this build.
 
 ## Same shop with reusable server threads at cea983c
 
@@ -183,6 +189,9 @@ The runs at `8a79a74` and before used Crawlee 3.18.4 without a session pool.
 CheerioCrawler calls htmlparser2's `parseDocument` and then loads the
 resulting document into Cheerio. The
 [Python client](python/crawl.py) uses Beautiful Soup with `html.parser`.
+Rust's `HtmlCrawler` uses reqwest and scraper (html5ever). Like JavaScript,
+it keeps a session pool with response cookie saving disabled. It uses
+in-memory services and runs on Tokio's multithreaded runtime.
 The BLOOD client uses its own tree builder and `pkg/html` for character
 references. These timings include the full crawler and its parser choices.
 The [Chromium tests](../crawlee/tests/markup/README.md) check more difficult
@@ -190,15 +199,15 @@ markup and a wider range of selectors separately.
 
 The BLOOD client permits plain HTTP on loopback, collects rows in memory,
 and prints them after the crawl. The other clients print each row from
-their handlers. The timer includes output for all three clients.
+their handlers. The timer includes output for all four clients.
 
 The pinned toolchain builds the [HTTP example](../examples/shop.blood)
 offline in release mode. For concurrency four, the [builder](blood/build.sh)
 changes only the temporary copy to accept four and call `run_concurrent`
 with `std.tasks.PoolTasks`. BLOOD fetches and parses a batch before handling
 its pages in queue order. This uses a fixed limit of four. Adaptive scaling
-stays off. JavaScript and Python set minimum, desired, and maximum
-concurrency to the requested value.
+stays off. JavaScript and Rust set minimum, initial and maximum concurrency
+to the requested value. Python sets minimum, desired and maximum to that value.
 
 Compare `fixture_sha256` for the same page count across both reports to
 verify identical input. The digest covers sorted paths and their HTML,
@@ -238,7 +247,7 @@ and ranges.
   misleading estimate of client work.
 - Install size sums regular files in `node_modules` or the virtual environment's
   `site-packages`, excluding symlinks, bytecode, Node.js and Python themselves.
-  For BLOOD it counts the release executable, including any linked runtime
+  For BLOOD and Rust it counts the release executable, including any linked runtime
   code. All sizes exclude the compiler, system libraries and container images.
   Sizes use binary MiB and stay constant across runs.
 - The report records architecture, kernel, CPU quota and memory limit as
