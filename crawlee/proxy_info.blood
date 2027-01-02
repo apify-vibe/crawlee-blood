@@ -1,0 +1,83 @@
+namespace crawlee
+
+/// A session's proxy. Treat `url`, `username` and `password` as credentials.
+@derive(Eq)
+pub struct ProxyInfo {
+    /// The URL exactly as supplied to `parse`.
+    pub url: str
+    pub hostname: str
+    /// Absent for the scheme's default port.
+    pub port: Option<u16>
+    pub username: str
+    /// An empty password is `Some("")`. A saved proxy needs its password restored (`None`).
+    pub password: Option<str>
+    pub ignore_tls_errors: bool = false
+}
+
+impl Show for ProxyInfo {
+    fn show(info: ProxyInfo, mut out: str) {
+        let proxy = Proxy { url: info.url.clone() }
+        out.push("$proxy")
+    }
+}
+
+/// Keep the spelling the caller supplied, but read fields from the parsed URL.
+pub fn ProxyInfo.parse(raw: str) -> ProxyInfo fails { InvalidProxy } {
+    let url = std.url.parse(raw) catch { _ => fail InvalidProxy { reason: "isn't a valid URL" } }
+    ProxyInfo { url: raw.clone(), ..ProxyInfo.from_url(url) }
+}
+
+/// Build proxy metadata from the canonical URL.
+pub fn ProxyInfo.from_url(url: std.url.Url) -> ProxyInfo {
+    let (username, password) = ("", "")
+    decode_proxy_credential(url.username(), mut username)
+    decode_proxy_credential(url.password(), mut password)
+    ProxyInfo {
+        url: url.href()
+        hostname: url.host.clone()
+        port: url.port
+        username
+        password: .Some(password)
+    }
+}
+
+/// Parse again because a caller may have constructed the proxy by hand.
+pub fn ProxyInfo.proxy_url(info: ProxyInfo) -> std.url.Url fails { InvalidProxy } {
+    std.url.parse(info.url) catch { _ => fail InvalidProxy { reason: "isn't a valid URL" } }
+}
+
+/// The canonical URL without its password, for matching a proxy after a restart.
+pub fn ProxyInfo.without_password(info: ProxyInfo) -> ProxyInfo {
+    let clean = ""
+    if (try info.proxy_url()) is .Ok(parsed) {
+        if parsed.userinfo.is_empty() {
+            clean = parsed.href()
+        } else {
+            // Only replace the authority's userinfo. The same text can occur later in the URL.
+            clean = "${parsed.scheme}://"
+            let after = clean.len() + parsed.userinfo.len() + 1
+            if !parsed.username().is_empty() { clean.push("${parsed.username()}@") }
+            clean.push(parsed.text[after..])
+        }
+    }
+    ProxyInfo { url: clean, password: .None, ..info.clone() }
+}
+
+/// Decode valid escapes, leaving a literal percent or plus alone. Invalid UTF-8 keeps
+/// the entire encoded component, matching crawlee-rs.
+priv fn decode_proxy_credential(raw: str, mut out: str) {
+    let bytes: [u8] = raw
+    let decoded = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len()
+            && hex_value(bytes[i + 1]) is .Some(hi) && hex_value(bytes[i + 2]) is .Some(lo) {
+            decoded.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            decoded.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    out.push(decoded.to_str() ?? raw.clone())
+}

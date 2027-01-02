@@ -1,0 +1,112 @@
+namespace crawlee.tests
+
+test "proxy source lists give each direct entry a turn and keep URLs as configured" {
+    let rotation = crawlee.ProxyRotation.new()
+    let config = crawlee.ProxyConfiguration.from_entries([.Some("http://Proxy.Example:80"), .None])?
+    let assert .Some(first) = rotation.new_proxy_info(config)?
+    assert first.url == "http://Proxy.Example:80"
+    assert first.hostname == "proxy.example" && first.port is .None
+    assert rotation.new_url(config)? is .None
+    assert rotation.new_url(config)? == .Some(first.url)
+    assert rotation.new_proxy_info(config)? is .None
+    assert (try crawlee.ProxyConfiguration.from_entries([])) is .Err(_)
+    assert (try crawlee.ProxyConfiguration.from_entries([.None, .Some("")])) is .Err(_)
+    assert (try crawlee.ProxyConfiguration.from_entries([.Some("bad url")])) is .Err(_)
+    let other = crawlee.ProxyConfiguration.from_entries([.Some("ftp://proxy.example")])?
+    assert rotation.new_url(other)? == .Some("ftp://proxy.example")
+}
+
+priv fn parsed_source(number: u64) -> Option<std.url.Url> {
+    if number % 2 == 1 { return .None }
+    let assert .Ok(url) = try std.url.parse("http://Proxy$number.Example")
+    .Some(url)
+}
+
+test "proxy source functions rotate parsed URLs and direct connections" {
+    let rotation = crawlee.ProxyRotation.new()
+    let config = crawlee.ProxyConfiguration.with_new_url_function("parsed_source", parsed_source)
+    assert rotation.new_url(config)? == .Some("http://proxy0.example/")
+    assert rotation.new_proxy_info(config)? is .None
+    assert rotation.new_url(config)? == .Some("http://proxy2.example/")
+}
+
+priv fn delayed_source(number: u64) -> Result<Option<str>, crawlee.InvalidProxy> {
+    if number == 0 {
+        return .Ok(.Some("http://Proxy.Example:8080"))
+    }
+    if number == 1 { return .Ok(.None) }
+    if number == 2 { return .Ok(.Some("")) }
+    if number == 3 { return .Ok(.Some("not a url")) }
+    .Err(crawlee.InvalidProxy { reason: "service unavailable" })
+}
+
+@timeout(ms: 10000)
+test "proxy source URL functions never turn errors into direct connections" {
+    let rotation = crawlee.ProxyRotation.new()
+    let config = crawlee.ProxyConfiguration.with_url_function("delayed_source", delayed_source)
+    assert rotation.new_url(config)? == .Some("http://Proxy.Example:8080")
+    assert rotation.new_proxy_info(config)? is .None
+    assert rotation.new_url(config)? is .None
+    assert (try rotation.new_url(config)) is .Err(_)
+    assert (try rotation.new_proxy_info(config)) is .Err(crawlee.InvalidProxy { reason: "service unavailable" })
+}
+
+test "proxy source restores the password by URL and username before taking another turn" {
+    let rotation = crawlee.ProxyRotation.new()
+    let config = crawlee.ProxyConfiguration.from_entries([
+        .None, .Some("http://a:one@p.example"), .Some("http://b:two@p.example"),
+    ])?
+    let original = crawlee.ProxyInfo.parse("http://b:old@P.example:80")?
+    assert rotation.new_proxy_info(config, .Some(original.clone()))? == .Some(original.clone())
+    let assert .Some(restored) = rotation.new_proxy_info(config, .Some(original.without_password()))?
+    assert restored.username == "b" && restored.password == .Some("two")
+    let missing = crawlee.ProxyInfo.parse("http://other.example")?
+    assert rotation.new_proxy_info(config, .Some(missing.without_password()))? is .None
+    assert rotation.new_url(config)? == .Some("http://a:one@p.example")
+}
+
+priv fn refresh_source(old: Option<crawlee.ProxyInfo>, number: u64) -> Result<Option<crawlee.ProxyInfo>, crawlee.InvalidProxy> {
+    if number == 0 && old is .None { return .Ok(.None) }
+    if old is .Some(info) && info.password is .None {
+        let assert .Ok(fresh) = try crawlee.ProxyInfo.parse("http://${info.username}:new@current.example")
+        return .Ok(.Some(fresh))
+    }
+    .Err(crawlee.InvalidProxy { reason: "unexpected proxy" })
+}
+
+test "proxy source receives the saved proxy and can change endpoints or fail" {
+    let rotation = crawlee.ProxyRotation.new()
+    let config = crawlee.ProxyConfiguration.from_source("refresh_source", refresh_source)
+    assert rotation.new_proxy_info(config)? is .None
+    let original = crawlee.ProxyInfo.parse("http://name:old@old.example")?
+    let assert .Some(refreshed) = rotation.new_proxy_info(config, .Some(original.without_password()))?
+    assert refreshed.hostname == "current.example" && refreshed.username == "name"
+    assert refreshed.password == .Some("new")
+    assert (try rotation.new_proxy_info(config, .Some(original))) is .Err(_)
+}
+
+@timeout(ms: 10000)
+test "proxy source awaits callbacks using the caller's clock and captured state" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let rotation = crawlee.ProxyRotation.new()
+        let endpoint = "proxy.example"
+        let start = std.sys.Clock.now()
+        let chosen = rotation.new_url_with() { number =>
+            std.sys.Clock.sleep(std.time.millis(20))
+            .Ok(.Some("http://$number.$endpoint"))
+        }?
+        assert std.sys.Clock.now() - start >= 15_000_000
+        assert chosen == .Some("http://0.proxy.example")
+        let old = crawlee.ProxyInfo.parse("http://old.example")?
+        let fresh = crawlee.ProxyInfo.parse("http://$endpoint")?
+        let refreshed = rotation.new_proxy_info_with(.Some(old)) { previous, number =>
+            std.sys.Clock.sleep(std.time.millis(10))
+            if previous is .Some(info) && info.hostname == "old.example" && number == 1 {
+                .Ok(.Some(fresh.clone()))
+            } else {
+                .Err(crawlee.InvalidProxy { reason: "unexpected proxy" })
+            }
+        }?
+        assert refreshed is .Some(now) && now.hostname == endpoint
+    }
+}

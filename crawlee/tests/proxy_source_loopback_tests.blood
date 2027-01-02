@@ -1,0 +1,309 @@
+/// Independent loopback listeners distinguish an intentional direct connection from a proxy bypass.
+namespace crawlee.tests
+
+priv fn source_crawler(
+    config: crawlee.ProxyConfiguration,
+    pool: Option<crawlee.SessionPoolOptions>,
+    retries: u64 = 0,
+    robots: bool = false,
+) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_title_and_proxy)
+    let crawler = crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        proxies: .Some(config.clone()), client: LOCAL, session_pool: pool,
+        timeout_ms: 2000, max_request_retries: retries, respect_robots_txt: robots
+    })
+    crawler.on_failed(note_failure)
+    crawler
+}
+
+priv fn crawl_two_listeners(listener: std.os.Fd, port: u16, mode: ProxyMode, crawler: crawlee.HttpCrawler, paths: [str], width: u64)
+    -> (SiteCrawl, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    scope {
+        let proxy = fork { run_proxy(listener, mode)? }
+        let result: Option<SiteCrawl> = try crawl_site(crawler, paths, width)
+        stop_proxy(port)
+        let requests = proxy.join()?
+        let assert .Some(crawl) = result
+        (crawl, requests)
+    }
+}
+
+@timeout(ms: 20000)
+test "proxy source loopback rotates explicit direct entries per attempt or per session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = crawlee.ProxyConfiguration.from_entries([.Some("http://user:secret@127.0.0.1:$port"), .None])?
+        config.allow_private_ips = true
+        for pooled in [false, true] {
+            let pool: Option<crawlee.SessionPoolOptions> = if pooled { .Some(crawlee.SessionPoolOptions { max_pool_size: 1, max_usage_count: 2 }) } else { .None }
+            let crawler = source_crawler(config, pool)
+            for width in [1u64, 4] {
+                let (crawl, requests) = crawl_two_listeners(listener, port, .OnlyUser, crawler, ["/page/0", "/page/1", "/page/2", "/page/3"], width)?
+                assert crawl.stats == crawlee.CrawlStats { requests_finished: 4 }
+                let via = [path_of(req) for req in requests]
+                via.sort()
+                let direct = crawl.hits.clone()
+                direct.sort()
+                if pooled {
+                    assert via == ["/page/0", "/page/1"]
+                    assert direct == ["/page/2", "/page/3"]
+                } else {
+                    assert via == ["/page/0", "/page/2"]
+                    assert direct == ["/page/1", "/page/3"]
+                }
+                for row in recorded(crawl.context) { assert !has_login(row) }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "proxy source loopback keeps the session route for retries of a flaky page" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for direct in [true, false] {
+            let endpoint = Option<str>.Some("http://127.0.0.1:$port")
+            let config = crawlee.ProxyConfiguration.from_entries(if direct { [.None, endpoint] } else { [endpoint, .None] })?
+            config.allow_private_ips = true
+            let crawler = source_crawler(config, .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }), 1)
+            // Each listener returns 503 the first time, then 200. Switching routes would get two 503s.
+            let (crawl, requests) = crawl_two_listeners(listener, port, .Serve, crawler, ["/flaky"], 1)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 1, retries: 1 }
+            if direct {
+                assert requests.is_empty() && crawl.hits == ["/flaky", "/flaky"]
+            } else {
+                assert crawl.hits.is_empty() && [path_of(req) for req in requests] == ["/flaky", "/flaky"]
+            }
+        }
+    }
+}
+
+priv fn unavailable_proxy_url(_number: u64) -> Result<Option<str>, crawlee.InvalidProxy> {
+    .Err(crawlee.InvalidProxy { reason: "proxy service unavailable" })
+}
+
+priv fn direct_once(number: u64) -> Result<Option<str>, crawlee.InvalidProxy> {
+    if number == 0 { return .Ok(.Some("")) }
+    unavailable_proxy_url(number)
+}
+
+@timeout(ms: 20000)
+test "proxy source loopback keeps the explicit direct choice for the life of a session" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let config = crawlee.ProxyConfiguration.with_url_function("direct_once", direct_once)
+        let pool = crawlee.SessionPoolOptions { max_pool_size: 1, max_usage_count: 2 }
+        let crawler = source_crawler(config, .Some(pool))
+        let crawl = crawl_site(crawler, ["/page/0", "/page/1", "/page/2"])?
+        assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 1 }
+        assert crawl.hits == ["/page/0", "/page/1"]
+    }
+}
+
+priv fn malformed_proxy_url(_number: u64) -> Result<Option<str>, crawlee.InvalidProxy> {
+    .Ok(.Some("http://user:secret@"))
+}
+
+priv fn unavailable_proxy_info(_old: Option<crawlee.ProxyInfo>, _number: u64) -> Result<Option<crawlee.ProxyInfo>, crawlee.InvalidProxy> {
+    .Err(crawlee.InvalidProxy { reason: "proxy provider unavailable" })
+}
+
+@timeout(ms: 20000)
+test "proxy source loopback errors never send a page or robots request directly" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for config in [
+            crawlee.ProxyConfiguration.with_url_function("unavailable_proxy_url", unavailable_proxy_url),
+            crawlee.ProxyConfiguration.with_url_function("malformed_proxy_url", malformed_proxy_url),
+            crawlee.ProxyConfiguration.from_source("unavailable_proxy_info", unavailable_proxy_info),
+        ] {
+            for robots in [false, true] {
+                for pooled in [false, true] {
+                    let pool: Option<crawlee.SessionPoolOptions> = if pooled { .Some(crawlee.SessionPoolOptions { max_pool_size: 1 }) } else { .None }
+                    let crawler = source_crawler(config, pool, 0, robots)
+                    let crawl = crawl_site(crawler, ["/page/1", "/page/2"], 2)?
+                    assert crawl.stats == crawlee.CrawlStats { requests_failed: 2 }
+                    assert crawl.hits.is_empty()
+                    assert recorded(crawl.context).len() == 2
+                    for row in recorded(crawl.context) { assert !has_login(row) }
+                }
+            }
+        }
+    }
+}
+
+priv fn refresh_proxy_login(old: Option<crawlee.ProxyInfo>, _number: u64) -> Result<Option<crawlee.ProxyInfo>, crawlee.InvalidProxy> {
+    let .Some(info) = old else { return .Err(crawlee.InvalidProxy { reason: "expected a restored proxy" }) }
+    if info.username != "user" || info.password is .Some(_) || info.url.contains("old-password") {
+        return .Err(crawlee.InvalidProxy { reason: "wrong saved proxy identity" })
+    }
+    let port = info.port ?? 0
+    match try crawlee.ProxyInfo.parse("http://user:secret@127.0.0.1:$port") {
+        .Ok(fresh) => .Ok(.Some(fresh))
+        .Err(error) => .Err(error.clone())
+    }
+}
+
+@timeout(ms: 20000)
+test "proxy source loopback restores a session with a refreshed proxy password" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let original = crawlee.ProxyConfiguration.from_entries([.Some("http://user:old-password@127.0.0.1:$port")])?
+        original.allow_private_ips = true
+        let pool = Option<crawlee.SessionPoolOptions>.Some(crawlee.SessionPoolOptions { max_pool_size: 1, persist_enabled: true })
+        let first = source_crawler(original, pool)
+        let context = crawlee.Context.new()
+        let _ = context.add_requests(pages(["http://shop.example/page/0"]))
+        scope {
+            let proxy = fork { run_proxy(listener, .Serve)? }
+            let stats = first.run(mut context)
+            stop_proxy(port)
+            let requests = proxy.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 1 }
+            assert requests.len() == 1 && !requests[0].contains(LOGIN)
+        }
+        let id = context.sessions.sessions[0].id()
+        context.save("storage")?
+        let state = std.sys.Fs.read_text("storage/key_value_stores/default/CRAWLEE_BLOOD_SESSION_POOL_STATE")?
+        assert !state.contains("old-password")
+        let after = crawlee.Context.load("storage")?
+        let refresh = crawlee.ProxyConfiguration.from_source("unavailable_proxy_info", unavailable_proxy_info)
+        refresh.allow_private_ips = true
+        let second = source_crawler(refresh, pool)
+        let _ = after.add_requests(pages(["http://shop.example/page/1", "http://shop.example/page/2"]))
+        scope {
+            let proxy = fork { run_proxy(listener, .OnlyUser)? }
+            let stats = second.run_with_proxy_source(mut after, 1, "service") { previous, number =>
+                let file: Option<str> = try std.sys.Fs.read_text("storage/key_value_stores/default/CRAWLEE_BLOOD_SESSION_POOL_STATE")
+                if file is .Some(_) && number == 0 {
+                    refresh_proxy_login(previous, number)
+                } else {
+                    .Err(crawlee.InvalidProxy { reason: "unexpected refresh" })
+                }
+            }
+            stop_proxy(port)
+            let requests = proxy.join()?
+            assert stats == crawlee.CrawlStats { requests_finished: 2 }
+            assert requests.len() == 2
+            for request in requests { assert request.contains(LOGIN) }
+            assert after.sessions.sessions[0].id() == id
+            for row in recorded(after) { assert !has_login(row) && !row.contains("old-password") }
+        }
+    }
+}
+
+namespace crawlee
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "proxy source loopback gives Chromium the session proxy or an explicit direct route" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let proxy = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move proxy)
+        let site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move site)
+        let a = std.sys.Net.local_port(proxy)?
+        let b = std.sys.Net.local_port(site)?
+        let config = ProxyConfiguration.from_entries([.Some("http://127.0.0.1:$a"), .None])?
+        config.allow_private_ips = true
+        let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.session_pool = .Some(SessionPoolOptions { max_pool_size: 1, max_usage_count: 2 })
+        crawler.proxies = .Some(config)
+        crawler.robots_client = ON_LOOPBACK
+        crawler.respect_robots_txt = true
+        let context = Context.new()
+        let host = "127.0.0.1:$b"
+        let _ = context.add_requests([Request.new("http://$host/$path") for path in ["show", "asset", "js"]])
+        scope {
+            let proxied = fork { run_gate(proxy, .Serve)? }
+            let direct = fork { run_gate(site, .Serve)? }
+            let result: Option<BrowserRun> = try crawler.run_with_proxy_source(mut context, "service") { _, number =>
+                scope {
+                    let chosen = fork { try ProxyInfo.parse("http://127.0.0.1:$a") }
+                    let parsed = chosen.join_ok()
+                    if number == 0 && parsed is .Ok(info) { .Ok(.Some(info.clone())) }
+                    else if number == 1 { .Ok(.None) }
+                    else { .Err(InvalidProxy { reason: "unexpected third selection" }) }
+                }
+            }
+            let first_stop = try stop_gate(a)
+            let second_stop = try stop_gate(b)
+            let through_proxy = proxied.join()
+            let to_site = direct.join()?
+            first_stop?
+            second_stop?
+            let assert .Some(run) = result
+            assert run.stats == CrawlStats { requests_finished: 3 }
+            let hits = through_proxy?
+            assert hits.contains("$host/robots.txt") && hits.contains("$host/show") && hits.contains("$host/asset")
+            assert !hits.contains("$host/js")
+            assert to_site.contains("$host/js") && !to_site.contains("$host/show") && !to_site.contains("$host/asset")
+        }
+    }
+}
+
+namespace crawlee.tests
+
+/// The provider has its own server. A single call per session must cover robots and redirects.
+@timeout(ms: 20000)
+test "proxy source awaits loopback I/O before creating a session and never falls back on error" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for robots in [false, true] {
+            let config = crawlee.ProxyConfiguration.from_entries([.None])?
+            config.allow_private_ips = true
+            let pool = crawlee.SessionPoolOptions { max_pool_size: 1, max_usage_count: 2 }
+            let crawler = source_crawler(config, .Some(pool), 0, robots)
+            check_provider(crawler, robots)?
+        }
+    }
+}
+
+priv fn check_provider(crawler: crawlee.HttpCrawler, robots: bool)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError }
+{
+    let api = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move api)
+    let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(api)?}"
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let context = crawlee.Context.new()
+    let _ = context.add_requests(pages(["$endpoint/old", "$endpoint/page/1", "$endpoint/page/2"]))
+    scope {
+        let service = fork { serve_site(api)? }
+        let proxy = fork { run_proxy(listener, .OnlyUser)? }
+        let stats = crawler.run_with_proxy_url(mut context, 2, "service") { number =>
+            scope {
+                let query = fork { try crawlee.fetch("$endpoint/choice/$number", 2000, LOCAL) }
+                let response = query.join_ok()
+                if response is .Ok(_) && number == 0 {
+                    .Ok(.Some("http://user:secret@127.0.0.1:$port"))
+                } else {
+                    .Err(crawlee.InvalidProxy { reason: "service unavailable" })
+                }
+            }
+        }
+        stop_proxy(port)
+        let stop = try crawlee.fetch("$endpoint/stop", 2000, LOCAL)
+        let served = service.join()
+        let requests = proxy.join()?
+        let hits = served?
+        let _ = stop?
+        assert hits == ["/choice/0", "/choice/1"]
+        assert stats == crawlee.CrawlStats { requests_finished: 2, requests_failed: 1 }
+        let paths = [path_of(req) for req in requests]
+        paths.sort()
+        if robots { assert paths == ["/old", "/page/1", "/page/7", "/robots.txt"] }
+        else { assert paths == ["/old", "/page/1", "/page/7"] }
+    }
+}

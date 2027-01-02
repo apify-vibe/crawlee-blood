@@ -74,6 +74,14 @@ priv struct SavedProxy {
     number: u64
     /// The groups and the country of a `from_apify` proxy, see `apify_settings`. `None` for others.
     apify: Option<str> = .None
+    @std.Json(omit_empty)
+    source_url: Option<str> = .None
+    @std.Json(omit_empty)
+    source_tls: Option<bool> = .None
+    @std.Json(omit_empty)
+    source_direct: Option<bool> = .None
+    @std.Json(omit_empty)
+    source_empty_password: Option<bool> = .None
 }
 
 @derive(Eq, std.Json)
@@ -317,6 +325,12 @@ priv fn fault_in(session: SavedSession) -> Option<str> {
     if !is_session_id(session.id) { return .Some("an invalid id") }
     if !std.f64.is_finite(session.error_score) || session.error_score < 0.0 { return .Some("an invalid error score") }
     // The turns of the proxies go on from there.
+    if session.proxy is .Some(proxy) && proxy.source_url is .Some(raw) {
+        let .Ok(info) = try ProxyInfo.parse(raw) else { return .Some("an invalid proxy URL") }
+        if proxy.source_direct == .Some(true) || info.without_password().url != raw {
+            return .Some("an invalid saved proxy identity")
+        }
+    }
     if session.proxy is .Some(proxy) && proxy.number > u64.MAX / 2 { return .Some("an invalid proxy number") }
     for cookie in session.cookies { if !is_restorable(cookie) { return .Some("an invalid cookie") } }
     .None
@@ -367,7 +381,28 @@ priv fn put_cookie(mut session: Session, cookie: SavedCookie, now_secs: i64) {
 priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random }
 {
+    resume_with(mut context, pool, proxies, no_provider)
+}
+
+priv fn resume_with(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
     let .Some(limits) = pool else { return .None }
+    // A context can be handed to another crawler. Never reuse a direct choice under a new proxy requirement.
+    if proxies is .Some(config) && uses_source(config) {
+        for session in mut context.sessions.sessions {
+            if !session.has_selection { continue }
+            let valid = if config.source is .Some(_) {
+                !config.source_id.is_empty() && session.selection_id == config.source_id
+            } else {
+                match session.selected_proxy.clone() {
+                    .Some(info) => config.urls.contains(info.url)
+                    .None => config.direct.contains(true)
+                }
+            }
+            if !valid { session.has_selection = false }
+        }
+    }
     context.sessions.is_persisted = limits.persist_enabled
     let saved = std.mem.replace(mut context.sessions.saved, [])
     if !limits.persist_enabled || saved.is_empty() { return .None }
@@ -377,8 +412,12 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
     let proxy_numbers = numbers_by_label(proxies)
     let sessions: Vec<Session> = []
     let next_proxy = context.proxies.next
+    let rotation = ProxyRotation { next: next_proxy }
     for old in saved {
-        let proxy_number = number_of_proxy(old, proxies, proxy_numbers) catch { std.NotFound {} => continue }
+        let from_source = proxies is .Some(config) && uses_source(config)
+        let proxy_number: Option<u64> = if from_source { .None } else {
+            number_of_proxy(old, proxies, proxy_numbers) catch { std.NotFound {} => continue }
+        }
         let fingerprint: Option<SessionFingerprint> = match old.fingerprint {
             .Some(value) => SessionFingerprint.from_json(value)
             .None => .None
@@ -415,6 +454,29 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         }
         update_age(mut session)
         if session.state() != .Usable { continue }
+        if from_source && proxies is .Some(config) {
+            if old.proxy is .Some(saved_proxy) {
+                let previous: Option<ProxyInfo> = .None
+                if saved_proxy.source_direct != .Some(true) {
+                    let .Some(raw) = saved_proxy.source_url else { continue }
+                    let .Ok(parsed) = try ProxyInfo.parse(raw) else { continue }
+                    if saved_proxy.source_empty_password != .Some(true) { parsed.password = .None }
+                    parsed.ignore_tls_errors = saved_proxy.source_tls ?? false
+                    previous = .Some(parsed)
+                }
+                match try select_proxy(mut rotation, config, previous, [], provider) {
+                    .Ok(info) => {
+                        if info is .Some(p) && p.password is .None { continue }
+                        session.selection_id = config.source_id.clone()
+                        remember_selection(mut session, info)
+                    }
+                    .Err(_) => {
+                        context.sessions.saved = saved.clone()
+                        return .Some("The proxy source failed to restore a session")
+                    }
+                }
+            } else if old.usage_count > 0 { continue }
+        }
         for cookie in old.cookies {
             if cookie.expires_at is .Some(end) && end <= session.wall_secs { continue }
             put_cookie(mut session, cookie, session.wall_secs)
@@ -448,7 +510,7 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         sessions.truncate(most)
         sessions.sort_by_key { session => session.order }
     }
-    context.proxies.next = next_proxy
+    context.proxies.next = std.num.max(next_proxy, rotation.next)
     context.sessions.source = .Some(source)
     // Sessions that the program added after loading come after those of the checkpoint.
     let added = std.mem.replace(mut context.sessions.sessions, [])
@@ -492,6 +554,7 @@ priv fn number_of_proxy(old: SavedSession, proxies: Option<ProxyConfiguration>, 
         return .None
     }
     let .Some(config) = proxies else { fail std.NotFound {} }
+    if proxy.source_direct == .Some(true) || proxy.source_url is .Some(_) { fail std.NotFound {} }
     let number = proxy.number
     if config.choose is .None {
         let .Some(.Some(position)) = numbers.get_cloned_str(proxy.label) else { fail std.NotFound {} }

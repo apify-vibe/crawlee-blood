@@ -1,0 +1,93 @@
+namespace crawlee
+
+/// A session keeps even an explicit direct choice. The credentials in this value are private
+/// to the caller. Use the handler's proxy label for logs.
+pub fn Session.proxy_info(session: Session) -> Option<ProxyInfo> {
+    session.selected_proxy.clone()
+}
+
+priv fn uses_source(config: ProxyConfiguration) -> bool {
+    config.source is .Some(_) || !config.direct.is_empty()
+}
+
+priv fn selects_route(options: HttpCrawlerOptions) -> bool {
+    options.proxies is .Some(config) && uses_source(config)
+}
+
+priv fn no_provider(_old: Option<ProxyInfo>, _number: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    .Err(InvalidProxy { reason: "missing scoped provider" })
+}
+
+/// The caller owns rotation. A retry can skip failed list entries without asking a callback twice.
+priv fn query_source(mut rotation: ProxyRotation, config: ProxyConfiguration, old: Option<ProxyInfo>, failed: Vec<str>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> Option<ProxyInfo> fails { InvalidProxy } {
+    if config.source is .Some(.ScopedUrl) && old is .Some(info) && info.password is .Some(_) {
+        return old.clone()
+    }
+    if config.source is .Some(.Scoped) || config.source is .Some(.ScopedUrl) {
+        let number = rotation.next
+        rotation.next += 1
+        return provider(old, number)?
+    }
+    if !failed.is_empty() && !config.direct.is_empty() {
+        rotation.next = peek_number(rotation, config, .None, failed)
+    }
+    rotation.new_proxy_info(config, old)?
+}
+
+/// Validate before admitting a request. A failed provider never becomes a direct connection.
+priv fn select_proxy(mut rotation: ProxyRotation, config: ProxyConfiguration, old: Option<ProxyInfo>, failed: Vec<str>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> Option<ProxyInfo> fails { RouteError } {
+    let selected = query_source(mut rotation, config, old, failed, provider) catch {
+        InvalidProxy { .. } => fail RouteError.HandlerFailed { message: "The proxy source failed to select a valid URL" }
+    }
+    if selected is .Some(info) {
+        if info.password is .None && old is .Some(_) { return selected }
+        if info.password is .None { fail RouteError.Permanent { message: "The proxy source left the password unresolved" } }
+        // Transports read the login from the URL. A provider can change the fields independently.
+        if config.source is .Some(.Refresh(_)) || config.source is .Some(.Scoped) {
+            let parsed = ProxyInfo.parse(info.url) catch {
+                InvalidProxy { .. } => fail RouteError.Permanent { message: "The selected proxy URL is not usable by the crawler" }
+            }
+            if parsed.username != info.username || parsed.password != info.password {
+                fail RouteError.Permanent { message: "The proxy credentials do not match the selected URL" }
+            }
+        }
+        let _ = proxy_endpoint(Proxy { url: info.url.clone() }) catch {
+            InvalidProxy { .. } => fail RouteError.Permanent { message: "The selected proxy URL is not usable by the crawler" }
+        }
+    }
+    selected
+}
+
+priv fn assign_proxy(mut session: Session, mut rotation: ProxyRotation, config: ProxyConfiguration, failed: Vec<str>,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) fails { RouteError } {
+    let info = select_proxy(mut rotation, config, .None, failed, provider)?
+    session.selection_id = config.source_id.clone()
+    remember_selection(mut session, info)
+}
+
+priv fn remember_selection(mut session: Session, info: Option<ProxyInfo>) {
+    session.proxy_number = .None
+    session.has_selection = true
+    session.selected_proxy = info.clone()
+    session.known_proxy = match info {
+        .Some(proxy) => .Some(SavedProxy {
+            label: "${Proxy { url: proxy.url.clone() }}", number: 0
+            source_url: .Some(proxy.without_password().url.clone())
+            source_empty_password: .Some(proxy.password == .Some(""))
+            source_tls: .Some(proxy.ignore_tls_errors)
+        })
+        .None => .Some(SavedProxy { label: "", number: 0, source_direct: .Some(true) })
+    }
+}
+
+/// A first-hop robots denial consumes no page use. Keep the assigned route for the next page.
+priv fn cancel_usage(mut context: Context, mut used: Option<SessionUse>) {
+    let .Some(taken) = std.mem.replace(mut used, .None) else { return }
+    let i = position_of(context.sessions, taken.session.id())
+    if i < context.sessions.sessions.len() { context.sessions.sessions[i].usage_count -= 1 }
+}

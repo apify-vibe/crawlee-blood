@@ -14,6 +14,7 @@ priv fn usable_in_browser(proxy: Proxy) -> ProxyEndpoint fails { InvalidProxy } 
 priv fn check_browser_proxies(proxies: Option<ProxyConfiguration>) fails { CdpError } {
     let .Some(config) = proxies else { return }
     for i in 0..config.urls.len() {
+        if !config.direct.is_empty() && config.direct[i] { continue }
         let _ = usable_in_browser(Proxy { url: config.urls[i].clone() }) catch {
             InvalidProxy { reason } => fail CdpError { message: "proxy ${i + 1} in the list $reason" }
         }

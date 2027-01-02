@@ -32,7 +32,14 @@ pub fn download(
     if options.proxies is .Some(proxies) {
         let rotation = ProxyRotation.new()
         wire.max_response_bytes = max_bytes
-        return download_through(move wire, hop, .Some(rotation.pick(proxies)), sink)?
+        let proxy: Option<Proxy> = if uses_source(proxies) {
+            let info = select_proxy(mut rotation, proxies, .None, [], no_provider)?
+            match info {
+                .Some(selected) => Option<Proxy>.Some(Proxy { url: selected.url.clone(), allow_private_ips: proxies.allow_private_ips })
+                .None => .None
+            }
+        } else { .Some(rotation.pick(proxies)) }
+        return download_through(move wire, hop, proxy, sink)?
     }
     if untyped_text(wire) {
         wire.max_response_bytes = max_bytes

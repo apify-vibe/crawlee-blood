@@ -1,0 +1,188 @@
+/// Compare session identities and the routes they would take without opening a socket.
+namespace crawlee
+
+test "proxy source restores by username and advances only for a missing entry or a direct session" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let original = ProxyConfiguration.from_entries([
+            .Some("http://a%40b:old-secret@P.example:80"),
+            .Some("http://gone:other-secret@old.example"),
+            .Some("http://open.example"),
+            .None,
+        ])?
+        let before = crawl_with(4, lasting_through(original))
+        before.save("storage")?
+        let saved = std.sys.Fs.read_text(STATE_FILE)?
+        assert saved.contains("a%40b@p.example")
+        assert !saved.contains("old-secret") && !saved.contains("other-secret")
+        let current = ProxyConfiguration.from_entries([
+            .Some("http://other:first@p.example"),
+            .Some("http://second.example"),
+            .Some("http://a%40b:new-secret@p.example"),
+        ])?
+        let after = resumed(lasting_through(current))?
+        assert ids_in(after) == ids_in(before)
+        let sessions = after.sessions.sessions
+        let assert .Some(matched) = sessions[0].proxy_info()
+        assert matched.username == "a@b" && matched.password == .Some("new-secret")
+        let assert .Some(replaced) = sessions[1].proxy_info()
+        assert replaced.username == "other" && replaced.password == .Some("first")
+        let assert .Some(open) = sessions[2].proxy_info()
+        assert open.hostname == "open.example" && open.password == .Some("")
+        let assert .Some(reselected) = sessions[3].proxy_info()
+        assert reselected.hostname == "second.example"
+        assert after.proxies.next == 2
+        after.save("storage")?
+        let updated = std.sys.Fs.read_text(STATE_FILE)?
+        assert !updated.contains("new-secret")
+    }
+}
+
+priv fn unchanged_proxy(previous: Option<ProxyInfo>, _number: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    .Ok(previous.clone())
+}
+
+test "proxy source drops only the restored sessions whose password is still missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let original = ProxyConfiguration.from_entries([.Some("http://u:secret@a.example"), .Some("http://b.example")])?
+        let before = crawl_with(2, lasting_through(original))
+        before.save("storage")?
+        let after = resumed(lasting_through(ProxyConfiguration.from_source("unchanged_proxy", unchanged_proxy)))?
+        assert ids_in(after) == [before.sessions.sessions[1].id()]
+        let assert .Some(open) = after.sessions.sessions[0].proxy_info()
+        assert open.password == .Some("") && open.hostname == "b.example"
+    }
+}
+
+priv fn fail_second_proxy(previous: Option<ProxyInfo>, number: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    if number == 1 { return .Err(InvalidProxy { reason: "provider unavailable" }) }
+    .Ok(previous.clone())
+}
+
+test "proxy source restore failure preserves the whole checkpoint for another try" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let original = ProxyConfiguration.from_entries([.Some("http://open.example"), .None])?
+        let before = crawl_with(2, lasting_through(original))
+        before.save("storage")?
+        let after = Context.load("storage")?
+        let failed = lasting_through(ProxyConfiguration.from_source("fail_second_proxy", fail_second_proxy))
+        assert resume_sessions(mut after, failed.session_pool, failed.proxies) is .Some(_)
+        assert after.sessions.sessions.is_empty() && after.sessions.saved.len() == 2
+        assert after.proxies.next == 0
+        let retry = lasting_through(original)
+        assert resume_sessions(mut after, retry.session_pool, retry.proxies) is .None
+        assert ids_in(after) == ids_in(before)
+    }
+}
+
+test "proxy source failure creating a session leaves the previous session usable" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let options = options_for(.RoundRobin, 2, .Some(ProxyConfiguration.from_source("fail_second_proxy", fail_second_proxy)))
+        let context = Context.new()
+        let Route { session, .. } = take_route(mut context, options, "first")?
+        end_session(mut context, move session, .Ok(()))
+        let id = context.sessions.sessions[0].id()
+        assert (try take_route(mut context, options, "second")) is .Err(_)
+        assert ids_in(context) == [id.clone()]
+        assert context.session(id) is .Some(kept) && kept.usage_count() == 1
+        let third = take_route(mut context, options, "third")?
+        assert third.session is .Some(used) && used.session.id() != id
+        assert context.sessions.sessions.len() == 2
+    }
+}
+
+test "proxy source reuse in memory never revives a direct choice or credentials from another configuration" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let direct = ProxyConfiguration.from_entries([.None])?
+        let first = ProxyConfiguration.from_entries([.Some("http://a:one@p.example")])?
+        let strict = ProxyConfiguration.new(["http://strict.example"])?
+        let last = ProxyConfiguration.from_entries([.Some("http://b:two@p.example")])?
+        let context = Context.new()
+        for (config, expected) in [
+            (Option.Some(direct), ""),
+            (.Some(first), "http://a:one@p.example"),
+            (.Some(strict), "http://strict.example"),
+            (.Some(last), "http://b:two@p.example"),
+            (.None, ""),
+        ] {
+            let options = options_for(.UseUntilFailure, 1, config)
+            assert resume_sessions(mut context, options.session_pool, options.proxies) is .None
+            let Route { session, proxy } = take_route(mut context, options, "next")?
+            assert proxy_key(proxy) == expected
+            let assert .Some(used) = session
+            if expected.is_empty() {
+                assert used.session.proxy_info() is .None
+            } else if used.session.proxy_info() is .Some(info) {
+                assert info.url == expected
+            }
+            end_session(mut context, move session, .Ok(()))
+        }
+    }
+}
+
+priv fn policy_proxy(previous: Option<ProxyInfo>, _number: u64) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    if previous is .Some(_) { return .Ok(previous.clone()) }
+    let assert .Ok(info) = try ProxyInfo.parse("http://proxy.example")
+    info.ignore_tls_errors = true
+    .Ok(.Some(info))
+}
+
+test "proxy source preserves the policy of a passwordless proxy on restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let options = lasting_through(ProxyConfiguration.from_source("policy_proxy", policy_proxy))
+        let original = crawl_with(1, options)
+        original.save("storage")?
+        let after = resumed(options)?
+        let assert .Some(info) = after.sessions.sessions[0].proxy_info()
+        assert info.ignore_tls_errors && info.password == .Some("")
+    }
+}
+
+test "proxy source mandatory pick never indexes an empty list or opens a direct route" {
+    let rotation = ProxyRotation.new()
+    let config = ProxyConfiguration.from_source("policy_proxy", policy_proxy)
+    let proxy = rotation.pick(config)
+    assert "$proxy" == "http://proxy.example:80"
+    let direct = ProxyConfiguration.from_entries([.None])?
+    assert (try proxy_endpoint(rotation.pick(direct))) is .Err(_)
+    let error = ProxyConfiguration.from_source("fail_second_proxy", fail_second_proxy)
+    let second = ProxyRotation.new()
+    assert (try proxy_endpoint(second.pick(error))) is .Err(_)
+    assert (try proxy_endpoint(second.pick(error))) is .Err(_)
+}
+
+priv fn alternating_route(number: u64) -> Result<Option<str>, InvalidProxy> {
+    if number % 2 == 0 { return .Ok(.None) }
+    .Ok(.Some("http://one.example"))
+}
+
+priv fn replace_route(_number: u64) -> Result<Option<str>, InvalidProxy> {
+    .Ok(.Some("http://two.example"))
+}
+
+test "proxy source keeps callback affinity across runs until the source changes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let config = ProxyConfiguration.with_url_function("alternating_route", alternating_route)
+        let changed = ProxyConfiguration.with_url_function("replace_route", replace_route)
+        for start in [0u64, 1] {
+            let context = Context.new()
+            context.proxies.next = start
+            let expected = if start == 0 { "" } else { "http://one.example" }
+            let ids: Vec<str> = []
+            for run in 0..3 {
+                let current = if run == 2 { changed.clone() } else { config.clone() }
+                let options = options_for(.UseUntilFailure, 1, .Some(current))
+                assert resume_sessions(mut context, options.session_pool, options.proxies) is .None
+                let Route { session, proxy } = take_route(mut context, options, "page")?
+                let assert .Some(used) = session
+                ids.push(used.session.id())
+                if run == 2 {
+                    assert proxy_key(proxy) == "http://two.example" && context.proxies.next == start + 2
+                } else {
+                    assert proxy_key(proxy) == expected && context.proxies.next == start + 1
+                }
+                end_session(mut context, move session, .Ok(()))
+            }
+            assert ids[0] == ids[1] && ids[1] == ids[2]
+        }
+    }
+}

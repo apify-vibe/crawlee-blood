@@ -108,6 +108,9 @@ pub struct Session {
     priv proxy_number: Option<u64> = .None
     /// What checkpoints say about that proxy, by the configuration of the last crawler.
     priv known_proxy: Option<SavedProxy> = .None
+    priv selected_proxy: Option<ProxyInfo> = .None
+    priv has_selection: bool = false
+    priv selection_id: str = ""
     /// The age and the Unix time in seconds when the crawler last looked. Handlers have no clock.
     priv age_ns: u64 = 0
     priv wall_secs: i64
@@ -461,10 +464,17 @@ priv fn take_session(mut context: Context, options: HttpCrawlerOptions, unique_k
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
+    take_session_with(mut context, options, unique_key, no_provider)?
+}
+
+priv fn take_session_with(mut context: Context, options: HttpCrawlerOptions, unique_key: str, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> Option<SessionUse>
+    needs { std.sys.Clock, std.sys.Random }
+    fails { RouteError }
+{
     let .Some(limits) = options.session_pool else { return .None }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
-    let i = choose_session(mut context.sessions, limits, options.proxies, failed)?
-    .Some(use_session(mut context, options, i, failed))
+    let i = choose_session(mut context.sessions, limits, options.proxies, failed, mut context.proxies, provider)?
+    .Some(use_session(mut context, options, i, failed, provider)?)
 }
 
 priv fn needs_pool(id: str) -> RouteError {
@@ -476,19 +486,40 @@ priv fn take_named_session(mut context: Context, options: HttpCrawlerOptions, id
     needs { std.sys.Clock }
     fails { RouteError }
 {
+    take_named_with(mut context, options, id, no_provider)?
+}
+
+priv fn take_named_with(mut context: Context, options: HttpCrawlerOptions, id: str, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> SessionUse
+    needs { std.sys.Clock }
+    fails { RouteError }
+{
     if options.session_pool is .None { fail needs_pool(id) }
     let i = position_of(context.sessions, id)
     if i < context.sessions.sessions.len() {
         update_age(mut context.sessions.sessions[i])
-        if context.sessions.sessions[i].state() == .Usable { return use_session(mut context, options, i, []) }
+        if context.sessions.sessions[i].state() == .Usable { return use_session(mut context, options, i, [], provider)? }
     }
     fail RouteError.HandlerFailed { message: "Session $id isn't in the pool or can't be used any more" }
 }
 
-priv fn use_session(mut context: Context, options: HttpCrawlerOptions, i: u64, failed: Vec<str>) -> SessionUse {
+priv fn use_session(mut context: Context, options: HttpCrawlerOptions, i: u64, failed: Vec<str>, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> SessionUse fails { RouteError } {
+    if options.proxies is .Some(config) && uses_source(config) {
+        if !context.sessions.sessions[i].has_selection || context.sessions.sessions[i].selection_id != config.source_id {
+            assign_proxy(mut context.sessions.sessions[i], mut context.proxies, config, failed, provider)?
+        }
+        context.sessions.sessions[i].usage_count += 1
+        return SessionUse { session: context.sessions.sessions[i].clone() }
+    }
+    context.sessions.sessions[i].has_selection = false
+    context.sessions.sessions[i].selected_proxy = .None
+    if options.proxies is .None { context.sessions.sessions[i].proxy_number = .None }
     if options.proxies is .Some(config) && context.sessions.sessions[i].proxy_number is .None {
         let id = context.sessions.sessions[i].id()
         context.sessions.sessions[i].proxy_number = .Some(next_number(mut context.proxies, config, .Some(id), failed))
+    }
+    if options.proxies is .Some(config) && context.sessions.sessions[i].proxy_number is .Some(number) {
+        let id = context.sessions.sessions[i].id()
+        context.sessions.sessions[i].selected_proxy = try ProxyInfo.parse(proxy_at(config, .Some(id), number).url)
     }
     context.sessions.sessions[i].known_proxy = proxy_of(context.sessions.sessions[i], options.proxies)
     context.sessions.sessions[i].usage_count += 1
@@ -503,7 +534,7 @@ priv fn proxy_of(session: Session, proxies: Option<ProxyConfiguration>) -> Optio
 
 /// The position of a usable session, by the rule of `reuse`. If all in a full pool have a proxy that failed
 /// for the request, a new one takes the place of the least useful that the pool made itself.
-priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxies: Option<ProxyConfiguration>, failed: Vec<str>) -> u64
+priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxies: Option<ProxyConfiguration>, failed: Vec<str>, mut rotation: ProxyRotation, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> u64
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
@@ -552,6 +583,7 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
         wall_secs: unix_secs()
     }
     let was_usable = made.state() == .Usable
+    if proxies is .Some(config) && uses_source(config) { assign_proxy(mut made, mut rotation, config, failed, provider)? }
     set_up(mut made, limits)?
     if was_usable && made.state() != .Usable {
         fail RouteError.HandlerFailed { message: "The function of the session pool made a session that can't be used" }
@@ -602,6 +634,9 @@ priv fn least_useful(pool: SessionPool) -> Option<u64> {
 
 priv fn has_failed_proxy(session: Session, proxies: Option<ProxyConfiguration>, failed: Vec<str>) -> bool {
     let .Some(config) = proxies else { return false }
+    if uses_source(config) {
+        return session.selected_proxy is .Some(info) && failed.contains(info.url)
+    }
     let .Some(number) = session.proxy_number else { return false }
     if !config.tier_ends.is_empty() {
         let tier = eligible_tier(config, failed)

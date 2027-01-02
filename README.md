@@ -685,13 +685,57 @@ let options = crawlee.HttpCrawlerOptions { proxies: .Some(proxies) }
 Each attempt uses one proxy for the page and its redirects. Without a session pool
 the proxies take turns. With one, a session keeps its proxy for life. The robots.txt
 lookup before a page uses the proxy whose turn is next, so an older session can load
-the page through another one. The crawler never connects directly when a proxy is set.
+the page through another one. With `new`, the crawler never connects directly.
 `page.proxy` names the proxy without its login.
 
 `ProxyConfiguration.from_function` takes a function instead of a list. It gets the
 id of the session, if there is one, and a number that goes up. The robots.txt lookup
 comes before the session and has no id. If your function looks at the id, even a new
 session can get another proxy than its lookup.
+
+To allow direct connections, include `.None` in an optional list.
+
+```blood
+let proxies = crawlee.ProxyConfiguration.from_entries([
+    .Some("http://proxy.example:8000"), .None,
+])?
+let rotation = crawlee.ProxyRotation.new()
+let first = rotation.new_proxy_info(proxies)?
+let second = rotation.new_url(proxies)?
+```
+
+Here the first session uses the proxy and the second connects directly.
+Without a pool, each attempt takes a turn. `from_entries` checks URL syntax.
+The crawler checks the protocol and login before sending a request.
+
+For a function, pass a stable source ID and the callback, for example
+`ProxyConfiguration.with_url_function("regional", choose)`. Its first call gets
+number 0. Keep the ID when reusing the same source across runs. Change it when
+replacing the source so live sessions select again. An empty ID selects again
+on each run. The pool never writes the ID to disk.
+
+- `with_new_url_function` returns a parsed URL or `.None`.
+- `with_url_function` returns a fallible URL string. An empty string or
+  `.None` selects a direct connection. An error or malformed URL fails the attempt.
+- `from_source` receives the previous `ProxyInfo`, if any, and the call number.
+  It can refresh credentials, switch endpoints, choose direct access, or fail.
+  Return a URL with the refreshed login. The crawler rejects a username or
+  password that disagrees with the decoded URL before sending any request.
+
+For I/O, pass a callback to `crawler.run_with_proxy_source`. It can capture
+state and await a task using the caller's services. It replaces the configured
+source for the run and keeps the proxy address rules. With `HttpCrawler`,
+pass the context, concurrency, source ID, and callback. With `BrowserCrawler`, omit
+concurrency. For a service that returns URL strings, use
+`HttpCrawler.run_with_proxy_url`. See the [loopback examples](crawlee/tests/proxy_source_loopback_tests.blood).
+
+These sources select one route for the session, including its first
+`robots.txt` check. A denial costs no page use. Read the selected proxy
+with `session.proxy_info()`. Its URL and credentials are sensitive.
+Log `page.proxy` for the address alone. `ProxyInfo.parse` keeps the supplied
+URL and decodes each credential. `ProxyInfo.from_url` uses the canonical URL.
+
+#### Proxy failures and address rules
 
 - If a proxy refuses a request, can't be reached, or fails its own TLS handshake
   (including certificate verification), Crawlee retires the session and retries
@@ -722,11 +766,10 @@ session can get another proxy than its lookup.
 - A proxy on a private address needs `proxies.allow_private_ips = true`. The proxy
   looks up host names, so the crawler refuses private pages only if the URL has an
   IP address or localhost.
-- `crawlee.download` always uses the first proxy of the list.
+- `crawlee.download` takes the first turn and keeps it through redirects.
 - **Sitemaps don't go through the proxies.** `discover_sitemaps`, `Sitemap.load` and
   `SitemapRequestLoader` always connect directly, so the site sees your own address.
-- Saved sessions keep their proxy only if its address tells it apart from the
-  others, see [Save the sessions too](#save-the-sessions-too).
+- For the proxy matching rules after a restart, see [Save the sessions too](#save-the-sessions-too).
 
 Use ordered tiers to reserve backup proxies for proxy failures.
 
@@ -768,8 +811,8 @@ crawler.proxies = .Some(proxies)
 
 Each attempt gets a browser context with one proxy, and everything that the page loads
 goes through it: redirects, scripts and images, also from localhost. The robots.txt
-lookup before a page goes through a proxy too, but as in `HttpCrawler` it can be another
-one, because the lookup comes before the session. Later lookups use the proxy of the page.
+lookup uses the page's route with optional lists and sources. With strict lists, tiers,
+and `from_function`, it can use another proxy. Later lookups use the page's route.
 Turns, sessions, tiers and retries work as in `HttpCrawler`. Without a session pool
 each attempt still gets a context of its own, so pages share no cookies, storage or cache.
 
@@ -854,7 +897,15 @@ or load an older checkpoint without them, the pool assigns a new fingerprint.
   `Session.new`. Those keep their own and stay even if the pool is full. The time between the
   programs counts toward the age. Expired sessions and cookies don't come back,
   and neither do blocked and retired sessions.
-- Logins of proxies aren't saved, only the scheme, host and port. A session goes on
+- With `from_entries` and the optional proxy functions, the checkpoint includes
+  the username and URL without the password. Treat the file as sensitive.
+  A list restores the password from the first matching URL, including the username.
+  If the entry is gone, the session takes the next turn. A direct session also
+  takes a new turn. A proxy with an empty password needs no refresh.
+  A custom source can refresh the saved proxy. The pool drops a session if its
+  password remains unresolved. A provider error leaves the checkpoint available
+  for another try.
+- Strict lists and tiers save only the scheme, host, and port. A session goes on
   if exactly one proxy in the new list or tiers has its address, and is dropped otherwise,
   because a site can tie its cookies to the proxy. So if all your proxies have the same
   address and only the logins differ, no session goes on. A proxy function gets

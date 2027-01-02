@@ -96,10 +96,11 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
 }
 
 /// Resolve policies on the caller before releasing workers. Only redirects
-/// re-enter the loop, with the session and proxy of their first hop. A page that is forbidden at once takes no
-/// session. Each result keeps its original position for dispatch.
-priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>, mut pacer: Pacer)
-    -> Vec<Attempt>
+/// re-enter the loop, with the session and proxy of their first hop. A page that is forbidden at once costs no
+/// session use. Each result keeps its original position for dispatch.
+priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawlerOptions, mut cache: Map<str, CachedRobots>, mut pacer: Pacer,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> Vec<Attempt>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let config = hop_options(options)
@@ -118,7 +119,7 @@ priv fn checked_pages(mut context: Context, batch: [Request], options: HttpCrawl
         let allowed: Vec<(u64, http.ClientRequest)> = []
         for (i, wire) in move pending {
             if allow_page_hop(
-                mut context, batch[i], wire, options, config, mut cache, mut pacer, mut attempts[i], mut failures, hops,
+                mut context, batch[i], wire, options, config, mut cache, mut pacer, mut attempts[i], mut failures, hops, provider,
             ) { allowed.push((i, wire)) }
         }
         if allowed.is_empty() { break }
@@ -159,6 +160,7 @@ priv fn allow_page_hop(
     mut attempt: Attempt,
     mut failures: Map<str, RouteError>,
     hops: u32,
+    provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
 ) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Ok(url) = try http.parse_url(wire.url) else {
         attempt.loaded = .Some(.Err(.Permanent { message: "Invalid HTTP URL" }))
@@ -168,7 +170,21 @@ priv fn allow_page_hop(
     if hops > 0 && config.compat_redirects { return true }
     let origin = http.origin(url)
     let key = request.unique_key.clone()
-    let proxy = if hops > 0 { attempt.proxy.clone() } else { lookup_proxy(context, options, key) }
+    // A provider can fail or choose direct. Resolve it once, before any network call.
+    let selected = selects_route(options)
+    if hops == 0 && selected {
+        match try route_with(mut context, options, request, provider) {
+            .Ok(Route { session, proxy }) => {
+                attempt.session = session
+                attempt.proxy = proxy
+            }
+            .Err(error) => {
+                attempt.loaded = .Some(.Err(error.clone()))
+                return false
+            }
+        }
+    }
+    let proxy = if hops > 0 || selected { attempt.proxy.clone() } else { lookup_proxy(context, options, key) }
     // Two logins at one address are two proxies. This key never leaves the function.
     let route = "$origin ${proxy_key(proxy)}"
     let verdict = match failures.get_cloned_str(route) {
@@ -185,8 +201,8 @@ priv fn allow_page_hop(
     }
     match verdict {
         .Ok(true) => {
-            if hops == 0 {
-                match try route_for(mut context, options, request) {
+            if hops == 0 && !selected {
+                match try route_with(mut context, options, request, provider) {
                     .Ok(Route { session, proxy: taken }) => {
                         attempt.session = session
                         attempt.proxy = taken
@@ -199,7 +215,10 @@ priv fn allow_page_hop(
             }
             true
         }
-        .Ok(false) => false
+        .Ok(false) => {
+            if hops == 0 && selected { cancel_usage(mut context, mut attempt.session) }
+            false
+        }
         .Err(error) => {
             let loaded = Result<Page, RouteError>.Err(error.clone())
             if hops == 0 { note_proxy(mut context, options, key, proxy, loaded) }

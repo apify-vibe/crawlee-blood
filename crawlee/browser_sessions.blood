@@ -21,8 +21,10 @@ priv fn attempt_text(port: u16, url: str, mut policies: BrowserPolicies, mut use
         }
     }
     let page = match std.mem.replace(mut used, .None) {
-        .None => if policies.proxy is .None { try render_page(port, url, mut policies) } else {
-            // Only a context can have a proxy. Nothing in it outlives the attempt.
+        .None => if policies.proxy is .None && policies.config.proxies is .None {
+            try render_page(port, url, mut policies)
+        } else {
+            // Every turn of a proxy configuration gets its own context, even a direct turn.
             let unused: Vec<SavedCookie> = []
             try render_in_context(port, url, mut policies, [], mut unused)
         }

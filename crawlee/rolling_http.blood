@@ -68,7 +68,7 @@ priv fn admit_hop(
     if options.respect_robots_txt {
         if !allow_page_hop(
             mut context, slot.request, wire, options, hop_options(options), mut window.policies,
-            mut pacer, mut slot.attempt, mut window.failures, slot.hops,
+            mut pacer, mut slot.attempt, mut window.failures, slot.hops, no_provider,
         ) {
             if slot.attempt.loaded is .Some(.Err(.RateLimited { .. })) { window.refusals += 1 }
             window.ready.insert(slot.number, move slot)

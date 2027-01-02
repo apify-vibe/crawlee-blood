@@ -1,0 +1,198 @@
+namespace crawlee
+
+@derive(Copy)
+priv enum ProxySource {
+    Scoped
+    ScopedUrl
+    Parsed(fn(u64) -> Option<std.url.Url>)
+    TextUrl(fn(u64) -> Result<Option<str>, InvalidProxy>)
+    Refresh(fn(Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>)
+}
+
+/// Each entry gets a turn, including `None` for a direct connection. Keep the caller's
+/// spelling and check the URL syntax here. The transport checks which protocols it can use.
+pub fn ProxyConfiguration.from_entries(entries: [Option<str>]) -> ProxyConfiguration fails { InvalidProxy } {
+    if entries.is_empty() { fail InvalidProxy { reason: "the list of proxies is empty" } }
+    let config = ProxyConfiguration {}
+    for i in 0..entries.len() {
+        if entries[i] is .Some(url) {
+            let _ = std.url.parse(url) catch {
+                _ => fail InvalidProxy { reason: "proxy ${i + 1} in the list isn't a valid URL" }
+            }
+            config.urls.push(url.clone())
+            config.direct.push(false)
+        } else {
+            config.urls.push("")
+            config.direct.push(true)
+        }
+    }
+    config
+}
+
+/// Supply a parsed URL or select a direct connection. The first call gets number zero.
+pub fn ProxyConfiguration.with_new_url_function(source_id: str, run: fn(u64) -> Option<std.url.Url>) -> ProxyConfiguration {
+    ProxyConfiguration { source_id: source_id.clone(), source: .Some(.Parsed(run)) }
+}
+
+/// Supply each URL as text. Use `ProxyRotation.new_url_with` for a provider needing I/O.
+/// `None` and an empty string mean direct. An error or invalid URL fails selection.
+pub fn ProxyConfiguration.with_url_function(source_id: str, run: fn(u64) -> Result<Option<str>, InvalidProxy>) -> ProxyConfiguration {
+    ProxyConfiguration { source_id: source_id.clone(), source: .Some(.TextUrl(run)) }
+}
+
+/// Select a proxy for a new session or refresh a saved proxy with current credentials.
+/// The callback receives the previous proxy, if any, and its zero-based call number.
+pub fn ProxyConfiguration.from_source(
+    source_id: str, run: fn(Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> ProxyConfiguration {
+    ProxyConfiguration { source_id: source_id.clone(), source: .Some(.Refresh(run)) }
+}
+
+/// Return the URL for the next turn, or `None` to connect directly.
+pub fn ProxyRotation.new_url(mut rotation: ProxyRotation, config: ProxyConfiguration) -> Option<str> fails { InvalidProxy } {
+    let .Some(info) = rotation.new_proxy_info(config)? else { return .None }
+    .Some(info.url.clone())
+}
+
+/// Keep a usable proxy. To recover a missing password, compare parsed URLs without
+/// passwords, including the user name. Only a fresh selection takes a turn.
+pub fn ProxyRotation.new_proxy_info(
+    mut rotation: ProxyRotation,
+    config: ProxyConfiguration,
+    previous: Option<ProxyInfo> = .None,
+) -> Option<ProxyInfo> fails { InvalidProxy } {
+    if config.source is .Some(.Scoped) || config.source is .Some(.ScopedUrl) { fail InvalidProxy { reason: "missing scoped provider" } }
+    if config.source is .Some(.Refresh(run)) {
+        let number = rotation.next
+        rotation.next += 1
+        let result = run(previous, number).clone()?
+        if result is .Some(info) { let _ = info.proxy_url()? }
+        return result
+    }
+    if previous is .Some(saved) {
+        if saved.password is .Some(_) { return previous.clone() }
+        if (try saved.proxy_url()) is .Ok(target) {
+            for i in 0..config.urls.len() {
+                if !config.direct.is_empty() && config.direct[i] { continue }
+                let candidate = ProxyInfo.parse(config.urls[i])?
+                if candidate.without_password().url == target.href() { return .Some(candidate) }
+            }
+        }
+    }
+
+    let number = rotation.next
+    rotation.next += 1
+    if config.source is .Some(.TextUrl(run)) {
+        let .Some(url) = run(number).clone()? else { return .None }
+        if url.is_empty() { return .None }
+        return .Some(ProxyInfo.parse(url)?)
+    }
+    if config.source is .Some(.Parsed(run)) {
+        let .Some(parsed) = run(number) else { return .None }
+        return .Some(ProxyInfo.from_url(parsed))
+    }
+    if !config.direct.is_empty() && config.direct[number % config.direct.len()] { return .None }
+    if config.urls.is_empty() && config.choose is .None { fail InvalidProxy { reason: "the list of proxies is empty" } }
+    .Some(ProxyInfo.parse(proxy_at(config, .None, number).url)?)
+}
+
+/// Await a provider under the caller's task and I/O services. The callback may capture
+/// state and receives the same call number as a stored URL function.
+pub fn ProxyRotation.new_url_with(
+    mut rotation: ProxyRotation,
+    run: (u64) -> Result<Option<str>, InvalidProxy>,
+) -> Option<str> needs { std.tasks.Tasks } fails { InvalidProxy } {
+    let number = rotation.next
+    rotation.next += 1
+    let value = scope {
+        let pending = fork { run(number) }
+        pending.join_ok()
+    }
+    let .Some(url) = value? else { return .None }
+    if url.is_empty() { return .None }
+    let _ = ProxyInfo.parse(url)?
+    .Some(url.clone())
+}
+
+/// Await a provider that can refresh an existing proxy through the caller's services.
+pub fn ProxyRotation.new_proxy_info_with(
+    mut rotation: ProxyRotation,
+    previous: Option<ProxyInfo>,
+    run: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> Option<ProxyInfo> needs { std.tasks.Tasks } fails { InvalidProxy } {
+    let number = rotation.next
+    rotation.next += 1
+    let value = scope {
+        let pending = fork { run(previous, number) }
+        pending.join_ok()
+    }
+    let result = value?
+    if result is .Some(info) { let _ = info.proxy_url()? }
+    result
+}
+
+/// Resolve a new or restored proxy using the caller's services. The provider can fork and await I/O.
+/// This source replaces the configured list for this run and keeps its private-address policy.
+pub fn HttpCrawler.run_with_proxy_source(
+    crawler: HttpCrawler, mut context: Context, concurrency: u64, source_id: str,
+    run: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    run_scoped(crawler, mut context, concurrency, source_id, .Scoped, run)
+}
+
+priv fn run_scoped(
+    crawler: HttpCrawler, mut context: Context, concurrency: u64, source_id: str, source: ProxySource,
+    run: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if context.store.recording { return CrawlStats {} }
+    let active = crawler.clone()
+    active.options.proxies = .Some(scoped_config(crawler.options.proxies, source_id, source))
+    let limit = std.num.max(1, std.num.min(64, concurrency))
+    drive_with_handler(active, mut context, limit, false, { _, _ => true }, { _, _ => limit }, run) { request, visit =>
+        try active.router.dispatch(request, mut visit)
+    }
+}
+
+/// Like a URL function, but the callback can wait for I/O and capture caller state.
+pub fn HttpCrawler.run_with_proxy_url(
+    crawler: HttpCrawler, mut context: Context, concurrency: u64, source_id: str,
+    run: (u64) -> Result<Option<str>, InvalidProxy>,
+) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    run_scoped(crawler, mut context, concurrency, source_id, .ScopedUrl) { _, number => info_from_text(run(number)) }
+}
+
+priv fn info_from_text(value: Result<Option<str>, InvalidProxy>) -> Result<Option<ProxyInfo>, InvalidProxy> {
+    match value {
+        .Err(error) => .Err(error.clone())
+        .Ok(.None) => .Ok(.None)
+        .Ok(.Some(url)) => {
+            if url.is_empty() { return .Ok(.None) }
+            match try ProxyInfo.parse(url) {
+                .Ok(info) => .Ok(.Some(info))
+                .Err(error) => .Err(error.clone())
+            }
+        }
+    }
+}
+
+pub fn BrowserCrawler.run_with_proxy_source(
+    crawler: BrowserCrawler, mut context: Context, source_id: str,
+    run: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>,
+) -> BrowserRun
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { std.sys.IoError, CdpError }
+{
+    let active = crawler.clone()
+    active.proxies = .Some(scoped_config(crawler.proxies, source_id, .Scoped))
+    run_browser_with(active, mut context, { _, _ => true }, .None, run)?
+}
+
+priv fn scoped_config(original: Option<ProxyConfiguration>, source_id: str, source: ProxySource) -> ProxyConfiguration {
+    ProxyConfiguration { source_id: source_id.clone(), source: .Some(source), allow_private_ips: original is .Some(config) && config.allow_private_ips }
+}

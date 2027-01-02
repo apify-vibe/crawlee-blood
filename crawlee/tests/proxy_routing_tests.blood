@@ -1,0 +1,122 @@
+namespace crawlee
+
+/// Two uses would exhaust the session. Only the allowed page should cost one.
+@timeout(ms: 20000)
+test "proxy source skips a forbidden first hop without charging the HTTP session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let proxies = ProxyConfiguration.from_entries([.Some("http://127.0.0.1:$port")])?
+        proxies.allow_private_ips = true
+        let router = Router.new<HttpContext>()
+        router.add_default_handler(succeed_page)
+        let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+            proxies: .Some(proxies), session_pool: pool_with(1, 2), respect_robots_txt: true,
+            client: ON_LOOPBACK, timeout_ms: 2000, max_request_retries: 0
+        })
+        for width in [1u64, 2] {
+            let context = Context.new()
+            let _ = context.add_requests([Request.new("http://shop.example/private"), Request.new("http://shop.example/show")])
+            scope {
+                let server = fork { run_gate(listener, .Serve)? }
+                let stats = crawler.run_concurrent(mut context, width)
+                let stop = try stop_gate(port)
+                let hits = server.join()?
+                stop?
+                assert stats == CrawlStats { requests_finished: 1, requests_skipped: 1 }
+                assert hits == ["shop.example/robots.txt", "shop.example/show"]
+                assert context.sessions.sessions.len() == 1
+                assert context.sessions.sessions[0].usage_count() == 1
+            }
+        }
+    }
+}
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "proxy source skips a forbidden browser page without spending the session's last use" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let proxies = ProxyConfiguration.from_entries([.Some("http://127.0.0.1:$port")])?
+        proxies.allow_private_ips = true
+        let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+        crawler.disable_chromium_sandbox = true
+        crawler.respect_robots_txt = true
+        crawler.robots_client = ON_LOOPBACK
+        crawler.session_pool = pool_with(1, 2)
+        crawler.proxies = .Some(proxies)
+        let context = Context.new()
+        let _ = context.add_requests([Request.new("http://shop.example/$path") for path in ["js", "private", "show"]])
+        scope {
+            let server = fork { run_gate(listener, .Serve)? }
+            let result: Option<BrowserRun> = try crawler.run(mut context)
+            let stop = try stop_gate(port)
+            let hits = server.join()?
+            stop?
+            let assert .Some(run) = result
+            assert run.stats == CrawlStats { requests_finished: 2, requests_skipped: 1 }
+            assert hits == ["shop.example/robots.txt", "shop.example/js", "shop.example/show js=1"]
+        }
+    }
+}
+
+namespace crawlee.tests
+
+@timeout(ms: 20000)
+test "proxy source skips a refused list entry on retry when a concurrent page took the good turn" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = crawlee.ProxyConfiguration.from_entries([
+            .Some("http://127.0.0.1:$port"), .Some("http://user:secret@127.0.0.1:$port")
+        ])?
+        config.allow_private_ips = true
+        for pooled in [false, true] {
+            let pool: Option<crawlee.SessionPoolOptions> = if pooled { .Some(crawlee.SessionPoolOptions { max_pool_size: 2 }) } else { .None }
+            let crawler = source_crawler(config, pool, 1)
+            let (crawl, hits) = crawl_two_listeners(listener, port, .OnlyUser, crawler, ["/page/0", "/page/1"], 2)?
+            assert crawl.stats == crawlee.CrawlStats { requests_finished: 2, retries: 1 }
+            assert crawl.hits.is_empty() && hits.len() == 3
+            assert hits.count { request => request.contains(LOGIN) } == 2
+            assert path_of(hits[2]) == "/page/0" && hits[2].contains(LOGIN)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "proxy source downloads honor explicit direct routes and stop before robots on provider errors" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let request = crawlee.Request.new("$site/old")
+        for (config, direct) in [
+            (crawlee.ProxyConfiguration.from_entries([.None])?, true),
+            (crawlee.ProxyConfiguration.with_url_function("direct_once", direct_once), true),
+            (crawlee.ProxyConfiguration.from_source("unavailable_proxy_info", unavailable_proxy_info), false),
+            (crawlee.ProxyConfiguration.with_url_function("malformed_proxy_url", malformed_proxy_url), false),
+        ] {
+            let options = crawlee.HttpCrawlerOptions {
+                client: LOCAL, timeout_ms: 2000, respect_robots_txt: true, proxies: .Some(config.clone())
+            }
+            scope {
+                let server = fork { serve_site(listener)? }
+                let result = try crawlee.download(request, options, 1024) { _ => true }
+                let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                let hits = server.join()?
+                let _ = stop?
+                if direct {
+                    let info = result?
+                    assert info.status == 200 && info.url == "$site/page/7" && info.bytes_written > 0
+                    assert hits == ["/robots.txt", "/old", "/page/7"]
+                } else {
+                    assert result is .Err(_) && hits.is_empty()
+                }
+            }
+        }
+    }
+}

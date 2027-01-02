@@ -1,0 +1,33 @@
+namespace crawlee
+
+@tag("chromium")
+@timeout(ms: 60000)
+test "proxy source isolates direct Chromium turns without a session pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for robots in [true, false] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let context = Context.new()
+            let _ = context.add_requests([Request.new("$site/js"), Request.new("$site/show")])
+            let crawler = BrowserCrawler.new(save_shown, CrawlerOptions { max_request_retries: 0 })
+            crawler.disable_chromium_sandbox = true
+            crawler.respect_robots_txt = robots
+            crawler.robots_client = ON_LOOPBACK
+            crawler.proxies = .Some(ProxyConfiguration.from_entries([.None])?)
+            scope {
+                let server = fork { answer_all(listener, site)? }
+                let run: Option<BrowserRun> = try crawler.run(mut context)
+                let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+                let hits = server.join()?
+                let _ = stop?
+                let assert .Some(result) = run
+                assert result.stats == CrawlStats { requests_finished: 2 }
+                assert (context.dataset.items[0].as_str() ?? "").ends_with("/js|js=1|1")
+                if robots { assert hits == ["/robots.txt", "/js", "/show"] }
+                else { assert hits == ["/js", "/show"] }
+                assert (context.dataset.items[1].as_str() ?? "").ends_with("/show||1")
+            }
+        }
+    }
+}

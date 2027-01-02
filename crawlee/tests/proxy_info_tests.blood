@@ -1,0 +1,35 @@
+namespace crawlee.tests
+
+test "ProxyInfo keeps the supplied URL and parses its canonical fields" {
+    let raw = "http://us%40er+1:p%3Ass%20w@Proxy.example:8000"
+    let .Ok(info) = try crawlee.ProxyInfo.parse(raw) else { assert false; return }
+    assert info.url == raw && info.hostname == "proxy.example" && info.port == .Some(8000)
+    assert info.username == "us@er+1" && info.password == .Some("p:ss w")
+    assert !info.ignore_tls_errors && "$info" == "http://proxy.example:8000"
+    let .Ok(parsed) = try info.proxy_url() else { assert false; return }
+    let canonical = crawlee.ProxyInfo.from_url(parsed)
+    assert canonical.url == "http://us%40er+1:p%3Ass%20w@proxy.example:8000/"
+    assert canonical.without_password() == info.without_password()
+    let broken = crawlee.ProxyInfo { url: "not a url", ..info.clone() }
+    assert (try broken.proxy_url()) is .Err(_)
+    assert broken.without_password().url.is_empty()
+    assert (try crawlee.ProxyInfo.parse("relative")) is .Err(_)
+}
+
+test "ProxyInfo decodes each valid escape but keeps the whole component on invalid UTF-8" {
+    let .Ok(info) = try crawlee.ProxyInfo.parse("http://groups-ž:%41%FF@p1:80") else { assert false; return }
+    assert info.port is .None && info.username == "groups-ž" && info.password == .Some("%41%FF")
+    let .Ok(login) = try crawlee.ProxyInfo.parse("https://a%40%:b%2B%z@p2:443") else { assert false; return }
+    assert login.port is .None && login.username == "a@%" && login.password == .Some("b+%z")
+}
+
+test "ProxyInfo distinguishes a missing password from an empty one and keeps the encoded user" {
+    let .Ok(info) = try crawlee.ProxyInfo.parse("http://name%3Aone:test@[::1]:80") else { assert false; return }
+    let saved = info.without_password()
+    assert saved.url == "http://name%3Aone@[::1]/" && saved.username == "name:one" && saved.password is .None
+    assert saved.without_password() == saved
+    let .Ok(no_user) = try crawlee.ProxyInfo.parse("https://:test@P1:443") else { assert false; return }
+    assert no_user.without_password().url == "https://p1/"
+    let .Ok(plain) = try crawlee.ProxyInfo.parse("ftp://p2:21") else { assert false; return }
+    assert plain.password == .Some("") && plain.port is .None && plain.without_password().url == "ftp://p2/"
+}

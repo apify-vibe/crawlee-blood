@@ -1,7 +1,6 @@
 /// Which proxy a request goes through. The rules follow `ProxyConfiguration` of Crawlee for Python:
 /// without a session the proxies take turns, and a session keeps the proxy it got first. Different
-/// here: a proxy is never optional, so nothing falls back to a direct connection, and a retry after a
-/// proxy failed doesn't get the same one again while there are others.
+/// here: only explicit optional entries and sources can choose a direct connection.
 namespace crawlee
 
 /// Why a proxy URL can't be used. The reason never quotes the URL, which may hold a password.
@@ -35,6 +34,9 @@ priv struct ProxyFunction {
 
 /// The proxies of a crawl, from a list, ordered tiers or a function.
 pub struct ProxyConfiguration {
+    priv source: Option<ProxySource> = .None
+    priv source_id: str = ""
+    priv direct: Vec<bool> = []
     priv urls: Vec<str> = []
     priv tier_ends: Vec<u64> = []
     priv choose: Option<ProxyFunction> = .None
@@ -76,8 +78,14 @@ pub fn ProxyRotation.new() -> ProxyRotation {
     ProxyRotation {}
 }
 
-/// The next proxy in turn.
+/// The next mandatory proxy. For optional or fallible sources use new_proxy_info instead.
+/// This method returns an unusable proxy on a direct choice or error.
 pub fn ProxyRotation.pick(mut rotation: ProxyRotation, config: ProxyConfiguration) -> Proxy {
+    if uses_source(config) {
+        // This legacy API promises a proxy. A direct choice or failure must not open a connection.
+        let .Ok(.Some(url)) = try rotation.new_url(config) else { return Proxy { url: "" } }
+        return Proxy { url, allow_private_ips: config.allow_private_ips }
+    }
     let number = next_number(mut rotation, config, .None, [])
     proxy_at(config, .None, number)
 }
@@ -124,9 +132,18 @@ priv fn route_for(mut context: Context, options: HttpCrawlerOptions, request: Re
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
-    let .Some(id) = request.session_id else { return take_route(mut context, options, request.unique_key)? }
-    let session = Option<SessionUse>.Some(take_named_session(mut context, options, id)?)
-    let proxy = next_proxy(mut context, options, session, request.unique_key)
+    route_with(mut context, options, request, no_provider)?
+}
+
+priv fn route_with(mut context: Context, options: HttpCrawlerOptions, request: Request, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> Route
+    needs { std.sys.Clock, std.sys.Random }
+    fails { RouteError }
+{
+    let session: Option<SessionUse> = match request.session_id {
+        .Some(id) => .Some(take_named_with(mut context, options, id, provider)?)
+        .None => take_session_with(mut context, options, request.unique_key, provider)?
+    }
+    let proxy = next_proxy(mut context, options, session, request.unique_key, provider)?
     Route { session, proxy }
 }
 
@@ -136,12 +153,22 @@ priv fn take_route(mut context: Context, options: HttpCrawlerOptions, unique_key
     fails { RouteError }
 {
     let session = take_session(mut context, options, unique_key)?
-    let proxy = next_proxy(mut context, options, session, unique_key)
+    let proxy = next_proxy(mut context, options, session, unique_key, no_provider)?
     Route { session, proxy }
 }
 
-priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: Option<SessionUse>, unique_key: str) -> Option<Proxy> {
+priv fn next_proxy(mut context: Context, options: HttpCrawlerOptions, session: Option<SessionUse>, unique_key: str, provider: (Option<ProxyInfo>, u64) -> Result<Option<ProxyInfo>, InvalidProxy>) -> Option<Proxy> fails { RouteError } {
     let .Some(config) = options.proxies else { return .None }
+    if uses_source(config) {
+        let selected = if session is .Some(used) {
+            used.session.selected_proxy.clone()
+        } else {
+            let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
+            select_proxy(mut context.proxies, config, .None, failed, provider)?
+        }
+        let .Some(info) = selected else { return .None }
+        return .Some(Proxy { url: info.url.clone(), allow_private_ips: config.allow_private_ips, passes_407: options.crawlee_compat })
+    }
     if session is .Some(used) && used.session.proxy_number is .Some(number) {
         return .Some(Proxy { passes_407: options.crawlee_compat, ..proxy_at(config, .Some(used.session.id()), number) })
     }
@@ -165,6 +192,7 @@ priv fn lookup_proxy(context: Context, options: HttpCrawlerOptions, unique_key: 
 /// all in the list have failed it starts again, but not with the last one.
 priv fn note_proxy(mut context: Context, options: HttpCrawlerOptions, unique_key: str, proxy: Option<Proxy>, loaded: Result<Page, RouteError>) {
     let .Some(config) = options.proxies else { return }
+    if config.source is .Some(_) { return }
     let .Some(used) = proxy else { return }
     // Before the handler runs only a proxy makes this error.
     if !(loaded is .Err(.Session(_))) { return }
