@@ -308,7 +308,7 @@ priv fn drive_with_handler(
     let config = crawler.options
     // Inline providers cannot wait for background workers. Sessions, proxies
     // and robots need the caller to assign routes before workers start.
-    if initial <= 1 || std.tasks.Tasks.width() == 1 || config.respect_robots_txt ||
+    if measure || initial <= 1 || std.tasks.Tasks.width() == 1 || config.respect_robots_txt ||
         config.session_pool is .Some(_) || config.proxies is .Some(_) {
         return drive_fixed(crawler, mut context, initial, measure, save, next_limit, handler) { ctx, batch, options =>
             unchecked_pages(mut ctx, batch, options)
@@ -536,6 +536,18 @@ priv fn dispatch_attempts(
     activity
 }
 
+/// Pick up a fast reply between submissions. Give the worker a brief head
+/// start to avoid waking the whole pool at once for very short requests.
+/// Stop waiting once the batch has spent a quarter millisecond launching.
+priv fn collect_early(results: std.sync.Channel<BatchResult>, mut attempts: Vec<Attempt>, elapsed_ns: u64) -> bool {
+    if elapsed_ns >= 250_000 { return false }
+    let wait = std.num.min(10_000, 250_000 - elapsed_ns)
+    let .Ok(reply) = results.recv_timeout(wait) else { return false }
+    let BatchResult { index, attempt } = move reply
+    attempts[index] = move attempt
+    true
+}
+
 /// Run slot zero on the caller. Drain this batch before dispatch so a critical
 /// stop can still prevent every request in the next batch.
 priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<BatchJob>, results: std.sync.Channel<BatchResult>) -> Vec<Attempt>
@@ -543,6 +555,7 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
 {
     let attempts = [Attempt {} for _ in 0..batch.len()]
     let pending = 0u64
+    let launching = std.sys.Clock.now()
     for index in 1..batch.len() {
         match try wire_request(batch[index], hop) {
             .Err(error) => attempts[index].loaded = .Some(.Err(error))
@@ -550,6 +563,10 @@ priv fn pooled_pages(batch: [Request], hop: HopOptions, jobs: std.sync.Channel<B
                 let sent = jobs.send(BatchJob { index, wire })
                 assert sent is .Ok(_)
                 pending += 1
+                // Launch the last worker and caller together.
+                if index + 1 < batch.len() && collect_early(results, mut attempts, std.sys.Clock.now() - launching) {
+                    pending -= 1
+                }
             }
         }
     }

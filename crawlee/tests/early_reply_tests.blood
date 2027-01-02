@@ -1,0 +1,20 @@
+namespace crawlee
+
+test "early replies occupy their own slot and stay queued past the launch budget" {
+    let results = std.sync.Channel.new<BatchResult>(4)
+    defer std.sync.Channel.release(move results)
+    let attempts = [Attempt {} for _ in 0..4]
+    assert !collect_early(results, mut attempts, 0)
+    for index in [2u64, 1u64] {
+        let sent = results.send(BatchResult { index, attempt: Attempt { started: .Some(index) } })
+        assert sent is .Ok(_)
+    }
+    assert collect_early(results, mut attempts, 0)
+    assert attempts[2].started == .Some(2)
+    assert !collect_early(results, mut attempts, 250_000)
+    assert attempts[1].started is .None
+    assert collect_early(results, mut attempts, 0)
+    assert attempts[1].started == .Some(1)
+    assert attempts[0].started is .None && attempts[3].started is .None
+    assert !collect_early(results, mut attempts, 0)
+}
