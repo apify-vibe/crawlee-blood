@@ -14,7 +14,7 @@ Every other difference is a parity bug. It stands under [Differences to fix](#di
 
 ## Scenarios
 
-The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 169 scenarios, 149 do the
+The [parity test](../reliability/README.md#parity) crawls the same pages with both. Of the 171 scenarios, 151 do the
 same as Crawlee for JavaScript, and 20 don't. [parity.md](parity.md) has what each crawler did, also where only
 Crawlee for Python differs.
 
@@ -100,6 +100,4 @@ None of the four reasons holds for these, so they are parity bugs. No scenario c
 | Options of a request | `maxRetries`, `noRetry`, `skipNavigation`, `alwaysEnqueue`, `useExtendedUniqueKey` | None of them. `Request.with_key` can stand in for the last two |
 | Options of a crawler | `preNavigationHooks`, `postNavigationHooks`, `onSkippedRequest`, `keepAlive`, `statusMessageCallback` | None of them |
 | Status codes in a browser | `ignoreHttpErrorStatusCodes`, `additionalHttpErrorStatusCodes`, `blockedStatusCodes` and `retryOnBlocked` work in every crawler, and a page with status 500 or more is an error | Only `HttpCrawler` has these options. `BrowserCrawler` gives the handler pages with a server error |
-| Time limit of a page | `navigationTimeoutSecs` covers the whole navigation with its redirects | `timeout_ms` counts for each redirect anew |
-| Size of a page | No limit | A page over 8 MiB fails. `max_decoded_bytes` changes only the limit after unpacking |
 | Extra requests | Every handler can call `sendRequest` | Only an inline handler can, see `run_with_handler` |

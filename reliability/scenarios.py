@@ -61,6 +61,9 @@ def main_site(port):
     for hops in (10, 11, 20, 21):
         chain = {f"{i}": moved(f"{i + 1}") for i in range(hops)}
         add(f"{hops} redirects", {**chain, f"{hops}": html("Goal")}, ("0",))
+    # Each answer takes 0.8 of the 2 seconds that a page may take.
+    add("redirects slower than the timeout together", {
+        "a": replace(moved("b"), delivery="late"), "b": replace(moved("c"), delivery="late"), "c": Page(html("C"), delivery="late")})
     add("redirect without a location", {"a": Page(html(), 302)})
     add("redirect to another host", {"a": moved(f"http://{OTHER_HOST}:{port}/s/redirect-to-another-host/b"),
                                      "b": html("B", ["c"]), "c": html("C")})
@@ -71,6 +74,7 @@ def main_site(port):
     for fault in ("stall", "close", "short_body", "garbage"):
         add(f"{fault} always", {"a": Page(html(rest="x" * 900), always=fault)})
     add("body slower than the timeout", {"a": Page(html(rest="x" * 900), delivery="drip")})
+    add("page of 9 MB", {"a": Page(html(rest=f"<p>{'x' * 9_000_000}</p>"))})
     add("chunked body", {"a": Page(html(rest="x" * 900), delivery="chunked")})
     add("body until close", {"a": Page(html(rest="x" * 900), delivery="until_close")})
 

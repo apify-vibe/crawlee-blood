@@ -53,16 +53,8 @@ priv fn send_hop(request: http.ClientRequest, config: http.ClientFetchConfig, pr
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    // ClientFetch repeats GET and HEAD on an early disconnect. Keep retries in the crawler.
-    if proxy is .Some(_) || untyped_text(request) || request.method is .Get | .Head {
-        return provide { tls.Unaudited } { send_through(request, config, proxy)? }
-    }
-    if config.allow_private_ips {
-        return provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
-    }
-    provide { PublicHostLookup } {
-        provide { tls.Unaudited, http.ClientFetch(config) } { http.Client.execute(request)? }
-    }
+    // ClientFetch repeats GET and HEAD on an early disconnect, and forgets the status of an answer over the limit.
+    provide { tls.Unaudited } { send_through(request, config, proxy)? }
 }
 
 priv fn send_with_redirects(move request: http.ClientRequest, config: http.ClientFetchConfig, max_redirects: u32, proxy: Option<Proxy>, native: Option<NativeTransport> = .None, browser: Option<str> = .None)

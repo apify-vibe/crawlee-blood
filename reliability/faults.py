@@ -30,8 +30,8 @@ class Page:
     always: str | None = None
     # The handler saves the page and its links, then fails on the first attempt.
     handler_fails: bool = False
-    # How the good answer is sent: "plain", "chunked", "until_close", "slow" or "drip". Dripping takes
-    # as long as `stall_s`, without ever pausing for long.
+    # How the good answer is sent: "plain", "chunked", "until_close", "slow", "drip" or "late". Dripping takes
+    # as long as `stall_s`, without ever pausing for long. A late answer begins after a fifth of `stall_s`.
     delivery: str = "plain"
 
 
@@ -186,6 +186,8 @@ def serve(site, address="127.0.0.1"):
                     time.sleep(pause)
                     out.sendall(page.body[i:i + step])
             else:
+                if page.delivery == "late":
+                    time.sleep(site.stall_s / 5)
                 out.sendall(self.head(page, Content_Length=len(page.body)) + page.body)
 
         def fail(self, page, fault):

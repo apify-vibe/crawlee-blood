@@ -69,10 +69,12 @@ pub fn download(
                     fail RouteError.Permanent { message: "Download denied by robots.txt" }
                 }
             }
+            let started = std.sys.Clock.now()
             let opened = http.Client.open(wire) catch { error => fail fetch_error(error, "$error") }
             let (status, headers, body) = opened.into_parts()
             defer http.Client.close_body_quiet(move body)
             if next_hop(wire, status, headers, hops, hop)? is .Some(next) {
+                spend_time(mut next, started)?
                 wire = next
                 hops += 1
                 continue
@@ -205,11 +207,13 @@ priv fn download_through(move wire: http.ClientRequest, options: HopOptions, pro
     provide { tls.Unaudited } {
         loop {
             allow_download(wire, options, proxy, mut policies)?
+            let started = std.sys.Clock.now()
             let reply = open_download_reply(wire, options, proxy)?
             defer close_download_reply(move reply)
             let status = reply.status
             let headers = reply.headers.clone()
             if next_hop(wire, status, headers, hops, options)? is .Some(next) {
+                spend_time(mut next, started)?
                 wire = next
                 hops += 1
                 continue

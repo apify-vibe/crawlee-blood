@@ -497,6 +497,26 @@
   "matches": "js",
   "why": "All three give up. BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20."
  },
+ "redirects slower than the timeout together": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2, b x2, c x2"
+  },
+  "python": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2, b x2, c x2"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a x2, b x2, c x2"
+  }
+ },
  "redirect without a location": {
   "blood": {
    "result": [
@@ -858,6 +878,26 @@
     "a failed"
    ],
    "gets": "a x2"
+  }
+ },
+ "page of 9 MB": {
+  "blood": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"T\""
+   ],
+   "gets": "a"
   }
  },
  "chunked body": {

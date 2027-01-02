@@ -258,7 +258,7 @@ which describe the compressed bytes. An answer without a body keeps both. An
 |---|---|
 | Cut off or damaged | The attempt fails and is retried |
 | Other bytes after a complete `gzip` page | They are ignored, unless they look like another, damaged part of the page |
-| Larger than `max_decoded_bytes` after unpacking | The request fails at once. Unpacking stops at the limit |
+| Larger than `max_decoded_bytes`, before or after unpacking | The request fails at once. Reading and unpacking stop at the limit. A refusal such as 429 still counts by its status |
 | More than five codings at once | The request fails at once |
 | Another coding, such as `compress`, or a malformed `Content-Encoding` | The handler gets the body as it came, with both headers. A `robots.txt` like that allows nothing, and the request fails at once |
 
@@ -277,8 +277,14 @@ The crawler always uses the default decoding rules for `robots.txt`.
 Sitemap requests ask for the same codings. `max_decompressed_bytes` is their limit, and a
 sitemap with an unknown or malformed coding is read as it came.
 
-`max_decoded_bytes` is 8 MiB by default, which is also the limit for an answer
-on the wire. A `deflate` answer without the zlib header works too. Like `br`, it has
+By default a page can have any size, as in Crawlee for JavaScript. **Set `max_decoded_bytes` if you crawl
+sites that you don't trust**, because a compressed page of 10 MB can unpack to 10 GB and fill the memory. It limits
+the bytes on the wire and the unpacked ones. A `robots.txt` never has more than 8 MiB.
+
+`timeout_ms`, 30 seconds by default, is the limit for a page with all its redirects and its body. Your handler has
+[its own limit](#limit-the-time-of-a-handler).
+
+A `deflate` answer without the zlib header works too. Like `br`, it has
 no checksum, so damage in it can go unnoticed. If its first two bytes look like a zlib
 header, it's read as zlib and counts as damaged. The format allows such bytes, but
 compressors don't write them.
@@ -301,7 +307,7 @@ let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
 
 Supply the URL, method, headers, and body in a new `Request`. The call uses
 the page's proxy and session cookies, including cookies set by earlier calls.
-It returns a separate `Page` and uses the same address rules and per-hop
+It returns a separate `Page` and uses the same address rules and
 timeout as a page fetch. Even in compatibility mode, it drops custom headers
 on cross-origin redirects and checks each target when robots rules are on. If you send a GET,
 check `page.status` yourself. A 5xx response returns a page so the handler

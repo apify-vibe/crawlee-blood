@@ -34,6 +34,7 @@ priv const NATIVE_GRACE_MS: u64 = 5_000
 /// The first byte of an answer that isn't a failure, and a fault of `wire.rs`.
 priv const NATIVE_ANSWER: u8 = 1
 priv const NATIVE_LOST: u8 = 7
+priv const NATIVE_TOO_LARGE: u8 = 10
 priv const MISSING_IMPIT_TLS_BYPASS: str =
     "Proxy ignore_tls_errors requires crawlee_impit; build with native/impit and set HttpCrawlerOptions.native_transport or tls_bypass_transport from crawlee_impit.start()"
 
@@ -117,9 +118,11 @@ priv fn send_native(transport: NativeTransport, browser: Option<str>, request: h
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.HostLookup, tls.Tls }
     fails { http.ClientError }
 {
-    let reply = open_native(transport, browser, request, config, proxy, false)?
+    // In parts, because only then the headers of a page over the limit get here.
+    let reply = open_native(transport, browser, request, config, proxy, true)?
     defer close_native(move reply)
-    let body = take_bytes(mut reply.socket, mut reply.rx, reply.size, reply.deadline, request)?
+    let body: Vec<u8> = []
+    while next_native(mut reply, request, proxy)? is .Some(chunk) { body.push_bytes(chunk.view_of()) }
     http.ClientResponse { status: reply.status, headers: reply.headers.clone(), body, method: request.method, url: request.url.clone() }
 }
 
@@ -204,7 +207,8 @@ priv fn next_native(mut reply: NativeReply, request: http.ClientRequest, proxy: 
         if reply.part == 0 {
             let fault = take_bytes(mut reply.socket, mut reply.rx, 1, reply.deadline, request)?[0]
             if fault == 0 { return .None }
-            fail native_error(request, proxy, fault, reply.status, sat_add(request.max_response_bytes, 1))
+            if fault == NATIVE_TOO_LARGE { fail too_large(request, reply.status, reply.headers, sat_add(request.max_response_bytes, 1)) }
+            fail native_error(request, proxy, fault, reply.status, 0)
         }
     }
     if reply.rx.is_empty() {
@@ -351,7 +355,7 @@ priv fn native_error(request: http.ClientRequest, proxy: Option<Proxy>, fault: u
         6 => hop_error(request, .Transport { detail: "the connection$via timed out" })
         7 => hop_error(request, .Transport { detail: "the connection$via was lost" })
         8 => hop_error(request, .Transport { detail: "the connection$via ended early. The server responded with status $status" })
-        10 => too_large(request, status, seen)
+        NATIVE_TOO_LARGE => too_large(request, status, http.ClientHeaders.new(), seen)
         _ => bad_reply(request, proxy)
     }
 }

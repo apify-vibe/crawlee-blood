@@ -142,7 +142,7 @@ priv fn next_chunk(mut reply: ProxyReply, request: http.ClientRequest, proxy: Op
             .Empty => return .None
             .Sized { len } => {
                 // Downloads inspect redirects and status before deciding to read a body.
-                if len > max { fail too_large(request, reply.status, len) }
+                if len > max { fail too_large(request, reply.status, reply.headers, len) }
                 if reply.taken == len { return .None }
                 let count = std.num.min(reply.rx.len(), len - reply.taken)
                 chunk.push_bytes(reply.rx.view_of()[0..count])
@@ -151,14 +151,14 @@ priv fn next_chunk(mut reply: ProxyReply, request: http.ClientRequest, proxy: Op
             .Chunked => {
                 if reply.decoder.is_done() { return .None }
                 let used = reply.decoder.feed_bounded(reply.rx.view_of(), mut chunk, max - reply.taken) catch {
-                    http.BodyTooLarge { len, .. } => fail too_large(request, reply.status, reply.taken + len)
+                    http.BodyTooLarge { len, .. } => fail too_large(request, reply.status, reply.headers, reply.taken + len)
                     _ => fail bad_reply(request, proxy)
                 }
                 drop_front(mut reply.rx, used)
                 reply.wire += used
                 // Many tiny chunks can be far longer than the body in them.
                 let wire = if reply.decoder.is_done() { reply.wire } else { reply.wire + reply.rx.len() }
-                if wire > max && wire - max > http.MAX_REPLY_HEAD { fail too_large(request, reply.status, wire) }
+                if wire > max && wire - max > http.MAX_REPLY_HEAD { fail too_large(request, reply.status, reply.headers, wire) }
             }
             .UntilClose => {
                 chunk.push_bytes(reply.rx.view_of())
@@ -166,7 +166,7 @@ priv fn next_chunk(mut reply: ProxyReply, request: http.ClientRequest, proxy: Op
             }
         }
         reply.taken += chunk.len()
-        if reply.taken > max { fail too_large(request, reply.status, reply.taken) }
+        if reply.taken > max { fail too_large(request, reply.status, reply.headers, reply.taken) }
         if reply.status == 205 && !chunk.is_empty() { fail bad_reply(request, proxy) }
         if !chunk.is_empty() { return .Some(chunk) }
         if reply.framing is .Chunked && reply.decoder.is_done() { return .None }
@@ -577,10 +577,24 @@ priv fn unreachable_by(error: http.ClientError) -> http.ClientError {
     }
 }
 
-priv fn too_large(request: http.ClientRequest, status: u16, seen: u64) -> http.ClientError {
+priv fn too_large(request: http.ClientRequest, status: u16, headers: http.ClientHeaders, seen: u64) -> http.ClientError {
     http.ClientError.Response {
-        method: request.method, url: request.url.clone(), status, headers: http.ClientHeaders.new(), body: [],
+        method: request.method, url: request.url.clone(), status, headers: headers.clone(), body: [],
         kind: .BodyTooLarge { seen, max: request.max_response_bytes }
+    }
+}
+
+/// An answer over the limit still says what the site thinks of the request, so this gives its head with an empty body,
+/// and `true`. The caller decides whether the missing body matters.
+priv fn cut_at_limit(move answer: Result<http.ClientResponse, http.ClientError>) -> (http.ClientResponse, bool) fails { http.ClientError } {
+    match move answer {
+        .Ok(response) => (response, false)
+        .Err(error) => match error {
+            .Response { method, url, status, headers, kind: .BodyTooLarge { .. }, .. } => {
+                (http.ClientResponse { status, headers: headers.clone(), body: [], method, url: url.clone() }, true)
+            }
+            _ => fail error.clone()
+        }
     }
 }
 

@@ -48,16 +48,17 @@ pub struct HttpCrawlerOptions {
     pub max_requests: u64 = u64.MAX
     /// Zero visits only seeds. Redirects and retries stay at the same depth.
     pub max_depth: u64 = u64.MAX
-    /// Counts for each redirect hop, see `fetch`.
+    /// How long a page may take with all its redirects and its body. The time between two hops, such as for a lookup of
+    /// robots.txt, doesn't count. Connecting to an address ends after 10 seconds even if more is left.
     pub timeout_ms: u64 = 30_000
     /// How long a request handler may take, without fetching and parsing the page. See
     /// `CrawlerOptions.request_handler_timeout_ms`.
     pub request_handler_timeout_ms: u64 = 60_000
     pub max_redirects: u32 = 10
-    /// The most bytes that a compressed page or robots.txt may unpack to, after each of its codings. The
-    /// default is what the transport accepts for an answer on the wire, with and without a proxy, so a page
-    /// is too large at the same size with and without compression.
-    pub max_decoded_bytes: u64 = http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+    /// The most bytes that a page may have, on the wire and after each of its codings is undone. By default there is no
+    /// limit, as in Crawlee for JavaScript. **Set one if you crawl sites that you don't trust**, because a small
+    /// compressed page can unpack to more than the memory holds. A robots.txt never has more than 8 MiB.
+    pub max_decoded_bytes: u64 = u64.MAX
     /// Types of pages to take besides HTML, XHTML, XML and JSON, such as `text/plain`. `*/*` takes all. A page of
     /// another type fails without a retry. Without a valid `Content-Type` the extension in the URL decides.
     pub additional_mime_types: Vec<str> = []
@@ -809,7 +810,7 @@ priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
     if is_malformed || error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
-priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None, rules: AnswerRules = AnswerRules {}) -> Page
+priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None, rules: AnswerRules = AnswerRules {}, is_cut: bool = false) -> Page
     needs { std.sys.Clock } fails { RouteError }
 {
     let status = response.status
@@ -824,6 +825,11 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     let is_refused = is_blocked_status(rules, status) || (is_error_status(rules, status) && !(status >= 500 && return_server_errors))
     if is_refused && takes_any_type {
         fail RouteError.HandlerFailed { message: "$url responded with status $status" }
+    }
+    // `is_cut` says that the transport stopped at the limit. A refusal counts by its status even then.
+    if is_cut || response.body.len() > max_decoded_bytes {
+        if is_refused { fail RouteError.HandlerFailed { message: "$url responded with status $status" } }
+        fail with_status(.Permanent { message: "$url is larger than $max_decoded_bytes bytes" }, status)
     }
     let answer = if crawlee_compat {
         decoded_like_crawlee(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }

@@ -48,6 +48,11 @@ priv fn answer_for(path: str) -> Vec<u8> {
             bytes
         }
         "/long" => reply(std.text.repeat("x", 3000))
+        "/huge" => reply(std.text.repeat("x", 9_000_000))
+        "/huge-403" => reply(std.text.repeat("x", 9_000_000), "", "403 Forbidden")
+        "/huge-429" => reply(std.text.repeat("x", 9_000_000), "Retry-After: 3600\r\n", "429 Slow")
+        "/late-2" => reply("", "Location: /late-1\r\n", "302 Found")
+        "/late-1" => reply("", "Location: /late-0\r\n", "302 Found")
         "/401" | "/403" | "/404" | "/407" | "/429" | "/500" | "/502" | "/504" => reply(std.text.repeat("x", 3000), "", "${path[1..]} Status")
         "/zipped-403" => packed("403 Forbidden")
         "/zipped-404" => packed("404 Not Found")
@@ -82,7 +87,7 @@ priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.s
 }
 
 /// Answers one connection at a time until "/stop" and returns the requests before it. `/silent` gets no answer.
-priv fn serve_site(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn serve_site(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let requests: Vec<str> = []
     while true {
         let peer = std.sys.Net.accept(listener)?
@@ -100,6 +105,7 @@ priv fn serve_site(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails 
             let _ = read_request(peer) ?? ""
             continue
         }
+        if path.starts_with("/late-") { std.time.sleep(std.time.millis(300)) }
         let _ = try std.sys.Net.send(peer, answer_for(path))
     }
     requests
@@ -359,8 +365,22 @@ test "pages from impit are unpacked, and its errors mean the same as those of BL
         let large = visit(options, ["/zipped"])?
         assert large.requests.len() == 1 && large.stats == crawlee.CrawlStats { requests_failed: 1 }
         assert large.rows[0].contains("2000")
-        // A page that came as it is has the limit of the transport, as without impit.
-        assert visit(options, ["/long"])?.rows == ["200  3000"]
+        // It's the same for a page that came as it is. Without the option there is no limit.
+        assert visit(options, ["/long"])?.rows[0].contains("2000")
+        assert visit(options_for(impit, .Some(.Chrome)), ["/huge"])?.rows == ["200  9000000"]
+        // A refusal over the limit still counts by its status, and a 429 by its `Retry-After`.
+        options.max_request_retries = 0
+        for has_proxy in [false, true] {
+            assert visit(options, ["/huge-403"], 1, has_proxy)?.rows[0].contains("status 403")
+            assert visit(options, ["/huge-429"], 1, has_proxy)?.stats == crawlee.CrawlStats { requests_postponed: 1 }
+        }
+        // Three answers of 300 ms each share one limit.
+        let slow = options_for(impit, .Some(.Chrome))
+        slow.max_request_retries = 0
+        for (timeout_ms, count) in [(600u64, 0u64), (10_000, 1)] {
+            slow.timeout_ms = timeout_ms
+            assert visit(slow, ["/late-2"])?.stats.requests_finished == count
+        }
         // These can work the next time.
         options.max_request_retries = 1
         options.timeout_ms = 700
@@ -523,7 +543,8 @@ test "each answer ends the same with impit as without it, directly and through a
         ] {
             for has_proxy in [false, true] {
                 let options = options_for(impit, .Some(.Chrome))
-                options.max_decoded_bytes = 2000
+                // Between the plain pages and the unpacked ones.
+                options.max_decoded_bytes = 4000
                 let expected = if has_proxy { through_proxy } else { direct }
                 let native = visit(options, [path.clone()], 1, has_proxy)?
                 assert outcomes(native) == [expected.clone()]

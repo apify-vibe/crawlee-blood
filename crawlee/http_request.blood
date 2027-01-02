@@ -12,6 +12,21 @@ priv fn apply_fingerprint(mut wire: http.ClientRequest, fingerprint: Option<Sess
     }
 }
 
+/// One limit for everything after the connection, so that a slow server may use all of it for its first byte.
+priv fn page_timeout(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { total_ms, headers_ms: total_ms, idle_ms: total_ms }
+}
+
+/// A redirect belongs to the same page: the next hop gets the time that the one since `started` left of its limit.
+priv fn spend_time(mut next: http.ClientRequest, started: u64) needs { std.sys.Clock } fails { RouteError } {
+    let limit = next.timeout.total_ms
+    if limit == 0 { return }
+    // Rounded up, so that many quick hops can't go past the limit together.
+    let used = (std.sys.Clock.now() - started + 999_999) / 1_000_000
+    if used >= limit { fail RouteError.HandlerFailed { message: "${next.url} timed out, because the redirects to it took too long" } }
+    next.timeout = page_timeout(limit - used)
+}
+
 /// Validate before opening a connection, including before a robots lookup.
 priv fn wire_request(request: Request, config: HopOptions) -> http.ClientRequest fails { RouteError } {
     let method: http.Method = match request.method {
@@ -25,7 +40,8 @@ priv fn wire_request(request: Request, config: HopOptions) -> http.ClientRequest
         _ => fail RouteError.Permanent { message: "Unsupported HTTP method" }
     }
     if (try http.parse_url(request.url)) is .Err(_) { fail RouteError.Permanent { message: "Invalid HTTP URL" } }
-    let wire = http.ClientRequest.new(method, request.url).with_timeout(http.ClientTimeout { total_ms: config.timeout_ms })
+    let wire = http.ClientRequest.new(method, request.url).with_timeout(page_timeout(config.timeout_ms))
+    wire.max_response_bytes = config.max_decoded_bytes
     if request.payload is .Some(_) && request.payload_bytes is .Some(_) {
         fail RouteError.Permanent { message: "Request cannot have both payload and payload_bytes" }
     }

@@ -1,0 +1,187 @@
+/// The time and the size of a page: one time limit for all of its redirects, and no limit for its size by default.
+namespace crawlee
+
+priv const BIG: u64 = 9_000_000
+
+priv fn big_page() -> str { "<title>Big</title><p>${std.text.repeat("x", BIG)}</p>" }
+
+/// `/late/3` leads through `/late/2` and `/late/1` to a page, and each of the four answers takes 300 ms.
+priv fn limit_site(path: str) -> std.bytes.Bytes needs { std.sys.Clock } {
+    if path.starts_with("/late/") {
+        std.time.sleep(std.time.millis(300))
+        let left = std.num.parse_u64(path[6..]) ?? 0
+        return if left == 0 { packed_answer("200 OK", "", "<title>There</title>") } else {
+            packed_answer("302 Found", "Location: /late/${left - 1}\r\n", "")
+        }
+    }
+    let gzip_line = "Content-Encoding: gzip\r\n"
+    match path {
+        "/robots.txt" => packed_answer("200 OK", "", "User-agent: *\nDisallow: /hidden\n")
+        "/big" => packed_answer("200 OK", "", big_page())
+        "/big-zipped" => packed_answer("200 OK", gzip_line, std.compress.gzip.compress(big_page()))
+        "/big-chunked" => {
+            let out = std.bytes.Bytes.new()
+            let page = big_page()
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            let at: u64 = 0
+            while at < page.len() {
+                let end = std.num.min(at + 65_536, page.len())
+                let size = end - at
+                out.push_str("${std.text.to_hex([(size >> 16).to_u8(), ((size >> 8) & 0xff).to_u8(), (size & 0xff).to_u8()])}\r\n${page[at..end]}\r\n")
+                at = end
+            }
+            out.push_str("0\r\n\r\n")
+            out
+        }
+        "/limited" => packed_answer("429 Slow", "Retry-After: 3600\r\n", std.text.repeat("x", 3000))
+        "/limited-big" => packed_answer("429 Slow", "Retry-After: 3600\r\n", big_page())
+        "/blocked-big" => packed_answer("403 Forbidden", "", big_page())
+        "/missing-big" => packed_answer("404 Not Found", "", big_page())
+        "/moved-big" => packed_answer("302 Found", "Location: /plain\r\n", big_page())
+        "/blocked" => packed_answer("403 Forbidden", "", std.text.repeat("x", 3000))
+        _ => packed_answer("200 OK", "", "<title>Plain</title>")
+    }
+}
+
+priv fn serve_limits(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    while true {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(peer, mut head)?
+        let words = (head.to_str() ?? "").split(" ")
+        let path = if words.len() > 1 { words[1].replace("http://shop.example", "") } else { "" }
+        // A client over its limit leaves before the end.
+        let _ = try std.sys.Net.send(peer, limit_site(path).view_of())
+        if path == "/stop" { break }
+        hits.push(path)
+    }
+    hits
+}
+
+priv fn save_size(_request: Request, mut context: HttpContext) -> Result<(), RouteError> {
+    let titles = context.page.document.select("title") ?? []
+    context.push_data(.Str("${context.page.document.text(titles[0])} ${context.page.body.len()}"))
+    .Ok(())
+}
+
+priv fn save_message(_request: Request, error: RouteError, mut context: Context) { context.push_data(.Str("$error")) }
+
+/// With a `width` of 0 the crawler scales itself.
+priv fn crawl_limits(path: str, options: HttpCrawlerOptions, width: u64, proxied: bool = false, method: str = "GET") -> (Vec<str>, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, InvalidProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let own = options.clone()
+    own.client = ON_LOOPBACK
+    own.max_request_retries = 0
+    if proxied { own.proxies = .Some(own_proxy(site)?) }
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(save_size)
+    let crawler = HttpCrawler.new(move router, own)
+    crawler.on_failed(save_message)
+    let context = Context.new()
+    let request = Request.new("${if proxied { "http://shop.example" } else { site }}$path")
+    request.method = method.clone()
+    if method == "POST" {
+        // An upload with a media type once took another way through the transport.
+        request.payload = .Some("{}")
+        request.headers.insert("Content-Type", "application/json")
+    }
+    let _ = context.add_requests([request])
+    scope {
+        let server = fork { serve_limits(listener)? }
+        if width == 0 {
+            let pool = AutoscaledPool.new(AutoscaleOptions { initial_concurrency: 2, max_concurrency: 2 })
+            let _ = crawler.run_autoscaled(mut context, mut pool)
+        } else { let _ = crawler.run_concurrent(mut context, width) }
+        let stopped = try fetch("$site/stop", 5000, ON_LOOPBACK)
+        let hits = server.join()?
+        let _ = stopped?
+        ([item.as_str() ?? "" for item in context.dataset.get_data()], hits)
+    }
+}
+
+@timeout(ms: 60000)
+test "a page and its redirects share one time limit in every way to run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for width in [1u64, 4, 0] {
+            for (respect_robots_txt, proxied) in [(false, false), (true, false), (false, true)] {
+                let (rows, hits) = crawl_limits("/late/3", HttpCrawlerOptions { timeout_ms: 800, respect_robots_txt }, width, proxied)?
+                assert rows.len() == 1 && rows[0].contains("timed out")
+                // Each answer alone is fast enough, so a limit for each of them would let the last one through.
+                assert !hits.contains("/late/0")
+            }
+            let (rows, _) = crawl_limits("/late/3", HttpCrawlerOptions { timeout_ms: 10_000 }, width)?
+            assert rows == ["There 20"]
+        }
+    }
+}
+
+test "the whole time limit counts for the first byte and between two bytes too" {
+    let hop = hop_options(HttpCrawlerOptions { timeout_ms: 90_000 })
+    let wire = wire_request(Request.new("https://a.test/"), hop)?
+    assert wire.timeout == http.ClientTimeout { connect_ms: 10_000, headers_ms: 90_000, idle_ms: 90_000, total_ms: 90_000 }
+}
+
+@timeout(ms: 120000)
+test "a page over 8 MiB is read whole, and max_decoded_bytes stops it before and after unpacking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for path in ["/big", "/big-chunked", "/big-zipped"] {
+            for proxied in [false, true] {
+                let (rows, _) = crawl_limits(path, HttpCrawlerOptions {}, 1, proxied)?
+                assert rows == ["Big ${BIG + 25}"]
+                let (small, hits) = crawl_limits(path, HttpCrawlerOptions { max_decoded_bytes: BIG }, 1, proxied)?
+                assert small.len() == 1 && small[0].contains("$BIG")
+                assert hits == [path.clone()]
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a refusal over max_decoded_bytes still counts by its status, in every transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let options = HttpCrawlerOptions { max_decoded_bytes: 1000 }
+        for proxied in [false, true] {
+            for path in ["/blocked", "/blocked-big"] {
+                let (blocked, _) = crawl_limits(path, options, 1, proxied)?
+                assert blocked.len() == 1 && blocked[0].contains("responded with status 403") && !blocked[0].contains("larger")
+            }
+            for path in ["/limited", "/limited-big"] {
+                // The pause is too long, so the page waits for the next run and nothing fails.
+                let (limited, hits) = crawl_limits(path, options, 1, proxied)?
+                assert limited.is_empty() && hits == [path.clone()]
+            }
+            let (posted, _) = crawl_limits("/blocked-big", options, 1, proxied, "POST")?
+            assert posted.len() == 1 && posted[0].contains("responded with status 403")
+            let (missing, _) = crawl_limits("/missing-big", options, 1, proxied)?
+            assert missing.len() == 1 && missing[0].contains("larger than 1000 bytes") && missing[0].contains("status 404")
+            let (moved, _) = crawl_limits("/moved-big", options, 1, proxied)?
+            assert moved == ["Plain 20"]
+        }
+    }
+}
+
+test "each redirect takes its time from the limit, and parts of a millisecond count" {
+    provide { std.sys.Clock.Test } {
+        let request = http.ClientRequest.get("https://a.test/").with_timeout(page_timeout(10))
+        for left in [9u64, 8, 7] {
+            let started = std.sys.Clock.now()
+            std.sys.Clock.Test.advance(std.time.nanos(900_000))
+            spend_time(mut request, started)?
+            assert request.timeout.total_ms == left && request.timeout.headers_ms == left
+        }
+        let started = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.millis(7))
+        assert (try spend_time(mut request, started)) is .Err(.HandlerFailed { message }) && message.contains("timed out")
+        // Zero means no limit.
+        let endless = http.ClientRequest.get("https://a.test/").with_timeout(page_timeout(0))
+        spend_time(mut endless, started)?
+        assert endless.timeout.total_ms == 0
+    }
+}

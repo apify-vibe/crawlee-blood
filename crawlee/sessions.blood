@@ -755,13 +755,15 @@ priv fn position_of(pool: SessionPool, id: str) -> u64 {
 
 /// Sends one hop, with the cookies of the session that belong to its URL, and keeps those that the
 /// answer sets. A `Cookie` header of the queued request goes before them. `request` itself stays
-/// without the session's cookies, so that `next_hop` can't pass them on.
+/// without the session's cookies, so that `next_hop` can't pass them on. The second value is the one of `cut_at_limit`.
 priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchConfig, proxy: Option<Proxy>, mut used: Option<SessionUse>, native: Option<NativeTransport> = .None)
-    -> http.ClientResponse
+    -> (http.ClientResponse, bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
-    let .Some(attempt) = std.mem.replace(mut used, .None) else { return send_hop_by(native, .Some(IMPIT_WITHOUT_SESSION), request, config, proxy)? }
+    let .Some(attempt) = std.mem.replace(mut used, .None) else {
+        return cut_at_limit(try send_hop_by(native, .Some(IMPIT_WITHOUT_SESSION), request, config, proxy))?
+    }
     defer used = .Some(attempt)
     attempt.session.wall_secs = unix_secs()
     let wire = request.clone()
@@ -770,7 +772,7 @@ priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchC
         let added = try wire.headers.set("Cookie", cookies)
         assert added is .Ok(_)
     }
-    let response = send_hop_by(native, impit_browser(attempt.session), wire, config, proxy)?
+    let (response, is_cut) = cut_at_limit(try send_hop_by(native, impit_browser(attempt.session), wire, config, proxy))?
     let parsed = try http.parse_url(wire.url)
     if parsed is .Ok(url) {
         for header in response.headers.get_all("Set-Cookie") {
@@ -778,7 +780,7 @@ priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchC
             if store_cookie(mut attempt.session, cookie) { attempt.received.push(cookie) }
         }
     }
-    response
+    (response, is_cut)
 }
 
 priv fn update_age(mut session: Session) needs { std.sys.Clock } {

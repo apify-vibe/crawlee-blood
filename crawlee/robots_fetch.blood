@@ -38,7 +38,8 @@ priv fn read_policy(origin: str, config: HopOptions, proxy: Option<Proxy>, brows
         fail RouteError.RateLimited { message: "$origin/robots.txt responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
     }
     if response.is_ok() {
-        let policy = decoded(move response, config.max_decoded_bytes)?
+        // Pages have no limit by default, but rules have to fit.
+        let policy = decoded(move response, std.num.min(config.max_decoded_bytes, http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES))?
         return .Some(parse_robots(std.text.from_utf8_lossy(policy.body), ROBOTS_AGENT, config.respect_crawl_delay))
     }
     if response.status >= 400 && response.status < 500 { return .Some(RobotsRules {}) }
@@ -107,16 +108,18 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
     if !uses_native_for(config.native_transport, wire.url, proxy) {
         accept_compressed(mut wire)
     }
-    let response = send_with_session(wire, config.client, proxy, mut session, config.native_transport) catch {
+    let started = std.sys.Clock.now()
+    let (response, is_cut) = send_with_session(wire, config.client, proxy, mut session, config.native_transport) catch {
         error => fail hop_failure(error, "$error", proxy)
     }
     if next_hop(wire, response.status, response.headers, hops, config)? is .Some(target) {
+        spend_time(mut target, started)?
         return .Redirect(target)
     }
     let status = response.status
     mark_blocked(mut session, retires_session(config.rules, status))
     let page = page_from_response(
-        request.url, move response, config.max_decoded_bytes, return_server_errors, config.crawlee_compat, config.page_types, config.rules,
+        request.url, move response, config.max_decoded_bytes, return_server_errors, config.crawlee_compat, config.page_types, config.rules, is_cut,
     )?
     if config.rules.retry_on_blocked && signs_of_blocking(page) is .Some(found) {
         mark_blocked(mut session, true)
