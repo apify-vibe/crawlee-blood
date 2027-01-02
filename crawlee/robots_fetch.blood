@@ -71,7 +71,7 @@ priv fn page_hop(request: http.ClientRequest, config: HopOptions, proxy: Option<
     fails { RouteError }
 {
     let wire = request.clone()
-    // Apply once. next_hop keeps these headers on the same origin and strips them on a change.
+    // Apply once. Further hops use the headers retained by next_hop.
     if hops == 0 && config.use_fingerprint_headers && session is .Some(attempt) {
         apply_fingerprint(mut wire, attempt.session.fingerprint())
     }
@@ -156,6 +156,8 @@ priv fn allow_page_hop(
         attempt.loaded = .Some(.Err(.Permanent { message: "Invalid HTTP URL" }))
         return false
     }
+    // Crawlee checks the queued URL only. Redirects keep the original route.
+    if hops > 0 && config.compat_redirects { return true }
     let origin = http.origin(url)
     let key = request.unique_key.clone()
     let proxy = if hops > 0 { attempt.proxy.clone() } else { lookup_proxy(context, options, key) }

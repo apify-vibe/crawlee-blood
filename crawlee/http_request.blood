@@ -76,7 +76,7 @@ priv fn raw_locations(headers: http.ClientHeaders) -> Vec<http.ClientHeader> {
     headers.entries().to_vec().filter { header => std.text.ascii_lower_str(header.name) == "location" }
 }
 
-/// Let the transport apply redirect semantics, then remove custom headers too.
+/// The transport strips credentials. By default also drop custom headers.
 /// A body-preserving redirect must stay on the original origin.
 priv fn next_hop(
     request: http.ClientRequest, status: u16, headers: http.ClientHeaders, hops: u32, config: HopOptions,
@@ -102,7 +102,7 @@ priv fn next_hop(
         if !target.body.is_empty() {
             fail RouteError.Permanent { message: "Refusing to send a payload to another origin" }
         }
-        target.headers = http.ClientHeaders.new()
+        if !config.compat_redirects { target.headers = http.ClientHeaders.new() }
         if config.respect_robots_txt {
             target.headers.set("User-Agent", ROBOTS_AGENT) catch {
                 _ => fail RouteError.Permanent { message: "Invalid User-Agent" }

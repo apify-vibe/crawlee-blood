@@ -34,8 +34,9 @@ pub struct HttpContext {
 }
 
 pub struct HttpCrawlerOptions {
-    /// Match Crawlee's POST retries and accept late synchronous successes.
-    /// Retrying can repeat a write that the server already applied.
+    /// Match Crawlee's POST retries, synchronous deadlines and queued redirects.
+    /// May repeat writes, forward custom headers across origins and follow
+    /// redirects to paths that robots.txt disallows.
     pub crawlee_compat: bool = false
     /// How often a request is tried again after its first failure.
     pub max_request_retries: u64 = 3
@@ -79,6 +80,7 @@ pub struct HttpCrawlerOptions {
 @derive(Copy)
 priv struct HopOptions {
     crawlee_compat: bool = false
+    compat_redirects: bool
     use_fingerprint_headers: bool
     timeout_ms: u64
     max_redirects: u32
@@ -89,9 +91,10 @@ priv struct HopOptions {
     client: http.ClientFetchConfig
 }
 
-priv fn hop_options(options: HttpCrawlerOptions) -> HopOptions {
+priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOptions {
     HopOptions {
         crawlee_compat: options.crawlee_compat,
+        compat_redirects: queued && options.crawlee_compat,
         use_fingerprint_headers: options.use_fingerprint_headers,
         timeout_ms: options.timeout_ms,
         max_redirects: options.max_redirects,
@@ -632,7 +635,7 @@ priv fn dispatch_page(
             let call = begin_handler(mut context, std.sys.Clock.now(), crawler.options.request_handler_timeout_ms)
             let visit = HttpContext {
                 crawl: std.mem.replace(mut context, Context.new()), request_url: request.url.clone(), page, session,
-                sender: Sender { hop: hop_options(crawler.options), proxy, policies: std.mem.replace(mut policies, Map.new()) }
+                sender: Sender { hop: hop_options(crawler.options, false), proxy, policies: std.mem.replace(mut policies, Map.new()) }
             }
             let returned = handler(request, mut visit)
             let HttpContext { crawl, session: marked, sender, .. } = move visit

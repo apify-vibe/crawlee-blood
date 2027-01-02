@@ -2993,8 +2993,14 @@
    ],
    "gets": "a (X-Test: 1), b (X-Test: 1)"
   },
-  "verdict": "choice",
-  "why": "BLOOD drops all headers of the request when a redirect leaves the origin, because one of them can be a key for the first site. Both Crawlees pass `X-Test` on to the other host."
+  "bloodCompat": {
+   "result": [
+    "a -> other:b 200 \"B\""
+   ],
+   "gets": "a (X-Test: 1), b (X-Test: 1)"
+  },
+  "verdict": "compat",
+  "why": "By default BLOOD drops custom headers on a change of origin. In compatibility mode it sends X-Test to b, as both Crawlees do. Custom headers can contain private data."
  },
  "handler fails first": {
   "blood": {
@@ -3295,8 +3301,16 @@
    ],
    "gets": "/robots.txt a no/but-this hop no/b"
   },
-  "verdict": "choice",
-  "why": "BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page."
+  "bloodCompat": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop no/b"
+  },
+  "verdict": "compat",
+  "why": "BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b."
  },
  "robots.txt with gzip": {
   "blood": {
@@ -3322,8 +3336,16 @@
    ],
    "gets": "/robots.txt a no/but-this hop no/b"
   },
-  "verdict": "choice",
-  "why": "BLOOD also checks the target of a redirect. Both Crawlees fetch the forbidden page."
+  "bloodCompat": {
+   "result": [
+    "a 200 \"A\"",
+    "hop -> no/b 200 \"B\"",
+    "no/but-this 200 \"C\""
+   ],
+   "gets": "/robots.txt a no/but-this hop no/b"
+  },
+  "verdict": "compat",
+  "why": "BLOOD checks the redirect target by default. In compatibility mode it checks the queued URL only, so both Crawlees and BLOOD follow hop to no/b."
  },
  "robots.txt is missing": {
   "blood": {

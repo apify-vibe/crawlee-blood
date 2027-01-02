@@ -1,0 +1,85 @@
+namespace crawlee.tests
+
+priv fn compat_redirect_crawler(compat: bool, robots: bool) -> crawlee.HttpCrawler {
+    let router = crawlee.Router.new<crawlee.HttpContext>()
+    router.add_default_handler(save_url_and_body)
+    crawlee.HttpCrawler.new(move router, crawlee.HttpCrawlerOptions {
+        client: LOCAL, timeout_ms: 2000, respect_robots_txt: robots, crawlee_compat: compat
+    })
+}
+
+@timeout(ms: 20000)
+test "HTTP redirect compatibility forwards a custom header across origins but strips credentials" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move b)
+        let from = "http://127.0.0.1:${std.sys.Net.local_port(a)?}/a"
+        let to = "http://127.0.0.1:${std.sys.Net.local_port(b)?}/b"
+        for compat in [false, true] {
+            let request = crawlee.Request.new(from)
+            request.headers.insert("X-Test", "1")
+            request.headers.insert("Authorization", "first origin only")
+            request.headers.insert("Cookie", "test=first")
+            let context = crawlee.Context.new()
+            let _ = context.add_requests([request])
+            let crawler = compat_redirect_crawler(compat, false)
+            scope {
+                let server = fork {
+                    let start = capture_http(a, "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
+                    let finish = capture_http(b, http_reply("200 OK", "text/html", "B"))?
+                    (start, finish)
+                }
+                let stats = crawler.run(mut context)
+                let (start, finish) = server.join()?
+                assert stats == crawlee.CrawlStats { requests_finished: 1 }
+                assert recorded(context) == ["b", "B"]
+                assert start.contains("X-Test: 1") && start.contains("first origin only") && start.contains("test=first")
+                assert finish.contains("X-Test: 1") == compat
+                assert !finish.contains("first origin only") && !finish.contains("test=first")
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "HTTP redirect compatibility checks plain and gzipped robots rules only on queued URLs" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.sys.MemFs } {
+        let rules = "User-agent: *\nDisallow: /page/7\n"
+        let gzip = std.compress.gzip.compress(rules)
+        let packed = std.bytes.Bytes.new()
+        packed.push_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gzip.len()}\r\nConnection: close\r\n\r\n")
+        packed.push_bytes(gzip)
+        let plain = http_reply("200 OK", "text/plain", rules)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for compat in [false, true] {
+            for compressed in [false, true] {
+                let policy: [u8] = if compressed { packed.view_of() } else { plain }
+                let crawler = compat_redirect_crawler(compat, true)
+                let context = crawlee.Context.new()
+                let _ = context.add_requests([crawlee.Request.new("$site/page/7"), crawlee.Request.new("$site/old")])
+                scope {
+                    let server = fork { serve_robots_site(listener, policy)? }
+                    let stats = if compressed {
+                        let pool = crawlee.AutoscaledPool.new(crawlee.AutoscaleOptions { initial_concurrency: 2 })
+                        crawler.run_autoscaled(mut context, mut pool)
+                    } else { crawler.run(mut context) }
+                    let stop = try crawlee.fetch("$site/stop", 2000, LOCAL)
+                    let hits = server.join()?
+                    let _ = stop?
+                    if compat {
+                        assert hits == ["/robots.txt", "/old", "/page/7"]
+                        assert stats == crawlee.CrawlStats { requests_finished: 1, requests_skipped: 1 }
+                        assert recorded(context)[0] == "7"
+                    } else {
+                        assert hits == ["/robots.txt", "/old"]
+                        assert stats == crawlee.CrawlStats { requests_skipped: 2 }
+                    }
+                }
+            }
+        }
+    }
+}

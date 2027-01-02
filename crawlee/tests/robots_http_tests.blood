@@ -31,7 +31,7 @@ test "throttling respects robots crawl-delay from the first concurrent batch" {
 }
 
 /// Reuse the linked site and its /old redirect, but serve a policy on this port.
-priv fn serve_robots_site(listener: std.os.Fd, policy: str, drops: u64 = 0, limited: u64 = 0) -> Vec<str>
+priv fn serve_robots_site(listener: std.os.Fd, policy: [u8], drops: u64 = 0, limited: u64 = 0) -> Vec<str>
     needs { std.sys.Net } fails { std.sys.IoError }
 {
     let hits: Vec<str> = []

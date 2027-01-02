@@ -155,12 +155,19 @@ origin drops caller headers and fails if it would forward a nonempty body.
 With robots enabled the crawler sets its own user agent.
 
 Set `HttpCrawlerOptions.crawlee_compat` to `true` to match Crawlee's POST
-retries and synchronous handler deadlines. **A retry can repeat a write.**
+retries, synchronous handler deadlines, and redirects for queued pages.
+**A retry can repeat a write.**
 For example, if the server responds with 500 after creating an order, the
 crawler can send the POST again. If a handler sends a POST and then returns
 `HandlerFailed`, the crawler can retry the parent and send that POST again too.
 `max_request_retries` bounds these retries. PATCH and interrupted writes
 keep their usual safeguards.
+
+**A redirect can expose custom headers to another site.** In compatibility
+mode, queued pages keep headers such as `X-Test` across origins. Avoid
+putting keys in custom headers. The transport still strips `Authorization`
+and `Cookie` and the crawler still refuses to forward a nonempty body.
+Downloads and `send_request` keep their usual redirect checks.
 
 For binary data use [`crawlee.download(request, options, max_bytes)`](crawlee/download.blood)
 with a callback that accepts a byte slice and returns `true` to continue.
@@ -271,8 +278,9 @@ requests and later pages on that session use the new hints. Requests
 already in flight keep their original headers.
 
 Session headers are off by default. When enabled, explicit request headers
-take precedence. A redirect to another origin, even from HTTP to HTTPS on
-the same host, drops all three headers. With robots enabled, the crawler
+take precedence. By default, a redirect to another origin, even from HTTP
+to HTTPS on the same host, drops all three headers. Queued pages in
+compatibility mode can forward them. With robots enabled, the crawler
 sends `User-Agent: CrawleeBlood`. The profiles use fixed sample versions
 and leave the TLS handshake, HTTP transport, and Chromium unchanged.
 
@@ -937,7 +945,9 @@ responses don't trigger this pause.
 Set `respect_robots_txt: true` in `HttpCrawlerOptions` or set
 `crawler.respect_robots_txt = true` on a `BrowserCrawler`. Both default
 to off. The crawler checks seeds, queued links, and each redirect target
-before fetching the document. It sends `CrawleeBlood`
+before fetching the document. With `crawlee_compat: true`, `HttpCrawler`
+checks only the queued URL. It can follow a redirect to a disallowed path.
+The crawler sends `CrawleeBlood`
 as its user agent and uses matching groups or the `*` fallback. The longest
 matching path rule wins, with `Allow` breaking ties. The cache lasts for
 one run, up to 24 hours per origin (scheme, host and port).
