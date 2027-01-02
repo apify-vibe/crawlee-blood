@@ -134,9 +134,9 @@ test "HTTP parity matches JS link backslash" {
 }
 
 @timeout(ms: 20000)
-test "HTTP parity matches Python link in a template" {
+test "HTTP parity matches JS link in a template" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
-        check_parity(["/parity/template"], ["/parity/template"], ["200 A"])?
+        check_parity(["/parity/template"], ["/parity/template", "/parity/b"], ["200 A", "200 B"])?
     }
 }
 

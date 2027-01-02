@@ -1,15 +1,15 @@
 namespace crawlee
 
 /// Search the sorted, newline-delimited rules without building a table per crawl.
-priv fn has_pacing_rule(rule: str) -> bool {
-    let bytes: [u8] = PACING_SUFFIXES
+priv fn has_rule(rules: str, rule: str) -> bool {
+    let bytes: [u8] = rules
     let low: u64 = 0
     let high = bytes.len()
     while low < high {
         let start = low + (high - low) / 2
         while start > low && bytes[start - 1] != '\n' { start -= 1 }
         let end = std.bytes.find_byte(bytes, start, high, '\n')
-        match std.Ord.cmp(PACING_SUFFIXES[start..end], rule) {
+        match std.Ord.cmp(rules[start..end], rule) {
             .Less => low = end + 1
             .Equal => return true
             .Greater => high = start
@@ -17,6 +17,12 @@ priv fn has_pacing_rule(rule: str) -> bool {
     }
     false
 }
+
+priv fn has_suffix_rule(rule: str, is_private: bool) -> bool {
+    has_rule(ICANN_SUFFIXES, rule) || (is_private && has_rule(PRIVATE_SUFFIXES, rule))
+}
+
+priv fn has_pacing_rule(rule: str) -> bool { has_suffix_rule(rule, true) }
 
 /// Whether everyone can register names right below this domain, such as `co.uk` or `github.io`. A domain of
 /// one label always counts, as in browsers.
@@ -34,6 +40,12 @@ priv fn is_public_suffix(domain: str) -> bool {
 /// additional label. An exception names the registrable domain itself.
 priv fn pacing_registrable_domain(host: str) -> str {
     if host.starts_with(".") || host.contains("..") || host.ends_with(".") { return host.clone() }
+    registrable_domain(host, true) ?? host.clone()
+}
+
+/// `None` for a suffix itself and for a host of one label, such as `localhost`. With `is_private`, `github.io`
+/// counts as a suffix too.
+priv fn registrable_domain(host: str, is_private: bool) -> Option<str> {
     let bytes: [u8] = host
     let previous: u64 = 0
     let start: u64 = 0
@@ -41,11 +53,11 @@ priv fn pacing_registrable_domain(host: str) -> str {
         let dot = std.bytes.find_byte(bytes, start, bytes.len(), '.')
         if dot == bytes.len() { break }
         let suffix = host[start..host.len()]
-        if has_pacing_rule("!$suffix") { return suffix.clone() }
+        if has_suffix_rule("!$suffix", is_private) { return .Some(suffix.clone()) }
         let parent = host[dot + 1..host.len()]
-        if has_pacing_rule(suffix) || has_pacing_rule("*.$parent") { break }
+        if has_suffix_rule(suffix, is_private) || has_suffix_rule("*.$parent", is_private) { break }
         previous = start
         start = dot + 1
     }
-    host[previous..host.len()].clone()
+    if start == 0 { .None } else { .Some(host[previous..host.len()].clone()) }
 }

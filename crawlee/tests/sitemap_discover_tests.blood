@@ -55,6 +55,20 @@ test "url_matches_strategy enforces all four strategies and rejects non-HTTP sch
     assert !crawlee.url_matches_strategy("https://b.co.jp/a", "https://a.co.jp/sitemap.xml", .SameDomain)
     assert crawlee.url_matches_strategy("https://shop.a.co.jp/a", "https://a.co.jp/sitemap.xml", .SameDomain)
     assert !crawlee.url_matches_strategy("https://b.com.br/a", "https://a.com.br/sitemap.xml", .SameDomain)
+    // Suffixes of registries that only the whole list has, a wildcard and its exception.
+    for suffix in ["pvt.k12.ma.us", "gov.cy", "any.kobe.jp", "any.ck"] {
+        assert !crawlee.url_matches_strategy("https://b.$suffix/", "https://a.$suffix/", .SameDomain)
+        // A suffix has no domain of its own, so it's the same only as itself.
+        assert !crawlee.url_matches_strategy("https://a.$suffix/", "https://$suffix/", .SameDomain)
+        assert crawlee.url_matches_strategy("https://x.a.$suffix/", "https://a.$suffix/", .SameDomain)
+    }
+    assert crawlee.url_matches_strategy("https://b.www.ck/", "https://www.ck/", .SameDomain)
+    // Crawlee for JavaScript leaves out the suffixes of companies.
+    assert crawlee.url_matches_strategy("https://b.github.io/", "https://a.github.io/", .SameDomain)
+    for strategy in [crawlee.EnqueueStrategy.SameDomain, .SameHostname, .SameOrigin] {
+        assert crawlee.url_matches_strategy("https://example.com./a", "https://example.com/", strategy)
+        assert crawlee.url_matches_strategy("https://example.com/a", "https://example.com./", strategy)
+    }
 
     assert crawlee.url_matches_strategy("https://other.org/a", parent, .All)
     assert crawlee.url_matches_strategy("http://other.org/a", parent, .All)

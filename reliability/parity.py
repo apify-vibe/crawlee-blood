@@ -1,6 +1,7 @@
 """Crawl the same pages with BLOOD, Crawlee for Python and Crawlee for JavaScript and compare.
 
-  parity.py                      run all scenarios and compare with parity.json and docs/parity.md
+  parity.py                      run all scenarios and compare with parity.json, docs/parity.md and
+                                 docs/allowed-differences.md
   parity.py --strict             also fail if any open choice, fix or missing row remains
   parity.py --scenario SUBSTR    run only scenarios whose name contains SUBSTR (repeatable)
   parity.py --record             print observed JSON, preserving explanations from parity.json
@@ -19,6 +20,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import allowed
 import parity_doc
 from faults import PROXY, REFUSING_PROXY, FaultSite, serve
 from scenarios import OTHER_HOST, Ask, main_site, separate_runs
@@ -318,6 +320,7 @@ def main(arguments):
     wrong = compare(found, expected, strict=args.strict)
     if Path("/parity.md").read_text() != parity_doc.render(recorded):
         wrong.append("docs/parity.md is out of date, run python3 reliability/parity_doc.py > docs/parity.md")
+    wrong += allowed.check(Path("/allowed-differences.md").read_text(), found, recorded if args.scenario else None)
     for line in wrong:
         print(f"  PROBLEM {line}")
     if wrong:

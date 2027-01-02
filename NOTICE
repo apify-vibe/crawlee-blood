@@ -54,8 +54,13 @@ for Rust.
 Character encoding tables in `crawlee/charset_tables.blood` implement the
 WHATWG Encoding Standard (https://encoding.spec.whatwg.org/).
 
+The file name extensions in crawlee/mime_types.blood come from mime-types (MIT License, Copyright (c) 2014
+Jonathan Ong, Copyright (c) 2015 Douglas Christopher Wilson) and mime-db (MIT License, Copyright (c) 2014 Jonathan
+Ong, Copyright (c) 2015-2022 Douglas Christopher Wilson), by way of Crawlee for Rust. To regenerate the file:
+python3 scripts/mime_types.py mime_types.rs > crawlee/mime_types.blood
+
 The pacing rules in crawlee/pacing_suffixes.blood derive from the Public
-Suffix List (https://publicsuffix.org/list/public_suffix_list.dat), Mozilla
+Suffix List (https://publicsuffix.org/list/), Mozilla
 Public License 2.0 (https://mozilla.org/MPL/2.0/). The generated file records
-the upstream revision and SHA-256 digest. To regenerate it from that snapshot:
+the file it comes from and its SHA-256 digest. To regenerate it from that file:
 python3 scripts/pacing_suffixes.py public_suffix_list.dat > crawlee/pacing_suffixes.blood

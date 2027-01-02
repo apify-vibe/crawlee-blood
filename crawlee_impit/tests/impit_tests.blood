@@ -58,7 +58,7 @@ priv fn answer_for(path: str) -> Vec<u8> {
         // Only what a page would have.
         "/head" => without_body("200 OK")
         "/not-modified" => without_body("304 Not Modified")
-        "/no-content" => std.bytes.of_str("HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
+        "/no-content" => std.bytes.of_str("HTTP/1.1 204 No Content\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
         "/cut-502" => std.bytes.of_str("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: 500\r\n\r\nshort")
         "/garbage" => std.bytes.of_str("garbage\r\n\r\n")
         "/cut" => std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 500\r\n\r\nshort")

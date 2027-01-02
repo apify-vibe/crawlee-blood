@@ -90,7 +90,7 @@ test "session fingerprint headers are opt-in for pages and extra requests and re
             scope {
                 let server = fork {
                     let policy = if robots { capture_http(listener, http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /"))? } else { "" }
-                    let ok = http_reply("200 OK", "text/plain", "ok")
+                    let ok = http_reply("200 OK", "text/html", "ok")
                     (policy, capture_http(listener, ok)?, capture_http(listener, ok)?)
                 }
                 let stats = crawler.run_with_handler(mut context, 1) { request, visit =>
@@ -132,7 +132,7 @@ test "a handler fingerprint change reaches an extra request and the next page on
         let profile = crawlee.BrowserFingerprint.SafariIos
         scope {
             let server = fork {
-                let ok = http_reply("200 OK", "text/plain", "ok")
+                let ok = http_reply("200 OK", "text/html", "ok")
                 (capture_http(listener, ok)?, capture_http(listener, ok)?, capture_http(listener, ok)?)
             }
             let stats = crawler.run_with_handler(mut context, 1) { request, visit =>
@@ -167,7 +167,7 @@ test "session fingerprint headers follow same-origin redirects and stop at an or
             let server = fork {
                 let first = capture_http(a, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")?
                 let same = capture_http(a, "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
-                (first, same, capture_http(b, http_reply("200 OK", "text/plain", "ok"))?)
+                (first, same, capture_http(b, http_reply("200 OK", "text/html", "ok"))?)
             }
             let stats = crawler.run_concurrent(mut context, 2)
             let (first, same, other) = server.join()?

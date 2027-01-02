@@ -1,8 +1,8 @@
 # Where BLOOD differs from Crawlee
 
 The same pages on loopback, crawled by BLOOD's `HttpCrawler`, Crawlee for Python 1.11.9 (`BeautifulSoupCrawler`)
-and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 120 of 162 scenarios all three did the same.
-The other 42 are below.
+and Crawlee for JavaScript 4.0.2 (`CheerioCrawler`). In 121 of 164 scenarios all three did the same.
+The other 43 are below.
 
 The runner sets one retry per request and a 2-second navigation timeout. Scenarios that share a crawl use
 a concurrency of four. Those that run alone use one. The two handler timeout scenarios set a separate
@@ -25,7 +25,8 @@ It says `Requests` if there are other methods, and those are named. The parenthe
 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
-It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
+It covers HTTP crawls only, not `BrowserCrawler`. The reason for every difference from JavaScript is in
+[allowed-differences.md](allowed-differences.md). Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
 
 ## Safe by default, Crawlee compat mode matches
 
@@ -47,7 +48,7 @@ BLOOD keeps safer default behavior; enabling `crawlee_compat` matches upstream. 
 
 ## The two Crawlees disagree
 
-BLOOD does the same as one of them. 31 scenarios (17 JavaScript, 14 Python).
+BLOOD does the same as one of them. 32 scenarios (24 JavaScript, 8 Python).
 
 | Scenario | Matches | BLOOD | Python | JavaScript | Why |
 |---|---|---|---|---|---|
@@ -62,19 +63,20 @@ BLOOD does the same as one of them. 31 scenarios (17 JavaScript, 14 Python).
 | 11 redirects | JavaScript | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 -> 11 200 "Goal"`<br>GET `0, 1, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. In BLOOD `max_redirects` changes that. |
 | 20 redirects | JavaScript | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 -> 20 200 "Goal"`<br>GET `0, 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 2, 20, 3, 4, 5, 6, 7, 8, 9` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. In BLOOD `max_redirects` changes that. |
 | 21 redirects | JavaScript | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 11 x2, 12 x2, 13 x2, 14 x2, 15 x2, 16 x2, 17 x2, 18 x2, 19 x2, 2 x2, 20 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | `0 failed`<br>GET `0 x2, 1 x2, 10 x2, 2 x2, 3 x2, 4 x2, 5 x2, 6 x2, 7 x2, 8 x2, 9 x2` | All three give up. BLOOD and JavaScript stop after 10 redirects and retry once; Python stops after 20. |
-| content type text/plain | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML. |
-| content type image/png | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML. |
-| content type application/octet-stream | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML. |
-| content type None | Python | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | JavaScript refuses a page without a content type. BLOOD and Python read it as HTML. |
+| content type text/plain | JavaScript | `a failed`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | BLOOD and JavaScript refuse the type without a retry. In BLOOD `additional_mime_types` lets it through. Python reads the page as HTML. |
+| content type image/png | JavaScript | `a failed`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | BLOOD and JavaScript refuse the type without a retry. Python reads the page as HTML. |
+| content type application/octet-stream | JavaScript | `a failed`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | BLOOD and JavaScript refuse the type without a retry. Python reads the page as HTML. |
+| content type None | JavaScript | `a failed`<br>GET `a` | `a 200 "T"`<br>`b 200 "B"`<br>GET `a, b` | `a failed`<br>GET `a` | Without a content type, BLOOD and JavaScript go by the extension in the URL. Here there is none, so they refuse the page. Python reads it as HTML. |
+| content type None and status 204 | JavaScript | `a failed`<br>GET `a` | `a 204 null end=None`<br>GET `a` | `a failed`<br>GET `a` | An answer without a body often has no type. BLOOD and JavaScript refuse it like any other page without one. Python gives it to the handler. |
 | charset: iso-2022-jp in the header | Python | `a 200 "日本語"`<br>GET `a` | `a 200 "日本語"`<br>GET `a` | `a failed`<br>GET `a x2` | JavaScript fails the page and tries it again in vain. BLOOD and Python read it. |
 | charset: UTF-8 mark and another header | Python | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 "CafÃ©"`<br>GET `a` | The page starts with the byte order mark of UTF-8, and the header says `iso-8859-1`. BLOOD and Python follow the mark, as browsers do. JavaScript follows the header. |
 | charset: UTF-16 mark without a header | Python | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a 200 null end=None`<br>GET `a` | Only the byte order mark says that this is UTF-16. BLOOD and Python follow it. JavaScript finds neither the title nor the end of the page. |
-| charset: unknown label | Python | `a 200 "Café"`<br>GET `a` | `a 200 "Café"`<br>GET `a` | `a failed`<br>GET `a x2` | JavaScript fails a page whose header names an encoding that doesn't exist, and tries it again. BLOOD and Python read it as UTF-8, which it is here. |
+| charset: unknown label | JavaScript | `a failed`<br>GET `a x2` | `a 200 "Café"`<br>GET `a` | `a failed`<br>GET `a x2` | BLOOD and JavaScript fail a page whose header names an encoding that they don't know, and try it again. Python reads it as UTF-8, which it is here. |
 | charset: euro sign as iso-8859-1 | Python | `a 200 "5 €"`<br>GET `a` | `a 200 "5 €"`<br>GET `a` | `a 200 "5 "`<br>GET `a` | Browsers read `iso-8859-1` as `windows-1252`, which has the euro sign at this byte. So do BLOOD and Python. JavaScript saves a control character. |
 | link: upper and lower case | JavaScript | `B 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `B, a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `B 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `B, a, b` | BLOOD and JavaScript fetch both B and b. Python treats them as one URL. |
 | link: escaped letter | JavaScript | `%62 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `%62, a, b` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `%62 200 "B"`<br>`a 200 "A"`<br>`b 200 "B"`<br>GET `%62, a, b` | BLOOD and JavaScript fetch both %62 and b. Python treats them as one URL. |
 | link: backslash | JavaScript | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>`x%5C..%5Cb failed`<br>GET `a, x%5C..%5Cb` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD and JavaScript treat backslashes as path separators and reach b. Python escapes the backslashes. |
-| link: in a template | Python | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD and Python skip the link inside the template. JavaScript follows it. |
+| link: in a template | JavaScript | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | `a 200 "A"`<br>GET `a` | `a 200 "A"`<br>`b 200 "B"`<br>GET `a, b` | BLOOD and JavaScript follow the link inside the template. Python skips it. |
 | POST with bytes | Python | `a 200 "T"`<br>Requests `POST a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `a 200 "T"`<br>Requests `POST a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | no row, no failure<br>no request recorded | BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no POST for this queued request. |
 | PUT with bytes | Python | `a 200 "T"`<br>Requests `PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | `a 200 "T"`<br>Requests `PUT a (Content-Type: application/octet-stream, bytes 00 ff 41 80)` | no row, no failure<br>no request recorded | BLOOD and Python send all four bytes unchanged as application/octet-stream. JavaScript sends no PUT for this queued request. |
 | order with one retry | Python | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c2 c3 c4 c5 c1` | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c2 c3 c4 c5 c1` | `a 200 "A"`<br>`c0 200 "C0"`<br>`c1 200 "C1"`<br>`c2 200 "C2"`<br>`c3 200 "C3"`<br>`c4 200 "C4"`<br>`c5 200 "C5"`<br>GET `a c0 c1 c1 c2 c3 c4 c5` | JavaScript tries `c1` again at once. BLOOD and Python fetch the other pages first. |

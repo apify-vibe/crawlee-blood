@@ -96,7 +96,8 @@ if [[ $# == 0 || ${1:-} == reliability ]]; then
         blood build --release --offline examples.fault_probe.main -o /tmp/fault_probe >&2
         tar -C /tmp -cf - fault_probe
     ' | "${run[@]}" -i -v "$PWD/reliability:/reliability:ro" \
-        -v "$PWD/docs/parity.md:/parity.md:ro" --entrypoint sh "$fixture" -ec '
+        -v "$PWD/docs/parity.md:/parity.md:ro" \
+        -v "$PWD/docs/allowed-differences.md:/allowed-differences.md:ro" --entrypoint sh "$fixture" -ec '
         tar -C /tmp -xf -
         exec python /reliability/run.py "$@"
     ' reliability "${@:2}"

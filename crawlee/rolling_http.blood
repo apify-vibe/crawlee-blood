@@ -159,6 +159,7 @@ priv fn run_window(
     let pacer = http_pacer(options)
     pacer.limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
     if check_tls_bypass_startup(options) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
+    if check_mime_types(options) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     if resume_with(mut context, options.session_pool, options.proxies, provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     let window = FetchWindow {}

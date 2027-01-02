@@ -1,0 +1,68 @@
+/// Which answers an `HttpCrawler` takes for a page, by the rules of Crawlee for JavaScript.
+namespace crawlee
+
+priv const PAGE_TYPES: [str; 5] = ["text/html", "text/xml", "application/xhtml+xml", "application/xml", "application/json"]
+
+/// The type from the header. Without a valid one, the extension in the URL decides.
+priv fn served_type(response: http.ClientResponse) -> str {
+    let mime = mime_essence(response.header("content-type") ?? "")
+    if valid_media_type(mime) { mime } else { type_of_path(response.url) ?? "application/octet-stream" }
+}
+
+/// The type that the file name extension at the end of a URL's path stands for.
+priv fn type_of_path(url: str) -> Option<str> {
+    let .Ok(parsed) = try std.url.parse(url) else { return .None }
+    let parts = parsed.path.split("/")
+    let name = std.text.ascii_lower_str(parts[parts.len() - 1])
+    let bytes: [u8] = name
+    let dot = bytes.len()
+    for i in 1..bytes.len() { if bytes[i] == '.' { dot = i } }
+    if dot + 1 >= bytes.len() { return .None }
+    find_mime_type(name[dot + 1..].clone())
+}
+
+/// Searches the sorted lines without building a table for each crawl.
+priv fn find_mime_type(extension: str) -> Option<str> {
+    let bytes: [u8] = MIME_TYPES
+    let low: u64 = 0
+    let high = bytes.len()
+    while low < high {
+        let start = low + (high - low) / 2
+        while start > low && bytes[start - 1] != '\n' { start -= 1 }
+        let end = std.bytes.find_byte(bytes, start, high, '\n')
+        let space = std.bytes.find_byte(bytes, start, end, ' ')
+        match std.Ord.cmp(MIME_TYPES[start..space], extension) {
+            .Less => low = end + 1
+            .Equal => return .Some(MIME_TYPES[space + 1..end].clone())
+            .Greater => high = start
+        }
+    }
+    .None
+}
+
+/// What is wrong with `additional_mime_types`. The crawl doesn't start then.
+priv fn check_mime_types(options: HttpCrawlerOptions) -> Option<str> {
+    for mime in options.additional_mime_types {
+        if mime != "*/*" && !valid_media_type(mime_essence(mime)) { return .Some("additional_mime_types has the invalid type $mime") }
+    }
+    .None
+}
+
+/// Fails for a page that the crawler doesn't take. Another type is the same on the next attempt. An unknown
+/// charset is tried again, as in Crawlee for JavaScript.
+priv fn check_page_type(url: str, response: http.ClientResponse, additional: [str]) fails { RouteError } {
+    let mime = served_type(response)
+    let is_taken = false
+    for known in PAGE_TYPES { if known == mime { is_taken = true } }
+    for more in additional { if more == "*/*" || mime_essence(more) == mime { is_taken = true } }
+    if !is_taken {
+        let allowed = std.text.join(PAGE_TYPES.to_vec(), ", ")
+        for more in additional { allowed = "$allowed, $more" }
+        fail RouteError.Permanent { message: "$url served Content-Type $mime, but only $allowed are allowed" }
+    }
+    let label = charset_parameter(std.text.ascii_lower_str(response.header("content-type") ?? ""))
+    // A byte order mark decides before the label.
+    if !label.is_empty() && !has_byte_order_mark(response.body) && resolve_encoding(label) is .None {
+        fail RouteError.HandlerFailed { message: "$url served with the unsupported charset $label" }
+    }
+}

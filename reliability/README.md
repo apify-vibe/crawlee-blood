@@ -52,10 +52,15 @@ Every `"compat"` row (where BLOOD keeps a safer default and matches upstream wit
 Python and JavaScript disagree).
 [docs/parity.md](../docs/parity.md) lists the differences and is generated from it.
 
+[docs/allowed-differences.md](../docs/allowed-differences.md) is written by hand. Its table has every scenario in which
+BLOOD and JavaScript differ, with one of four reasons or as a bug to fix. The runner [reads it](allowed.py) and fails
+for a difference that isn't there, for a listed one that is gone, and for a row without an entry that explains it.
+
 To inspect observed output for a subset of scenarios without editing shared files, run
 `scripts/test.sh reliability parity --scenario <substr> --record` (`--scenario` is case-insensitive and repeatable).
 Pass `--compat-scenario <substr>` with `--record` to also capture BLOOD with `{"compat": true}`.
 To check whether any open (`choice`, `fix`, `missing`) differences remain, pass `--strict` (`split` and `compat` pass).
 
 After a wanted change, run `scripts/test.sh reliability parity --record`, update `parity.json` from its output,
-explain new differences there, and run `python3 reliability/parity_doc.py > docs/parity.md`.
+explain new differences there, and run `python3 reliability/parity_doc.py > docs/parity.md`. If BLOOD now differs from
+JavaScript, or no longer does, change `docs/allowed-differences.md` too.

@@ -89,7 +89,7 @@ test "HTTP request methods and UTF-8 payloads reach the server, including on 307
             scope {
                 let server = fork {
                     let first = capture_http(listener, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")?
-                    let second = capture_http(listener, http_reply("200 OK", "text/plain", ""))?
+                    let second = capture_http(listener, http_reply("200 OK", "text/html", ""))?
                     (first, second)
                 }
                 let stats = crawler.run(mut context)
@@ -122,7 +122,7 @@ test "HTTP request HEAD and streaming HEAD accept a nonzero Content-Length witho
         defer std.sys.Net.close_quiet(move listener)
         let request = crawlee.Request.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/file")
         request.method = "HEAD"
-        let response = "HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"
         let context = crawlee.Context.new()
         let _ = context.add_requests([request.clone()])
         let options = crawlee.HttpCrawlerOptions { client: LOCAL, timeout_ms: 2000 }
@@ -205,7 +205,7 @@ test "HTTP request on a cross-origin 303 loses the payload and private headers, 
                     let a_policy = if robots { capture_http(a, policy)? } else { "" }
                     let start = capture_http(a, "HTTP/1.1 303 See Other\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
                     let b_policy = if robots { capture_http(b, policy)? } else { "" }
-                    let finish = capture_http(b, http_reply("200 OK", "text/plain", "ok"))?
+                    let finish = capture_http(b, http_reply("200 OK", "text/html", "ok"))?
                     (a_policy, start, b_policy, finish)
                 }
                 let stats = crawler.run_concurrent(mut context, 2)
@@ -356,7 +356,7 @@ test "HTTP binary request bodies reach the server across all body methods, inclu
             scope {
                 let server = fork {
                     let first = capture_http_bytes(listener, "HTTP/1.1 $code Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")?
-                    let second = capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))?
+                    let second = capture_http_bytes(listener, http_reply("200 OK", "text/html", ""))?
                     (first, second)
                 }
                 let stats = crawler.run(mut context)
@@ -390,7 +390,7 @@ test "HTTP empty binary request body sends zero bytes with application/octet-str
         let _ = empty_context.add_requests([empty])
         let crawler = local_crawler(save_url_and_status, 0)
         scope {
-            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))? }
+            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/html", ""))? }
             let stats = crawler.run(mut empty_context)
             let (head, body) = server.join()?
             assert stats == crawlee.CrawlStats { requests_finished: 1 }
@@ -463,7 +463,7 @@ test "HTTP binary request on a cross-origin 303 loses the payload and private he
                     let a_policy = if robots { capture_http(a, policy)? } else { "" }
                     let start = capture_http_bytes(a, "HTTP/1.1 303 See Other\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n")?
                     let b_policy = if robots { capture_http(b, policy)? } else { "" }
-                    let finish = capture_http_bytes(b, http_reply("200 OK", "text/plain", "ok"))?
+                    let finish = capture_http_bytes(b, http_reply("200 OK", "text/html", "ok"))?
                     (a_policy, start, b_policy, finish)
                 }
                 let stats = crawler.run_concurrent(mut context, 2)
@@ -523,7 +523,7 @@ priv fn serve_binary_site(listener: std.os.Fd) -> Vec<(str, str, Vec<u8>)> needs
             "/stop" => http_reply("200 OK", "text/plain", "done")
             "/robots.txt" => http_reply("200 OK", "text/plain", "User-agent: *\nAllow: /")
             "/broken" => http_reply("500 Internal Server Error", "text/plain", "boom")
-            _ => http_reply("200 OK", "text/plain", "ok")
+            _ => http_reply("200 OK", "text/html", "ok")
         }
         std.sys.Net.send(peer, response)?
         if path == "/stop" { break }
@@ -596,7 +596,7 @@ test "HTTP binary request validation, Expect handling and non-replayable writes"
         let ok_context = crawlee.Context.new()
         let _ = ok_context.add_requests([with_expect])
         scope {
-            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))? }
+            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/html", ""))? }
             let stats = local_crawler(save_url_and_status, 0).run(mut ok_context)
             let (head, body) = server.join()?
             assert stats == crawlee.CrawlStats { requests_finished: 1 }
@@ -704,7 +704,7 @@ test "HTTP binary request body and download pass verbatim through a proxy" {
         let output: Vec<u8> = []
         scope {
             let server = fork {
-                let first = capture_http_bytes(proxy_listener, http_reply("200 OK", "text/plain", "ok"))?
+                let first = capture_http_bytes(proxy_listener, http_reply("200 OK", "text/html", "ok"))?
                 let second = capture_http_bytes(proxy_listener, http_reply("200 OK", "application/octet-stream", "done"))?
                 (first, second)
             }
@@ -744,7 +744,7 @@ test "HTTP legacy bodyless POST with user_data.__crawlee.payloadBase64 sends no 
         let reloaded = crawlee.Context.load("legacy-http")?
         let crawler = local_crawler(save_url_and_status, 0)
         scope {
-            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/plain", ""))? }
+            let server = fork { capture_http_bytes(listener, http_reply("200 OK", "text/html", ""))? }
             let stats = crawler.run(mut reloaded)
             let (head, body) = server.join()?
             assert stats == crawlee.CrawlStats { requests_finished: 1 }
@@ -779,7 +779,7 @@ test "untyped text keeps its bytes without a Content-Type on direct, redirected 
         let request = untyped_post("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send")
         let context = crawlee.Context.new()
         let _ = context.add_requests([request.clone()])
-        let ok = http_reply("200 OK", "text/plain", "ok")
+        let ok = http_reply("200 OK", "text/html", "ok")
         scope {
             let server = fork {
                 let first = capture_http(listener, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n")?

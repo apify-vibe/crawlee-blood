@@ -48,6 +48,11 @@ priv fn decode_body(response: http.ClientResponse) -> str {
     decode_with(bytes, encoding ?? .Utf8)
 }
 
+priv fn has_byte_order_mark(bytes: [u8]) -> bool {
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return true }
+    bytes.len() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))
+}
+
 /// Resolves any official WHATWG Encoding Standard label (case-insensitive after trimming
 /// leading and trailing ASCII whitespace `\t\n\f\r `) to its canonical decoder.
 priv fn resolve_encoding(label: str) -> Option<Encoding> {

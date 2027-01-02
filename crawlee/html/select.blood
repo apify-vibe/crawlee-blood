@@ -34,6 +34,13 @@ pub fn Document.select(document: Document, selector: str) -> Vec<Element> fails 
     found
 }
 
+/// Like `select`, and also elements inside of a `template`, in document order. For links, which Crawlee for
+/// JavaScript follows there too.
+pub fn Document.select_with_templates(document: Document, selector: str) -> Vec<Element> fails { BadSelector } {
+    let list = parse_selector(selector)?
+    [Element { node: id } for id in 1..document.nodes.len() if matches_any(document, id, list, 0)]
+}
+
 /// Whether an element matches one of the selectors. `anchor` is the element that `:has()` stands
 /// at, and the first step of each selector has to relate to it. Without `:has()` it is 0.
 priv fn matches_any(document: Document, id: u64, list: [Vec<Step>], anchor: u64) -> bool {

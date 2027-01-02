@@ -77,6 +77,8 @@ def main_site(port):
     for kind in ("application/json", "text/plain", "application/xml", "application/xhtml+xml", "image/png",
                  "application/octet-stream", None):
         add(f"content type {kind}", {"a": Page(html(links=["b"]), headers={"Content-Type": kind}), "b": html("B")})
+    add("content type None with an extension", {"a.html": Page(html(), headers={"Content-Type": None})}, ("a.html",))
+    add("content type None and status 204", {"a": Page(b"", 204, {"Content-Type": None})})
     latin = "<title>Café</title><p id=end>END</p>".encode("latin-1")
     add("charset in the header", {"a": Page(latin, headers={"Content-Type": "text/html; charset=iso-8859-1"})})
     add("charset in a meta tag", {"a": Page(b"<meta charset=iso-8859-1>" + latin, headers={"Content-Type": "text/html"})})

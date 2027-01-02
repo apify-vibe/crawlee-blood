@@ -745,7 +745,7 @@ test "a session keeps its proxy for all its pages, and new sessions take the nex
                     for first in [0u64, 10] {
                         let _ = context.add_requests(pages(["http://shop.example/${first + n}" for n in 0..10]))
                         scope {
-                            let proxy = fork { run_proxy(listener, .Answer(http_reply("200 OK", "text/plain", "")))? }
+                            let proxy = fork { run_proxy(listener, .Answer(http_reply("200 OK", "text/html", "")))? }
                             let stats = crawler.run_concurrent(mut context, concurrency)
                             stop_proxy(port)
                             let requests = proxy.join()?
@@ -907,7 +907,7 @@ priv fn refuse_payload(listener: std.os.Fd) -> str needs { std.sys.Net } fails {
     while !(received.to_str() ?? "").contains("\r\n\r\n") {
         if std.sys.Net.recv(peer, mut received)? == 0 { break }
     }
-    std.sys.Net.send(peer, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(peer, "HTTP/1.1 417 Expectation Failed\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
     while std.sys.Net.recv(peer, mut received)? > 0 { continue }
     received.to_str() ?? ""
 }

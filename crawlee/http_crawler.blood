@@ -56,6 +56,9 @@ pub struct HttpCrawlerOptions {
     /// default is what the transport accepts for an answer on the wire, with and without a proxy, so a page
     /// is too large at the same size with and without compression.
     pub max_decoded_bytes: u64 = http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+    /// Types of pages to take besides HTML, XHTML, XML and JSON, such as `text/plain`. `*/*` takes all. A page of
+    /// another type fails without a retry. Without a valid `Content-Type` the extension in the URL decides.
+    pub additional_mime_types: Vec<str> = []
     /// Look up the CrawleeBlood rules once per origin before fetching a page.
     pub respect_robots_txt: bool = false
     /// Minimum time between starts in one pacing group. Both this delay and a 429 pause
@@ -96,6 +99,9 @@ priv struct HopOptions {
     respect_crawl_delay: bool = false
     has_proxies: bool
     max_decoded_bytes: u64
+    /// `HttpCrawlerOptions.additional_mime_types` for a queued page. An extra request of a handler has `None` and
+    /// takes every type.
+    page_types: Option<Vec<str>> = .None
     client: http.ClientFetchConfig
     native_transport: Option<NativeTransport> = .None
 }
@@ -118,6 +124,7 @@ priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOpti
         respect_crawl_delay: options.throttling.respect_crawl_delay,
         has_proxies: options.proxies is .Some(_),
         max_decoded_bytes: options.max_decoded_bytes,
+        page_types: if queued { .Some(options.additional_mime_types.clone()) } else { .None },
         client: options.client,
         native_transport
     }
@@ -179,6 +186,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
     let pacer = http_pacer(crawler.options)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
     if check_tls_bypass_startup(crawler.options) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
+    if check_mime_types(crawler.options) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     if resume_sessions(mut context, crawler.options.session_pool, crawler.options.proxies) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     let policies: Map<str, CachedRobots> = Map.new()
@@ -400,6 +408,7 @@ priv fn drive_fixed(
     let pacer = http_pacer(config)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
     if check_tls_bypass_startup(config) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
+    if check_mime_types(config) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     if resume_with(mut context, config.session_pool, config.proxies, provider, prepare) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())
@@ -770,7 +779,7 @@ priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
     if is_malformed || error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
-priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool) -> Page
+priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None) -> Page
     needs { std.sys.Clock } fails { RouteError }
 {
     let status = response.status
@@ -785,6 +794,7 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     } else if has_unknown_coding(response) { response } else {
         decoded(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
     }
+    if page_types is .Some(additional) { check_page_type(url, answer, additional) catch { error => fail with_status(error, status) } }
     let body = decode_body(answer)
     let document = response_document(answer, body)
     Page { url: without_fragment(answer.url), status, headers: answer.headers.clone(), body, document }
@@ -808,9 +818,8 @@ priv fn retry_after_ms(headers: http.ClientHeaders) -> Option<u64> needs { std.s
     .Some(wait_ns / 1_000_000)
 }
 
-/// XML types, XHTML too, use XML rules. Everything else is read as HTML whatever its type says, like in Crawlee
-/// for Python, because servers send pages as `text/plain` or `application/json` too. Crawlee for JavaScript
-/// refuses most of these types. Parameters such as charset do not select a parser.
+/// XML types, XHTML too, use XML rules. Everything else is read as HTML whatever its type says. Parameters such as
+/// charset do not select a parser.
 priv fn response_document(response: http.ClientResponse, body: str) -> crawlee.html.Document {
     let mime = mime_essence(response.header("content-type") ?? "")
     if !valid_media_type(mime) { mime = markup_from_path(response.url) ?? "text/html" }

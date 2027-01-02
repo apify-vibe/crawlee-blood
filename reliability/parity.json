@@ -926,10 +926,9 @@
  "content type text/plain": {
   "blood": {
    "result": [
-    "a 200 \"T\"",
-    "b 200 \"B\""
+    "a failed"
    ],
-   "gets": "a, b"
+   "gets": "a"
   },
   "python": {
    "result": [
@@ -945,8 +944,8 @@
    "gets": "a"
   },
   "verdict": "split",
-  "matches": "python",
-  "why": "JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML."
+  "matches": "js",
+  "why": "BLOOD and JavaScript refuse the type without a retry. In BLOOD `additional_mime_types` lets it through. Python reads the page as HTML."
  },
  "content type application/xml": {
   "blood": {
@@ -997,10 +996,9 @@
  "content type image/png": {
   "blood": {
    "result": [
-    "a 200 \"T\"",
-    "b 200 \"B\""
+    "a failed"
    ],
-   "gets": "a, b"
+   "gets": "a"
   },
   "python": {
    "result": [
@@ -1016,16 +1014,15 @@
    "gets": "a"
   },
   "verdict": "split",
-  "matches": "python",
-  "why": "JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML."
+  "matches": "js",
+  "why": "BLOOD and JavaScript refuse the type without a retry. Python reads the page as HTML."
  },
  "content type application/octet-stream": {
   "blood": {
    "result": [
-    "a 200 \"T\"",
-    "b 200 \"B\""
+    "a failed"
    ],
-   "gets": "a, b"
+   "gets": "a"
   },
   "python": {
    "result": [
@@ -1041,16 +1038,15 @@
    "gets": "a"
   },
   "verdict": "split",
-  "matches": "python",
-  "why": "JavaScript refuses the type without a retry. BLOOD and Python read the page as HTML."
+  "matches": "js",
+  "why": "BLOOD and JavaScript refuse the type without a retry. Python reads the page as HTML."
  },
  "content type None": {
   "blood": {
    "result": [
-    "a 200 \"T\"",
-    "b 200 \"B\""
+    "a failed"
    ],
-   "gets": "a, b"
+   "gets": "a"
   },
   "python": {
    "result": [
@@ -1066,8 +1062,51 @@
    "gets": "a"
   },
   "verdict": "split",
-  "matches": "python",
-  "why": "JavaScript refuses a page without a content type. BLOOD and Python read it as HTML."
+  "matches": "js",
+  "why": "Without a content type, BLOOD and JavaScript go by the extension in the URL. Here there is none, so they refuse the page. Python reads it as HTML."
+ },
+ "content type None with an extension": {
+  "blood": {
+   "result": [
+    "a.html 200 \"T\""
+   ],
+   "gets": "a.html"
+  },
+  "python": {
+   "result": [
+    "a.html 200 \"T\""
+   ],
+   "gets": "a.html"
+  },
+  "js": {
+   "result": [
+    "a.html 200 \"T\""
+   ],
+   "gets": "a.html"
+  }
+ },
+ "content type None and status 204": {
+  "blood": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 204 null end=None"
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a failed"
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "An answer without a body often has no type. BLOOD and JavaScript refuse it like any other page without one. Python gives it to the handler."
  },
  "charset in the header": {
   "blood": {
@@ -1501,9 +1540,9 @@
  "charset: unknown label": {
   "blood": {
    "result": [
-    "a 200 \"Café\""
+    "a failed"
    ],
-   "gets": "a"
+   "gets": "a x2"
   },
   "python": {
    "result": [
@@ -1518,8 +1557,8 @@
    "gets": "a x2"
   },
   "verdict": "split",
-  "matches": "python",
-  "why": "JavaScript fails a page whose header names an encoding that doesn't exist, and tries it again. BLOOD and Python read it as UTF-8, which it is here."
+  "matches": "js",
+  "why": "BLOOD and JavaScript fail a page whose header names an encoding that they don't know, and try it again. Python reads it as UTF-8, which it is here."
  },
  "charset: euro sign as iso-8859-1": {
   "blood": {
@@ -2529,9 +2568,10 @@
  "link: in a template": {
   "blood": {
    "result": [
-    "a 200 \"A\""
+    "a 200 \"A\"",
+    "b 200 \"B\""
    ],
-   "gets": "a"
+   "gets": "a, b"
   },
   "python": {
    "result": [
@@ -2547,8 +2587,8 @@
    "gets": "a, b"
   },
   "verdict": "split",
-  "matches": "python",
-  "why": "BLOOD and Python skip the link inside the template. JavaScript follows it."
+  "matches": "js",
+  "why": "BLOOD and JavaScript follow the link inside the template. Python skips it."
  },
  "seeds with two fragments": {
   "blood": {

@@ -5,7 +5,8 @@ namespace crawlee
 pub struct EnqueueLinksOptions {
     /// Which target hosts are allowed relative to `context.request_url` (before redirects).
     pub strategy: EnqueueStrategy = .SameHostname
-    /// CSS selector for candidate elements whose `href` attribute is read. Invalid selectors return 0.
+    /// CSS selector for candidate elements whose `href` attribute is read, also inside of a `template`. Invalid
+    /// selectors return 0.
     pub selector: str = "a[href]"
     /// Glob patterns (`*` wildcard) that a resolved URL must match (at least one when non-empty).
     pub include: Vec<str> = []
@@ -45,7 +46,7 @@ pub fn HttpContext.enqueue_links_with(mut context: HttpContext, options: Enqueue
     if context.crawl.child_depth is .None { return 0 }
     if options.limit == .Some(0) { return 0 }
     let .Some(root) = resolve_base_url(context.page.document, context.page.url, options.base_url) else { return 0 }
-    let elements = context.page.document.select(options.selector) ?? []
+    let elements = context.page.document.select_with_templates(options.selector) ?? []
     if elements.is_empty() { return 0 }
 
     let accepted: Vec<Request> = []

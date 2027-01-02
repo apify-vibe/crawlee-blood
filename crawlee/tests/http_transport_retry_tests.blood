@@ -6,7 +6,7 @@ test "direct GET and untyped POST limit response headers separately from the bod
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/send"
-        let prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nX-Pad: "
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\nX-Pad: "
         for size in [http.MAX_REPLY_HEAD + 2, http.MAX_REPLY_HEAD + 3] {
             let pad = std.text.repeat("x", size - prefix.len() - 4)
             let answer = "$prefix$pad\r\n\r\nbody"

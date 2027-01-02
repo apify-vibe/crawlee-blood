@@ -548,9 +548,9 @@ test "charset loopback HTTP crawler sniffs HTML meta charset and http-equiv decl
     }
 }
 
-/// The cases of docs/parity.md where the two Crawlees disagree. BLOOD does the same as Crawlee for Python.
+/// The pages that Crawlee for JavaScript garbles, see docs/allowed-differences.md.
 @timeout(ms: 20000)
-test "content types and charsets that Crawlee for JavaScript refuses or garbles are read like in Crawlee for Python" {
+test "charsets that Crawlee for JavaScript garbles are read as in a browser" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
         let cafe_wide: Vec<u8> = [0xff, 0xfe]
         for b in b"<title>Caf" { cafe_wide.push(b); cafe_wide.push(0) }
@@ -558,14 +558,9 @@ test "content types and charsets that Crawlee for JavaScript refuses or garbles 
         for b in b"</title>" { cafe_wide.push(b); cafe_wide.push(0) }
         let cases: [(str, str, Vec<u8>, str)] = [
             ("json", "application/json", bytes_of("<title>T</title>"), "T")
-            ("plain", "text/plain", bytes_of("<title>T</title>"), "T")
-            ("png", "image/png", bytes_of("<title>T</title>"), "T")
-            ("octets", "application/octet-stream", bytes_of("<title>T</title>"), "T")
-            ("no-type", "", bytes_of("<title>T</title>"), "T")
             ("iso-2022-jp", "text/html; charset=iso-2022-jp", concat_bytes(b"<title>", [0x1b, 0x24, 0x42, 0x45, 0x6c, 0x35, 0x7e, 0x1b, 0x28, 0x42], b"</title>"), "東京")
             ("utf-8-mark", "text/html; charset=iso-8859-1", concat_bytes([0xef, 0xbb, 0xbf], bytes_of("<title>Café</title>"), []), "Café")
             ("utf-16-mark", "text/html", cafe_wide, "Café")
-            ("unknown-label", "text/html; charset=no-such-charset", bytes_of("<title>Café</title>"), "Café")
             ("euro", "text/html; charset=iso-8859-1", concat_bytes(b"<title>5 ", [0x80], b"</title>"), "5 €")
         ]
         let routes: Vec<(str, str, Vec<u8>)> = []
@@ -591,4 +586,83 @@ test "content types and charsets that Crawlee for JavaScript refuses or garbles 
             assert items[i * 3] == .Str(name.clone()) && items[i * 3 + 1] == .Str(expected_title.clone())
         }
     }
+}
+
+priv fn note_refusal(request: Request, error: RouteError, mut context: Context) {
+    context.push_data(std.json.Value.Str("${request.retry_count} $error"))
+}
+
+/// Crawls one page with this path, type and body. Returns what the handler or the failure saved.
+priv fn crawl_typed(path: str, content_type: str, body: str, additional: Vec<str>, retries: u64) -> (CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(save_charset_title_and_body)
+    let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        max_request_retries: retries, timeout_ms: 5000, client: CHARSET_LOCAL, additional_mime_types: additional.clone()
+    })
+    crawler.on_failed(note_refusal)
+    let context = Context.new()
+    let _ = context.add_requests([Request.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}$path")])
+    // One answer for each attempt.
+    let routes = [(path.clone(), content_type.clone(), bytes_of(body)) for _ in 0..retries + 1]
+    scope {
+        let server = fork { serve_raw_routes(listener, routes)? }
+        let stats = crawler.run(mut context)
+        server.join()?
+        (stats, [item.as_str() ?? "" for item in context.dataset.get_data()])
+    }
+}
+
+@timeout(ms: 20000)
+test "a crawler takes pages of the types that Crawlee for JavaScript takes, and more only if asked" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        for (path, content_type, additional, is_taken) in [
+            ("/a", "text/html", "", true), ("/a", "TEXT/HTML ; charset=utf-8", "", true), ("/a", "application/xhtml+xml", "", true)
+            ("/a", "text/xml", "", true), ("/a", "application/xml", "", true), ("/a", "application/json", "", true)
+            ("/a", "text/plain", "", false), ("/a", "image/png", "", false), ("/a", "application/octet-stream", "", false)
+            ("/a", "application/rss+xml", "", false)
+            // Without a valid type the extension decides. A type that is there wins.
+            ("/a", "", "", false), ("/a.html", "", "", true), ("/a.HTM", "nonsense", "", true), ("/a.b/c", "", "", false)
+            ("/.html", "", "", false), ("/a.", "", "", false), ("/a.png", "", "", false), ("/a.html", "image/png", "", false)
+            ("/a.txt", "", "text/plain", true), ("/a", "text/plain", "Text/Plain; charset=utf-8", true), ("/a", "image/png", "text/plain", false)
+            ("/a", "image/png", "*/*", true), ("/a", "", "*/*", true)
+        ] {
+            let more: Vec<str> = if additional.is_empty() { [] } else { [additional.clone()] }
+            let (stats, saved) = crawl_typed(path, content_type, "<title>T</title>", more, 0)?
+            if is_taken { assert stats == CrawlStats { requests_finished: 1 } && saved[1] == "T" } else {
+                assert stats == CrawlStats { requests_failed: 1 } && saved.len() == 1
+                assert saved[0].starts_with("0 ") && saved[0].contains(" served Content-Type ") && saved[0].contains("application/json")
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a wrong type isn't tried again, and an unknown charset is" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let (stats, saved) = crawl_typed("/a", "text/html; charset=no-such-charset", "<title>T</title>", [], 1)?
+        assert stats == CrawlStats { requests_failed: 1, retries: 1 } && saved.len() == 1
+        assert saved[0].starts_with("1 ") && saved[0].contains("unsupported charset no-such-charset")
+        // A byte order mark decides before the label, and a label in the page that nobody knows counts as none.
+        let (marked, text) = crawl_typed("/a", "text/html; charset=no-such-charset", "\u{feff}<title>T</title>", [], 0)?
+        assert marked == CrawlStats { requests_finished: 1 } && text[1] == "T"
+        let (in_page, title) = crawl_typed("/a", "text/html", "<meta charset=no-such-charset><title>T</title>", [], 0)?
+        assert in_page == CrawlStats { requests_finished: 1 } && title[1] == "T"
+        let wrong = HttpCrawlerOptions { additional_mime_types: ["text/plain", "plain"] }
+        assert check_mime_types(wrong) is .Some(reason) && reason.contains("invalid type plain")
+        assert check_mime_types(HttpCrawlerOptions { additional_mime_types: ["text/plain", "*/*"] }) is .None
+    }
+}
+
+test "file name extensions stand for the types that Crawlee for JavaScript gives them" {
+    for (url, mime) in [
+        ("http://a.example/x.json?y=a.png", "application/json"), ("http://a.example/x.tar.gz#b.html", "application/gzip")
+        ("http://a.example/x.123", "application/vnd.lotus-1-2-3"), ("http://a.example/x.zmm", "application/vnd.handheld-entertainment+xml")
+        ("http://a.example/X.XHTML", "application/xhtml+xml")
+    ] { assert type_of_path(url) == .Some(mime.clone()) }
+    for url in ["http://a.example/", "http://a.example/x", "http://a.example/x.nosuch", "http://a.example.html", "no URL"] { assert type_of_path(url) is .None }
 }

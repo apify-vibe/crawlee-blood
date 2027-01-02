@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import allowed
 import parity
 import parity_doc
 import soak
@@ -308,6 +309,67 @@ class ParityTests(unittest.TestCase):
         bad_compat = {"compat_bad": self._entry("S", "U", "U", verdict="compat", why="missing bloodCompat")}
         with self.assertRaises(ValueError):
             parity_doc.render(bad_compat)
+
+    def test_allowed_differences_fail_for_unlisted_gone_and_unexplained_rows(self):
+        text = """# Title
+
+## Scenarios
+
+Of the 3 scenarios, 1 do the same as Crawlee for
+JavaScript, and 2 don't.
+
+| Scenario | Kind | Entry |
+|---|---|---|
+| one | Probable JS bug | Broken \\| thing |
+| two | Extra | Safe default |
+
+## Optimizations
+
+## Probable JS bugs
+
+| Area | JavaScript | Why |
+|---|---|---|
+| Broken \\| thing | does x | wrong by the standard |
+
+## Much better idiomatic ways
+
+## Extras
+
+| Extra | Why |
+|---|---|
+| Safe default | protects data |
+
+## Differences to fix
+"""
+        found = {name: self._entry(blood, "P", "J") for name, blood in (("one", "B"), ("two", "B"), ("three", "J"))}
+        self.assertEqual(allowed.check(text, found), [])
+
+        def problem(changed, seen=found, names=None):
+            wrong = allowed.check(changed, seen, names)
+            self.assertEqual(len(wrong), 1, wrong)
+            return wrong[0]
+
+        row = "| two | Extra | Safe default |\n"
+        self.assertIn("two: differs from JavaScript, but isn't listed", problem(text.replace(row, "")))
+        gone = {**found, "two": self._entry("J", "P", "J")}
+        self.assertIn("two: listed, but does the same", problem(text, gone, names=found))
+        self.assertIn("sentence", problem(text.replace(row, ""), gone))
+        self.assertIn("no such scenario", problem(text.replace(row, row + "| four | Extra | Safe default |\n")))
+        self.assertIn("listed twice", problem(text.replace(row, row + row)))
+        self.assertIn("isn't one of", problem(text.replace("| two | Extra |", "| two | On purpose |")))
+        self.assertIn("no entry 'Safe default' under", problem(text.replace("| two | Extra |", "| two | To fix |")))
+        self.assertIn("needs a name and a reason", problem(text.replace("| protects data |", "|  |")))
+        self.assertIn("is missing", problem(text.replace("## Optimizations\n", "")))
+        # A run of some scenarios knows nothing about the others.
+        some = {"one": found["one"]}
+        self.assertEqual(allowed.check(text, some, names=found), [])
+
+    def test_recorded_differences_from_javascript_are_all_allowed(self):
+        document = Path("/allowed-differences.md")
+        if not document.exists():
+            document = Path(__file__).parents[1] / "docs" / "allowed-differences.md"
+        recorded = json.loads(Path(__file__).with_name("parity.json").read_text())
+        self.assertEqual(allowed.check(document.read_text(), recorded), [])
 
     def test_recorded_parity_json_is_internally_consistent(self):
         recorded = json.loads(Path(__file__).with_name("parity.json").read_text())

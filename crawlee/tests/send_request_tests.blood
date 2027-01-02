@@ -18,7 +18,7 @@ priv fn serve_extras(listener: std.os.Fd, refuses_rules_of_other: bool = false) 
         }
         let response = match path {
             "/robots.txt" => http_reply("200 OK", "text/plain", "User-agent: *\nDisallow: /hidden")
-            "/start" => "HTTP/1.1 200 OK\r\nSet-Cookie: id=page; Path=/\r\nContent-Length: 0\r\n\r\n"
+            "/start" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: id=page; Path=/\r\nContent-Length: 0\r\n\r\n"
             "/extra" => "HTTP/1.1 302 Found\r\nLocation: /end\r\nSet-Cookie: id=hop; Path=/\r\nContent-Length: 0\r\n\r\n"
             "/end" => "HTTP/1.1 200 OK\r\nSet-Cookie: id=extra; Path=/\r\nContent-Length: 4\r\n\r\ndone"
             "/away" => "HTTP/1.1 302 Found\r\nLocation: http://other.example/data\r\nContent-Length: 0\r\n\r\n"

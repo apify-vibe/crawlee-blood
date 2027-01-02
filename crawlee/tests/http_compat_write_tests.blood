@@ -10,7 +10,7 @@ priv fn serve_compat_writes(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net
         let response = if hits.is_empty() && request.starts_with("POST /once ") {
             http_reply("500 Internal Server Error", "text/plain", "try again")
         } else {
-            http_reply("200 OK", "text/plain", "done")
+            http_reply("200 OK", "text/html", "done")
         }
         hits.push(request)
         std.sys.Net.send(peer, response)?

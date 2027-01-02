@@ -41,7 +41,8 @@ It says `Requests` if there are other methods, and those are named. The parenthe
 
 This file is generated from [parity.json](../reliability/parity.json). `scripts/test.sh reliability parity` runs the
 [scenarios](../reliability/scenarios.py) again and fails if any of the three behaves differently from what is written here.
-It covers HTTP crawls only, not `BrowserCrawler`. Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
+It covers HTTP crawls only, not `BrowserCrawler`. The reason for every difference from JavaScript is in
+[allowed-differences.md](allowed-differences.md). Features that BLOOD lacks altogether are in [gaps.md](gaps.md).
 """
 
 

@@ -21,7 +21,8 @@ test stays off.
 
 The suite also runs the [reliability tests](reliability/README.md): soak crawls
 against a server that times out, resets connections and cuts pages off, and a
-[comparison with both Crawlees](docs/parity.md) on 162 scenarios.
+[comparison with both Crawlees](docs/parity.md) on 164 scenarios. It fails for a difference from Crawlee for
+JavaScript that [allowed-differences.md](docs/allowed-differences.md) doesn't list, and for a listed one that is gone.
 See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where the defaults differ.
 `scripts/test.sh reliability` runs only these.
 
@@ -136,8 +137,8 @@ let _ = context.enqueue_links_with(crawlee.EnqueueLinksOptions {
 ```
 
 - `strategy` accepts `.SameOrigin`, `.SameHostname` (default), `.SameDomain`
-  (using the built-in table of common two-part ICANN public suffixes), and
-  `.All`. Non-HTTP(S) links (`mailto:`, `javascript:`, `data:`, `ftp:`) and
+  (by the registries in the [Public Suffix List](crawlee/pacing_suffixes.blood), so all of `github.io` is one
+  domain), and `.All`. Links inside of a `template` count too. Non-HTTP(S) links (`mailto:`, `javascript:`, `data:`, `ftp:`) and
   missing, empty, or malformed `href` values are always skipped.
 - Relative links resolve against `base_url` when set, or `context.page.url`
   (respecting the first `<base href>` element). `strategy` always compares
@@ -411,8 +412,11 @@ pins everything else. For your own program, install `libcrawlee_impit.so` from t
 ### Extract text and structured data
 
 Use the [parsed document](crawlee/html/html.blood) in an `HttpCrawler` handler.
-XML types are parsed as XML and every other `Content-Type` as HTML, like in Crawlee for
-Python. Check `context.page.headers` if a handler should skip JSON or images.
+As in Crawlee for JavaScript, the crawler takes pages sent as `text/html`, `application/xhtml+xml`, `text/xml`,
+`application/xml` or `application/json`. Any other type fails the request without a retry. List more in
+`additional_mime_types`, such as `["text/plain"]`, or `["*/*"]` for all. If the server sends no valid
+`Content-Type`, the extension in the URL decides, and without one the page is refused, also an empty 204. XML types are parsed as
+XML, everything else as HTML.
 For saved HTML, start with `crawlee.html.parse(source)`.
 
 ```blood
@@ -1347,8 +1351,8 @@ for err in loader.errors() {
   when to return), and filter discovered links against the requested sitemap
   URL (including after redirects). When a non-empty sitemap has every item
   dropped by `enqueue_strategy`, a `SitemapErrorKind.Filtered` error is
-  recorded. `SameDomain` separates sites under common two-part ICANN public
-  suffixes (such as `.co.uk`, `.com.au`, `.co.jp`).
+  recorded. `SameDomain` separates sites under the suffixes of registries
+  (such as `.co.uk`, `.com.au`, `.co.jp`), as links do.
 - `SitemapRequestLoader` follows nested sitemap indexes up to `max_depth`
   (reopening a previously pruned sitemap if a shallower path discovers it
   later) without repeating visited sitemaps (including cycles), deduplicates
@@ -1435,8 +1439,9 @@ mark first, then the HTTP `Content-Type` charset, and finally HTML `<meta>`
 declarations in the first 1,024 bytes (mapping UTF-16 labels in `<meta>` to
 UTF-8 and `x-user-defined` to Windows-1252). It follows the strict 228-label
 WHATWG table and no longer accepts four non-standard aliases from earlier
-revisions (`utf16le`, `utf16be`, `latin-1`, and `latin-2`). Missing or
-unsupported labels fall back to UTF-8 with replacement characters.
+revisions (`utf16le`, `utf16be`, `latin-1`, and `latin-2`). A page without a label, or with an unknown one
+in `<meta>`, is read as UTF-8 with replacement characters. An unknown label in the header fails the attempt, as in
+Crawlee for JavaScript, unless the page starts with a byte order mark.
 
 `BrowserCrawler` reuses one
 Chromium tab, or opens one per attempt with a [session pool](#keep-cookies-and-change-sessions)
@@ -1455,8 +1460,8 @@ site sent the response. These status rules don't apply to SOCKS5.
 
 BLOOD can [adjust HTTP concurrency to load](#adjust-http-concurrency-to-load).
 It can't switch automatically between HTTP and browser rendering. See the
-[comparison with Crawlee for Rust](docs/gaps.md) for feature coverage and [how the behavior differs](docs/parity.md) from Crawlee
-for Python and JavaScript.
+[comparison with Crawlee for Rust](docs/gaps.md) for feature coverage, [how the behavior differs](docs/parity.md) from
+Crawlee for Python and JavaScript, and [why we allow each difference](docs/allowed-differences.md) from JavaScript.
 
 ## Public website check
 
