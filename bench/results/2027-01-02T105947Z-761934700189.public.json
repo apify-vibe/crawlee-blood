@@ -1,0 +1,43 @@
+{
+  "revision": "76193470018963702aecf51216c0f0536cb96e23",
+  "site": "https://books.toscrape.com",
+  "started_utc": "2027-01-02T10:59:47+00:00",
+  "pages": 12,
+  "delay_ms": 2000,
+  "versions": {
+    "crawlee_js": "4.0.2",
+    "crawlee_python": "1.11.9"
+  },
+  "robots": {
+    "status": 404,
+    "allowed": true,
+    "reason": ""
+  },
+  "results": [
+    {
+      "client": "CheerioCrawler",
+      "wall_s": 24.453,
+      "pages_ok": 12,
+      "pages": 12,
+      "pages_ms": 11314,
+      "errors": []
+    },
+    {
+      "client": "BeautifulSoupCrawler",
+      "wall_s": 22.877,
+      "pages_ok": 12,
+      "pages": 12,
+      "pages_ms": 5397,
+      "errors": []
+    },
+    {
+      "client": "BLOOD HttpCrawler",
+      "wall_s": 22.724,
+      "pages_ok": 12,
+      "pages": 12,
+      "pages_ms": 10474,
+      "errors": []
+    }
+  ],
+  "not_run": []
+}
