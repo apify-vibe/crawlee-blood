@@ -1,5 +1,8 @@
 """scripts/platform-browser-pages.sh without the platform. Runs offline, see scripts/test.sh platform."""
+import base64
+import codecs
 import copy
+import html
 import io
 import json
 import os
@@ -14,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -41,6 +45,11 @@ START = ["PASS source", "PASS token"]
 WORK = ["PASS create-private-actor", "PASS build", "PASS start-run", "PASS run", "PASS javascript-text"]
 CLEANUP = ["PASS stop-build", "PASS delete-run-data", "PASS delete-actor"]
 RUN_DATA = ("actor-runs", "datasets", "key-value-stores", "request-queues")
+LOG = "2027-01-02T00:00:00.000Z ACTOR: Starting container.\n2027-01-02T00:00:09.000Z Items saved: 2\n"
+NO_RETRY, UNKNOWN = "NOTE sandbox: no second start without it", "NOTE sandbox: unknown, because the log is not complete"
+AGAIN = "NOTE sandbox: the Actor started Chromium again without it"
+NOT_AGAIN = "NOTE sandbox: the Actor wanted to start Chromium again without it, but that start failed"
+ANNOUNCED = "NOTE sandbox: the Actor announced a second start without it, but the log doesn't show whether it happened"
 DONE = ["OK: the Actor ran the JavaScript of the page, and nothing is left behind"]
 
 
@@ -65,7 +74,7 @@ class Platform:
     the answer. None stands for an answer as usual. `taken` is an Actor of somebody else with the same name.
     `edit` gets each call and can change its answer. `others` are objects that were there before.
     """
-    def __init__(self, rows=GOOD, run="SUCCEEDED", build="SUCCEEDED", log="", public=False, faults=None, late_rows=0, taken=None, hide_runs=False,
+    def __init__(self, rows=GOOD, run="SUCCEEDED", build="SUCCEEDED", log=LOG, public=False, faults=None, late_rows=0, taken=None, hide_runs=False,
                  stuck=False, edit=None, others=()):
         self.rows, self.run, self.build, self.log, self.public = rows, run, build, log, public
         self.faults, self.late_rows = {key: list(value) for key, value in (faults or {}).items()}, late_rows
@@ -190,17 +199,19 @@ class CheckTests(unittest.TestCase):
         process.stdin = None
         return process
 
-    def finish(self, platform, process, left=()):
-        """The lines of the check. Nothing may stay behind, and nothing secret may be printed."""
+    def finish(self, platform, process, left=(), token=TOKEN):
+        """The lines of the check, with the notes in `self.notes`. Nothing may stay behind, and nothing secret may be printed."""
         out, errors = (text.decode() for text in process.communicate(timeout=60))
         self.assertEqual(errors, "")
         self.assertNotIn("SECRET", out)
         self.assertNotIn(USER, out)
-        self.assertEqual(sorted(kind for kind, _ in platform.objects), sorted(left))
-        self.assertLessEqual(platform.tokens, {f"Bearer {TOKEN}"})
+        if left is not None:
+            self.assertEqual(sorted(kind for kind, _ in platform.objects), sorted(left), out)
+        self.assertLessEqual(platform.tokens, {f"Bearer {token}"})
         self.assertLessEqual(sum(bool(re.match(r"POST actors/\w+/runs", call)) for call in platform.calls), 1)
         self.assertFalse([call for call in platform.calls if call.startswith("PUT") or "redirected" in call])
-        lines = out.splitlines()
+        self.notes = [line for line in out.splitlines() if line.startswith("NOTE ")]
+        lines = [line for line in out.splitlines() if line not in self.notes]
         self.assertEqual(process.returncode, 0 if lines[-1:] == DONE else 1)
         return lines
 
@@ -273,12 +284,216 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self.verify(late_rows=2)[0][-1:], DONE)
 
     def test_a_failed_run_says_why_in_words_of_the_actor(self):
-        files = {**actor_files(), ".actor/words.blood": 'fail Error { message: "Words of the test" }'}
-        log = f"2027-01-02T00:00:00Z {TOKEN}\n2027-01-02T00:00:01Z Words of the test\nsomething else"
-        for ending in ("FAILED", "TIMED-OUT", "ABORTED"):
-            lines, _ = self.verify(files=files, run=ending, rows=[], log=log)
-            self.assertEqual(lines, [*START, *WORK[:3], f"FAIL run: the run ended as {ending}", "NOTE the Actor said: Words of the test",
-                                     "FAIL javascript-text: the dataset is empty", *CLEANUP, "FAILED"])
+        files = {**actor_files(), ".actor/words.blood": 'fail Error { message: "Words of the test" }',
+                 ".actor/words.c": 'fprintf(stderr, "Words of the launcher\\n");'}
+        for words in ("Words of the test", "Words of the launcher"):
+            log = f"2027-01-02T00:00:00Z {TOKEN}\n2027-01-02T00:00:01Z {words}\nsomething else"
+            for ending in ("FAILED", "TIMED-OUT", "ABORTED"):
+                lines, _ = self.verify(files=files, run=ending, rows=[], log=log)
+                self.assertEqual(lines, [*START, *WORK[:3], f"FAIL run: the run ended as {ending}",
+                                         "FAIL javascript-text: the dataset is empty", *CLEANUP, "FAILED"])
+                self.assertEqual(self.notes[1:], [f"NOTE the Actor said: {words}", NO_RETRY])
+
+    def test_the_run_is_named_before_it_ends(self):
+        _, platform = self.verify()
+        run = next(call.split("/")[1] for call in platform.calls if call.startswith("GET actor-runs/"))
+        self.assertEqual(self.notes, [f"NOTE run {run}: its log is in Console until the cleanup", NO_RETRY])
+        # The log is read while it still exists.
+        calls = [call.split("?")[0] for call in platform.calls]
+        self.assertLess(calls.index(f"GET actor-runs/{run}/log"), min(at for at, call in enumerate(calls) if call.startswith("DELETE")))
+
+    def test_the_lines_about_chromium_exist_in_the_actor(self):
+        """If this fails, the Actor has other words now, and the check has to know them."""
+        source = (ACTOR / ".actor/chromium.blood").read_text()
+        for start in check.STARTUP[1:]:
+            self.assertIn(f'message: "{start}$', source)
+        self.assertRegex(source, re.escape(f'eprintln("{check.RETRY}$') + r".*\); retrying non-root inside container boundary\"\)")
+        main = (ACTOR / ".actor/main.blood").read_text()
+        self.assertRegex(main, r'"Items saved: \$\w+\\n"')
+        for text in check.NOT_STARTED | check.STARTED:
+            self.assertIn(f'message: "{text}"', source)
+        for text in check.RENDERED_PAGES:
+            self.assertIn(f'message: "{text}"', main)
+        # Every cause for which the Actor starts Chromium again can be read.
+        body = source[source.index("fn find_sandbox_signature("):]
+        causes = re.findall(r'^ +"([^"]+)"', body[:body.index("\n}\n")], re.MULTILINE)
+        self.assertGreater(len(causes), 5)
+        for cause in causes:
+            self.assertEqual(check.harmless(cause, TOKEN, USER).replace("?", "4755"), cause)
+
+    def test_the_output_says_how_chromium_started(self):
+        cause = "[7:7:0102/1.2:FATAL:sandbox/linux/suid.cc:166] Check failed: sys_chroot(\"/proc/self/fdinfo/\") == 0 | exit code 1"
+        seen = "[?:FATAL:sandbox/linux/suid.cc:?] Check failed: sys_chroot(\"/proc/self/fdinfo/\") == ? | exit code 1"
+        retry = f"2027-01-02T00:00:01Z Chromium nested sandbox unavailable ({cause}); retrying non-root inside container boundary\n"
+        said = [f"NOTE Chromium nested sandbox unavailable: {seen}", AGAIN]
+        # A pass says it too.
+        lines, _ = self.verify(log=retry + LOG)
+        self.assertEqual((lines[-1:], self.notes[1:]), (DONE, said))
+        # Both starts failed.
+        failed = "2027-01-02T00:00:02Z Chromium exited before DevTools was ready: no display\n"
+        lines, _ = self.verify(run="FAILED", rows=[], log=retry + failed)
+        self.assertEqual(self.notes[1:], [said[0], "NOTE Chromium exited before DevTools was ready: no display", said[1]])
+        for start in check.STARTUP[1:]:
+            self.verify(run="FAILED", rows=[], log=f"2027-01-02T00:00:02Z {start}{cause}\n")
+            self.assertEqual(self.notes[1:], [f"NOTE {start.rstrip(' :')}: {seen}", NO_RETRY])
+
+    def test_an_incomplete_log_proves_no_sandbox(self):
+        for options in (dict(log=""), dict(log="2027-01-02T00:00:00Z ACTOR: Starting container.\n"), dict(run="FAILED", log=LOG),
+                        dict(log="2027-01-02T00:00:00Z Items saved: "), dict(log="2027-01-02T00:00:00Z Items saved: two\n"),
+                        dict(log="2027-01-02T00:00:00Z not Items saved: 2\n"), dict(log=LOG, faults={r"GET actor-runs/\w+/log": [500] * 4})):
+            lines, _ = self.verify(**options)
+            self.assertEqual(self.notes[1:], [UNKNOWN])
+            self.assertEqual(lines[-1:], ["FAILED"] if "run" in options else DONE)
+        # The log can be late.
+        self.verify(faults={r"GET actor-runs/\w+/log": [404, 500]})
+        self.assertEqual(self.notes[1:], [NO_RETRY])
+
+    def test_what_one_answer_of_the_log_had_is_kept(self):
+        retry = "2027-01-02T00:00:01Z Chromium nested sandbox unavailable (sys_chroot failed); retrying non-root inside container boundary\n"
+        failed = "2027-01-02T00:00:02Z Chromium exited before DevTools was ready: no usable sandbox\n"
+        said = ["NOTE Chromium nested sandbox unavailable: sys_chroot failed", AGAIN]
+        for first in (retry, retry[:-20], retry * 9):
+            for run, last, more in (("SUCCEEDED", LOG, []), ("FAILED", failed, ["NOTE Chromium exited before DevTools was ready: no usable sandbox"])):
+                with self.subTest(first=first, run=run):
+                    # A cut line is followed by the whole one.
+                    answers = [first, last if first != retry[:-20] else retry + last]
+                    self.verify(run=run, edit=lambda call, found, left=answers: (
+                        left.pop(0) if len(left) > 1 else left[0]) if call.endswith("/log") else found)
+                    self.assertEqual(self.notes[1:], [said[0], *more, said[1]])
+
+    def test_a_cut_line_is_no_end(self):
+        cause = "error while loading shared libraries: no such file or directory"
+        seen = "error ? loading shared libraries: no such file or directory"
+        when = "2027-01-02T00:00:02Z "
+        for start in check.STARTUP[1:]:
+            name = f"NOTE {start.rstrip(' :')}:"
+            for cut in ("", "err", "error", "error while loading", cause):
+                whole = f"{when}{start}{cause}\n"
+                part = f"{when}{start}{cut}"
+                answers = [part, whole]
+                self.verify(run="FAILED", rows=[], edit=lambda call, found, left=answers: (
+                    left.pop(0) if len(left) > 1 else left[0]) if call.endswith("/log") else found)
+                self.assertEqual(self.notes[1:], [f"{name} {seen}", NO_RETRY])
+                # Only the cut line ever arrives.
+                _, platform = self.verify(run="FAILED", rows=[], log=part)
+                self.assertEqual(self.notes[2:], [UNKNOWN])
+                self.assertEqual(len([call for call in platform.calls if call.endswith("/log")]), 4)
+        # The same for the fixed messages and the count. One message is the beginning of another one here.
+        for run, cut, whole, notes in (
+            ("FAILED", "Could not launch Chromium", "Could not launch Chromium fallback\n", ["NOTE the Actor said: Could not launch Chromium fallback", NOT_AGAIN]),
+            ("FAILED", "No pages rendered", "", [UNKNOWN]), ("SUCCEEDED", "Items saved: 1", "", [UNKNOWN]), ("SUCCEEDED", "Items saved: 1", "Items saved: 12\n", [NO_RETRY]),
+        ):
+            answers = [when + cut, when + (whole or cut)]
+            self.verify(run=run, edit=lambda call, found, left=answers: (
+                left.pop(0) if len(left) > 1 else left[0]) if call.endswith("/log") else found)
+            self.assertEqual(self.notes[1:], notes)
+
+    def test_an_announced_start_is_not_a_start(self):
+        retry = "2027-01-02T00:00:01Z Chromium nested sandbox unavailable (sys_chroot failed); retrying non-root inside container boundary\n"
+        shown = "NOTE Chromium nested sandbox unavailable: sys_chroot failed"
+        for text, verdict in (
+            ("Could not create Chromium fallback profile directory", NOT_AGAIN), ("Could not launch Chromium fallback", NOT_AGAIN),
+            ("Could not read Chromium fallback DevTools port", AGAIN), ("No pages rendered", AGAIN), ("Some pages failed or were postponed", AGAIN),
+            ("Invalid Actor environment", ANNOUNCED),
+        ):
+            line = f"2027-01-02T00:00:02Z {text}\n"
+            self.verify(run="FAILED", rows=[], log=retry + line)
+            self.assertEqual(self.notes[1:], [f"NOTE the Actor said: {text}", shown, verdict])
+            # Without the announcement, only the messages about the second start tell of one.
+            self.verify(run="FAILED", rows=[], log=line)
+            self.assertEqual(self.notes[1:], [f"NOTE the Actor said: {text}", verdict if "fallback" in text else NO_RETRY])
+        self.verify(run="FAILED", rows=[], log=retry)
+        self.assertEqual(self.notes[1:], [shown, ANNOUNCED])
+        # Even a run that timed out has rows sometimes. They show nothing about the start here.
+        self.verify(run="TIMED-OUT", log=retry + LOG)
+        self.assertEqual(self.notes[1:], [shown, ANNOUNCED])
+        # A run can't pass without a start that worked, whatever is missing in the log.
+        self.verify(log=retry)
+        self.assertEqual(self.notes[1:], [shown, AGAIN])
+
+    def test_only_lines_of_the_actor_count(self):
+        """The words have to be at the start of a line, after its time."""
+        for start in check.STARTUP:
+            self.verify(log=f"2027-01-02T00:00:01Z something: {start}sys_chroot failed\n{LOG}")
+            self.assertEqual(self.notes[1:], [NO_RETRY])
+            self.verify(run="FAILED", log=f"2027-01-02T00:00:01Z something: {start}sys_chroot failed\n")
+            self.assertEqual(self.notes[1:], [UNKNOWN])
+        # The retry counts even if there are many other lines before it.
+        failed = "".join(f"2027-01-02T00:00:0{number}Z Chromium exited before DevTools was ready: {word}\n"
+                         for number, word in enumerate(("bus", "file", "socket", "memory", "stack")))
+        self.verify(log=f"{failed}2027-01-02T00:00:09Z Chromium nested sandbox unavailable (x); retrying non-root inside container boundary\n{LOG}")
+        self.assertEqual(len(self.notes), 6)
+        self.assertEqual(self.notes[-1], AGAIN)
+
+    def hidden(self, body):
+        """The token in many forms, in none of which it may get out."""
+        token = f"apify_api_{body}"
+        percent = "".join(f"%{ord(char):02X}" for char in token)
+        yield from (token, body, f"x{body}y", body[:12], body[5:14], body.upper(), body[::-1], ".".join(body), " ".join(body), " | ".join(body))
+        yield from (f"a {body[:9]}\x1b[0m{body[9:]}", "\x08".join(body), "\u200b".join(body), "sandbox ".join(body))
+        yield from (f"Authorization: Bearer {token}", f"token={body}", f'"token": "{body}"', f"api key: {body}", f"password='a|{body}'")
+        yield from (f"https://me:{body}@host/", f"https://host/?k={body}", percent, percent.replace("%", "%25"), percent.lower())
+        yield from (base64.b64encode(token.encode()).decode(), base64.b32encode(token.encode()).decode(), token.encode().hex(), token.encode().hex(" "))
+        yield from ("".join(f"&#{ord(char)};" for char in token), "".join(f"\\x{ord(char):02x}" for char in token),
+                    "".join(f"\\u{ord(char):04x}" for char in token), " ".join(f"code {ord(char)}" for char in token),
+                    " ".join(str(ord(char)) for char in token), codecs.encode(token, "rot13"))
+        yield from ("x" * 505 + body, "x" * 500 + token, "file " * 101 + ".".join(body), "file " * 102 + percent)
+
+    def assert_hidden(self, out, body):
+        """No message quotes the output, because it would have the secret."""
+        forms, later = {out}, set()
+        for _ in range(3):
+            for form in forms:
+                later |= {urllib.parse.unquote(form), html.unescape(form), form[::-1], codecs.encode(form, "rot13"),
+                          form.encode("ascii", "replace").decode("unicode_escape", "replace")}
+            forms |= later
+        squeezed = {re.sub("[^a-z0-9]", "", form.lower()) for form in forms}
+        pieces = {body[at:at + 5].lower() for at in range(len(body) - 4)}
+        self.assertFalse(any(piece in form for piece in pieces for form in squeezed), "a part of the token got out")
+
+    def test_no_form_of_the_token_gets_out(self):
+        body = "Zq7Xw2Lk9Vb4Nt8Rd3Hs6Jf"
+        for number, text in enumerate(self.hidden(body)):
+            shown = check.harmless(text, f"apify_api_{body}", USER)
+            with self.subTest(number):
+                self.assert_hidden(shown, body)
+                # Nothing but the words of the list, separators and one number.
+                words = re.findall("[A-Za-z]+", shown)
+                self.assertTrue(all(piece.lower() in check.WORDS for word in words for piece in re.findall("[A-Z]+(?![a-z])|[A-Z]?[a-z]+", word)))
+                self.assertLessEqual(len(re.findall("[0-9]+", shown)), 1)
+        # A token of such words, which is no real one, gets out neither.
+        self.assertEqual(check.harmless("no usable sandbox host", "apify_api_usablesandbox", USER), "?")
+        self.assertFalse({word for word in check.WORDS if len(word) < 2})
+
+    def test_no_form_of_the_token_gets_through_the_check(self):
+        """Both streams, for a passed and a failed run. `finish` wants nothing at all on stderr."""
+        body = "Zq7Xw2Lk9Vb4Nt8Rd3Hs6Jf"
+        forms = [text for text in self.hidden(body) if "\n" not in text]
+        texts = ["".join(f"2027-01-02T00:00:0{at}Z {start}{text}\n" for at, (start, text) in enumerate(zip(check.STARTUP, forms[first:])))
+                 for first in range(0, len(forms), 4)]
+        # Each start gets the form that is the easiest to decode.
+        texts += [f"2027-01-02T00:00:00Z {start}{forms[21]}\n" for start in check.STARTUP]
+        for text in texts:
+            for run in ("SUCCEEDED", "FAILED"):
+                platform = Platform(run=run, log=text + LOG)
+                lines = self.finish(platform, self.start(platform, token=f"apify_api_{body}"), token=f"apify_api_{body}")
+                self.assertEqual(lines[-1:], DONE if run == "SUCCEEDED" else ["FAILED"])
+                self.assertGreaterEqual(len(self.notes), 3)
+                for note in self.notes:
+                    self.assert_hidden(note.split(": ", 1)[1], body)
+
+    def test_what_is_left_of_a_line_of_chromium(self):
+        for text, shown in (
+            ("Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted",
+             "Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted"),
+            ("error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory",
+             "error ? loading shared libraries: ?.so: cannot open shared object file: No such file or directory"),
+            ("zygote_host_impl_linux.cc:251 SetuidSandboxHost exit code 12 code 13", "zygote_host_impl_linux.cc:? SetuidSandboxHost exit code 12 code ?"),
+            ('password="a | b" secret: one two', '? | ?'), ("a\tb\x00c", "?"), (f"sandbox of {USER}", "sandbox of ?"),
+            ("sAndbox SANDBOX Sandbox s4ndbox", "? SANDBOX Sandbox ?"), ("", ""),
+        ):
+            self.assertEqual(check.harmless(text, TOKEN, USER), shown)
+        self.assertEqual(len(check.harmless("file " * 500, TOKEN, USER)), check.DETAIL_BYTES)
 
     def test_a_run_that_failed_is_no_pass_even_with_the_text(self):
         lines, _ = self.verify(run="FAILED")
@@ -462,9 +677,10 @@ class CheckTests(unittest.TestCase):
         """Whatever the steps return, only an explicit success of both is one."""
         for broken in ("finish_run", "read_rows", "start_run", "create_actor", "build_actor"):
             report, mine = check.Report(), check.Mine(None, USER)
+            mine.ids["actor-runs"] = "run"
             steps = {name: lambda *_: True for name in ("finish_run", "read_rows", "start_run", "create_actor", "build_actor")}
             quiet = mock.patch.object(sys, "stdout", io.StringIO())
-            with quiet, mock.patch.multiple(check, print_reasons=lambda *_: None, **steps):
+            with quiet, mock.patch.multiple(check, print_log=lambda *_: None, **steps):
                 self.assertIs(check.run_check(report, mine, {}), True)
                 for nothing in (None, {}, "SUCCEEDED"):
                     with mock.patch.object(check, broken, lambda *_, found=nothing: found):
@@ -517,16 +733,34 @@ class CheckTests(unittest.TestCase):
         # Two failures are made up for by the third try.
         self.assertEqual(self.verify(faults={r"DELETE actors/\w+": [500, 429]})[0][-1:], DONE)
 
+    def interrupted(self, number, call, count=1):
+        """The lines of a check that gets the signal once the API has got `count` of these calls."""
+        platform = Platform(run="RUNNING")
+        process = self.start(platform)
+        deadline = time.monotonic() + 30
+        while sum(bool(re.match(call, one)) for one in platform.calls) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        process.send_signal(number)
+        return platform, process
+
     def test_an_interrupted_check_cleans_up(self):
         for number in (signal.SIGINT, signal.SIGTERM):
-            platform = Platform(run="RUNNING")
-            process = self.start(platform)
-            deadline = time.monotonic() + 30
-            while not any(call.startswith("GET actor-runs/") for call in platform.calls) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            process.send_signal(number)
-            lines = self.finish(platform, process)
+            # The start looks at the run once. The second look belongs to the wait.
+            lines = self.finish(*self.interrupted(number, r"GET actor-runs/\w+\?", 2))
             self.assertEqual(lines, [*START, *WORK[:3], "FAIL interrupted", *CLEANUP, "FAILED"])
+
+    def test_an_interrupt_at_any_call_leaves_nothing_unsaid(self):
+        """How far the check has got by then is a matter of luck. It can't always know whether a request still went out."""
+        for call in ("POST actors$", "GET actors/", r"POST actors/\w+/builds", "GET actor-builds/", r"POST actors/\w+/runs", "GET actor-runs/"):
+            platform, process = self.interrupted(signal.SIGINT, call)
+            lines = self.finish(platform, process, left=None)
+            self.assertIn("FAIL interrupted", lines)
+            self.assertEqual(lines[-1], "FAILED")
+            if lines[-2] != "PASS delete-actor":
+                # Then it says so, with the name of the Actor that may still be there.
+                self.assertRegex(lines[-2], rf"^FAIL find-(actor|run): can't tell whether one .* \({NAME}(, maybe run \w+)?\)$")
+            else:
+                self.assertEqual(platform.objects, {})
 
     def test_a_bad_token_or_address_sends_nothing(self):
         for token in ("", "two words", TOKEN + "\n"):

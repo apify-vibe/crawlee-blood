@@ -1,7 +1,8 @@
 """Run actors/browser-pages once on the Apify platform. Start it with scripts/platform-browser-pages.sh --live.
 
 Reads the Actor's files as a tar archive from stdin. Prints only fixed words, HTTP status codes, the random name of
-the temporary Actor, the ID of its run, and messages that the Actor's own source contains.
+the temporary Actor, the ID of its run, and messages that the Actor's own source contains. Only the lines about the
+start of Chromium have other text in them, and of that only the words in `WORDS`.
 """
 import json
 import os
@@ -23,6 +24,44 @@ INPUT = {"startUrls": [{"url": START_URL}], "maxRequests": MAX_PAGES}
 # writes the text first and then "by" and the author, so this sequence exists only after it ran.
 RENDERED = re.compile(r"It cannot be changed without changing our thinking\.\W*by Albert Einstein")
 SOURCE = ("var data", "document.write", "<script", "<span")
+
+# How the lines in the Actor's log start that have a part of Chromium's stderr. The first one only announces a second
+# start without the sandbox. Each of the others ends the run, after a second start if there was an announcement.
+RETRY = "Chromium nested sandbox unavailable ("
+STARTUP = (RETRY, "Chromium exited before DevTools was ready: ", "Timed out waiting for Chromium DevTools: ",
+           "Invalid Chromium DevTools port: ")
+# What the Actor says if the announced start didn't happen, and what it says only after one.
+NOT_STARTED = {"Could not create Chromium fallback profile directory", "Could not launch Chromium fallback"}
+STARTED = {"Could not read Chromium fallback DevTools port"}
+# The same after any start that worked.
+RENDERED_PAGES = {"No pages rendered", "Some pages failed or were postponed"}
+# The last line of every run that got as far as its rows.
+SAVED = re.compile("Items saved: [0-9]+")
+# The platform puts the time before each line.
+TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ")
+DETAIL_BYTES = 512
+# What can be printed of Chromium's stderr. A list of bad words would never be complete, because a secret can be
+# encoded in any way. These words can't carry one. The errors of Linux are added below.
+WORDS = set("""
+about abort aborted access address after allocate allocation already and apparmor are argument as at audit available bad
+base baseline be because been before binary bpf browser bus but by call can cannot cap capabilities capability cc check
+child chrome chromium chroot clone closed code command config configuration configured connect connection content context
+core correctly could crash crashpad create created credentials data dbus debug denied descriptor dev device devtools
+directory disable disabled display does due dump dumped early egl empty enable enabled env errno error exec execve exist exists
+exit exited exits expected fail failed failure fatal fault fd fdinfo file files filter filters flag font fontconfig for
+fork found from function generic gl gpu handler has have headless heap helper home host icu if illegal impl implemented in
+info init initialization initialize initialized input instruction int invalid is it kernel kill killed launch launched
+launcher launching left lib libraries library limit limits line linux listening load loading locale lock logging main make
+many map memory missing mode mount move must namespace namespaces net network new newnet newns newpid newuser no not null
+object of on only oom open opening operation option or out output owned ozone pak parent parse path permission permitted
+pid platform policy port posix prctl preload prematurely privileged proc process profile ptrace read reason received
+required resource resources restricted root run running runtime sandbox sandboxed seccomp segmentation self server service
+services set setting setuid shared shm shutdown signal singleton snapshot so socket space stack start started starting
+startup status stop stopped such suid supported sure symbol sys syscall sysctl system task terminated the thread threads
+timed timeout tls tmp to too trace trap type unable unavailable undefined unexpected unknown unprivileged unshare unsupported
+unusable usable use user userns users using usr utility value var version wait waitpid warning was wayland when with without
+write zygote
+""".split()) | {word for number in range(1, 134) for word in re.findall("[a-z]{2,}", os.strerror(number).lower())}
 
 ENDED = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
 STORAGES = (("datasets", "defaultDatasetId"), ("key-value-stores", "defaultKeyValueStoreId"),
@@ -334,15 +373,86 @@ def read_rows(mine):
     return check_rows(rows)
 
 
-def print_reasons(mine, files):
-    """What the Actor said, if its source has the same words. The run and its log are deleted afterwards."""
-    _, raw = mine.api.call("GET", f"actor-runs/{mine.ids['actor-runs']}/log")
-    log = raw.decode(errors="replace")
-    known = {text for path, source in files.items() if path.endswith(".blood")
-             for text in re.findall(r'message: "([A-Za-z0-9 ,.\'-]+)"', source)}
-    for text in sorted(known):
-        if text in log:
-            print("NOTE the Actor said:", text, flush=True)
+def harmless(text, token, user):
+    """The known words in a text, with ? for everything else, and at most `DETAIL_BYTES` long."""
+    def squeeze(value):
+        return re.sub("[^a-z0-9]", "", value.lower())
+
+    text = re.sub(rf"(?i)(?<![a-z0-9]){re.escape(user)}(?![a-z0-9])", "?", text)
+    shown, before, numbers = [], "", 0
+    for part in re.findall(r"""[\s:/.,()\[\]|=_"'!-]|[^\s:/.,()\[\]|=_"'!-]+""", text):
+        # SetuidSandboxHost is three words. One unknown piece hides all of them.
+        pieces = re.findall("[A-Z]+(?![a-z])|[A-Z]?[a-z]+|.", part, re.DOTALL)
+        if part.isspace():
+            shown.append(" ")
+            continue
+        if re.fullmatch(r"""[:/.,()\[\]|=_"'!-]""", part) or all(piece.lower() in WORDS for piece in pieces):
+            shown.append(part)
+        elif before in ("code", "signal", "status") and re.fullmatch("[0-9]{1,3}", part) and not numbers:
+            # One number can't carry anything.
+            numbers += 1
+            shown.append(part)
+        else:
+            shown.append("?")
+        before = part
+    text = re.sub(r"\?(?:[^A-Za-z0-9|]*\?)+", "?", "".join(shown))
+    # In case the token itself is made of such words.
+    body, left = squeeze(token.removeprefix("apify_api_")), squeeze(text)
+    size = min(8, len(body))
+    if any(body[at:at + size] in left for at in range(len(body) - size + 1)):
+        return "?"
+    return text[:DETAIL_BYTES].strip()
+
+
+def read_log(mine, files, succeeded):
+    """The lines of the log without their times, those of them that are whole, and whether the log has its end.
+
+    The end can show up a little after the run, and an answer can lack lines that an earlier one had.
+    """
+    known = {text for path, source in files.items() if path.endswith((".blood", ".c"))
+             for text in re.findall(r'(?:message: |fprintf\(stderr, )"([A-Za-z0-9 ,.\'-]+)(?:\\n)?"', source)}
+    seen, whole = {}, set()
+    for attempt in range(4):
+        time.sleep(PAUSE_S * attempt)
+        status, raw = mine.api.call("GET", f"actor-runs/{mine.ids['actor-runs']}/log")
+        if status == 200:
+            found = [TIME.sub("", line, count=1) for line in raw.decode(errors="replace").split("\n")]
+            seen.update(dict.fromkeys(found))
+            # Only a line break shows that nothing is missing. The last line of an answer can be cut off.
+            whole.update(found[:-1])
+        lines = [line for line in seen if line and not any(other != line and other.startswith(line) for other in seen)]
+        if succeeded:
+            complete = any(SAVED.fullmatch(line) for line in whole)
+        else:
+            complete = any(line in known or line.startswith(STARTUP[1:]) for line in whole)
+        if complete:
+            break
+    return lines, sorted(known & whole), complete
+
+
+def second_start(lines, said, succeeded, complete):
+    """What the log proves about a start of Chromium without its sandbox."""
+    announced = any(line.startswith(RETRY) for line in lines)
+    if NOT_STARTED & set(said):
+        return "the Actor wanted to start Chromium again without it, but that start failed"
+    if STARTED & set(said) or announced and (
+            succeeded or RENDERED_PAGES & set(said) or any(line.startswith(STARTUP[1:]) for line in lines)):
+        return "the Actor started Chromium again without it"
+    if announced:
+        return "the Actor announced a second start without it, but the log doesn't show whether it happened"
+    return "no second start without it" if complete else "unknown, because the log is not complete"
+
+
+def print_log(mine, files, succeeded):
+    """What the Actor said, and how Chromium started. The run and its log are deleted afterwards."""
+    lines, said, complete = read_log(mine, files, succeeded)
+    for text in said:
+        print("NOTE the Actor said:", text, flush=True)
+    for line in [line for line in lines if line.startswith(STARTUP)][:len(STARTUP)]:
+        start = next(start for start in STARTUP if line.startswith(start))
+        detail = line.removeprefix(start).removesuffix("); retrying non-root inside container boundary")
+        print(f"NOTE {start.rstrip(' (:')}:", harmless(detail, mine.api.token, mine.user), flush=True)
+    print("NOTE sandbox:", second_start(lines, said, succeeded, complete), flush=True)
 
 
 def run_check(report, mine, files):
@@ -351,9 +461,9 @@ def run_check(report, mine, files):
                        ("build", lambda: build_actor(mine)), ("start-run", lambda: start_run(mine))):
         if report.check(area, work) is not True:
             return False
+    print(f"NOTE run {mine.ids['actor-runs']}: its log is in Console until the cleanup", flush=True)
     ended = report.check("run", lambda: finish_run(mine))
-    if ended is not True:
-        print_reasons(mine, files)
+    print_log(mine, files, ended is True)
     shown = report.check("javascript-text", lambda: read_rows(mine))
     return ended is True and shown is True
 
@@ -466,6 +576,8 @@ def interrupt(*_):
 
 def main():
     signal.signal(signal.SIGTERM, interrupt)
+    # A signal inside the HTTP client can make Python print a warning with its own traceback.
+    sys.unraisablehook = lambda *_: None
     # Nothing else in this process needs it.
     token = os.environ.pop("APIFY_TOKEN", "")
     report, passed = Report(), False
