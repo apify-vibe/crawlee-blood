@@ -21,7 +21,8 @@ test stays off.
 
 The suite also runs the [reliability tests](reliability/README.md): soak crawls
 against a server that times out, resets connections and cuts pages off, and a
-[comparison with both Crawlees](docs/parity.md) on 161 scenarios.
+[comparison with both Crawlees](docs/parity.md) on 162 scenarios.
+See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where the defaults differ.
 `scripts/test.sh reliability` runs only these.
 
 To run either example on its own, use
@@ -39,9 +40,10 @@ scripts/test.sh example browser
   saves the rendered text and prints it. Keep this example on trusted fixtures.
   It disables Chromium's sandbox inside the isolated container.
 
-`BrowserCrawler.run` and `rendered_text` use the caller's DNS provider.
-`std.sys.Host` supplies it. Programs that list providers individually
-need to include `std.sys.Dns.Live` for live lookups.
+`BrowserCrawler.run` and `rendered_text` require a DNS provider for BLOOD's
+proxy and robots.txt checks. `std.sys.Host` supplies it. Programs that list
+providers individually need `std.sys.Dns.Live` for live lookups. Chromium
+resolves names separately.
 
 ## Run the example Actor offline
 
@@ -154,21 +156,6 @@ By default, the HTTP crawler skips retries for POST and PATCH. A redirect to a d
 origin drops caller headers and fails if it would forward a nonempty body.
 With robots enabled the crawler sets its own user agent.
 
-Set `HttpCrawlerOptions.crawlee_compat` to `true` to match Crawlee's POST
-retries, synchronous handler deadlines, and redirects for queued pages.
-**A retry can repeat a write.**
-For example, if the server responds with 500 after creating an order, the
-crawler can send the POST again. If a handler sends a POST and then returns
-`HandlerFailed`, the crawler can retry the parent and send that POST again too.
-`max_request_retries` bounds these retries. PATCH and interrupted writes
-keep their usual safeguards.
-
-**A redirect can expose custom headers to another site.** In compatibility
-mode, queued pages keep headers such as `X-Test` across origins. Avoid
-putting keys in custom headers. The transport still strips `Authorization`
-and `Cookie` and the crawler still refuses to forward a nonempty body.
-Downloads and `send_request` keep their usual redirect checks.
-
 For binary data use [`crawlee.download(request, options, max_bytes)`](crawlee/download.blood)
 with a callback that accepts a byte slice and returns `true` to continue.
 It delivers up to 16 KiB per call and returns response metadata and the
@@ -179,6 +166,32 @@ and runs outside the queue, pacing and retry loop.
 `download` and `fetch` don't ask for compression. They deliver the bytes as the
 server sends them, and `Content-Encoding` in the returned headers says if they are
 compressed.
+
+### Match Crawlee in specific cases
+
+`HttpCrawlerOptions.crawlee_compat` defaults to `false`. Setting it to `true`
+enables all the changes below together. In these [loopback scenarios](docs/parity.md#safe-by-default-crawlee-compat-mode-matches),
+the results then match both Crawlee for JavaScript and Crawlee for Python.
+
+| Scenario | Default | With `crawlee_compat` |
+|---|---|---|
+| A POST gets a 500 once | Fail without replaying the POST | Retry the POST |
+| A handler sends an extra POST and then returns `HandlerFailed` | Fail the parent request | Retry the parent, which can send the POST again |
+| A queued page redirects to another origin | Drop caller headers | Forward custom headers such as `X-Test` |
+| A synchronous handler succeeds after its deadline | Roll back the attempt and retry if possible | Accept the result |
+| A page redirects to a path disallowed by `robots.txt` | Check the target and skip it | Check only the queued URL and follow the redirect |
+| The same redirect with a gzip-compressed `robots.txt` | Unpack the rules and skip the target | Unpack the rules but check only the queued URL |
+
+The [compressed pages table](#compressed-pages) covers the other four cases.
+
+**A retry can repeat a write.** A server may have created an order before
+returning 500. POST retries require `HandlerFailed` and remaining
+`max_request_retries`. PATCH and interrupted writes keep their usual safeguards.
+
+**A redirect can expose custom headers to another site.** Keep credentials
+out of custom headers. The transport still strips `Authorization` and `Cookie`
+on a change of origin and refuses to forward a nonempty body. Downloads and
+`send_request` keep their usual redirect checks.
 
 ### Compressed pages
 
@@ -199,8 +212,8 @@ which describe the compressed bytes. An answer without a body keeps both. An
 
 The statistics count the status of these answers too.
 
-Crawlee for Python and JavaScript misread some pages that `HttpCrawler` reads. With `crawlee_compat`
-it makes the same mistakes:
+The following decoding rules apply to queued pages and extra requests from handlers.
+The crawler always uses the default decoding rules for `robots.txt`.
 
 | Page | By default | With `crawlee_compat` |
 |---|---|---|
@@ -236,8 +249,9 @@ let stats = crawler.run_with_handler(mut context, 1) { _request, visit =>
 
 Supply the URL, method, headers, and body in a new `Request`. The call uses
 the page's proxy and session cookies, including cookies set by earlier calls.
-It returns a separate `Page` and applies the same address rules, redirect
-checks, robots rules, and per-hop timeout as a page fetch. If you send a GET,
+It returns a separate `Page` and uses the same address rules and per-hop
+timeout as a page fetch. Even in compatibility mode, it drops custom headers
+on cross-origin redirects and checks each target when robots rules are on. If you send a GET,
 check `page.status` yourself. A 5xx response returns a page so the handler
 can decide whether to fail the attempt. [Proxy refusals](#use-proxies) still
 fail, as do 5xx responses to writes that redirect to GET.
@@ -477,8 +491,8 @@ handler process still has a deadline.
 - `on_retry` and `on_failed` have no limit. Crawlee for JavaScript and Python
   stop waiting for theirs after twice the handler's limit, but at least 5 minutes.
 - Crawlee for JavaScript and Python can only stop waiting while a handler awaits
-  something. One that blocks for too long and then succeeds [passes there and
-  fails here](docs/parity.md).
+  something. Both accept a [late synchronous success](docs/parity.md).
+  `HttpCrawler` accepts it only in compatibility mode.
 
 ### Keep cookies and change sessions
 
@@ -728,9 +742,9 @@ or load an older checkpoint without them, the pool assigns a new fingerprint.
   restart each tier begins with its first proxy, and each request in the first tier.
 - If the record is damaged, `Context.load` fails with a `StorageError`. Delete the
   file to start with new sessions.
-- To remove saved sessions, run a crawler whose `session_pool` doesn't have
-  `persist_enabled`. Its checkpoints delete the record. A program that is killed
-  while saving can leave a temporary file with cookies there, which nothing deletes.
+- To remove saved sessions, configure a `session_pool` with `persist_enabled: false`
+  and save a checkpoint. Without a pool, checkpoints preserve the loaded sessions.
+  An interrupted save can leave a temporary file containing cookies on disk.
 
 ### Limit a crawl
 
@@ -905,8 +919,9 @@ let options = crawlee.HttpCrawlerOptions {
 }
 ```
 
-With both robots options on, the crawler admits one page per domain per
-batch while it checks for `Crawl-delay`. It reads decimal seconds, rounds
+The larger of `min_crawl_delay_ms` and `same_domain_delay_ms` applies even
+when robots checks are off. With both robots options on, the crawler admits
+one page per domain per batch while it checks for `Crawl-delay`. It reads decimal seconds, rounds
 up to milliseconds, and caps each declaration at 24 hours. The longest
 of the matching declarations, `min_crawl_delay_ms`, and `same_domain_delay_ms`
 wins for the run. A longer declaration on another origin can delay the
@@ -994,13 +1009,15 @@ or error tracking.
 - `error_tracker` (final failures and critical stops) and `error_tracker_retry`
   (retried attempts and 429 postponements) group errors by type, optional code,
   and message, merging differing tokens in similar messages into `_`.
-- Periodic log lines are emitted on `log_interval_ms` into `statistics.log_lines`
-  (or via `maybe_log_with`). Checkpoints (`Context.save` / `Context.load`,
-  `Context.checkpoint` / `Context.load_checkpoint`, `run_with_checkpoints`,
-  periodic `checkpoint_interval_ms`, and crawl end) persist statistics, error
-  groups, and `errorTrackerOptions` under `CRAWLEE_CRAWLER_STATISTICS_<id>` in
-  the key-value store, continuing active runtime across restarts without
-  counting downtime. A crash between saving the key-value store and saving the
+- `log_interval_ms` controls periodic logging to `statistics.log_lines`
+  (or via `maybe_log_with`). With statistics persistence enabled, the crawler
+  writes statistics, error groups and `errorTrackerOptions` to the in-memory
+  key-value store under `CRAWLEE_CRAWLER_STATISTICS_<id>` at crawl end and
+  at any configured `checkpoint_interval_ms`.
+- Use `Context.save`, `Context.checkpoint` or `run_with_checkpoints` to save
+  to disk. `Context.load` restores statistics for the default ID `"0"`. For a
+  custom ID, use `Context.load_checkpoint(dir, stats_options)` with the same ID.
+  Active runtime excludes downtime. A crash between saving the key-value store and saving the
   request queue can cause replayed requests to be counted again in persisted
   statistics (counts include replayed attempts). Both `Context.save` and
   `Context.checkpoint` refuse to run inside a handler transaction and validate
@@ -1122,8 +1139,9 @@ The parser drops comments and the doctype.
 
 Selectors cover lists, all four combinators, attribute comparisons, escapes, `:is()`,
 `:where()`, `:not()`, `:has()`, `:root`, `:empty`, and the `-child` and `-of-type`
-pseudo-classes. A [test](crawlee/tests/selector_tests.blood) runs 189 selectors on six
-pages and finds the same elements as Chromium's `querySelectorAll`. Namespaces,
+pseudo-classes. A [test](crawlee/tests/selector_tests.blood) compares four pages and a
+fixture in two rendering modes. BLOOD and Chromium's `querySelectorAll` find
+the same elements for 155 valid selectors and reject 34 malformed selectors. Namespaces,
 `:nth-child(… of …)`, and pseudo-classes for state, such as `:checked`, fail as
 unsupported. `:nth-child()` slows down with thousands of siblings.
 
@@ -1145,8 +1163,18 @@ or [proxies](#use-proxies-in-the-browser), and passes rendered body text to the 
 connection accepts incoming frames and messages up to 16 MiB each, including
 JSON escaping and protocol fields. Chromium's own URL limits still apply.
 
-This port lacks adaptive crawling. See the [comparison with Crawlee for Rust](docs/gaps.md)
-for priorities and estimates, and [how the behavior differs](docs/parity.md) from Crawlee
+With private proxy addresses disabled, `BrowserCrawler` rejects a proxy
+name if any address in its DNS answer is private. Chromium resolves the
+name again. `HttpCrawler` can use the public addresses in a mixed answer
+because it connects to those addresses directly.
+
+For HTTP and HTTPS proxies, `BrowserCrawler` counts a 407 as a refusal.
+On plain HTTP pages it also counts 502 and 504 as refusals, even when the
+site sent the response. These status rules don't apply to SOCKS5.
+
+BLOOD can [adjust HTTP concurrency to load](#adjust-http-concurrency-to-load).
+It can't switch automatically between HTTP and browser rendering. See the
+[comparison with Crawlee for Rust](docs/gaps.md) for feature coverage and [how the behavior differs](docs/parity.md) from Crawlee
 for Python and JavaScript.
 
 ## Local crawl benchmarks
@@ -1157,6 +1185,13 @@ At `ac498fa`, BLOOD finished the local crawl sooner with four requests
 in flight than with one. **On 10,000 pages, wall time fell 4.8% and
 client CPU time rose 47%.** With a 2 ms delay per response, BLOOD
 processed 3.51 times as many pages per second at four.
+
+On 10,000 pages without a delay, BLOOD finished fastest at both limits but
+had the smallest percentage drop in wall time. Median wall time fell from 9.48 to 7.00
+seconds for JavaScript and from 18.03 to 16.47 seconds for Python. BLOOD's
+median peak memory rose from 13.16 to 14.91 MiB. The [fixture and measurement
+process](bench/results/2027-01-02T010640Z-ac498fadf9f2.load.md) also used more CPU time
+with BLOOD, from 0.715 to 1.089 seconds.
 
 Each cell shows the median of five verified runs. Times are in seconds.
 
