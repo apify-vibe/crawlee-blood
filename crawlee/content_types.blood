@@ -4,10 +4,18 @@ namespace crawlee
 priv const PAGE_TYPES: [str; 5] = ["text/html", "text/xml", "application/xhtml+xml", "application/xml", "application/json"]
 
 /// The type from the header. Without a valid one, the extension in the URL decides.
-priv fn served_type(response: http.ClientResponse) -> str {
-    let mime = mime_essence(response.header("content-type") ?? "")
-    if valid_media_type(mime) { mime } else { type_of_path(response.url) ?? "application/octet-stream" }
+priv fn served_type(url: str, headers: http.ClientHeaders) -> str {
+    let mime = mime_essence(headers.get("content-type") ?? "")
+    if valid_media_type(mime) { mime } else { type_of_path(url) ?? "application/octet-stream" }
 }
+
+priv fn is_page_type(mime: str) -> bool {
+    for known in PAGE_TYPES { if known == mime { return true } }
+    false
+}
+
+/// HTML and XML, without the other types that end in `+xml`.
+priv fn is_markup_type(mime: str) -> bool { mime != "application/json" && is_page_type(mime) }
 
 /// The type that the file name extension at the end of a URL's path stands for.
 priv fn type_of_path(url: str) -> Option<str> {
@@ -48,21 +56,38 @@ priv fn check_mime_types(options: HttpCrawlerOptions) -> Option<str> {
     .None
 }
 
-/// Fails for a page that the crawler doesn't take. Another type is the same on the next attempt. An unknown
-/// charset is tried again, as in Crawlee for JavaScript.
+/// Fails for a type that the crawler doesn't take, without a retry, because it's the same on the next attempt.
 priv fn check_page_type(url: str, response: http.ClientResponse, additional: [str]) fails { RouteError } {
-    let mime = served_type(response)
-    let is_taken = false
-    for known in PAGE_TYPES { if known == mime { is_taken = true } }
+    let mime = served_type(response.url, response.headers)
+    let is_taken = is_page_type(mime)
     for more in additional { if more == "*/*" || mime_essence(more) == mime { is_taken = true } }
     if !is_taken {
         let allowed = std.text.join(PAGE_TYPES.to_vec(), ", ")
         for more in additional { allowed = "$allowed, $more" }
         fail RouteError.Permanent { message: "$url served Content-Type $mime, but only $allowed are allowed" }
     }
+}
+
+priv fn known_encoding(label: Option<str>) -> Option<Encoding> {
+    if label is .Some(text) { resolve_encoding(text) } else { .None }
+}
+
+/// Fails for an encoding that nobody knows, if the page needs it: the forced one, else the one in the header, else
+/// the suggested one. It's tried again, as in Crawlee for JavaScript.
+priv fn check_page_charset(url: str, response: http.ClientResponse, rules: AnswerRules) fails { RouteError } {
     let label = charset_parameter(std.text.ascii_lower_str(response.header("content-type") ?? ""))
-    // A byte order mark decides before the label.
-    if !label.is_empty() && !has_byte_order_mark(response.body) && resolve_encoding(label) is .None {
-        fail RouteError.HandlerFailed { message: "$url served with the unsupported charset $label" }
+    if rules.forced is .Some(forced) {
+        label = forced.clone()
+    } else if has_byte_order_mark(response.body) {
+        // It decides before the label.
+        return
+    } else if label.is_empty() && rules.suggested is .Some(suggested) {
+        let mime = served_type(response.url, response.headers)
+        // HTML and XML can name their encoding themselves, and fall back to UTF-8.
+        if is_markup_type(mime) { return }
+        label = suggested.clone()
+    }
+    if !label.is_empty() && resolve_encoding(label) is .None {
+        fail RouteError.HandlerFailed { message: "$url has the unsupported charset $label" }
     }
 }

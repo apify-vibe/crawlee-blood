@@ -30,9 +30,11 @@ priv enum Iso2022State {
 }
 
 /// A BOM overrides transport metadata. For HTML with no declared (or unrecognized) charset,
-/// inspect the first 1024 bytes for meta declarations before assuming UTF-8.
-priv fn decode_body(response: http.ClientResponse) -> str {
+/// inspect the first 1024 bytes for meta declarations before assuming `suggested` or UTF-8.
+/// With `forced` nothing else decides.
+priv fn decode_body(response: http.ClientResponse, suggested: Option<Encoding> = .None, forced: Option<Encoding> = .None) -> str {
     let bytes: [u8] = response.body
+    if forced is .Some(encoding) { return decode_with(without_mark(bytes, encoding), encoding) }
     if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
         return std.text.from_utf8_lossy(bytes[3..])
     }
@@ -45,7 +47,18 @@ priv fn decode_body(response: http.ClientResponse) -> str {
     if encoding is .None && (content_type.is_empty() || content_type.contains("html")) {
         encoding = meta_encoding(bytes[0..std.num.min(bytes.len(), 1024)])
     }
-    decode_with(bytes, encoding ?? .Utf8)
+    decode_with(bytes, encoding ?? suggested ?? .Utf8)
+}
+
+/// A byte order mark of this encoding isn't text. One of another encoding is.
+priv fn without_mark(bytes: [u8], encoding: Encoding) -> [u8] {
+    let is_marked = match encoding {
+        .Utf8 => bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf
+        .Utf16Le => bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe
+        .Utf16Be => bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff
+        _ => false
+    }
+    if !is_marked { bytes } else if encoding == .Utf8 { bytes[3..] } else { bytes[2..] }
 }
 
 priv fn has_byte_order_mark(bytes: [u8]) -> bool {

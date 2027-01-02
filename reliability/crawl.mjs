@@ -24,6 +24,12 @@ const crawler = new CheerioCrawler({
     ...(job.proxies.length ? { proxyConfiguration: new ProxyConfiguration({ proxyUrls: job.proxies }) } : {}),
     ...(job.maxRequests === undefined ? {} : { maxRequestsPerCrawl: job.maxRequests }),
     ...(job.maxDepth === undefined ? {} : { maxCrawlDepth: job.maxDepth }),
+    ...(job.ignoreStatuses === undefined ? {} : { ignoreHttpErrorStatusCodes: job.ignoreStatuses }),
+    ...(job.errorStatuses === undefined ? {} : { additionalHttpErrorStatusCodes: job.errorStatuses }),
+    ...(job.blockedStatuses === undefined ? {} : { blockedStatusCodes: job.blockedStatuses }),
+    ...(job.retryOnBlocked === undefined ? {} : { retryOnBlocked: job.retryOnBlocked }),
+    ...(job.suggestEncoding === undefined ? {} : { suggestResponseEncoding: job.suggestEncoding }),
+    ...(job.forceEncoding === undefined ? {} : { forceResponseEncoding: job.forceEncoding }),
     async requestHandler({ request, response, $, enqueueLinks, pushData, sendRequest }) {
         if (request.url.includes('/fail-first/') && request.retryCount === 0) throw new Error('first attempt');
         if (job.extra) {

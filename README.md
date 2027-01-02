@@ -21,7 +21,7 @@ test stays off.
 
 The suite also runs the [reliability tests](reliability/README.md): soak crawls
 against a server that times out, resets connections and cuts pages off, and a
-[comparison with both Crawlees](docs/parity.md) on 164 scenarios. It fails for a difference from Crawlee for
+[comparison with both Crawlees](docs/parity.md) on 169 scenarios. It fails for a difference from Crawlee for
 JavaScript that [allowed-differences.md](docs/allowed-differences.md) doesn't list, and for a listed one that is gone.
 See [compatibility mode](#match-crawlee-in-specific-cases) for the cases where the defaults differ.
 `scripts/test.sh reliability` runs only these.
@@ -422,6 +422,10 @@ As in Crawlee for JavaScript, the crawler takes pages sent as `text/html`, `appl
 `additional_mime_types`, such as `["text/plain"]`, or `["*/*"]` for all. If the server sends no valid
 `Content-Type`, the extension in the URL decides, and without one the page is refused, also an empty 204. XML types are parsed as
 XML, everything else as HTML.
+
+If a site doesn't say which encoding its pages have, set `suggest_response_encoding`, such as `.Some("windows-1250")`.
+It replaces the default of UTF-8. If the site says something wrong, `force_response_encoding` decides for all pages.
+A label that nobody knows fails the pages that need it.
 For saved HTML, start with `crawlee.html.parse(source)`.
 
 ```blood
@@ -538,6 +542,32 @@ Other errors from `on_retry` end the request and go to `on_failed`.
 If you match every variant, add the three new cases. `CrawlStats` and
 `BrowserRun` now own the error message, so they no longer implement `Copy`.
 
+### Choose which answers are errors
+
+By default `HttpCrawler` tries a page again after status 500 and above, and after 401 and 403, which also retire the
+session. The handler gets every other status, 404 too. Four options change that, with the meaning they have in Crawlee
+for JavaScript:
+
+```blood
+let options = crawlee.HttpCrawlerOptions {
+    ignore_http_error_status_codes: [503]
+    additional_http_error_status_codes: [404]
+    blocked_status_codes: [401, 403, 429, 451]
+    retry_on_blocked: true
+}
+```
+
+- `ignore_http_error_status_codes` gives the handler the pages of these server errors.
+- `additional_http_error_status_codes` makes more of them errors, which are tried again. They win over the ignored ones.
+- `blocked_status_codes` replaces the list of those that retire the session. Without 403 in it the handler gets
+  such a page.
+- `retry_on_blocked` also looks for pages that Cloudflare, AWS WAF, Google or Incapsula show instead of the real one.
+  They count as blocked with any status.
+
+A 429 always [pauses its host](#pace-http-requests-by-domain), whatever the lists say. Only with `crawlee_compat`, and
+without a delay or `throttling` options of your own, the lists decide about it too. With such options a 429 costs the
+session nothing. Without them it retires the session. Extra requests of a handler keep the defaults.
+
 ### Limit the time of a handler
 
 Set `request_handler_timeout_ms` in `HttpCrawlerOptions` or, for `BasicCrawler`
@@ -618,7 +648,9 @@ let crawler = crawlee.HttpCrawler.new(move router, options)
 `HttpCrawler` gives each attempt a session, which keeps
 cookies between requests and across redirects. Without the pool every request starts without cookies. A failure adds 1 to its error
 score, a success takes off 0.5, and at 3 the session is blocked. Status 401, 403
-or 429 retires it at once, so the next attempt gets another one. By default a
+or 429 retires it at once, so the next attempt gets another one. With `same_domain_delay_ms` or `throttling` a
+429 leaves it alone. You can
+[choose other status codes](#choose-which-answers-are-errors). By default a
 session lasts for 50 uses or 50 minutes.
 
 - The crawler makes new sessions until the pool is full, 1,000 by default, and

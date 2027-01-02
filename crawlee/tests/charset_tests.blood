@@ -666,3 +666,76 @@ test "file name extensions stand for the types that Crawlee for JavaScript gives
     ] { assert type_of_path(url) == .Some(mime.clone()) }
     for url in ["http://a.example/", "http://a.example/x", "http://a.example/x.nosuch", "http://a.example.html", "no URL"] { assert type_of_path(url) is .None }
 }
+
+priv fn read_as(content_type: str, bytes: [u8], suggested: str, forced: str) -> str fails { http.InvalidHeader } {
+    let response = http.ClientResponse { status: 200, body: bytes.to_vec() }
+    response.headers.append("Content-Type", content_type)?
+    decode_body(response, resolve_encoding(suggested), resolve_encoding(forced))
+}
+
+test "a suggested encoding is for pages without their own, and a forced one for all" {
+    let meta = concat_bytes(b"<meta charset=windows-1251>", [0xcf], [])
+    let cases: Vec<(str, Vec<u8>, str, str, str)> = [
+        ("text/html", [0x8a], "windows-1250", "", "Š"), ("text/plain", [0x8a], "windows-1250", "", "Š")
+        ("text/html; charset=windows-1252", [0x80], "windows-1251", "", "€"), ("text/html", meta.clone(), "windows-1250", "", "<meta charset=windows-1251>П")
+        ("text/html", [0xef, 0xbb, 0xbf, 0xc3, 0xa9], "windows-1250", "", "é")
+        ("text/html; charset=utf-8", [0x8a], "windows-1251", "windows-1250", "Š"), ("text/html", meta, "", "windows-1250", "<meta charset=windows-1251>Ď")
+        // A mark of the forced encoding isn't text. Another one doesn't decide and is.
+        ("text/html", [0xef, 0xbb, 0xbf, 0xc3, 0xa9], "", "utf-8", "é"), ("text/html", [0xff, 0xfe, 0x41, 0x00], "", "utf-16le", "A")
+        ("text/html", [0xfe, 0xff, 0x00, 0x41], "", "utf-16be", "A"), ("text/html", [0xef, 0xbb, 0xbf, 0x41], "", "windows-1252", "ï»¿A")
+    ]
+    for (content_type, body, suggested, forced, expected) in cases {
+        assert read_as(content_type, body, suggested, forced)? == expected
+    }
+}
+
+/// Crawls one page that is sent this many times, with one retry. Returns what the handler or the failure saved.
+priv fn crawl_encoded(content_type: str, body: [u8], suggested: Option<str>, forced: Option<str>, answers: u64) -> (CrawlStats, Vec<str>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(save_charset_title_and_body)
+    let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        max_request_retries: 1, timeout_ms: 5000, client: CHARSET_LOCAL
+        suggest_response_encoding: suggested.clone(), force_response_encoding: forced.clone()
+    })
+    crawler.on_failed(note_refusal)
+    let context = Context.new()
+    let _ = context.add_requests([Request.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a")])
+    let routes: Vec<(str, str, Vec<u8>)> = [("/a", content_type.clone(), body.to_vec()) for _ in 0..answers]
+    scope {
+        let server = fork { serve_raw_routes(listener, routes)? }
+        let stats = crawler.run(mut context)
+        server.join()?
+        (stats, [item.as_str() ?? "" for item in context.dataset.get_data()])
+    }
+}
+
+@timeout(ms: 20000)
+test "an unknown encoding in the options fails only the pages that need it" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let title: [u8] = "<title>Š</title>"
+        let old = concat_bytes(b"<title>", [0x8a], b"</title>")
+        // The expected title is empty if the page fails.
+        let cases: Vec<(str, Vec<u8>, Option<str>, Option<str>, str)> = [
+            ("text/html; charset=no-such-charset", old.clone(), .None, .Some("Windows-1250"), "Š")
+            ("text/html", title.to_vec(), .Some("latin-9000"), .None, "Š"), ("application/xml", title.to_vec(), .Some("latin-9000"), .None, "Š")
+            ("text/html; charset=utf-8", title.to_vec(), .Some("latin-9000"), .None, "Š")
+            ("application/json; charset=utf-8", title.to_vec(), .Some("latin-9000"), .None, "Š")
+            ("application/json", title.to_vec(), .Some("latin-9000"), .None, ""), ("application/json", old.clone(), .Some("windows-1250"), .None, "Š")
+            ("text/html", title.to_vec(), .Some("latin-9000"), .Some("utf-8"), "Š"), ("text/html", old, .Some("windows-1250"), .Some("latin-9000"), "")
+            ("text/html; charset=utf-8", title.to_vec(), .None, .Some("latin-9000"), "")
+        ]
+        for (content_type, body, suggested, forced, expected) in cases {
+            let (stats, saved) = crawl_encoded(content_type, body, suggested, forced, if expected.is_empty() { 2 } else { 1 })?
+            if expected.is_empty() {
+                assert stats == CrawlStats { requests_failed: 1, retries: 1 } && saved[0].contains("unsupported charset latin-9000")
+            } else {
+                assert stats == CrawlStats { requests_finished: 1 } && saved[1] == expected
+            }
+        }
+    }
+}

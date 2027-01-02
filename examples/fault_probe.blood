@@ -35,6 +35,13 @@ priv struct Job {
     /// the page with "-extra" at the end.
     extra: Option<str> = .None
     proxies: Vec<str> = []
+    /// Which status codes are no errors, or errors too, or mean blocked. Without the last one the crawler's default applies.
+    ignore_statuses: Vec<u16> = []
+    error_statuses: Vec<u16> = []
+    blocked_statuses: Option<Vec<u16>> = .None
+    retry_on_blocked: bool = false
+    suggest_encoding: Option<str> = .None
+    force_encoding: Option<str> = .None
     /// Start at `concurrency` and let the load decide, instead of keeping it.
     autoscaled: bool = false
     /// Enable Crawlee compatibility mode for compat parity checks.
@@ -204,10 +211,16 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             respect_robots_txt: job.respect_robots
             same_domain_delay_ms: job.delay_ms
             crawlee_compat: job.compat
+            ignore_http_error_status_codes: job.ignore_statuses.clone()
+            additional_http_error_status_codes: job.error_statuses.clone()
+            retry_on_blocked: job.retry_on_blocked
+            suggest_response_encoding: job.suggest_encoding.clone()
+            force_response_encoding: job.force_encoding.clone()
             proxies
             client: http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         }
         if job.sessions is .Some(count) { options.session_pool = .Some(crawlee.SessionPoolOptions { max_pool_size: count }) }
+        if job.blocked_statuses is .Some(codes) { options.blocked_status_codes = codes.clone() }
         let crawler = crawlee.HttpCrawler.new(move router, options)
         crawler.on_failed(note_failed)
         let run: u64 = 0

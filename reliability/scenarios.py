@@ -217,6 +217,8 @@ def separate_runs(port):
     # The handler saves the page and its links, and then takes 2.5 times as long as it may.
     limited = {**one, "handlerTimeoutMs": 1000}
 
+    czech = "<title>Žluť</title><p id=end>END</p>".encode("windows-1250")
+
     def at_root(pages):
         return {path: page if isinstance(page, Page) else Page(page) for path, page in pages.items()}
 
@@ -260,6 +262,22 @@ def separate_runs(port):
         "extra POST before the handler fails": (
             at_root({"/s/fail-last/a": html("A"), "/s/fail-last/a-extra": html()}),
             ["/s/fail-last/a"], {**shared, "extra": "POST"}),
+        "404 as an error and 503 as a page": (
+            at_root({"/s/a": Page(html("A"), 503), "/s/b": Page(html("B"), 404)}), ["/s/a", "/s/b"],
+            {**one, "errorStatuses": [404], "ignoreStatuses": [503]}),
+        "404 means blocked and 403 doesn't": (
+            at_root({"/s/a": Page(html("A"), 403), "/s/b": Page(html("B"), 404)}), ["/s/a", "/s/b"],
+            {**one, "blockedStatuses": [404]}),
+        "page of a protection service": (
+            at_root({"/s/a": html("A"), "/s/b": html("B", rest='<iframe src="/_Incapsula_Resource?x=1"></iframe>')}),
+            ["/s/a", "/s/b"], {**one, "retryOnBlocked": True}),
+        "suggested encoding": (
+            at_root({"/s/a": Page(czech, headers={"Content-Type": "text/html"}),
+                     "/s/b": Page("<title>Žluť</title><p id=end>END</p>".encode(), headers={"Content-Type": "text/html; charset=utf-8"})}),
+            ["/s/a", "/s/b"], {**one, "suggestEncoding": "windows-1250"}),
+        "forced encoding": (
+            at_root({"/s/a": Page(czech, headers={"Content-Type": "text/html; charset=iso-8859-1"})}), ["/s/a"],
+            {**one, "forceEncoding": "windows-1250"}),
         "page through a proxy": (at_root({"/s/a": html()}), ["/s/a"], {**one, "proxies": [PROXY]}),
         "proxy refuses with 407": (at_root({"/s/a": html()}), ["/s/a"], {**one, "proxies": [REFUSING_PROXY]}),
     }

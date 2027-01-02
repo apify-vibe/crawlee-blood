@@ -42,7 +42,13 @@ async def main(job) -> None:
         navigation_timeout=timedelta(milliseconds=job.get("timeoutMs", 1000)),
         **({"request_handler_timeout": timedelta(milliseconds=job["handlerTimeoutMs"])} if "handlerTimeoutMs" in job else {}),
         **({"session_pool": SessionPool(max_pool_size=job["sessions"])} if "sessions" in job else {}),
+        **({"session_pool": SessionPool(create_session_settings={"blocked_status_codes": job["blockedStatuses"]})}
+           if "blockedStatuses" in job else {}),
         proxy_configuration=ProxyConfiguration(proxy_urls=job["proxies"]) if job["proxies"] else None,
+        # It has no options for the encoding.
+        **({"ignore_http_error_status_codes": job["ignoreStatuses"]} if "ignoreStatuses" in job else {}),
+        **({"additional_http_error_status_codes": job["errorStatuses"]} if "errorStatuses" in job else {}),
+        **({"retry_on_blocked": job["retryOnBlocked"]} if "retryOnBlocked" in job else {}),
         max_requests_per_crawl=job.get("maxRequests"),
         max_crawl_depth=job.get("maxDepth"),
         respect_robots_txt_file=job.get("respectRobots", False),

@@ -1,0 +1,79 @@
+/// How an `HttpCrawler` judges the status of a page and reads its text, by the rules of Crawlee for JavaScript.
+namespace crawlee
+
+/// What sites and their protection show instead of a page: Cloudflare, AWS WAF (the challenge and the CAPTCHA),
+/// Google and Incapsula. The same list as in Crawlee for JavaScript.
+priv const BLOCKED_SELECTORS: [str; 5] = [
+    "#turnstile-wrapper iframe[src^=\"https://challenges.cloudflare.com\"]"
+    "html:has(head > script[src*=\".awswaf.com/\"][src$=\"/challenge.js\"]) > body > #challenge-container"
+    "html:has(head > script[src*=\".awswaf.com/\"][src$=\"/captcha.js\"]) > body > #captcha-container"
+    "div#infoDiv0 a[href*=\"//www.google.com/policies/terms/\"]"
+    "iframe[src*=\"_Incapsula_Resource\"]"
+]
+
+/// Comes from `HttpCrawlerOptions` for queued pages. Extra requests of handlers, robots.txt and sitemaps keep these defaults.
+priv struct AnswerRules {
+    ignored: Vec<u16> = []
+    additional: Vec<u16> = []
+    blocked: Vec<u16> = [401, 403, 429]
+    retry_on_blocked: bool = false
+    /// A 429 then pauses the host, whatever the lists say.
+    paces_limits: bool = true
+    /// With limits of its own the crawler expects a 429, so that isn't the session's fault.
+    keeps_limited_sessions: bool = false
+    /// Labels, which nobody checks before a page needs them.
+    suggested: Option<str> = .None
+    forced: Option<str> = .None
+}
+
+priv fn answer_rules(options: HttpCrawlerOptions) -> AnswerRules {
+    AnswerRules {
+        ignored: options.ignore_http_error_status_codes.clone()
+        additional: options.additional_http_error_status_codes.clone()
+        blocked: options.blocked_status_codes.clone()
+        retry_on_blocked: options.retry_on_blocked
+        paces_limits: paces_limits(options)
+        keeps_limited_sessions: has_own_limits(options)
+        suggested: options.suggest_response_encoding.clone()
+        forced: options.force_response_encoding.clone()
+    }
+}
+
+priv fn has_status(list: [u16], status: u16) -> bool {
+    for one in list { if one == status { return true } }
+    false
+}
+
+priv fn is_error_status(rules: AnswerRules, status: u16) -> bool {
+    (status >= 500 && !has_status(rules.ignored, status)) || has_status(rules.additional, status)
+}
+
+priv fn is_blocked_status(rules: AnswerRules, status: u16) -> bool { has_status(rules.blocked, status) }
+
+/// Whether the answer is a 429 that the pacing handles. Without pacing the lists decide, as for every other status.
+priv fn is_rate_limit(rules: AnswerRules, status: u16) -> bool {
+    status == 429 && (rules.paces_limits || (is_blocked_status(rules, status) && !is_error_status(rules, status)))
+}
+
+/// Whether the status takes the session out of the pool. An error only raises its score.
+priv fn retires_session(rules: AnswerRules, status: u16) -> bool {
+    if status == 429 && rules.keeps_limited_sessions { return false }
+    is_blocked_status(rules, status) && !is_error_status(rules, status)
+}
+
+/// The selectors that find a sign of blocking in an HTML or XML page.
+priv fn signs_of_blocking(page: Page) -> Option<str> {
+    if !is_markup_type(served_type(page.url, page.headers)) { return .None }
+    let found: Vec<str> = []
+    for selector in BLOCKED_SELECTORS {
+        let matches = page.document.select(selector) ?? []
+        if !matches.is_empty() { found.push(selector.clone()) }
+    }
+    if found.is_empty() { .None } else { .Some(std.text.join(found, ", ")) }
+}
+
+priv fn mark_blocked(mut used: Option<SessionUse>, is_blocked: bool) {
+    let .Some(attempt) = std.mem.replace(mut used, .None) else { return }
+    attempt.is_blocked = is_blocked
+    used = .Some(attempt)
+}

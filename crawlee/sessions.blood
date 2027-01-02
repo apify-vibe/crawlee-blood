@@ -61,7 +61,7 @@ pub enum SessionState {
     Blocked
     /// Older than `max_age_ms`.
     Expired
-    /// Used `max_usage_count` times, or taken out by `retire` or by status 401, 403 or 429.
+    /// Used `max_usage_count` times, or taken out by `retire` or by a status that means blocked.
     Retired
 }
 
@@ -718,11 +718,11 @@ priv fn return_session(mut context: Context, move used: Option<SessionUse>) -> O
 }
 
 /// Gives a session back after the handler, which may have marked it. If not, the outcome decides.
-/// `Skipped` and `Critical` say nothing about the session, so they leave its score alone.
+/// `Skipped`, `Critical` and `RateLimited` say nothing about the session, so they leave its score alone.
 priv fn keep_session(mut context: Context, move returned: Option<Session>, outcome: Result<(), RouteError>) {
     let .Some(session) = move returned else { return }
     if outcome is .Err(.Session(_)) { session.retire() }
-    let is_neutral = outcome is .Err(.Skipped(_)) || outcome is .Err(.Critical(_))
+    let is_neutral = outcome is .Err(.Skipped(_)) || outcome is .Err(.Critical(_)) || outcome is .Err(.RateLimited { .. })
     if !session.is_judged && !is_neutral {
         if outcome is .Ok(_) { session.mark_good() } else { session.mark_bad() }
     }
@@ -771,7 +771,6 @@ priv fn send_with_session(request: http.ClientRequest, config: http.ClientFetchC
         assert added is .Ok(_)
     }
     let response = send_hop_by(native, impit_browser(attempt.session), wire, config, proxy)?
-    attempt.is_blocked = response.status == 401 || response.status == 403 || response.status == 429
     let parsed = try http.parse_url(wire.url)
     if parsed is .Ok(url) {
         for header in response.headers.get_all("Set-Cookie") {

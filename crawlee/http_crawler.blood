@@ -61,6 +61,24 @@ pub struct HttpCrawlerOptions {
     /// Types of pages to take besides HTML, XHTML, XML and JSON, such as `text/plain`. `*/*` takes all. A page of
     /// another type fails without a retry. Without a valid `Content-Type` the extension in the URL decides.
     pub additional_mime_types: Vec<str> = []
+    /// Status codes from 500 up that are no errors. The handler gets their pages, whatever type they have.
+    pub ignore_http_error_status_codes: Vec<u16> = []
+    /// More status codes that fail the attempt, such as 404. They count even if they are ignored above.
+    pub additional_http_error_status_codes: Vec<u16> = []
+    /// Status codes that say that the site doesn't want the session. They fail the attempt and retire it. Without
+    /// 403 here the handler gets a page with status 403. A 429 pauses its host in any case, except with
+    /// `crawlee_compat` and without limits of your own, where this list decides about it too. With
+    /// `same_domain_delay_ms` or `throttling` it says nothing about the session.
+    pub blocked_status_codes: Vec<u16> = [401, 403, 429]
+    /// Also fail and retire the session if the page shows that Cloudflare, AWS WAF, Google or Incapsula blocked it,
+    /// whatever its status is.
+    pub retry_on_blocked: bool = false
+    /// The encoding of pages that don't say theirs, such as `windows-1250`, instead of UTF-8. HTML and XML pages
+    /// fall back to UTF-8 if nobody knows the label. Others fail the attempt.
+    pub suggest_response_encoding: Option<str> = .None
+    /// The encoding of all pages, whatever they say, also with a byte order mark of another one. With a label that
+    /// nobody knows every page fails.
+    pub force_response_encoding: Option<str> = .None
     /// Look up the CrawleeBlood rules once per origin before fetching a page.
     pub respect_robots_txt: bool = false
     /// Minimum time between starts in one pacing group. Both this delay and a 429 pause
@@ -105,6 +123,7 @@ priv struct HopOptions {
     /// `HttpCrawlerOptions.additional_mime_types` for a queued page. An extra request of a handler has `None` and
     /// takes every type.
     page_types: Option<Vec<str>> = .None
+    rules: AnswerRules = AnswerRules {}
     client: http.ClientFetchConfig
     native_transport: Option<NativeTransport> = .None
 }
@@ -128,6 +147,7 @@ priv fn hop_options(options: HttpCrawlerOptions, queued: bool = true) -> HopOpti
         has_proxies: options.proxies is .Some(_),
         max_decoded_bytes: options.max_decoded_bytes,
         page_types: if queued { .Some(options.additional_mime_types.clone()) } else { .None },
+        rules: if queued { answer_rules(options) } else { AnswerRules {} },
         client: options.client,
         native_transport
     }
@@ -168,7 +188,8 @@ pub fn HttpCrawler.on_retry(mut crawler: HttpCrawler, handler: fn(mut Request, R
 }
 
 /// Crawls within the configured limits. Timeouts, lost connections, answers that aren't valid HTTP,
-/// server errors (5xx), failures of a proxy and a status that means blocked (401 or 403) are retried.
+/// server errors (5xx), failures of a proxy and a status that means blocked (401 or 403) are retried. The options
+/// change which status does what.
 /// Errors that stay, such as an invalid URL or a bad certificate, aren't. Status 429 pauses all requests to the host,
 /// see `RouteError.RateLimited`. By default POST and PATCH aren't retried. Compatibility mode
 /// allows POST retries on HandlerFailed, and retries a 429 without a pause. Handlers see every other status, 404 too.
@@ -788,14 +809,20 @@ priv fn fetch_error(error: http.ClientError, message: str) -> RouteError {
     if is_malformed || error.is_retryable() { .HandlerFailed { message: message.clone() } } else { .Permanent { message: message.clone() } }
 }
 
-priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None) -> Page
+priv fn page_from_response(url: str, move response: http.ClientResponse, max_decoded_bytes: u64, return_server_errors: bool, crawlee_compat: bool, page_types: Option<Vec<str>> = .None, rules: AnswerRules = AnswerRules {}) -> Page
     needs { std.sys.Clock } fails { RouteError }
 {
     let status = response.status
-    if status == 429 {
+    // These answer with pages of their own, so their type says nothing about the one that was asked for.
+    let takes_any_type = status >= 500 || is_blocked_status(rules, status)
+    if page_types is .Some(additional) && !takes_any_type {
+        check_page_type(url, response, additional) catch { error => fail with_status(error, status) }
+    }
+    if is_rate_limit(rules, status) {
         fail RouteError.RateLimited { message: "$url responded with status 429", retry_after_ms: retry_after_ms(response.headers) }
     }
-    if (status >= 500 && !return_server_errors) || status == 401 || status == 403 {
+    let is_refused = is_blocked_status(rules, status) || (is_error_status(rules, status) && !(status >= 500 && return_server_errors))
+    if is_refused && takes_any_type {
         fail RouteError.HandlerFailed { message: "$url responded with status $status" }
     }
     let answer = if crawlee_compat {
@@ -803,8 +830,9 @@ priv fn page_from_response(url: str, move response: http.ClientResponse, max_dec
     } else if has_unknown_coding(response) { response } else {
         decoded(move response, max_decoded_bytes) catch { error => fail with_status(error, status) }
     }
-    if page_types is .Some(additional) { check_page_type(url, answer, additional) catch { error => fail with_status(error, status) } }
-    let body = decode_body(answer)
+    if page_types is .Some(_) { check_page_charset(url, answer, rules) catch { error => fail with_status(error, status) } }
+    if is_refused { fail RouteError.HandlerFailed { message: "$url responded with status $status" } }
+    let body = decode_body(answer, known_encoding(rules.suggested), known_encoding(rules.forced))
     let document = response_document(answer, body)
     Page { url: without_fragment(answer.url), status, headers: answer.headers.clone(), body, document }
 }

@@ -3607,6 +3607,130 @@
   "verdict": "compat",
   "why": "The handler sends a POST and then fails once. By default BLOOD doesn't retry the page after that, because the POST would go out twice. In compatibility mode it retries the page and sends the POST again, as both Crawlees do."
  },
+ "404 as an error and 503 as a page": {
+  "blood": {
+   "result": [
+    "a 503 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  },
+  "python": {
+   "result": [
+    "a 503 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  },
+  "js": {
+   "result": [
+    "a 503 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  }
+ },
+ "404 means blocked and 403 doesn't": {
+  "blood": {
+   "result": [
+    "a 403 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  },
+  "python": {
+   "result": [
+    "a failed",
+    "b failed"
+   ],
+   "gets": "a b b b b b b b b b b"
+  },
+  "js": {
+   "result": [
+    "a 403 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "`blocked_status_codes` has only 404. BLOOD and JavaScript give the 403 page to the handler. Python still fails it, and rotates sessions before using its retry budget."
+ },
+ "page of a protection service": {
+  "blood": {
+   "result": [
+    "a 200 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b b b b b b b b b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"A\"",
+    "b failed"
+   ],
+   "gets": "a b b"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "With `retry_on_blocked` all three see that Incapsula answered with status 200. BLOOD and JavaScript retry once. Python rotates sessions before using its retry budget."
+ },
+ "suggested encoding": {
+  "blood": {
+   "result": [
+    "a 200 \"Žluť\"",
+    "b 200 \"Žluť\""
+   ],
+   "gets": "a b"
+  },
+  "python": {
+   "result": [
+    "a 200 \"�lu�\"",
+    "b 200 \"Žluť\""
+   ],
+   "gets": "a b"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Žluť\"",
+    "b 200 \"Žluť\""
+   ],
+   "gets": "a b"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "Page a doesn't say that it is `windows-1250`, and `suggest_response_encoding` does. Page b has its own encoding. Python has no such option."
+ },
+ "forced encoding": {
+  "blood": {
+   "result": [
+    "a 200 \"Žluť\""
+   ],
+   "gets": "a"
+  },
+  "python": {
+   "result": [
+    "a 200 \"Žlu�\""
+   ],
+   "gets": "a"
+  },
+  "js": {
+   "result": [
+    "a 200 \"Žluť\""
+   ],
+   "gets": "a"
+  },
+  "verdict": "split",
+  "matches": "js",
+  "why": "The header says `iso-8859-1`, and `force_response_encoding` says `windows-1250`. Python has no such option."
+ },
  "page through a proxy": {
   "blood": {
    "result": [

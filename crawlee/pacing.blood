@@ -83,7 +83,11 @@ priv fn retries_at_once(config: HttpCrawlerOptions, outcome: Result<(), RouteErr
 }
 
 priv fn paces_limits(config: HttpCrawlerOptions) -> bool {
-    !config.crawlee_compat || config.same_domain_delay_ms > 0 || config.throttling != ThrottlingOptions {}
+    !config.crawlee_compat || has_own_limits(config)
+}
+
+priv fn has_own_limits(config: HttpCrawlerOptions) -> bool {
+    config.same_domain_delay_ms > 0 || config.throttling != ThrottlingOptions {}
 }
 
 priv enum Turn {
