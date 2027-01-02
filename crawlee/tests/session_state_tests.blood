@@ -22,16 +22,16 @@ priv fn resumed(options: HttpCrawlerOptions) -> Context
     fails { std.sys.IoError, StorageError }
 {
     let context = Context.load("storage")?
-    resume_sessions(mut context, options.session_pool, options.proxies)
+    let _ = resume_sessions(mut context, options.session_pool, options.proxies)
     context
 }
 
 /// A crawl with this many sessions, each used once. Session `i` has an error score of `i / 2`.
 priv fn crawl_with(count: u64, options: HttpCrawlerOptions) -> Context needs { std.sys.Clock, std.sys.Random } {
     let context = Context.new()
-    resume_sessions(mut context, options.session_pool, options.proxies)
+    let _ = resume_sessions(mut context, options.session_pool, options.proxies)
     for i in 0..count {
-        let _ = take_route(mut context, options, "key")
+        let _ = taken_route(mut context, options, "key")
         context.sessions.sessions[i].error_score = i.to_f64() / 2.0
     }
     context
@@ -67,9 +67,9 @@ priv fn crawl_with_many_cookies(count: u64, options: HttpCrawlerOptions) -> Cont
 /// Starts the crawler's sessions and uses this many, successfully. Returns how many it used.
 priv fn use_sessions(mut context: Context, options: HttpCrawlerOptions, count: u64) -> u64 needs { std.sys.Clock, std.sys.Random } {
     if count == 0 { return 0 }
-    resume_sessions(mut context, options.session_pool, options.proxies)
+    let _ = resume_sessions(mut context, options.session_pool, options.proxies)
     for n in 0..count {
-        let Route { session, .. } = take_route(mut context, options, "key")
+        let Route { session, .. } = taken_route(mut context, options, "key")
         let used = return_session(mut context, move session)
         if used is .None { return n }
         keep_session(mut context, move used, .Ok(()))
@@ -272,7 +272,7 @@ test "sessions stay in the files until a crawler with a pool decides about them"
         between.checkpoint("storage")?
         assert std.sys.Fs.read_text(STATE_FILE)? == saved
         let again = Context.load_checkpoint("storage")?
-        resume_sessions(mut again, options.session_pool, options.proxies)
+        let _ = resume_sessions(mut again, options.session_pool, options.proxies)
         assert ids_in(again) == ids_in(context)
         // A crawler that doesn't want them on disk removes them.
         let without = resumed(pool_of(3))?
@@ -433,9 +433,9 @@ priv fn save_after_failures(count: u64, config: ProxyConfiguration, failed: [str
 {
     let options = HttpCrawlerOptions { proxies: .Some(config.clone()), ..lasting(SessionPoolOptions { max_pool_size: count }) }
     let context = Context.new()
-    resume_sessions(mut context, options.session_pool, options.proxies)
+    let _ = resume_sessions(mut context, options.session_pool, options.proxies)
     context.proxies.failed.insert("retry", failed.to_vec())
-    for _ in 0..count { let _ = take_route(mut context, options, "retry") }
+    for _ in 0..count { let _ = taken_route(mut context, options, "retry") }
     context.save("storage")?
     context
 }
@@ -473,7 +473,7 @@ test "a request starts in the first tier although the pool is full of resumed se
             assert context.sessions.sessions.len() == size
             // The turns of the tier begin again, and nothing of the failures was saved.
             for attempt in 0..3 {
-                let Route { proxy, .. } = take_route(mut context, options, "retry")
+                let Route { proxy, .. } = taken_route(mut context, options, "retry")
                 let .Some(used) = proxy else { assert false; return }
                 assert used.url == "http://a.example" || (attempt > 0 && used.url == "http://b.example")
                 assert context.sessions.sessions.len() <= size
@@ -524,7 +524,7 @@ test "a pooled fingerprint stays with its session across attempts and checkpoint
         let context = crawl_with(1, options)
         let first = context.sessions.sessions[0].fingerprint()
         assert first is .Some(hints) && hints.profile() is .Some(profile) && profile.fingerprint() == hints
-        let used = take_session(mut context, options)
+        let used = taken_session(mut context, options)
         assert used is .Some(attempt) && attempt.session.fingerprint() == first
         let .Some(session) = return_session(mut context, move used) else { assert false; return }
         let replacement = SessionFingerprint { browser: .Some(.Edge) }
@@ -536,7 +536,7 @@ test "a pooled fingerprint stays with its session across attempts and checkpoint
         let again = resumed(later)?
         assert ids_in(again) == ids_in(context)
         assert again.sessions.sessions[0].fingerprint() == .Some(replacement)
-        assert take_session(mut again, later) is .Some(next) && next.session.fingerprint() == .Some(replacement)
+        assert taken_session(mut again, later) is .Some(next) && next.session.fingerprint() == .Some(replacement)
         // A checkpoint from before fingerprints uses the new pool's default.
         std.sys.write_text(STATE_FILE, record_of(RecordFields {}))?
         assert resumed(later)?.sessions.sessions[0].fingerprint() == .Some(fixed)
@@ -551,7 +551,7 @@ test "a cleared fingerprint stays cleared until the session is restored" {
         let context = crawl_with(1, options)
         assert context.sessions.sessions[0].fingerprint() == .Some(fixed)
         context.sessions.sessions[0].set_fingerprint(.None)
-        assert take_session(mut context, options) is .Some(next) && next.session.fingerprint() is .None
+        assert taken_session(mut context, options) is .Some(next) && next.session.fingerprint() is .None
         context.save("storage")?
         assert resumed(options)?.sessions.sessions[0].fingerprint() == .Some(fixed)
     }
@@ -627,7 +627,7 @@ test "sessions are refused while a handler is active, and a new id never repeats
         context.save("storage")?
         // The fixed bytes give the next program the same ids again.
         let again = resumed(options)?
-        for _ in 0..40 { let _ = take_route(mut again, options, "key") }
+        for _ in 0..40 { let _ = taken_route(mut again, options, "key") }
         let ids: Set<str> = Set.new()
         for id in ids_in(again) { assert ids.insert(id.clone()) }
         assert ids.len() == 8

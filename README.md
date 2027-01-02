@@ -553,6 +553,22 @@ The callbacks of `on_retry` and `on_failed` have the session of the failed attem
 `context.current_session()`, before the error changes its score. They can mark or retire it
 with `context.mark_session_good()`, `context.mark_session_bad()` and `context.retire_session()`.
 
+The pool can set up its own sessions with a function:
+
+```blood
+fn start(mut session: crawlee.Session) -> Result<(), crawlee.RouteError> {
+    let _ = session.set_cookie("https://shop.example/", "currency=EUR; Path=/")
+    .Ok(())
+}
+let pool = crawlee.SessionPoolOptions { max_pool_size: 20, create: crawlee.create_session(start) }
+```
+
+It gets each new session before its first request, and each one from a checkpoint with all
+that was saved. It can also call `set_user_data`, `set_limits` and `set_fingerprint`. It
+can't send requests. If it returns an error for a new session, the attempt fails with that
+error. For one from a checkpoint the run ends with a `critical_error` before the first request,
+and the saved sessions stay as they were. To drop a session there, call `session.retire()`.
+
 `BasicCrawler` has the same pool, for handlers that fetch pages in their own way:
 
 ```blood
@@ -788,6 +804,12 @@ or load an older checkpoint without them, the pool assigns a new fingerprint.
 - To remove saved sessions, configure a `session_pool` with `persist_enabled: false`
   and save a checkpoint. Without a pool, checkpoints preserve the loaded sessions.
   An interrupted save can leave a temporary file containing cookies on disk.
+- To keep the sessions under a key of your own, or in another key-value store, call
+  `context.set_session_place(place)` before the crawl, with a
+  `crawlee.SessionPlace { key: "SHOP_SESSIONS", store: "logins" }`, and go on with
+  `Context.load(dir, place)`. **Without the place, `Context.load` starts with new sessions**,
+  and the old record with its cookies stays on disk. A save fails if the key belongs to
+  another record, or if another record would take the key of saved sessions.
 
 ### Limit a crawl
 

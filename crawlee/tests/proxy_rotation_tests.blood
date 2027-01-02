@@ -18,7 +18,7 @@ priv struct ProxyAttempt {
 }
 
 priv fn start_attempt(mut context: Context, options: HttpCrawlerOptions, key: str) -> ProxyAttempt needs { std.sys.Clock, std.sys.Random } {
-    let Route { session, proxy } = take_route(mut context, options, key)
+    let Route { session, proxy } = taken_route(mut context, options, key)
     ProxyAttempt { key: key.clone(), session, proxy }
 }
 

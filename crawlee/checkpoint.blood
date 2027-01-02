@@ -52,14 +52,15 @@ priv enum SaveFailure {
 
 /// The crawl that was saved in this directory, or a new one if there is none. Requests that were in
 /// progress wait again. Adding the same start requests as before does nothing. Restores default
-/// `Statistics` from the key-value store when present.
-pub fn Context.load(storage_dir: str) -> Context needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+/// `Statistics` from the key-value store when present. `sessions` is where the crawl kept its sessions, if it
+/// used `Context.set_session_place`.
+pub fn Context.load(storage_dir: str, sessions: SessionPlace = SessionPlace {}) -> Context needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     let requests = RequestQueue.load(storage_dir)?
     let dataset = Dataset.load(storage_dir)?
     let store = KeyValueStore.load(storage_dir)?
     let statistics = Statistics.open(StatisticsOptions {}, store, 0)?
-    let sessions = load_sessions(storage_dir)?
-    Context { requests, dataset, store, statistics, sessions }
+    let pool = load_sessions(storage_dir, sessions)?
+    Context { requests, dataset, store, statistics, sessions: pool }
 }
 
 /// Saves the dataset, the key-value store (including persisted `Statistics` when enabled), and the

@@ -501,7 +501,7 @@ priv fn strays_of(port: u16, site: str) -> Vec<str>
         ("$site/spins", "timed out", "spins=1"), ("$site/framed", "framed", "mark=1"), ("$site/js", "/js|js=1|1", "js=1")
     ] {
         let context = Context.new()
-        let used = take_session(mut context, config)
+        let used = taken_session(mut context, config)
         let policies = BrowserPolicies { config: config.clone() }
         let result = try attempt_text(port, url, mut policies, mut used)
         let shown = match result {
@@ -515,7 +515,7 @@ priv fn strays_of(port: u16, site: str) -> Vec<str>
     }
     let context = Context.new()
     for _ in 0..30 {
-        let used = take_session(mut context, config)
+        let used = taken_session(mut context, config)
         let policies = BrowserPolicies { config: config.clone() }
         let _ = try attempt_text(port, "$site/js", mut policies, mut used)
         end_session(mut context, move used, .Ok(()))
@@ -590,7 +590,7 @@ test "a browser crawl goes on with the sessions of an HTTP crawl, and the other 
         let context = Context.new()
         let proxies = ProxyConfiguration.new(["http://127.0.0.1:1"])?
         let options = HttpCrawlerOptions { session_pool: pool_with(1), proxies: .Some(proxies) }
-        let used = take_session(mut context, options)
+        let used = taken_session(mut context, options)
         end_session(mut context, move used, .Ok(()))
         let number = context.sessions.sessions[0].proxy_number
         assert number is .Some(_) && context.sessions.sessions[0].set_cookie("http://127.0.0.1/", "http=1; HttpOnly")
@@ -604,7 +604,7 @@ test "a browser crawl goes on with the sessions of an HTTP crawl, and the other 
         let fresh = Context.new()
         let _ = visit_with(mut fresh, ["/js"], pool_with(1), false)?
         assert fresh.sessions.sessions[0].proxy_number is .None
-        let .Some(next) = take_session(mut fresh, options) else { assert false; return }
+        let .Some(next) = taken_session(mut fresh, options) else { assert false; return }
         assert next.session.proxy_number is .Some(_) && next.session.cookie_header("http://127.0.0.1/") == .Some("js=1")
     }
 }
@@ -612,7 +612,7 @@ test "a browser crawl goes on with the sessions of an HTTP crawl, and the other 
 /// Loads one page with the only session of the crawl.
 priv fn load_page(port: u16, mut context: Context, url: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let config = HttpCrawlerOptions { session_pool: pool_with(1) }
-    let used = take_session(mut context, config)
+    let used = taken_session(mut context, config)
     let policies = BrowserPolicies { config: config.clone() }
     let _ = try attempt_text(port, url, mut policies, mut used)
     end_session(mut context, move used, .Ok(()))
@@ -739,10 +739,10 @@ test "after a restart the browser goes on with direct sessions, and drops those 
             defer { std.sys.Fs.remove_tree(dir) ?? () }
             let context = Context.new()
             let limits = SessionPoolOptions { persist_enabled: true }
-            resume_sessions(mut context, .Some(limits), .None)
+            let _ = resume_sessions(mut context, .Some(limits), .None)
             for (name, config) in [("direct", Option<ProxyConfiguration>.None), ("proxied", .Some(proxies.clone()))] {
                 let options = HttpCrawlerOptions { session_pool: .Some(limits), proxies: config.clone() }
-                let used = take_session(mut context, options)
+                let used = taken_session(mut context, options)
                 end_session(mut context, move used, .Ok(()))
                 assert context.sessions.sessions[context.sessions.sessions.len() - 1].set_cookie("http://127.0.0.1/", "$name=1")
             }
@@ -762,7 +762,7 @@ test "after a restart the browser goes on with direct sessions, and drops those 
 /// A session in memory, used once, with the cookie of `/js`.
 priv fn unsaved_session() -> Context needs { std.sys.Clock, std.sys.Random } {
     let context = Context.new()
-    let used = take_session(mut context, HttpCrawlerOptions { session_pool: kept_pool(false) })
+    let used = taken_session(mut context, HttpCrawlerOptions { session_pool: kept_pool(false) })
     end_session(mut context, move used, .Ok(()))
     let _ = context.sessions.sessions[0].set_cookie("http://127.0.0.1/", "js=1")
     context

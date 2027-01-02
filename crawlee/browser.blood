@@ -131,7 +131,9 @@ priv fn run_browser(crawler: BrowserCrawler, mut context: Context, save: (mut Co
         session_pool: crawler.session_pool, proxies: crawler.proxies.clone()
     }
     // After the first checkpoint and with Chromium running, so that a failed start keeps the loaded ones.
-    resume_sessions(mut context, config.session_pool, config.proxies)
+    if resume_sessions(mut context, config.session_pool, config.proxies) is .Some(reason) {
+        return BrowserRun { stats: CrawlStats { critical_error: .Some(reason) }, pid: child.pid() }
+    }
     let stats = crawl_browser(crawler, config, port, mut context, save, worker)
     BrowserRun { stats, pid: child.pid() }
 }

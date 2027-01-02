@@ -5,11 +5,26 @@ priv fn options_for(reuse: SessionReuse, max_pool_size: u64, proxies: Option<Pro
     HttpCrawlerOptions { session_pool: .Some(SessionPoolOptions { reuse, max_pool_size, persist_enabled: true }), proxies: proxies.clone() }
 }
 
+/// For pools whose sessions no function sets up, where taking one can't fail.
+priv fn taken_route(mut context: Context, options: HttpCrawlerOptions, unique_key: str) -> Route needs { std.sys.Clock, std.sys.Random } {
+    match try take_route(mut context, options, unique_key) {
+        .Ok(route) => route
+        .Err(_) => Route {}
+    }
+}
+
+priv fn taken_session(mut context: Context, options: HttpCrawlerOptions, unique_key: str = "") -> Option<SessionUse> needs { std.sys.Clock, std.sys.Random } {
+    match try take_session(mut context, options, unique_key) {
+        .Ok(used) => used
+        .Err(_) => .None
+    }
+}
+
 /// Runs `count` attempts, each until its end. Number `retired` retires its session.
 priv fn ids_of(mut context: Context, options: HttpCrawlerOptions, count: u64, retired: Option<u64> = .None) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
     let ids: Vec<str> = []
     for n in 0..count {
-        let used = take_session(mut context, options)
+        let used = taken_session(mut context, options)
         if used is .Some(attempt) { ids.push(attempt.session.id()) }
         end_session(mut context, move used, if retired == .Some(n) { .Err(.Session { message: "blocked" }) } else { .Ok(()) })
     }
@@ -29,7 +44,7 @@ test "sessions take turns in the order in which they were made, also after one i
         let after = ids_of(mut context, options, 4)
         assert after == [first[2].clone(), round[2].clone(), first[0].clone(), first[2].clone()]
         // Attempts at the same time get different ones.
-        let batch = [take_session(mut context, options) for _ in 0..3]
+        let batch = [taken_session(mut context, options) for _ in 0..3]
         let ids: Set<str> = Set.new()
         for used in batch { if used is .Some(attempt) { let _ = ids.insert(attempt.session.id()) } }
         assert ids.len() == 3
@@ -59,7 +74,7 @@ test "a session whose proxy failed for the request is passed over, by each strat
             let options = options_for(reuse, 2, .Some(proxies.clone()))
             context.proxies.failed.insert("page", [urls[0].clone()])
             for _ in 0..6 {
-                let .Some(used) = take_session(mut context, options, "page") else { assert false; return }
+                let .Some(used) = taken_session(mut context, options, "page") else { assert false; return }
                 assert proxy_at(proxies, .Some(used.session.id()), used.session.proxy_number ?? 0).url == urls[1]
                 end_session(mut context, .Some(used), .Ok(()))
             }
@@ -75,12 +90,12 @@ test "the turns go on in the same order after a restart" {
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let options = options_for(.RoundRobin, 4)
         let context = Context.new()
-        resume_sessions(mut context, options.session_pool, .None)
+        let _ = resume_sessions(mut context, options.session_pool, .None)
         let made = ids_of(mut context, options, 4)
         let _ = ids_of(mut context, options, 2)
         context.save(dir)?
         let resumed = Context.load(dir)?
-        resume_sessions(mut resumed, options.session_pool, .None)
+        let _ = resume_sessions(mut resumed, options.session_pool, .None)
         assert ids_of(mut resumed, options, 4) == made
     }
 }
@@ -93,7 +108,7 @@ test "a session keeps its own limits and data over a restart, and others follow 
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let options = options_for(.RoundRobin, 2)
         let context = Context.new()
-        resume_sessions(mut context, options.session_pool, .None)
+        let _ = resume_sessions(mut context, options.session_pool, .None)
         let _ = ids_of(mut context, options, 1)
         let own = Session.new("own", SessionPoolOptions { max_usage_count: 2, max_error_score: std.f64.INFINITY, max_age_ms: 60_000 })?
         let before = own.created_at_ms()
@@ -109,7 +124,7 @@ test "a session keeps its own limits and data over a restart, and others follow 
         let resumed = Context.load(dir)?
         let next = options_for(.RoundRobin, 2)
         next.session_pool = .Some(SessionPoolOptions { max_pool_size: 2, max_usage_count: 9, persist_enabled: true })
-        resume_sessions(mut resumed, next.session_pool, .None)
+        let _ = resume_sessions(mut resumed, next.session_pool, .None)
         let .Some(own_again) = resumed.session("own") else { assert false; return }
         assert own_again.user_data() == kept && own_again.limits().max_usage_count == 2 && own_again.limits().max_age_ms == 60_000 && own_again.limits().max_error_score == std.f64.INFINITY
         // The clock that counts is the one of the first program.
@@ -164,7 +179,7 @@ test "a session added after loading stays, and can't have the id of a saved one"
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let options = options_for(.RoundRobin, 2)
         let context = Context.new()
-        resume_sessions(mut context, options.session_pool, .None)
+        let _ = resume_sessions(mut context, options.session_pool, .None)
         let made = ids_of(mut context, options, 2)
         context.save(dir)?
         let loaded = Context.load(dir)?
@@ -175,20 +190,20 @@ test "a session added after loading stays, and can't have the id of a saved one"
         // The first checkpoint of a crawl comes before the sessions are resumed.
         loaded.save(dir)?
         assert Context.load(dir)?.sessions.saved.len() == 3
-        resume_sessions(mut loaded, options.session_pool, .None)
+        let _ = resume_sessions(mut loaded, options.session_pool, .None)
         assert ids_of(mut loaded, options, 3) == [made[0].clone(), made[1].clone(), "added"]
         loaded.save(dir)?
         assert [session.id.clone() for session in Context.load(dir)?.sessions.saved] == [made[0].clone(), made[1].clone(), "added"]
         // The size of the pool limits only the sessions that it makes, over any number of restarts.
         for size in [2u64, 1, 1] {
             let again = Context.load(dir)?
-            resume_sessions(mut again, options_for(.RoundRobin, size).session_pool, .None)
+            let _ = resume_sessions(mut again, options_for(.RoundRobin, size).session_pool, .None)
             let ids = [session.id.clone() for session in again.sessions.sessions]
             assert ids.len() == size + 1 && ids[size] == "added" && ids[0] == made[0]
             again.save(dir)?
         }
         let endless = Context.load(dir)?
-        resume_sessions(mut endless, options_for(.RoundRobin, u64.MAX).session_pool, .None)
+        let _ = resume_sessions(mut endless, options_for(.RoundRobin, u64.MAX).session_pool, .None)
         assert endless.sessions.sessions.len() == 2
     }
 }
@@ -204,7 +219,7 @@ test "a session of your own stays in a full pool whose proxies all failed" {
         let _ = ids_of(mut context, options, 2)
         context.proxies.failed.insert("page", urls.to_vec())
         for _ in 0..3 {
-            end_session(mut context, take_session(mut context, options, "page"), .Ok(()))
+            end_session(mut context, taken_session(mut context, options, "page"), .Ok(()))
             assert context.session("own") is .Some(_) && context.sessions.sessions.len() == 2
         }
     }
@@ -236,7 +251,7 @@ test "nobody adds a session while a crawl runs, and an added one starts unjudged
         marked.mark_good()
         context.add_session(move marked)?
         let options = options_for(.UseUntilFailure, 1)
-        end_session(mut context, take_session(mut context, options), .Err(.HandlerFailed { message: "no" }))
+        end_session(mut context, taken_session(mut context, options), .Err(.HandlerFailed { message: "no" }))
         let .Some(after) = context.session("marked") else { assert false; return }
         assert after.error_score() == 1.0
     }
@@ -283,7 +298,7 @@ test "an added session that no request used yet gets its proxy after a restart, 
             let saver = open_session_saver(mut context, proxied.session_pool, CheckpointOptions { storage_dir: dir.clone() })?
             assert saver.migrated
             let loaded = Context.load(dir)?
-            resume_sessions(mut loaded, proxied.session_pool, proxied.proxies)
+            let _ = resume_sessions(mut loaded, proxied.session_pool, proxied.proxies)
             assert (loaded.session("ann") is .Some(_)) == !is_used
             if is_used { continue }
             // The proxy that it gets then stays with it over the next restart.
@@ -292,7 +307,7 @@ test "an added session that no request used yet gets its proxy after a restart, 
             end_session(mut loaded, move session, .Ok(()))
             loaded.save(dir)?
             let again = Context.load(dir)?
-            resume_sessions(mut again, proxied.session_pool, proxied.proxies)
+            let _ = resume_sessions(mut again, proxied.session_pool, proxied.proxies)
             assert again.session("ann") is .Some(kept) && kept.usage_count() == 1 && kept.proxy_number == .Some(0)
         }
     }

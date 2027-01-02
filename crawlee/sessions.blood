@@ -32,6 +32,26 @@ pub struct SessionPoolOptions {
     /// Save the sessions in checkpoints, with their cookies in plain text, and go on with them after
     /// `Context.load`. Everyone who can read the storage directory can use the cookies.
     pub persist_enabled: bool = false
+    /// Sets up each session that the pool makes or takes over from a checkpoint, see `create_session`.
+    pub create: CreateSession = no_setup()
+}
+
+@derive(Copy)
+pub struct CreateSession {
+    priv run: fn(mut Session) -> Result<(), RouteError>
+}
+
+priv fn leave_as_made(mut _session: Session) -> Result<(), RouteError> { .Ok(()) }
+
+priv fn no_setup() -> CreateSession { CreateSession { run: leave_as_made } }
+
+/// For `SessionPoolOptions.create`. The function gets a session with its id, a fingerprint and the limits of the
+/// pool, and can give it cookies, data, limits or another fingerprint. One from a checkpoint comes with all that
+/// was saved. It can't send requests, so log in before the crawl. If it fails for a new
+/// session, so does the attempt, by the rules for `RouteError`. If it fails for one from a checkpoint, the run ends
+/// with a `critical_error` before the first request. Call `retire` to drop such a session.
+pub fn create_session(run: fn(mut Session) -> Result<(), RouteError>) -> CreateSession {
+    CreateSession { run }
 }
 
 @derive(Copy, Eq, Show)
@@ -45,12 +65,30 @@ pub enum SessionState {
     Retired
 }
 
+/// What a session keeps of the options of its pool.
+@derive(Copy)
+priv struct SessionLimits {
+    max_error_score: f64
+    error_score_decrement: f64
+    max_usage_count: u64
+    max_age_ms: u64
+}
+
+priv fn limits_in(options: SessionPoolOptions) -> SessionLimits {
+    SessionLimits {
+        max_error_score: options.max_error_score, error_score_decrement: options.error_score_decrement
+        max_usage_count: options.max_usage_count, max_age_ms: options.max_age_ms
+    }
+}
+
 pub struct Session {
     priv id: str
     priv fingerprint: Option<SessionFingerprint>
-    priv limits: SessionPoolOptions
-    /// Made by `Session.new`, so a resumed pool keeps its limits.
+    priv limits: SessionLimits
+    /// From `Session.new` or `set_limits`, so a resumed pool keeps its limits.
     priv has_own_limits: bool = false
+    /// Made by `Session.new`, so it doesn't count toward the size of the pool, which can't make it again.
+    priv is_added: bool = false
     priv user_data: std.json.Value = empty_user_data()
     priv cookies: http.CookieJar
     /// Where the jar has cookies, see `note_cookie_place`.
@@ -96,8 +134,9 @@ pub fn Session.new(id: str, limits: SessionPoolOptions = SessionPoolOptions {}) 
     let source = new_source()
     Session {
         id: id.clone()
-        limits
+        limits: limits_in(limits)
         has_own_limits: true
+        is_added: true
         fingerprint: .Some(limits.fingerprint ?? default_fingerprint(source.seed))
         cookies: http.CookieJar.with_key(source.jar_key)
         created_at: std.sys.Clock.now()
@@ -172,9 +211,19 @@ pub fn Session.set_user_data(mut session: Session, user_data: std.json.Value) {
     session.user_data = if user_data.is_null() { empty_user_data() } else { user_data.clone() }
 }
 
-/// The limits of this session: those of the pool, or its own if it comes from `Session.new`.
+/// The limits of this session: those of the pool, or its own. The other options have their defaults here.
 pub fn Session.limits(session: Session) -> SessionPoolOptions {
-    session.limits
+    let own = session.limits
+    SessionPoolOptions {
+        max_error_score: own.max_error_score, error_score_decrement: own.error_score_decrement
+        max_usage_count: own.max_usage_count, max_age_ms: own.max_age_ms
+    }
+}
+
+/// Limits for this session alone. The options that are about the whole pool, such as its size, have no effect here.
+pub fn Session.set_limits(mut session: Session, limits: SessionPoolOptions) {
+    session.limits = limits_in(limits)
+    session.has_own_limits = true
 }
 
 /// Unix time in milliseconds, to the second, as of the call of the handler.
@@ -379,6 +428,8 @@ priv struct SessionPool {
     last_turn: u64 = 0
     /// Whether checkpoints have the sessions.
     is_persisted: bool = false
+    /// Where checkpoints keep them.
+    place: SessionPlace = SessionPlace {}
     /// Loaded sessions that wait for a crawler, see `resume_sessions`.
     saved: Vec<SavedSession> = []
 }
@@ -408,10 +459,11 @@ priv struct SessionUse {
 /// for the request with this key, the session is one with another proxy. Crawlers use `route_for`.
 priv fn take_session(mut context: Context, options: HttpCrawlerOptions, unique_key: str = "") -> Option<SessionUse>
     needs { std.sys.Clock, std.sys.Random }
+    fails { RouteError }
 {
     let .Some(limits) = options.session_pool else { return .None }
     let failed = context.proxies.failed.get_cloned_str(unique_key) ?? []
-    let i = choose_session(mut context.sessions, limits, options.proxies, failed)
+    let i = choose_session(mut context.sessions, limits, options.proxies, failed)?
     .Some(use_session(mut context, options, i, failed))
 }
 
@@ -453,8 +505,10 @@ priv fn proxy_of(session: Session, proxies: Option<ProxyConfiguration>) -> Optio
 /// for the request, a new one takes the place of the least useful that the pool made itself.
 priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxies: Option<ProxyConfiguration>, failed: Vec<str>) -> u64
     needs { std.sys.Clock, std.sys.Random }
+    fails { RouteError }
 {
     let source = pool.source ?? new_source()
+    let replaced: Option<str> = .None
     source.draws += 1
     pool.source = .Some(source)
     let random = std.rand.splitmix_word(source.seed, source.draws)
@@ -479,10 +533,7 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
                 }
             }
         }
-        if is_full && least_useful(pool) is .Some(j) {
-            let replaced = pool.sessions[j].id()
-            pool.sessions.retain { session => session.id != replaced }
-        }
+        if is_full && least_useful(pool) is .Some(j) { replaced = .Some(pool.sessions[j].id()) }
     }
     let id = "session_$random"
     // Without random bytes a resumed crawl can count through the same ids again.
@@ -491,17 +542,33 @@ priv fn choose_session(mut pool: SessionPool, limits: SessionPoolOptions, proxie
         id = "session_${std.rand.splitmix_word(source.seed, source.draws)}"
     }
     pool.source = .Some(source)
-    pool.made += 1
-    pool.sessions.push(Session {
+    let made = Session {
         id
-        order: pool.made
-        limits
+        order: pool.made + 1
+        limits: limits_in(limits)
         fingerprint: .Some(limits.fingerprint ?? default_fingerprint(random))
         cookies: http.CookieJar.with_key(source.jar_key)
         created_at: std.sys.Clock.now()
         wall_secs: unix_secs()
-    })
+    }
+    let was_usable = made.state() == .Usable
+    set_up(mut made, limits)?
+    if was_usable && made.state() != .Usable {
+        fail RouteError.HandlerFailed { message: "The function of the session pool made a session that can't be used" }
+    }
+    // Only now, so that a function that fails costs no session.
+    if replaced is .Some(old) { pool.sessions.retain { session => session.id != old } }
+    pool.made += 1
+    pool.sessions.push(made)
     pool.sessions.len() - 1
+}
+
+/// Calls the function of the pool for a session that no attempt has yet.
+priv fn set_up(mut session: Session, pool: SessionPoolOptions) fails { RouteError } {
+    let run = pool.create.run
+    let outcome = run(mut session).clone()
+    session.is_judged = false
+    if outcome is .Err(error) { fail error.clone() }
 }
 
 priv fn next_in_turn(mut pool: SessionPool, positions: Vec<u64>) -> u64 {
@@ -525,7 +592,7 @@ priv fn oldest_after(pool: SessionPool, positions: Vec<u64>, order: u64) -> Opti
 priv fn least_useful(pool: SessionPool) -> Option<u64> {
     let worst: Option<u64> = .None
     for i in 0..pool.sessions.len() {
-        if pool.sessions[i].has_own_limits { continue }
+        if pool.sessions[i].is_added { continue }
         let .Some(j) = worst else { worst = .Some(i); continue }
         let (score, other) = (pool.sessions[i].error_score, pool.sessions[j].error_score)
         if score > other || (score == other && pool.sessions[i].usage_count > pool.sessions[j].usage_count) { worst = .Some(i) }
@@ -612,6 +679,13 @@ priv fn end_session(mut context: Context, move used: Option<SessionUse>, outcome
 priv fn end_attempt_session(mut context: Context, outcome: Result<(), RouteError>) {
     let session = std.mem.replace(mut context.attempt_session, .None)
     keep_session(mut context, move session, outcome)
+}
+
+/// For an attempt whose handler didn't run and whose error says nothing about the session: leaves the score alone,
+/// unless `verdict` retires it.
+priv fn judge_interrupted(mut context: Context, verdict: Result<(), RouteError>) {
+    let is_lost = verdict is .Err(.Session(_))
+    change_session(mut context.attempt_session) { session => if is_lost { session.retire() } else { session.is_judged = true } }
 }
 
 /// The end of the vector if the session isn't there.

@@ -196,11 +196,7 @@ pub fn KeyValueStore.validate_save(store: KeyValueStore, storage_dir: str)
     fails { std.sys.IoError, StorageError }
 {
     let folder = store_folder(storage_dir)
-    for key in store.values.keys_view() {
-        if is_reserved(key) {
-            fail StorageError { path: record_path(folder, key)?, reason: "the key is reserved for Crawlee's own files" }
-        }
-    }
+    for key in store.values.keys_view() { check_store_key(folder, key)? }
     validate_metadata(folder)?
 }
 
@@ -208,24 +204,35 @@ priv fn validate_store_key(storage_dir: str, key: str)
     needs { std.sys.Fs }
     fails { std.sys.IoError, StorageError }
 {
-    let folder = store_folder(storage_dir)
-    if is_reserved(key) {
-        fail StorageError { path: record_path(folder, key)?, reason: "the key is reserved for Crawlee's own files" }
-    }
+    check_store_key(store_folder(storage_dir), key)?
+}
+
+/// Refuses a key whose file belongs to something else: Crawlee's own files, and sessions under a key that the
+/// program chose, see `Context.set_session_place`. Whoever writes there may not know of them.
+priv fn check_store_key(folder: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let path = record_path(folder, key)?
+    if is_reserved(key) { fail StorageError { path, reason: "the key is reserved for Crawlee's own files" } }
+    if record_type(path)? == .Some(SESSION_TYPE) { fail StorageError { path, reason: "saved sessions have this key" } }
+}
+
+/// The type that the metadata of a record gives, or `None` without readable metadata.
+priv fn record_type(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let metadata = "$path$RECORD_METADATA_SUFFIX"
+    if !std.sys.Fs.exists(metadata)? { return .None }
+    let known: Option<RecordMetadata> = try read_json<RecordMetadata>(metadata)
+    let .Some(record) = known else { return .None }
+    .Some(record.content_type.clone())
 }
 
 /// Writes every record to `key_value_stores/default`. Records under other keys stay as they are,
-/// so an `INPUT` that was put there by hand survives. A reserved key fails before anything is written.
+/// so an `INPUT` that was put there by hand survives. A reserved key, or one that saved sessions have,
+/// fails before anything is written.
 pub fn KeyValueStore.save(store: KeyValueStore, storage_dir: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, StorageError }
 {
     let folder = store_folder(storage_dir)
-    for key in store.values.keys_view() {
-        if is_reserved(key) {
-            fail StorageError { path: record_path(folder, key)?, reason: "the key is reserved for Crawlee's own files" }
-        }
-    }
+    for key in store.values.keys_view() { check_store_key(folder, key)? }
     let base = open_metadata(folder)?
     for key in store.values.keys_view() {
         if store.values.get_cloned_str(key) is .Some(value) { save_record(folder, key, value)? }
@@ -376,6 +383,7 @@ priv fn validate_context_save(context: Context, storage_dir: str)
     context.dataset.validate_save(storage_dir)?
     context.store.validate_save(storage_dir)?
     context.requests.validate_save(storage_dir)?
+    validate_place(context, storage_dir)?
 }
 
 /// Writes dataset, key-value store, and request queue in Crawlee's safe crash-recovery order.

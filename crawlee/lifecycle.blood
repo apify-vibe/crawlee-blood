@@ -185,6 +185,7 @@ pub fn Context.checkpoint(mut context: Context, storage_dir: str)
 pub fn Context.load_checkpoint(
     storage_dir: str,
     stats_options: StatisticsOptions = StatisticsOptions {},
+    sessions: SessionPlace = SessionPlace {},
 ) -> Context
     needs { std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, StorageError }
@@ -193,6 +194,6 @@ pub fn Context.load_checkpoint(
     let store = KeyValueStore.load(storage_dir)?
     let requests = RequestQueue.load(storage_dir)?
     let statistics = Statistics.open(stats_options, store, std.sys.Clock.now())?
-    let sessions = load_sessions(storage_dir)?
-    Context { requests, dataset, store, statistics, sessions }
+    let pool = load_sessions(storage_dir, sessions)?
+    Context { requests, dataset, store, statistics, sessions: pool }
 }

@@ -1,0 +1,288 @@
+/// The function that sets up the sessions of a pool, and a place of one's own for the saved ones.
+namespace crawlee
+
+priv fn prepared(mut session: Session) -> Result<(), RouteError> {
+    let _ = session.set_cookie("http://a.test/", "currency=EUR; Path=/")
+    // One from a checkpoint shows what it had.
+    let data = std.json.object()
+    data.push("before", session.user_data())
+    session.set_user_data(data.finish())
+    session.set_limits(SessionPoolOptions { max_usage_count: 2 })
+    session.mark_good()
+    .Ok(())
+}
+
+priv fn refused(mut _session: Session) -> Result<(), RouteError> { .Err(.Permanent { message: "no account left" }) }
+
+priv fn refused_for_now(mut _session: Session) -> Result<(), RouteError> { .Err(.HandlerFailed { message: "later" }) }
+
+priv fn made_by(run: fn(mut Session) -> Result<(), RouteError>, max_pool_size: u64 = 1) -> HttpCrawlerOptions {
+    HttpCrawlerOptions { session_pool: .Some(SessionPoolOptions { max_pool_size, persist_enabled: true, create: create_session(run) }) }
+}
+
+priv fn allow(mut _session: Session) -> Result<(), RouteError> { .Ok(()) }
+
+priv fn succeed(_request: Request, mut _context: Context) -> Result<(), RouteError> { .Ok(()) }
+
+priv fn note_error(_request: Request, error: RouteError, mut context: Context) { context.push_data(std.json.Value.Str("$error")) }
+
+test "a pool's function sets up each session before its first attempt" {
+    provide { std.sys.Host } {
+        let context = Context.new()
+        let options = made_by(prepared)
+        let ids: Vec<str> = []
+        for n in 0..3 {
+            let .Some(used) = take_session(mut context, options)? else { assert false; return }
+            assert used.session.cookie_header("http://a.test/") == .Some("currency=EUR")
+            assert used.session.user_data().encode() == "{\"before\":{}}" && used.session.usage_count() == (if n == 1 { 2u64 } else { 1u64 })
+            ids.push(used.session.id())
+            // Marked by the function, but the attempt still counts.
+            end_session(mut context, .Some(used), .Err(.HandlerFailed { message: "no" }))
+            if n == 0 {
+                let .Some(after) = context.session(ids[0]) else { assert false; return }
+                assert after.error_score() == 1.0 && after.limits().max_usage_count == 2
+            }
+        }
+        // Two uses each, by the limits that the function set. They still make room for new ones.
+        assert ids[0] == ids[1] && ids[1] != ids[2] && context.sessions.sessions.len() == 1
+    }
+}
+
+priv fn check_refusal(options: HttpCrawlerOptions, retries: u64) needs { std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let router = Router.new<Context>()
+    router.add_default_handler(succeed)
+    let crawler = BasicCrawler.new(move router, CrawlerOptions { max_request_retries: 2 })
+    crawler.session_pool = options.session_pool
+    crawler.on_failed(note_error)
+    let context = Context.new()
+    let _ = context.add_requests([Request.new("http://a.test/")])
+    assert crawler.run(mut context) == CrawlStats { requests_failed: 1, retries }
+    assert context.sessions.sessions.is_empty() && context.dataset.items.len() == 1
+}
+
+test "a pool's function that fails ends the attempt by its error and costs no other session" {
+    provide { std.sys.Host } {
+        check_refusal(made_by(refused), 0)
+        check_refusal(made_by(refused_for_now), 2)
+        // A full pool whose proxies all failed would replace a session.
+        let proxies = Option<ProxyConfiguration>.Some(ProxyConfiguration.new(["http://one.example:8000"])?)
+        let context = Context.new()
+        let fine = HttpCrawlerOptions { proxies: proxies.clone(), ..made_by(allow) }
+        let .Some(first) = take_session(mut context, fine)? else { assert false; return }
+        let id = first.session.id()
+        end_session(mut context, .Some(first), .Ok(()))
+        context.proxies.failed.insert("page", ["http://one.example:8000"])
+        for broken in [made_by(refused), made_by(retired)] {
+            let failed: Option<Option<SessionUse>> = try take_session(mut context, HttpCrawlerOptions { proxies: proxies.clone(), session_pool: broken.session_pool }, "page")
+            assert failed is .None && context.session(id) is .Some(_)
+        }
+    }
+}
+
+test "a pool's function gets the sessions of a checkpoint with what they had" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let options = made_by(prepared, 2)
+        let context = Context.new()
+        let _ = resume_sessions(mut context, options.session_pool, .None)
+        end_session(mut context, take_session(mut context, options)?, .Ok(()))
+        context.add_session(Session.new("own")?)?
+        context.save("storage")?
+        let again = Context.load("storage")?
+        let _ = resume_sessions(mut again, options.session_pool, .None)
+        assert again.sessions.sessions.len() == 2
+        let data = [session.user_data().encode() for session in again.sessions.sessions]
+        assert data == ["{\"before\":{\"before\":{}}}", "{\"before\":{}}"]
+        assert again.sessions.sessions[0].usage_count() == 1 && !again.sessions.sessions[0].is_added && again.sessions.sessions[1].is_added
+        // If it refuses one, no crawl starts, and all of them wait for another try.
+        let router = Router.new<Context>()
+        router.add_default_handler(succeed)
+        let crawler = BasicCrawler.new(move router)
+        for persisted in [false, true] {
+            let waiting = Context.load("storage")?
+            let _ = waiting.add_requests([Request.new("http://a.test/")])
+            crawler.session_pool = made_by(refused).session_pool
+            let stats = if persisted { crawler.run_with_checkpoints(mut waiting, CheckpointOptions { storage_dir: "storage" })? } else { crawler.run(mut waiting) }
+            assert stats.critical_error is .Some(reason) && reason.contains("can't be set up") && reason.contains("no account left")
+            assert stats.requests_finished == 0 && waiting.requests.pending_count() == 1
+            assert waiting.sessions.sessions.is_empty() && waiting.sessions.saved.len() == 2
+            crawler.session_pool = made_by(allow, 2).session_pool
+            assert crawler.run(mut waiting).requests_finished == 1 && waiting.session("own") is .Some(_)
+        }
+    }
+}
+
+/// Saves a context with the session "ann" at this place. Returns whether that worked.
+priv fn save_ann(place: SessionPlace, mut context: Context) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let _ = resume_sessions(mut context, .Some(SessionPoolOptions { persist_enabled: true }), .None)
+    let ann = Session.new("ann")?
+    let _ = ann.set_cookie("http://a.test/", "login=secret; Path=/")
+    context.add_session(move ann)?
+    context.set_session_place(place)
+    let saved: Option<()> = try context.save("storage")
+    saved is .Some(_)
+}
+
+test "sessions go to the key and the store of your choice, and come back only from there" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for place in [SessionPlace { key: "SHOP SESSIONS" }, SessionPlace { store: "logins" }, SessionPlace { key: "s", store: "logins" }] {
+            provide { std.sys.MemFs } {
+                let context = Context.new()
+                context.store.set("mine", std.json.Value.Str("kept"))
+                assert save_ann(place, mut context)?
+                for checkpoint in [false, true] {
+                    let loaded = if checkpoint { Context.load_checkpoint("storage", StatisticsOptions {}, place)? } else { Context.load("storage", place)? }
+                    assert [session.id.clone() for session in loaded.sessions.saved] == ["ann"] && loaded.sessions.place == place
+                    // Another save keeps them there.
+                    loaded.save("storage")?
+                }
+                // Nobody sees the cookies who doesn't know the place.
+                let plain = Context.load("storage")?
+                assert plain.sessions.saved.is_empty() && plain.store.get("mine") == .Some(std.json.Value.Str("kept"))
+                // The statistics are the only other record.
+                assert plain.store.values.len() == 2 && !std.json.encode_pretty(plain.store.get(plain.statistics.persist_state_key()) ?? std.json.Value.Null).contains("secret")
+                plain.save("storage")?
+                assert Context.load("storage", place)?.sessions.saved.len() == 1
+                // A pool that doesn't want them on disk takes them away.
+                let without = Context.load("storage", place)?
+                without.sessions.is_persisted = false
+                without.save("storage")?
+                assert Context.load("storage", place)?.sessions.saved.is_empty()
+            }
+        }
+    }
+}
+
+test "sessions never take the place of another record, and no record takes theirs" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for place in [
+            SessionPlace { key: "" }, SessionPlace { key: "INPUT" }, SessionPlace { key: ".." }, SessionPlace { key: "__metadata__.json" }, SessionPlace { key: "a.__metadata__.json" }
+            SessionPlace { store: "" }, SessionPlace { store: "../x" }, SessionPlace { store: "-a" }, SessionPlace { store: "a-" }, SessionPlace { store: std.text.repeat("x", 64) }
+        ] {
+            provide { std.sys.MemFs } {
+                let context = Context.new()
+                assert !save_ann(place, mut context)?
+                assert !std.sys.Fs.exists("storage")?
+                let loaded: Option<Context> = try Context.load("storage", place)
+                assert loaded is .None
+            }
+        }
+        provide { std.sys.MemFs } {
+            let place = SessionPlace { key: "taken" }
+            let context = Context.new()
+            context.store.set("taken", std.json.Value.Str("mine"))
+            assert !save_ann(place, mut context)?
+            assert !std.sys.Fs.exists("storage")?
+            // Also if only the disk has it.
+            let before = Context.new()
+            before.store.set("taken", std.json.Value.Str("mine"))
+            before.save("storage")?
+            let other = Context.new()
+            assert !save_ann(place, mut other)?
+            let loaded: Option<Context> = try Context.load("storage", place)
+            assert loaded is .None
+            // Without sessions to save there is nothing to refuse or remove.
+            other.sessions.is_persisted = false
+            other.save("storage")?
+            assert Context.load("storage")?.store.get("taken") == .Some(std.json.Value.Str("mine"))
+            // The statistics are written under their key at the next save.
+            let counted = Context.new()
+            let key = counted.statistics.persist_state_key()
+            counted.statistics = Statistics.new(StatisticsOptions { persist_enabled: true })
+            assert !save_ann(SessionPlace { key }, mut counted)?
+        }
+    }
+}
+
+test "no later save writes another record over sessions under a key of their own" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let place = SessionPlace { key: "SHOP" }
+        for is_checkpoint in [false, true] {
+            provide { std.sys.MemFs } {
+                let context = Context.new()
+                assert save_ann(place, mut context)?
+                // A program that doesn't know the place, and one that moved the sessions away.
+                let unaware = Context.load("storage")?
+                let moved = Context.load("storage", place)?
+                moved.set_session_place(SessionPlace { key: "OTHER" })
+                let writers: Vec<Context> = [unaware, moved]
+                for other in move writers {
+                    other.store.set("SHOP", std.json.Value.Str("mine"))
+                    let saved: Option<()> = if is_checkpoint { try other.checkpoint("storage") } else { try other.save("storage") }
+                    assert saved is .None
+                    let alone: Option<()> = try other.store.save("storage")
+                    assert alone is .None
+                }
+                assert Context.load("storage", place)?.sessions.saved.len() == 1
+            }
+            provide { std.sys.MemFs } {
+                // The key of the statistics, while they aren't saved.
+                let context = Context.new()
+                let key = context.statistics.persist_state_key()
+                context.statistics = Statistics.new(StatisticsOptions { persist_enabled: false })
+                assert save_ann(SessionPlace { key: key.clone() }, mut context)?
+                let counted = Context.load("storage")?
+                counted.statistics = Statistics.new(StatisticsOptions { persist_enabled: true })
+                let saved: Option<()> = if is_checkpoint { try counted.checkpoint("storage") } else { try counted.save("storage") }
+                assert saved is .None
+                assert Context.load("storage", SessionPlace { key })?.sessions.saved.len() == 1
+            }
+        }
+    }
+}
+
+priv fn retired(mut session: Session) -> Result<(), RouteError> {
+    session.retire()
+    .Ok(())
+}
+
+priv fn stopped(mut _session: Session) -> Result<(), RouteError> { .Err(.Critical { message: "no logins left" }) }
+
+priv fn paused(mut _session: Session) -> Result<(), RouteError> { .Err(.RateLimited { message: "too many logins", retry_after_ms: .Some(0) }) }
+
+priv fn stop_on_retry(mut _request: Request, _error: RouteError, mut _context: Context) -> Result<(), RouteError> { .Err(.Critical { message: "no logins left" }) }
+
+priv fn succeed_page(_request: Request, mut _context: HttpContext) -> Result<(), RouteError> { .Ok(()) }
+
+/// Crawls a page and a POST whose sessions this pool makes. Nothing listens there, so a request that goes out fails
+/// in another way. Zero stands for autoscaling.
+priv fn crawl_unsent(mut context: Context, options: HttpCrawlerOptions, concurrency: u64, stops_on_retry: bool = false) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let post = Request.new("http://127.0.0.1:1/post")
+    post.method = "POST"
+    let _ = context.add_requests([post, Request.new("http://127.0.0.1:1/page")])
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(succeed_page)
+    let crawler = HttpCrawler.new(move router, options)
+    crawler.on_failed(note_error)
+    if stops_on_retry { crawler.on_retry(stop_on_retry) }
+    if concurrency != 0 { return crawler.run_concurrent(mut context, concurrency) }
+    let pool = AutoscaledPool.new(AutoscaleOptions { min_concurrency: 2, max_concurrency: 2 })
+    crawler.run_autoscaled(mut context, mut pool)
+}
+
+@timeout(ms: 30000)
+test "a stop or a pause from a pool's function costs no request that never went out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for concurrency in [1u64, 2, 0] {
+            let stop = Context.new()
+            let stats = crawl_unsent(mut stop, HttpCrawlerOptions { client: ON_LOOPBACK, ..made_by(stopped, 5) }, concurrency)
+            assert stats == CrawlStats { critical_error: .Some("no logins left") }
+            assert stop.requests.pending_count() == 2 && stop.dataset.items.is_empty()
+            // The same if the callback stops the crawl after the function failed. Crawlee's mode retries a POST.
+            let retry = Context.new()
+            let compat = HttpCrawlerOptions { client: ON_LOOPBACK, crawlee_compat: true, ..made_by(refused_for_now, 5) }
+            assert crawl_unsent(mut retry, compat, concurrency, true) == CrawlStats { critical_error: .Some("no logins left") }
+            assert retry.requests.pending_count() == 2 && retry.dataset.items.is_empty()
+            // Without a budget for pauses both fail, and the crawl ends.
+            let pause = Context.new()
+            let options = HttpCrawlerOptions { client: ON_LOOPBACK, throttling: ThrottlingOptions { max_rate_limit_retries: .Some(0) }, ..made_by(paused, 5) }
+            let paused_stats = crawl_unsent(mut pause, options, concurrency)
+            assert paused_stats.critical_error is .None && paused_stats.requests_failed + paused_stats.requests_postponed == 2
+            assert paused_stats.requests_finished == 0
+        }
+    }
+}

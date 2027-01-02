@@ -9,6 +9,24 @@ namespace crawlee
 
 priv const SESSION_STATE_KEY: str = "CRAWLEE_BLOOD_SESSION_POOL_STATE"
 priv const SESSION_STATE_VERSION: u64 = 1
+/// Under another key the type tells the record apart from those of handlers. A `KeyValueStore` skips it, so
+/// loading a directory without that key never shows the cookies.
+priv const SESSION_TYPE: str = "application/vnd.crawlee-blood.sessions+json"
+
+/// Where checkpoints keep the sessions. Give the same place to `Context.set_session_place` and, when the
+/// crawl goes on, to `Context.load`. Another crawler can then use the directory with sessions of its own.
+@derive(Eq, Show)
+pub struct SessionPlace {
+    pub key: str = "CRAWLEE_BLOOD_SESSION_POOL_STATE"
+    /// The key-value store, as the name of a folder in `key_value_stores`. 1 to 63 letters, digits and
+    /// hyphens, but no hyphen at either end.
+    pub store: str = "default"
+}
+
+/// Counts from the next checkpoint on. A record at the old place stays there.
+pub fn Context.set_session_place(mut context: Context, place: SessionPlace) {
+    context.sessions.place = place.clone()
+}
 
 @derive(std.Json)
 priv struct SavedPool {
@@ -27,6 +45,9 @@ priv struct SavedSession {
     /// Only of a session that doesn't follow the pool.
     @std.Json(omit_empty)
     limits: Option<SavedLimits> = .None
+    /// Set if the program added it.
+    @std.Json(omit_empty)
+    added: Option<bool> = .None
     error_score: f64
     usage_count: u64
     /// Unix time. `Clock.now` starts anew with each boot.
@@ -74,12 +95,14 @@ priv struct SavedCookie {
 /// Writes the sessions if the crawler wants that. Otherwise it removes those of an earlier crawl, whose
 /// cookies nobody expects there any more. Comes before the request queue, which completes a checkpoint.
 priv fn save_sessions(context: Context, storage_dir: str)
-    needs { std.sys.Fs, std.sys.Clock }
-    fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, StorageError }
 {
-    let folder = store_folder(storage_dir)
-    let path = record_path(folder, SESSION_STATE_KEY)?
+    let place = context.sessions.place.clone()
+    let folder = place_folder(storage_dir, place)
+    let path = record_path(folder, place.key)?
     if !context.sessions.is_persisted {
+        if !holds_sessions(path, place)? { return }
         // Without its metadata a record doesn't count, so a crash in between leaves no half of one.
         for file in ["$path$RECORD_METADATA_SUFFIX", path] {
             if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
@@ -88,7 +111,48 @@ priv fn save_sessions(context: Context, storage_dir: str)
     }
     let pool = SavedPool { version: SESSION_STATE_VERSION, sessions: saved_sessions(context.sessions) }
     std.sys.Fs.make_dir_all(folder)?
-    write_record(path, SESSION_STATE_KEY, Record { content_type: JSON_TYPE, content: std.json.encode_pretty(pool) })?
+    if place.store != "default" && !std.sys.Fs.exists(std.path.join(folder, METADATA))? {
+        write_json(std.path.join(folder, METADATA), StorageMetadata { name: .Some(place.store.clone()), ..open_metadata(folder)? })?
+    }
+    write_record(path, place.key, Record { content_type: place_type(place), content: std.json.encode_pretty(pool) })?
+}
+
+priv fn place_folder(storage_dir: str, place: SessionPlace) -> str {
+    std.path.join(storage_dir, "key_value_stores/${place.store}")
+}
+
+priv fn place_type(place: SessionPlace) -> str {
+    if place.key == SESSION_STATE_KEY { JSON_TYPE } else { SESSION_TYPE }
+}
+
+/// Whether a record there is one of sessions. Without metadata a file counts as no record, as in a `KeyValueStore`.
+priv fn holds_sessions(path: str, place: SessionPlace) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if place.key == SESSION_STATE_KEY || !std.sys.Fs.exists("$path$RECORD_METADATA_SUFFIX")? { return true }
+    record_type(path)? == .Some(SESSION_TYPE)
+}
+
+/// Refuses a place that belongs to something else, before a file changes.
+priv fn validate_place(context: Context, storage_dir: str) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let place = context.sessions.place.clone()
+    check_place(storage_dir, place)?
+    let path = record_path(place_folder(storage_dir, place), place.key)?
+    if place.key == SESSION_STATE_KEY || !context.sessions.is_persisted { return }
+    let is_in_store = place.store == "default" && (context.store.get(place.key) is .Some(_)
+        || (context.statistics.is_persist_enabled() && context.statistics.persist_state_key() == place.key))
+    if is_in_store || !holds_sessions(path, place)? {
+        fail StorageError { path, reason: "another record has the key of the sessions" }
+    }
+}
+
+priv fn check_place(storage_dir: str, place: SessionPlace) fails { StorageError } {
+    let bytes: [u8] = place.store
+    let is_name = !bytes.is_empty() && bytes.len() <= 63 && !place.store.starts_with("-") && !place.store.ends_with("-")
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '-' { is_name = false } }
+    if !is_name { fail StorageError { path: storage_dir.clone(), reason: "the store of the sessions needs a name of 1 to 63 letters, digits and hyphens" } }
+    if place.key == SESSION_STATE_KEY { return }
+    if place.key.is_empty() || place.key == "." || place.key == ".." || place.key == "INPUT" || is_reserved(place.key) {
+        fail StorageError { path: storage_dir.clone(), reason: "the sessions can't have this key" }
+    }
 }
 
 priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.Clock } {
@@ -107,6 +171,7 @@ priv fn saved_sessions(pool: SessionPool) -> Vec<SavedSession> needs { std.sys.C
             fingerprint: if session.fingerprint is .Some(hints) { .Some(hints.to_json()) } else { .None }
             user_data: if session.user_data == empty_user_data() { .None } else { .Some(session.user_data.clone()) }
             limits: saved_limits(session)
+            added: if session.is_added { .Some(true) } else { .None }
             error_score: session.error_score
             usage_count: session.usage_count
             created_at_ms: now_ms - std.num.min(now_ms, session.age_ms())
@@ -215,9 +280,11 @@ priv fn cookie_path(request_path: str, header: str) -> str {
 // --- load ---
 
 /// Fails if the record isn't one that `save_sessions` could have written.
-priv fn load_sessions(storage_dir: str) -> SessionPool needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
-    let path = record_path(store_folder(storage_dir), SESSION_STATE_KEY)?
-    if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists("$path$RECORD_METADATA_SUFFIX")? { return SessionPool {} }
+priv fn load_sessions(storage_dir: str, place: SessionPlace) -> SessionPool needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    check_place(storage_dir, place)?
+    let path = record_path(place_folder(storage_dir, place), place.key)?
+    if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists("$path$RECORD_METADATA_SUFFIX")? { return SessionPool { place: place.clone() } }
+    if !holds_sessions(path, place)? { fail invalid_sessions(path, "another record has this key") }
     let record = read_json<std.json.Value>(path)?
     let version: Option<u64> = if record.get_view("version") is .Some(value) { value.as_u64() } else { .None }
     if version != .Some(SESSION_STATE_VERSION) { fail invalid_sessions(path, "the version isn't $SESSION_STATE_VERSION") }
@@ -230,7 +297,7 @@ priv fn load_sessions(storage_dir: str) -> SessionPool needs { std.sys.Fs } fail
         if fault_in(session) is .Some(fault) { fail invalid_sessions(path, "session ${i + 1} has $fault") }
         if !ids.insert(session.id.clone()) { fail invalid_sessions(path, "session ${i + 1} has the id of another one") }
     }
-    SessionPool { is_persisted: true, saved: pool.sessions }
+    SessionPool { is_persisted: true, place: place.clone(), saved: pool.sessions }
 }
 
 /// The reason never quotes a value, which may be a secret.
@@ -294,18 +361,22 @@ priv fn put_cookie(mut session: Session, cookie: SavedCookie, now_secs: i64) {
 /// loaded sessions as they were. Its limits replace those of the crawler that saved the sessions.
 /// What they no longer allow is dropped, and so is a session that couldn't keep its proxy. A crawler
 /// without a session pool leaves the saved sessions for the next one.
-priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>)
+///
+/// Returns why it failed if the function of the pool can't set up one of them. Then all of them wait as before,
+/// and the crawl doesn't start.
+priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, proxies: Option<ProxyConfiguration>) -> Option<str>
     needs { std.sys.Clock, std.sys.Random }
 {
-    let .Some(limits) = pool else { return }
+    let .Some(limits) = pool else { return .None }
     context.sessions.is_persisted = limits.persist_enabled
     let saved = std.mem.replace(mut context.sessions.saved, [])
-    if !limits.persist_enabled || saved.is_empty() { return }
+    if !limits.persist_enabled || saved.is_empty() { return .None }
     let source = context.sessions.source ?? new_source()
     let now = std.sys.Clock.now()
     let now_ms = wall_ms()
     let proxy_numbers = numbers_by_label(proxies)
     let sessions: Vec<Session> = []
+    let next_proxy = context.proxies.next
     for old in saved {
         let proxy_number = number_of_proxy(old, proxies, proxy_numbers) catch { std.NotFound {} => continue }
         let fingerprint: Option<SessionFingerprint> = match old.fingerprint {
@@ -320,13 +391,14 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
             id: old.id.clone()
             fingerprint
             limits: match old.limits {
-                .Some(own) => SessionPoolOptions {
+                .Some(own) => SessionLimits {
                     max_error_score: own.max_error_score ?? std.f64.INFINITY, error_score_decrement: own.error_score_decrement ?? std.f64.INFINITY
-                    max_usage_count: own.max_usage_count, max_age_ms: own.max_age_ms, ..limits
+                    max_usage_count: own.max_usage_count, max_age_ms: own.max_age_ms
                 }
-                .None => limits
+                .None => limits_in(limits)
             }
             has_own_limits: old.limits is .Some(_)
+            is_added: old.added == .Some(true)
             user_data: old.user_data.clone() ?? empty_user_data()
             cookies: http.CookieJar.with_key(source.jar_key)
             error_score: old.error_score
@@ -347,17 +419,24 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
             if cookie.expires_at is .Some(end) && end <= session.wall_secs { continue }
             put_cookie(mut session, cookie, session.wall_secs)
         }
-        if proxy_number is .Some(number) { context.proxies.next = std.num.max(context.proxies.next, number + 1) }
+        if (try set_up(mut session, limits)) is .Err(error) {
+            let reason = "Session ${old.id} from the checkpoint can't be set up: $error"
+            context.sessions.saved = saved.clone()
+            context.statistics.error_tracker.add_route_error(.Critical { message: reason.clone() })
+            return .Some(reason)
+        }
+        if session.state() != .Usable { continue }
+        if proxy_number is .Some(number) { next_proxy = std.num.max(next_proxy, number + 1) }
         session.order = sessions.len() + 1
         sessions.push(session)
     }
     // The program can add sessions beyond the size of the pool, so those don't count here.
-    let most = sat_add(std.num.max(limits.max_pool_size, 1), sessions.filter { session => session.has_own_limits }.len())
+    let most = sat_add(std.num.max(limits.max_pool_size, 1), sessions.filter { session => session.is_added }.len())
     if sessions.len() > most {
         // The same order as in `least_useful`.
         sessions.sort_by { a, b =>
-            if a.has_own_limits != b.has_own_limits {
-                if a.has_own_limits { Ordering.Less } else { Ordering.Greater }
+            if a.is_added != b.is_added {
+                if a.is_added { Ordering.Less } else { Ordering.Greater }
             } else if a.error_score < b.error_score || (a.error_score == b.error_score && a.usage_count < b.usage_count) {
                 Ordering.Less
             } else if a.error_score == b.error_score && a.usage_count == b.usage_count {
@@ -369,6 +448,7 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         sessions.truncate(most)
         sessions.sort_by_key { session => session.order }
     }
+    context.proxies.next = next_proxy
     context.sessions.source = .Some(source)
     // Sessions that the program added after loading come after those of the checkpoint.
     let added = std.mem.replace(mut context.sessions.sessions, [])
@@ -380,6 +460,7 @@ priv fn resume_sessions(mut context: Context, pool: Option<SessionPoolOptions>, 
         session.order = context.sessions.made
     }
     context.sessions.sessions = sessions
+    .None
 }
 
 /// The position in the list of each proxy that its label names, or `None` if several have that label.

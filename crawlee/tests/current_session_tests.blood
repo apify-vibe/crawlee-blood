@@ -147,7 +147,7 @@ test "the sessions of a basic crawler survive a restart if the pool keeps them" 
 priv fn fail_it(request: Request, mut context: Context) -> Result<(), RouteError> {
     // A later request shows what became of the session.
     if request.url.ends_with("/end") { see(mut context, "handler", request); return .Ok(()) }
-    if request.url.ends_with("/lost") { return .Err(.Session { message: "blocked" }) }
+    if request.url.ends_with("/lost") || request.url.ends_with("/lost/stop") { return .Err(.Session { message: "blocked" }) }
     .Err(.HandlerFailed { message: "no" })
 }
 
@@ -220,6 +220,70 @@ test "the callbacks of a basic crawler see the session before it is judged, and 
         assert crawler.run(mut context).critical_error == .Some("stop")
         let .Some(after) = context.session("ann") else { assert false; return }
         assert after.error_score() == 0.0
+        // A stop doesn't bring back a session that the handler gave up.
+        let router2 = Router.new<Context>()
+        router2.add_default_handler(fail_it)
+        let blocked = BasicCrawler.new(move router2)
+        blocked.session_pool = one_session()
+        blocked.on_retry(see_retry)
+        context.requests = RequestQueue.new()
+        let _ = context.add_requests([Request.new("http://a.test/lost/stop")])
+        assert blocked.run(mut context).critical_error == .Some("stop")
+        assert context.session("ann") is .None
+    }
+}
+
+priv fn stop_first(request: Request, mut _context: HttpContext) -> Result<(), RouteError> {
+    if request.method == "GET" { .Err(.Critical { message: "stop" }) } else { .Ok(()) }
+}
+
+/// A page whose handler stops the crawl, and beside it a POST with the session "ann". Zero stands for autoscaling.
+priv fn stop_beside_post(mut context: Context, concurrency: u64) -> CrawlStats
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.ClientError, SessionError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    add_ann(mut context)?
+    let post = Request.new("$site/post")
+    post.method = "POST"
+    post.session_id = .Some("ann")
+    let _ = context.add_requests([Request.new("$site/first"), post])
+    let router = Router.new<HttpContext>()
+    router.add_default_handler(stop_first)
+    let crawler = HttpCrawler.new(move router, HttpCrawlerOptions {
+        client: ON_LOOPBACK, timeout_ms: 2000, session_pool: .Some(SessionPoolOptions { max_pool_size: 2, reuse: .RoundRobin })
+    })
+    crawler.on_failed(see_failure)
+    scope {
+        let server = fork { answer_all(listener, site)? }
+        let pool = AutoscaledPool.new(AutoscaleOptions { min_concurrency: 2, max_concurrency: 2 })
+        let stats = if concurrency == 0 { crawler.run_autoscaled(mut context, mut pool) } else { crawler.run_concurrent(mut context, concurrency) }
+        let stop = try fetch("$site/stop", 2000, ON_LOOPBACK)
+        let _ = server.join()?
+        let _ = stop?
+        stats
+    }
+}
+
+@timeout(ms: 30000)
+test "the failure callback of an interrupted POST sees its session, whose score stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        for concurrency in [2u64, 0] {
+            let context = Context.new()
+            let stats = stop_beside_post(mut context, concurrency)?
+            assert stats.critical_error == .Some("stop")
+            // With autoscaling the POST may not have started. Then it waits, without a callback.
+            if concurrency == 2 || stats.requests_failed > 0 {
+                assert stats.requests_failed == 1
+                let rows = rows_of(context)
+                assert rows.len() == 1 && rows[0].starts_with("failed post ann ")
+            }
+            let .Some(after) = context.session("ann") else { assert false; return }
+            assert after.error_score() == 0.0
+            assert context.current_session() is .None
+        }
     }
 }
 

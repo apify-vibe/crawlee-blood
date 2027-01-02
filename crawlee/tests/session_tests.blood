@@ -6,7 +6,7 @@ priv fn pool_of(max_pool_size: u64, max_usage_count: u64 = 50) -> HttpCrawlerOpt
 }
 
 priv fn start(mut context: Context, options: HttpCrawlerOptions) -> SessionUse needs { std.sys.Clock, std.sys.Random } fails { std.NotFound } {
-    let .Some(attempt) = take_session(mut context, options) else { fail std.NotFound {} }
+    let .Some(attempt) = taken_session(mut context, options) else { fail std.NotFound {} }
     attempt
 }
 

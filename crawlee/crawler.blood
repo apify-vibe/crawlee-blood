@@ -179,7 +179,7 @@ pub fn BasicCrawler.run_timed_with(
     if context.store.recording { return CrawlStats {} }
     let stats = CrawlStats {}
     let limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
-    resume_sessions(mut context, crawler.session_pool, .None)
+    if resume_sessions(mut context, crawler.session_pool, .None) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     begin_crawl(mut context, std.sys.Clock.now())
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
@@ -213,7 +213,7 @@ priv fn crawl_timed(crawler: BasicCrawler, mut context: Context, save: (mut Cont
     let stats = CrawlStats {}
     let options = crawler.options
     let limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
-    resume_sessions(mut context, crawler.session_pool, .None)
+    if resume_sessions(mut context, crawler.session_pool, .None) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     begin_crawl(mut context, std.sys.Clock.now())
     while next_candidate(mut limits, mut context) is .Some(request) {
         count_dispatch(mut limits, request)
@@ -270,7 +270,8 @@ priv fn finish_attempt(
             } else {
                 Result<Request, RouteError>.Err(error.clone())
             }
-            if retry is .Err(last) && (last is .Session(_) || last is .Critical(_)) { verdict = .Err(last.clone()) }
+            // A stop says nothing about the session, but doesn't take back that it's blocked either.
+            if retry is .Err(last) && !(error is .Session(_)) && (last is .Session(_) || last is .Critical(_)) { verdict = .Err(last.clone()) }
             // A critical stop can come from the handler or from on_retry. Neither may requeue a started write.
             if started_write is .Some(method) && retry is .Err(.Critical(message)) {
                 stats.critical_error = .Some(message.clone())

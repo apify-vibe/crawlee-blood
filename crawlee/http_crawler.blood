@@ -162,7 +162,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
     }
     let pacer = http_pacer(crawler.options)
     pacer.limits = RunLimits { remaining: crawler.options.max_requests, max_depth: crawler.options.max_depth }
-    resume_sessions(mut context, crawler.options.session_pool, crawler.options.proxies)
+    if resume_sessions(mut context, crawler.options.session_pool, crawler.options.proxies) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     let policies: Map<str, CachedRobots> = Map.new()
     begin_crawl(mut context, std.sys.Clock.now())
@@ -173,10 +173,12 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
         let hop = hop_options(crawler.options)
         let session: Option<SessionUse> = .None
         let through: Option<Proxy> = .None
+        let is_sent = false
         let loaded: Result<Page, RouteError> = match try wire_request(request, hop) {
             .Ok(wire) => match try route_for(mut context, crawler.options, request) {
                 .Ok(Route { session: taken, proxy }) => {
                     session = taken
+                    is_sent = true
                     let result = try load_wire(wire, hop, proxy, mut session)
                     note_proxy(mut context, crawler.options, request.unique_key, proxy, result)
                     through = proxy
@@ -214,7 +216,7 @@ priv fn run_pages(crawler: HttpCrawler, mut context: Context, save: (mut Context
             let host = host_index(mut pacer, request.url)
             pause_after_limit(mut pacer, host, retry_after_ms)
         }
-        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended)
+        settle(mut pacer, mut context, mut stats, crawler, request, attempt, status_code, outcome, ended, .None, false, is_sent)
         if stats.critical_error is .Some(_) { break }
         if !save(mut context, 0) { break }
     }
@@ -248,6 +250,7 @@ priv fn settle(
     ended_at_ns: u64,
     extra_write: Option<str> = .None,
     before_pause: bool = false,
+    is_sent: bool = true,
 ) {
     if !before_pause && !(outcome is .Err(.RateLimited { .. })) {
         accept(mut pacer, request.url, outcome is .Ok(_))
@@ -259,7 +262,8 @@ priv fn settle(
     let retries = if (write is .None || retry_post) && !(outcome is .Err(.RateLimited { .. })) { crawler.options.max_request_retries } else { 0u64 }
     finish_attempt(
         mut context, mut stats, mut pacer.limits, retries, crawler.on_failure,
-        request, attempt, status_code, outcome, ended_at_ns, write,
+        // A stop before the request went out, such as from the function of the session pool, leaves it waiting.
+        request, attempt, status_code, outcome, ended_at_ns, if is_sent { write } else { extra_write },
     )
 }
 
@@ -376,7 +380,7 @@ priv fn drive_fixed(
     let limit = initial
     let pacer = http_pacer(config)
     pacer.limits = RunLimits { remaining: config.max_requests, max_depth: config.max_depth }
-    resume_sessions(mut context, config.session_pool, config.proxies)
+    if resume_sessions(mut context, config.session_pool, config.proxies) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     begin_crawl(mut context, std.sys.Clock.now())
     while next_request(mut pacer, mut context, save) is .Some(first) {
@@ -443,7 +447,7 @@ priv fn dispatch_attempts(
                 .Some(.Err(.Session(message))) => .Err(.Session { message: message.clone() })
                 _ => .Err(.Critical { message: "interrupted" })
             }
-            end_session(mut context, move session, verdict)
+            context.attempt_session = return_session(mut context, move session)
             let status_code: Option<u16> = if reused_robots_error {
                 .None
             } else {
@@ -455,11 +459,14 @@ priv fn dispatch_attempts(
             let ended = std.sys.Clock.now()
             if started is .Some(_) && !replayable(batch[i]) {
                 prepare_children(mut context, batch[i], config.max_depth)
+                // The error below says nothing about the session either, so the callback gets a judged one.
+                judge_interrupted(mut context, verdict)
                 finish_attempt(
                     mut context, mut stats, mut pacer.limits, 0, crawler.on_failure,
                     batch[i], req_attempt, status_code, .Err(interrupted_write(batch[i].method)), ended,
                 )
             } else {
+                end_attempt_session(mut context, verdict)
                 defer_interrupted(mut pacer.limits, mut context, batch[i])
                 complete_request_attempt(mut context, RequestOutcome {
                     request: batch[i].clone()
@@ -511,7 +518,7 @@ priv fn dispatch_attempts(
                 }
                 settle(
                     mut pacer, mut context, mut stats, crawler,
-                    batch[i], req_attempt, status_code, outcome, ended, write, before_pause,
+                    batch[i], req_attempt, status_code, outcome, ended, write, before_pause, started is .Some(_),
                 )
             }
             .None => {

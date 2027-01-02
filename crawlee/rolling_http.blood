@@ -81,6 +81,8 @@ priv fn admit_hop(
                 slot.attempt.proxy = proxy
             }
             .Err(error) => {
+                // The function of the pool can ask for a pause too.
+                if error is .RateLimited { .. } { window.refusals += 1 }
                 slot.attempt.loaded = .Some(.Err(error.clone()))
                 window.ready.insert(slot.number, move slot)
                 return
@@ -150,7 +152,7 @@ priv fn run_window(
     let inline_fetch = std.tasks.Tasks.width() == 1
     let pacer = http_pacer(options)
     pacer.limits = RunLimits { remaining: options.max_requests, max_depth: options.max_depth }
-    resume_sessions(mut context, options.session_pool, options.proxies)
+    if resume_sessions(mut context, options.session_pool, options.proxies) is .Some(reason) { return CrawlStats { critical_error: .Some(reason) } }
     let stats = CrawlStats {}
     let window = FetchWindow {}
     let monitor = ResourceMonitor.new()

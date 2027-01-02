@@ -122,15 +122,18 @@ priv fn route_for(mut context: Context, options: HttpCrawlerOptions, request: Re
     needs { std.sys.Clock, std.sys.Random }
     fails { RouteError }
 {
-    let .Some(id) = request.session_id else { return take_route(mut context, options, request.unique_key) }
+    let .Some(id) = request.session_id else { return take_route(mut context, options, request.unique_key)? }
     let session = Option<SessionUse>.Some(take_named_session(mut context, options, id)?)
     let proxy = next_proxy(mut context, options, session, request.unique_key)
     Route { session, proxy }
 }
 
 /// Takes the session of an attempt and with it the proxy, or without a session pool the next proxy in turn.
-priv fn take_route(mut context: Context, options: HttpCrawlerOptions, unique_key: str) -> Route needs { std.sys.Clock, std.sys.Random } {
-    let session = take_session(mut context, options, unique_key)
+priv fn take_route(mut context: Context, options: HttpCrawlerOptions, unique_key: str) -> Route
+    needs { std.sys.Clock, std.sys.Random }
+    fails { RouteError }
+{
+    let session = take_session(mut context, options, unique_key)?
     let proxy = next_proxy(mut context, options, session, unique_key)
     Route { session, proxy }
 }
